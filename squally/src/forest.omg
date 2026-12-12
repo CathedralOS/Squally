@@ -1,4 +1,5 @@
 use src/swing.omg;
+use {squally_engine}/src/animation.omg;
 use src/training.omg;
 use src/hacker_mode.omg as hacking;
 use src/life_stones.omg;
@@ -28,13 +29,25 @@ public data Exit {
     west: bool;
 }
 
+data Resident {
+    rig: |animation|::Rig;
+    playback: |animation|::Playback;
+    flipped: bool;
+}
+
 public data Level {
+    residents: [Resident; 8];
+    resident_count: u64;
     water: [|nodes|::NodeHandle; 8];
     water_count: u64;
     battle: |training|::Battle;
     corridor: |hacking|::Corridor;
     portal: Exit;
     gate: Exit;
+    doors: [Exit; 8];
+    prompts: [|sprites|::SpriteHandle; 8];
+    door_count: u64;
+    requested: u16;
     return_x: u16;
     life: |life_stones|::State;
     recall: bool;
@@ -82,7 +95,7 @@ public data Catalog {
 }
 
 machine image_kind(kind: u16) -> bool {
-    (kind >= 1 && kind <= 13 && kind != 11) || kind == 16 || kind == 20 || kind == 22 || kind == 24 || kind == 27 || kind == 29
+    (kind >= 1 && kind <= 13 && kind != 11) || kind == 16 || kind == 20 || kind == 22 || kind == 24 || kind == 27 || kind == 29 || kind == 31
 }
 
 machine define(catalog: @mutable Catalog, arena: @mutable |sprites|::SpriteArena, pool: @mutable [u32],
@@ -154,7 +167,7 @@ public machine load(level: @mutable Level, catalog: @mutable Catalog, arena: @mu
 
     machine record(level: @mutable Level, catalog: @mutable Catalog, arena: @mutable |sprites|::SpriteArena, pool: @mutable [u32], bytes: @[u8], at: u64) -> bool terminates? {
         transition {
-            at == bytes.length && level.player.index > 0 && level.objects.pending == 0 && complete(@level.encounter) && |training|::complete(@level.battle) && |hacking|::complete(@level.corridor) && |life_stones|::bind(@mutable level.life, @mutable level.scene) -> {
+            at == bytes.length && level.player.index > 0 && level.objects.pending == 0 && doors_ready(level) && complete(@level.encounter) && |training|::complete(@level.battle) && |hacking|::complete(@level.corridor) && |life_stones|::bind(@mutable level.life, @mutable level.scene) -> {
                 mutable eye: |nodes|::Node;
                 let handle: |nodes|::NodeHandle = |nodes|::insert(@mutable level.scene, eye);
                 level.eye = handle;
@@ -183,6 +196,27 @@ public machine load(level: @mutable Level, catalog: @mutable Catalog, arena: @mu
         let reference: bool = tag >= 32768;
         transition {
             reference && !image_kind(kind) -> false,
+            kind == 32 && level.scene.count > 0 && level.objects.pending == 0 && level.resident_count < 8 -> {
+                let end: u64 = at + 14 + (w as u64) + (h as u64) * 65536;
+                let style: u16 = word(bytes, at + 6);
+                let i: u64 = level.resident_count;
+                transition end >= at + 14 && end <= bytes.length && (style & 32767) > 0
+                    && |animation|::load(@mutable level.residents[i].rig, arena, pool, @bytes[at + 14..end]) {
+                    true -> {
+                        mutable root: |nodes|::Node;
+                        root.position = |nodes|::Vec3 { x: x * 0.5, y: y * 0.5, z: z * 0.5 };
+                        let anchor: |nodes|::NodeHandle = |nodes|::insert(@mutable level.scene, root);
+                        level.residents[i].flipped = style >= 32768;
+                        level.residents[i].playback.appearance.scale = |floats|::F32::from_u16(style & 32767) / 1024.0;
+                        level.resident_count = i + 1;
+                        transition anchor.index > 0 && |animation|::bind_parts(@level.residents[i].rig, @mutable level.scene, @mutable level.residents[i].playback, anchor, false) {
+                            true -> record(level, catalog, arena, pool, bytes, end),
+                            false -> false
+                        }
+                    },
+                    false -> false
+                }
+            },
             kind == 25 && level.objects.pending == 0 && word(bytes, at + 8) <= 1 -> {
                 let up: bool = word(bytes, at + 8) == 1;
                 let reach: u16 = word(bytes, at + 6);
@@ -240,7 +274,7 @@ public machine load(level: @mutable Level, catalog: @mutable Catalog, arena: @mu
                     false -> false
                 }
             },
-            (kind == 14 || kind == 15 || kind == 28) && level.objects.pending == 0 -> {
+            (kind == 14 || kind == 15 || kind == 28 || kind == 30) && level.objects.pending == 0 -> {
                 let low: Point = Point { x: |floats|::F32::from_u16(w), y: |floats|::F32::from_u16(h) };
                 let high: Point = Point { x: |floats|::F32::from_u16(word(bytes, at + 6)), y: |floats|::F32::from_u16(word(bytes, at + 8)) };
                 let i: u64 = level.ceiling_count;
@@ -259,6 +293,14 @@ public machine load(level: @mutable Level, catalog: @mutable Catalog, arena: @mu
                         level.gate.high = high;
                         level.gate.destination = 3;
                         level.gate.locked = true;
+                        transition { _ -> record(level, catalog, arena, pool, bytes, at + 14) }
+                    },
+                    kind == 30 && low.y < high.y && high.x <= level.width && high.y <= level.height
+                        && level.door_count < 8 && doors_ready(level) && word(bytes, at + 10) > 0 && word(bytes, at + 10) < 5 -> {
+                        level.doors[level.door_count].low = low;
+                        level.doors[level.door_count].high = high;
+                        level.doors[level.door_count].destination = word(bytes, at + 10);
+                        level.door_count = level.door_count + 1;
                         transition { _ -> record(level, catalog, arena, pool, bytes, at + 14) }
                     },
                     kind == 15 && i < 32 -> {
@@ -310,6 +352,11 @@ public machine load(level: @mutable Level, catalog: @mutable Catalog, arena: @mu
 machine spawn(level: @mutable Level, node: |nodes|::Node, kind: u16, width: f32) -> bool terminates? {
     transition {
         kind >= 12 && level.objects.pending != 0 -> false,
+        kind == 31 && level.door_count > 0 && level.door_count <= 8 && !doors_ready(level) -> {
+            level.prompts[level.door_count - 1] = node.sprite;
+            transition { _ -> true }
+        },
+        kind == 31 -> false,
         kind == 29 && level.water_count < 8 && width == 512.0 -> {
             mutable pivot: |nodes|::Node;
             pivot.position.x = |floats|::F32::from_u64(level.water_count) * 59.0;
@@ -477,6 +524,7 @@ machine place_party(level: @mutable Level, target: Point, checkpoint: u64, joine
     let floor: f32 = ground(level, target.x) + 176.0;
     level.position = target;
     level.recall = false;
+    level.requested = 0;
     level.defeated = 0.0;
     level.grounded = false;
     level.velocity_y = 0.0;
@@ -490,6 +538,17 @@ machine place_party(level: @mutable Level, target: Point, checkpoint: u64, joine
     |life_stones|::reset(@mutable level.life, checkpoint);
     |scrappy|::reset(@mutable level.encounter, joined, target.x, floor);
     move_player(level, 0.0);
+}
+
+public machine animate_residents(level: @mutable Level, ms: f32, i: u64) terminates? {
+    transition i < 8 && i < level.resident_count {
+        true -> {
+            let flipped: bool = level.residents[i].flipped;
+            |animation|::play(@level.residents[i].rig, @mutable level.scene, @mutable level.residents[i].playback, 0, ms, flipped);
+            transition { _ -> animate_residents(level, ms, i + 1) }
+        },
+        false -> {}
+    }
 }
 
 // One parent per depth plane keeps every tile in phase across wraps.
@@ -566,9 +625,36 @@ machine ceiling(level: @Level, x: f32, i: u64) -> f32 terminates? {
     }
 }
 
+machine doors_ready(level: @Level) -> bool {
+    level.door_count == 0 || (level.door_count <= 8 && level.prompts[level.door_count - 1].index > 0)
+}
+
+// A shared query keeps the prompt and V interaction on the same trigger.
+machine nearby(level: @Level, i: u64) -> u64 terminates? {
+    transition {
+        level.encounter.active || level.battle.active || level.life.health == 0 -> 8,
+        i < level.door_count && i < 8 -> {
+            let p: Point = level.position;
+            transition !level.doors[i].locked && p.x >= level.doors[i].low.x && p.x <= level.doors[i].high.x
+                && p.y >= level.doors[i].low.y && p.y <= level.doors[i].high.y {
+                true -> i,
+                false -> nearby(level, i + 1)
+            }
+        },
+        _ -> 8
+    }
+}
+
+public machine enter_door(level: @mutable Level) terminates? {
+    let i: u64 = nearby(level, 0);
+    level.requested = match i < 8 { true -> level.doors[i].destination, false -> 0 };
+}
+
 public machine crossing(level: @Level) -> u16 {
     transition {
-        level.encounter.active || level.battle.active || level.left == level.right -> 0,
+        level.encounter.active || level.battle.active -> 0,
+        level.requested != 0 -> level.requested,
+        level.left == level.right -> 0,
         inside(@level.portal, level.position, level.left) -> level.portal.destination,
         inside(@level.gate, level.position, level.left) -> level.gate.destination,
         _ -> 0
@@ -643,8 +729,17 @@ public machine render(level: @Level, pixels: @mutable [u32], arena: @|sprites|::
     |hacking|::overlay(@level.corridor, pixels, arena, pool, level.life.health);
     |training|::overlay(@level.battle, pixels, arena, pool);
     let page: u64 = |scrappy|::page(@level.encounter);
-    transition page > 0 && page <= 6 {
-        true -> {
+    let door: u64 = nearby(level, 0);
+    transition {
+        door < 8 -> {
+            mutable hint: |renderer|::Draw;
+            hint.sprite = level.prompts[door];
+            hint.x = 376;
+            hint.y = 36;
+            hint.opacity = 255;
+            |renderer|::blit(pixels, size, arena, pool, hint);
+        },
+        page > 0 && page <= 6 -> {
             mutable panel: |renderer|::Draw;
             panel.sprite = level.encounter.pages[page - 1];
             panel.x = 88;
@@ -652,7 +747,7 @@ public machine render(level: @Level, pixels: @mutable [u32], arena: @|sprites|::
             panel.opacity = 255;
             |renderer|::blit(pixels, size, arena, pool, panel);
         },
-        false -> {}
+        _ -> {}
     }
 }
 

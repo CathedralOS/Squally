@@ -70,7 +70,7 @@ Start-Process ./squally/build/omega-program.exe -WorkingDirectory ./squally/buil
 ```
 
 The app reads `title.rgba`, `save-select.rgba`, `squally.sqa`, `dummy.sqa`, `orc.sqa`,
-`zone-1-0.sqm`, `zone-1-1.sqm`, `zone-1-2.sqm` and `zone-1-3.sqm` from
+`zone-1-0.sqm`, `zone-1-1.sqm`, `zone-1-2.sqm`, `zone-1-3.sqm` and `mages-guild.sqm` from
 its working directory. The packers use Windows System.Drawing to resize
 the PNG layers and bake English labels into menu buttons. The generated
 files stay in the ignored build directory. No game artwork is included.
@@ -106,10 +106,10 @@ Jump and AttackOverworldPunch keyframes with one texture per part. Rebuild
 the SQM3 maps and SQA2/SQA3 motion packs with `Prepare-Forest.ps1`. The packer
 also reads English quest text from `Data/Strings` beside `Resources`.
 
-Regenerate all four maps together after updating the packer. SQM3 assigns
+Regenerate all five maps together after updating the packer. SQM3 assigns
 a texture ID on first use in zone order. Later layers reference that ID
 and retain their own transform. The loader checks dimensions and an
-eight-byte fingerprint before reusing a sprite handle. Keep the four
+eight-byte fingerprint before reusing a sprite handle. Keep the five
 maps from the same build together. Profile saves are independent.
 
 The tutorial totem displays a hint on approach. Face the cage just to
@@ -191,10 +191,18 @@ Mages Guild approach in Zone 1-3. Walk left through the lanterns to
 return to the ridge. The life stone west of the guild has its own
 recall point. Five decorative water layers scroll at different speeds
 using a shared wave texture. The map disables water physics. The castle
-steps are scenery. Guild entry, pickpocketing and town access are pending.
+steps are scenery.
 
-The next save upgrades the slot to SQP3, preserving the dummy and orc
-victories and the checkpoint in each zone. The loader still accepts SQP1 and SQP2 saves.
+Stand in front of the guild doors and press V when the prompt appears.
+Press V again at the moon door to return to the forest. Holding the key
+will only cross once. Inside the guild, walk past Marcel on the marble
+floor. The staircases and distant doors move in perspective. All seven
+mages play their Idle clips. Conversations, pacing, the other guild
+rooms, pickpocketing and town access are pending.
+
+After the orc fight, saves use SQP3. They preserve the dummy and orc
+victories, the checkpoint in each forest zone and the current map,
+including the guild interior. The loader still accepts SQP1 and SQP2 saves.
 Combat takes place at the encounter point. Patrols and loot are pending.
 
 Omega interpolates part positions, scales and shortest-arc rotations
@@ -202,10 +210,11 @@ into a contiguous span of nodes. The title uses a mirrored, half-speed
 Idle with a wooden wand. In the forest, Jump plays while rising. Idle or
 Walk resumes on descent. SQA2 clips share one part order. The orc uses
 SQA3 to change draw order between clips while reusing part textures.
-Draw order within a clip stays fixed. Nonlinear curves are pending.
+The guild map embeds one SQAI rig per mage. Each contains a single
+clip with its own part textures. Draw order within a clip stays fixed. Nonlinear curves are pending.
 
-Omega preloads four forest node arenas. Menus, rigs and maps share a
-128 MiB sprite pool. Loading reuses a 32 MiB staging buffer. Movement,
+Omega preloads five map node arenas. Menus, rigs and maps share a
+144 MiB sprite pool. Loading reuses a 32 MiB staging buffer. Movement,
 floor contact and the camera use logical map coordinates.
 Collision supports one continuous floor and sloped ceiling segments.
 The ridge uses a vertical collision edge at the lip of the cliff while
@@ -226,4 +235,5 @@ the training battle, walking past the defeated dummy after relaunch,
 both directions of the Zone 1-2 crossing, recall from the lower path,
 angle editing, crossing the swings, respawning after contact, reversing
 the flask, losing the orc fight, crossing the lantern gate in both directions,
-guild autosave and recall after relaunch.
+guild autosave and recall after relaunch, entering and leaving the hall,
+key repeat suppression and out-of-range interaction.

@@ -127,25 +127,30 @@ function Get-Parts($Clip, $Pose) {
     }
 }
 
-function Write-Motion([string]$Actor) {
+function Write-Motion([string]$Actor, $Mage = $false, $Inverted = $false) {
     $Enemy = $Actor -ne 'squally'
     $dir = if ($Enemy) { "$art/Entities/Misc/EndianForest/TrainingDummy" } else { "$art/Entities/Squally" }
     $names = if ($Enemy) { 'Idle','Walk','AttackCast','Death' } else { 'Idle','Walk','Jump','AttackOverworldPunch' }
+    if ($Mage) {
+        $dir = "$art/Entities/Npcs/Mages/$Actor"
+        $names = @('Idle')
+    }
     if ($Actor -eq 'orc') {
         $dir = "$art/Entities/Enemies/EndianForest/OrcGrunt"
         $names = 'Idle','ThrowItem','Attack','Death'
     }
     [xml]$rig = Get-Content "$dir/Animations.scml" -Raw
-    $clips = foreach ($name in $names) {
+    $clips = @(foreach ($name in $names) {
         $rig.spriter_data.entity.animation | Where-Object name -eq $name
-    }
+    })
     $parts = @(Get-Parts $clips[0] $clips[0].mainline.key[0])
-    $format = if ($Actor -eq 'orc') { 'SQA3' } else { 'SQA2' }
+    $format = if ($Mage) { 'SQAI' } elseif ($Actor -eq 'orc') { 'SQA3' } else { 'SQA2' }
     $writer.Write([Text.Encoding]::ASCII.GetBytes($format))
     $writer.Write([uint16]$parts.Count)
     foreach ($part in $parts) {
         $image = [Drawing.Bitmap]::new($part.Path)
         try {
+            if ($Inverted) { $image.RotateFlip([Drawing.RotateFlipType]::RotateNoneFlipY) }
             foreach ($field in $image.Width,$image.Height,$part.Wand) { $writer.Write([uint16]$field) }
             Write-Rgba (Get-Pixels $image)
         } finally { $image.Dispose() }
@@ -172,6 +177,7 @@ function Write-Motion([string]$Actor) {
             for ($i=0; $i -lt $parts.Count; $i++) {
                 $p = $pose[$i]
                 if ($order[$i].Path -ne $p.Path) { throw 'Part order changed' }
+                if ($Inverted) { $p.Angle = -$p.Angle; $p.Y = -$p.Y }
                 $degrees = (($p.Angle % 360) + 360) % 360
                 foreach ($field in ($p.X*64+32768),($p.Y*64+32768),($p.SX*4096),($p.SY*4096),($degrees*100)) {
                     $writer.Write([uint16]$field)
@@ -180,7 +186,7 @@ function Write-Motion([string]$Actor) {
         }
     }
 }
-function Write-Hint($X, $Y, $Label = 'Press Space to attack.') {
+function Write-Hint($X, $Y, $Label = 'Press Space to attack.', $Kind = 6) {
     $image = [Drawing.Bitmap]::new(208,48)
     $g = [Drawing.Graphics]::FromImage($image)
     $font = [Drawing.Font]::new('Segoe UI',16,[Drawing.FontStyle]::Bold,[Drawing.GraphicsUnit]::Pixel)
@@ -195,7 +201,7 @@ function Write-Hint($X, $Y, $Label = 'Press Space to attack.') {
         $format.LineAlignment = 'Center'
         $g.DrawString($Label, $font, [Drawing.Brushes]::White, [Drawing.PointF]::new(104,19), $format)
         $g.Flush()
-        Write-Layer $image 6 $X $Y 0
+        Write-Layer $image $Kind $X $Y 0
     } finally { $format.Dispose(); $brush.Dispose(); $font.Dispose(); $g.Dispose(); $image.Dispose() }
 }
 
@@ -519,19 +525,90 @@ function Write-BackdropTerrain($Object, $Z) {
     } finally { $brush.Dispose(); $edge.Dispose(); $texture.Dispose(); $g.Dispose(); $image.Dispose() }
 }
 
+function Write-Marble($Object, $X, $Y, $Z) {
+    # Distant steps project to a fraction of the screen. Reduce them before packing.
+    $scale = if ($Z -le -1024) { 3 } elseif ($Z -le -320) { 2 } else { 1 }
+    $w = [int][Math]::Ceiling([double]$Object.width/(2*$scale))
+    $h = [int][Math]::Ceiling([double]$Object.height/(2*$scale))
+    $image = [Drawing.Bitmap]::new($w,$h)
+    $g = [Drawing.Graphics]::FromImage($image)
+    try {
+        $g.ScaleTransform((0.5/$scale),(0.5/$scale))
+        $g.InterpolationMode = 'HighQualityBicubic'
+        $right = $w*2*$scale
+        $bottom = $h*2*$scale
+        $g.FillRectangle($marbleBrush,0,0,$right,$bottom)
+        foreach ($side in 'Left','Right') {
+            $edge = $marble[$side]
+            $offset = if ($side -eq 'Left') { 0 } else { $right-$edge.Width }
+            for ($i=0; $i -lt $bottom; $i+=$edge.Height) {
+                $g.DrawImage($edge,$offset,$i,$edge.Width,$edge.Height)
+            }
+        }
+        foreach ($side in 'Top','Bottom') {
+            $edge = $marble[$side]
+            $offset = if ($side -eq 'Top') { 0 } else { $bottom-$edge.Height }
+            for ($i=0; $i -lt $right; $i+=$edge.Width) {
+                $g.DrawImage($edge,$i,$offset,$edge.Width,$edge.Height)
+            }
+        }
+        $g.Flush()
+        Write-Layer $image 2 $X $Y $Z $scale
+    } finally { $g.Dispose(); $image.Dispose() }
+}
+
+function Write-Mage($Object, $X, $Y, $Z) {
+    $inverted = ($Object.properties.property | Where-Object name -eq 'flip-y').value -eq 'true'
+    $scale = if ($Object.name -eq 'igneus') { 538 } else { 512 }
+    if (($Object.properties.property | Where-Object name -eq 'flip-x').value -eq 'true') { $scale += 32768 }
+    $offset = if ($inverted) { 64 } else { -64 }
+    $start = $stream.Position
+    foreach ($field in 32,0,0,$scale,($X+32768),($Y+$offset+32768),($Z+32768)) { $writer.Write([uint16]$field) }
+    Write-Motion $Object.name $true $inverted
+    $end = $stream.Position
+    $stream.Position = $start+2
+    $writer.Write([uint32]($end-$start-14))
+    $stream.Position = $end
+}
+
+function Write-Door($Object, $X, $Y) {
+    $target = ($Object.properties.property | Where-Object name -eq map).value
+    $transition = ($Object.properties.property | Where-Object name -eq transition).value
+    if ($Zone -eq 3 -and $target -eq 'MagesGuild/Mages_Guild' -and $transition -eq 'main') {
+        $to = 4
+        $hint = 'V   Enter Mages Guild'
+    } elseif ($Zone -eq 4 -and $target -eq 'EndianForest/Zone_1_3' -and $transition -eq 'mages') {
+        $to = 3
+        $hint = 'V   Return to the forest'
+    } else { return }
+    $top = $height-[double]$Object.y
+    foreach ($field in 30,$Object.x,($top-[double]$Object.height),([double]$Object.x+[double]$Object.width),$top,$to,0) {
+        $writer.Write([uint16][double]$field)
+    }
+    Write-Hint $X $Y $hint 31
+}
+
 function Write-Zone([int]$Zone) {
-    [xml]$tmx = Get-Content "$Resources/Public/Platformer/Maps/EndianForest/Zone_1_${Zone}.tmx" -Raw
+    $name = if ($Zone -eq 4) { 'MagesGuild/Mages_Guild' } else { "EndianForest/Zone_1_${Zone}" }
+    [xml]$tmx = Get-Content "$Resources/Public/Platformer/Maps/$name.tmx" -Raw
     $map = $tmx.map
     $width = [int]$map.width * [int]$map.tilewidth
     $height = [int]$map.height * [int]$map.tileheight
     # Extract the left-to-right walkable chain from the ground's polygon.
     $terrain = @(($map.objectgroup | Where-Object name -eq terrain).object)[0]
-    $points = foreach ($pair in $terrain.polygon.points.Split(' ')) {
-        $a,$b = $pair.Split(',')
-        [Drawing.PointF]::new(([double]$terrain.x+[double]$a),($height-[double]$terrain.y-[double]$b))
+    $points = if ($terrain.polygon) {
+        foreach ($pair in $terrain.polygon.points.Split(' ')) {
+            $a,$b = $pair.Split(',')
+            [Drawing.PointF]::new(([double]$terrain.x+[double]$a),($height-[double]$terrain.y-[double]$b))
+        }
+    } else {
+        $y = $height-[double]$terrain.y
+        [Drawing.PointF]::new([double]$terrain.x,$y)
+        [Drawing.PointF]::new(([double]$terrain.x+[double]$terrain.width),$y)
     }
     $floor = @()
-    for ($i=0; $i -lt $points.Count-1; $i++) {
+    if ($points.Count -eq 2) { $floor = $points }
+    for ($i=0; $points.Count -gt 2 -and $i -lt $points.Count-1; $i++) {
         if ($points[$i].X -lt 0 -and $points[$i+1].X -gt 0) { $floor += $points[$i] }
         elseif ($floor.Count) { $floor += $points[$i] }
         if ($points[$i].X -ge $width) { break }
@@ -565,22 +642,24 @@ function Write-Zone([int]$Zone) {
         }
         $sky = ($meta | Where-Object name -eq background).value
         Write-Decor "Backgrounds/$sky" 1 0 0 0
-        $edgeName = if ($Zone -eq 3) { 'edge-lantern-gate' } else { 'edge-portal' }
-        $portal = $map.objectgroup.object | Where-Object name -eq $edgeName
-        $props = $portal.properties.property
-        $target = ($props | Where-Object name -eq 'map').value
-        $entry = ($props | Where-Object name -eq 'transition').value
-        $locked = [bool]($props | Where-Object name -eq 'listen-event')
-        $destination = @(1,2,1,2)[$Zone]
-        $direction = ($props | Where-Object name -eq 'direction').value
-        if ($Zone -eq 3 -and ($props | Where-Object name -eq 'flip-x').value -eq 'true') { $direction = 'left' }
-        if ($target -ne "EndianForest/Zone_1_$destination" -or $entry -ne @('main','right','left','left')[$Zone] -or
-            ($direction -eq 'left') -ne ($Zone -ge 2)) { throw 'Unknown forest route' }
-        $route = [int]$locked
-        if ($direction -eq 'left') { $route += 2 }
-        $top = $height - [double]$portal.y
-        foreach ($field in 14,([Math]::Max(0.0,[double]$portal.x)),($top-[double]$portal.height),([double]$portal.x+[double]$portal.width),$top,$destination,$route) {
-            $writer.Write([uint16][double]$field)
+        if ($Zone -lt 4) {
+            $edgeName = if ($Zone -eq 3) { 'edge-lantern-gate' } else { 'edge-portal' }
+            $portal = $map.objectgroup.object | Where-Object name -eq $edgeName
+            $props = $portal.properties.property
+            $target = ($props | Where-Object name -eq 'map').value
+            $entry = ($props | Where-Object name -eq 'transition').value
+            $locked = [bool]($props | Where-Object name -eq 'listen-event')
+            $destination = @(1,2,1,2)[$Zone]
+            $direction = ($props | Where-Object name -eq 'direction').value
+            if ($Zone -eq 3 -and ($props | Where-Object name -eq 'flip-x').value -eq 'true') { $direction = 'left' }
+            if ($target -ne "EndianForest/Zone_1_$destination" -or $entry -ne @('main','right','left','left')[$Zone] -or
+                ($direction -eq 'left') -ne ($Zone -ge 2)) { throw 'Unknown forest route' }
+            $route = [int]$locked
+            if ($direction -eq 'left') { $route += 2 }
+            $top = $height - [double]$portal.y
+            foreach ($field in 14,([Math]::Max(0.0,[double]$portal.x)),($top-[double]$portal.height),([double]$portal.x+[double]$portal.width),$top,$destination,$route) {
+                $writer.Write([uint16][double]$field)
+            }
         }
         if ($Zone -eq 0) {
             Write-Encounter
@@ -593,13 +672,14 @@ function Write-Zone([int]$Zone) {
             Write-Corridor
             Write-Battle $false
         }
-        if ($Zone -in 1,2) {
-            $return = $map.objectgroup.object | Where-Object { $_.name -eq 'spawn' -and $_.properties.property.value -contains 'left' }
+        if ($Zone -in 1,2,3) {
+            $back = if ($Zone -eq 3) { 'mages' } else { 'left' }
+            $return = $map.objectgroup.object | Where-Object { $_.name -eq 'spawn' -and $_.properties.property.value -contains $back }
             if (!$return) { throw 'Missing return spawn' }
             foreach ($field in 23,([double]$return.x+[double]$return.width/2),0,0,0,0,0) { $writer.Write([uint16]$field) }
         }
         if ($Zone -eq 2) { Write-Swings; Write-Battle $true }
-        if ($Zone -ge 1) {
+        if ($Zone -in 1,2,3) {
             $heal = @(Get-ChildItem "$art/FX/Heal/Heal_*.png" | Sort-Object Name)
             if ($heal.Count -ne 23) { throw 'Expected 23 life stone frames' }
             foreach ($frame in $heal) { Write-Decor "FX/Heal/$($frame.BaseName)" 16 0 0 0 }
@@ -614,10 +694,13 @@ function Write-Zone([int]$Zone) {
                     $kind = if ($repeat -eq 'true') { 4 } else { 2 }
                     Write-Decor "Decor/$($obj.name)" $kind $x $y $z ([double]$obj.rotation) ([double]$obj.width) ([double]$obj.height)
                 } elseif ($obj.type -eq 'terrain') {
-                    if ($obj.id -eq $terrain.id) { Write-Terrain }
+                    if ($obj.name -eq 'marble') { Write-Marble $obj $x $y $z }
+                    elseif ($obj.id -eq $terrain.id) { Write-Terrain }
                     elseif ($Zone -eq 3) { Write-BackdropTerrain $obj $z }
                     else { Write-Overhang $obj }
                 }
+                elseif ($obj.name -eq 'portal') { Write-Door $obj $x $y }
+                elseif ($Zone -eq 4 -and $obj.type -eq 'entity' -and $obj.name -ne 'squally') { Write-Mage $obj $x $y $z }
                 elseif ($obj.name -eq 'water') { Write-Water $obj $x $y $z }
                 elseif ($obj.name -eq 'edge-lantern-gate' -and $Zone -eq 3) {
                     Write-Decor 'Objects/Doors/LanternGate/LanternLeft' 2 ($x+56) ($y+24) 0
@@ -678,7 +761,7 @@ function Write-Zone([int]$Zone) {
                 }
                 elseif ($obj.name -eq 'squally') {
                     if ($Zone -ge 1) {
-                        $entrance = if ($Zone -eq 1) { 'main' } else { 'right' }
+                        $entrance = if ($Zone -in 1,4) { 'main' } else { 'right' }
                         $spawn = $layer.object | Where-Object { $_.name -eq 'spawn' -and $_.properties.property.value -contains $entrance }
                         if (!$spawn) { throw "Missing spawn $entrance" }
                         $x = [double]$spawn.x + [double]$spawn.width/2
@@ -692,7 +775,8 @@ function Write-Zone([int]$Zone) {
             }
         }
         if ($stream.Length -ge 33554432) { throw "Map size $($stream.Length) exceeds staging buffer" }
-        [IO.File]::WriteAllBytes((Join-Path $dest "zone-1-$Zone.sqm"),$stream.ToArray())
+        $fileName = if ($Zone -eq 4) { 'mages-guild.sqm' } else { "zone-1-$Zone.sqm" }
+        [IO.File]::WriteAllBytes((Join-Path $dest $fileName),$stream.ToArray())
     } finally { $writer.Dispose(); $stream.Dispose() }
 }
 
@@ -705,6 +789,16 @@ try {
     Write-Zone 1
     Write-Zone 2
     Write-Zone 3
+    $marble = @{}
+    try {
+        foreach ($side in 'Top','Bottom','Left','Right') { $marble[$side] = [Drawing.Image]::FromFile("$art/Terrain/Marble/$side.png") }
+        $marble.Texture = [Drawing.Image]::FromFile("$art/Textures/MarbleTexture.png")
+        $marbleBrush = [Drawing.TextureBrush]::new($marble.Texture)
+        Write-Zone 4
+    } finally {
+        if ($marbleBrush) { $marbleBrush.Dispose() }
+        foreach ($image in $marble.Values) { $image.Dispose() }
+    }
 } finally { $hash.Dispose() }
 
 foreach ($name in 'squally','dummy','orc') {

@@ -59,11 +59,15 @@ try {
 # Run real saves only against copies of the packs in a disposable directory.
 New-Item -ItemType Directory -Path $fixture | Out-Null
 try {
-    foreach ($pack in 'title.rgba','save-select.rgba','squally.sqa','dummy.sqa','orc.sqa','zone-1-0.sqm','zone-1-1.sqm','zone-1-2.sqm','zone-1-3.sqm') {
+    foreach ($pack in 'title.rgba','save-select.rgba','squally.sqa','dummy.sqa','orc.sqa','zone-1-0.sqm','zone-1-1.sqm','zone-1-2.sqm','zone-1-3.sqm','mages-guild.sqm') {
         Copy-Item -LiteralPath (Join-Path $directory $pack) -Destination $fixture
     }
     $first = Join-Path $fixture 'omega-1.sqp'
-    foreach ($trip in 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29) {
+    foreach ($trip in 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33) {
+        if ($trip -eq 30) {
+            # Outside the guild with all three forest checkpoints.
+            [IO.File]::WriteAllBytes($first, [byte[]](83,81,80,51,41,11,214,244,251,4,7,248))
+        }
         if ($trip -eq 27) {
             # X 1170, just west of the guild life stone.
             [IO.File]::WriteAllBytes($first, [byte[]](83,81,80,51,146,4,109,251,251,4,3,252))
@@ -151,6 +155,35 @@ try {
             Send-TitleMessage $window 514 160 414
             Start-Sleep -Milliseconds 450
             if ($game.HasExited) { throw "Title controls active behind selector on trip $trip" }
+            if ($trip -ge 30) {
+                Send-TitleClick $window 480 174
+                Start-Sleep -Milliseconds 400
+                if ($trip -eq 33) {
+                    # Walk into the hall before trying V out of range.
+                    if (![TitleTest]::PostMessage($window, 256, 68, 0)) { throw 'Hall walk failed' }
+                    Start-Sleep -Milliseconds 2400
+                    if (![TitleTest]::PostMessage($window, 257, 68, 0)) { throw 'Release failed' }
+                }
+                if (![TitleTest]::PostMessage($window, 256, 86, 0)) { throw 'Door input failed' }
+                Start-Sleep -Milliseconds 400
+                # A held key must not immediately take the reciprocal door.
+                if (![TitleTest]::PostMessage($window, 256, 86, 1073741824)) { throw 'Door repeat failed' }
+                Start-Sleep -Milliseconds 250
+                if (![TitleTest]::PostMessage($window, 257, 86, 0)) { throw 'Door release failed' }
+                if (![TitleTest]::PostMessage($window, 16, 0, 0)) { throw 'Close failed' }
+                if (!$game.WaitForExit(10000) -or $game.ExitCode -ne 0) { throw 'Hall exit failed' }
+                $saved = [IO.File]::ReadAllBytes($first)
+                $at = [BitConverter]::ToUInt16($saved,4)
+                $events = if ($trip -eq 31) { 7 } else { 15 }
+                if ($saved.Length -ne 12 -or $saved[8] -ne 251 -or $saved[10] -ne $events -or $saved[11] -ne 255-$events) {
+                    throw "Guild progress lost on trip $trip at X=$at"
+                }
+                if ($trip -in 30,32 -and $at -ne 488) { throw "Wrong interior spawn at X=$at" }
+                if ($trip -eq 31 -and $at -ne 2857) { throw "Wrong exterior spawn at X=$at" }
+                if ($trip -eq 33 -and $at -lt 1650) { throw "Hall traversal failed at X=$at" }
+                Write-Output "Guild trip $trip passed at X=$at"
+                continue
+            }
             if ($trip -in 24,25,26) {
                 Send-TitleClick $window 480 174
                 Start-Sleep -Milliseconds 400
@@ -490,7 +523,7 @@ try {
         }
     }
 } finally {
-    foreach ($name in 'title.rgba','save-select.rgba','squally.sqa','dummy.sqa','orc.sqa','zone-1-0.sqm','zone-1-1.sqm','zone-1-2.sqm','zone-1-3.sqm','omega-1.sqp','omega-2.sqp','omega-3.sqp') {
+    foreach ($name in 'title.rgba','save-select.rgba','squally.sqa','dummy.sqa','orc.sqa','zone-1-0.sqm','zone-1-1.sqm','zone-1-2.sqm','zone-1-3.sqm','mages-guild.sqm','omega-1.sqp','omega-2.sqp','omega-3.sqp') {
         $path = Join-Path $fixture $name
         if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path }
         if (Test-Path -LiteralPath "$path.tmp") { Remove-Item -LiteralPath "$path.tmp" }
