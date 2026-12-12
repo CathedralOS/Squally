@@ -61,3 +61,75 @@ machine convert(pool: @mutable [u32], dst: u64, rgba: @[u8], src: u64, opaque: b
         transition { _ -> convert(pool, dst + 1, rgba, src + 4, opaque && a == 255) }
     }
 }
+
+// Decode into the unused tail of the arena. The current sprite gets its
+// own slice so a backward copy can never read a previous sprite. Malformed
+// packets leave the handle table and the used portion of the pool intact.
+public machine upload_packets(arena: @mutable SpriteArena, pool: @mutable [u32], width: u16, height: u16, stream: @[u8]) -> SpriteHandle terminates? {
+    let size: u64 = (width as u64) * (height as u64);
+    let base: u64 = arena.used;
+    transition size > 0 && arena.count < 4095 && base < 4294967296 && base <= pool.length && size <= pool.length - base {
+        true -> {
+            let result: u8 = packets(@mutable pool[base..base + size], stream, 0, 0, true);
+            transition result != 0 && arena.count < 4095 {
+                true -> {
+                    let next: u64 = arena.count + 1;
+                    arena.sprites[next] = Sprite { offset: base as u32, width: width, height: height, opaque: result == 1 };
+                    arena.used = base + size;
+                    arena.count = next;
+                    transition { _ -> SpriteHandle { index: next } }
+                },
+                false -> SpriteHandle { index: 0 }
+            }
+        },
+        false -> SpriteHandle { index: 0 }
+    }
+}
+
+// Return 0 for malformed packets, 1 for opaque and 2 for translucent.
+// Backreferences repeat converted pixels, including overlapping runs.
+machine packets(dst: @mutable [u32], src: @[u8], at: u64, out: u64, opaque: bool) -> u8 terminates? {
+    transition {
+        out == dst.length && at == src.length -> match opaque { true -> 1, false -> 2 },
+        out < dst.length && src.length >= 2 && at <= src.length - 2 -> {
+            let header: u64 = (src[at] as u64) + (src[at + 1] as u64) * 256;
+            let count: u64 = header % 32768;
+            transition {
+                count == 0 || count > dst.length - out -> 0,
+                header < 32768 && at < 4294967296 -> {
+                    let begin: u64 = at + 2;
+                    let end: u64 = begin + count * 4;
+                    transition begin <= end && end <= src.length {
+                        true -> {
+                            let solid: bool = convert(dst, out, @src[begin..end], 0, opaque);
+                            transition { _ -> packets(dst, src, end, out + count, solid) }
+                        },
+                        false -> 0
+                    }
+                },
+                header >= 32768 && src.length >= 4 && at <= src.length - 4 -> {
+                    let distance: u64 = (src[at + 2] as u64) + (src[at + 3] as u64) * 256;
+                    transition distance > 0 && distance <= out {
+                        true -> {
+                            repeat_pixels(dst, out, out + count, distance);
+                            transition { _ -> packets(dst, src, at + 4, out + count, opaque) }
+                        },
+                        false -> 0
+                    }
+                },
+                _ -> 0
+            }
+        },
+        _ -> 0
+    }
+}
+
+machine repeat_pixels(dst: @mutable [u32], start: u64, end: u64, distance: u64) terminates? {
+    transition start < end && end <= dst.length && distance <= start {
+        true -> {
+            dst[start] = dst[start - distance];
+            transition { _ -> repeat_pixels(dst, start + 1, end, distance) }
+        },
+        false -> {}
+    }
+}
