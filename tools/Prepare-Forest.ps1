@@ -9,7 +9,7 @@ $height = [int]$map.height * [int]$map.tileheight
 $dest = Join-Path $PSScriptRoot '../squally/build'
 New-Item -ItemType Directory -Force -Path $dest | Out-Null
 
-# SQM1 records have a kind, pixel size, Q10 scale and logical world center in Y-up
+# SQM2 records have a kind, pixel size, Q10 scale and logical world center in Y-up
 # coordinates. Signed fields are biased by 32768. Pixel data is straight RGBA.
 function Write-Layer([Drawing.Bitmap]$Image, $Kind, $X, $Y, $Z, $Scale = 1) {
     foreach ($field in $Kind,$Image.Width,$Image.Height,($Scale*1024),($X+32768),($Y+32768),($Z+32768)) {
@@ -115,11 +115,11 @@ function Get-Parts($Clip, $Pose) {
 function Write-Motion {
     $dir = "$art/Entities/Squally"
     [xml]$rig = Get-Content "$dir/Animations.scml" -Raw
-    $clips = foreach ($name in 'Idle','Walk','Jump') {
+    $clips = foreach ($name in 'Idle','Walk','Jump','AttackOverworldPunch') {
         $rig.spriter_data.entity.animation | Where-Object name -eq $name
     }
     $parts = @(Get-Parts $clips[0] $clips[0].mainline.key[0])
-    $writer.Write([Text.Encoding]::ASCII.GetBytes('SQA1'))
+    $writer.Write([Text.Encoding]::ASCII.GetBytes('SQA2'))
     $writer.Write([uint16]$parts.Count)
     foreach ($part in $parts) {
         $image = [Drawing.Bitmap]::new($part.Path)
@@ -160,6 +160,25 @@ for ($i=1; $i -lt $points.Count; $i++) {
 }
 if ($floor.Count -lt 2 -or $floor.Count -gt 64) { throw 'Unsupported ground contour' }
 
+function Write-Hint($X, $Y) {
+    $image = [Drawing.Bitmap]::new(208,48)
+    $g = [Drawing.Graphics]::FromImage($image)
+    $font = [Drawing.Font]::new('Segoe UI',16,[Drawing.FontStyle]::Bold,[Drawing.GraphicsUnit]::Pixel)
+    $brush = [Drawing.SolidBrush]::new([Drawing.Color]::FromArgb(225,29,22,44))
+    $format = [Drawing.StringFormat]::new()
+    try {
+        $g.SmoothingMode = 'AntiAlias'
+        $g.TextRenderingHint = 'AntiAliasGridFit'
+        $g.FillRectangle($brush,0,0,208,39)
+        $g.FillPolygon($brush,[Drawing.Point[]]@([Drawing.Point]::new(95,39),[Drawing.Point]::new(113,39),[Drawing.Point]::new(104,48)))
+        $format.Alignment = 'Center'
+        $format.LineAlignment = 'Center'
+        $g.DrawString('Press Space to attack.', $font, [Drawing.Brushes]::White, [Drawing.PointF]::new(104,19), $format)
+        $g.Flush()
+        Write-Layer $image 6 $X $Y 0
+    } finally { $format.Dispose(); $brush.Dispose(); $font.Dispose(); $g.Dispose(); $image.Dispose() }
+}
+
 function Write-Terrain {
     $top = 2 * [Math]::Ceiling((($floor.Y | Measure-Object -Maximum).Maximum + 64) / 2)
     $bottom = 2 * [Math]::Floor((($floor.Y | Measure-Object -Minimum).Minimum - 560) / 2)
@@ -197,7 +216,7 @@ function Write-Terrain {
 $stream = [IO.MemoryStream]::new()
 $writer = [IO.BinaryWriter]::new($stream)
 try {
-    $writer.Write([Text.Encoding]::ASCII.GetBytes('SQM1'))
+    $writer.Write([Text.Encoding]::ASCII.GetBytes('SQM2'))
     $meta = ($map.objectgroup | Where-Object name -eq meta).properties.property
     $gravity = [double]($meta | Where-Object name -eq gravity).value
     foreach ($field in $width,$height,(-$gravity),$floor.Count) { $writer.Write([uint16]$field) }
@@ -207,6 +226,10 @@ try {
     }
     $sky = ($meta | Where-Object name -eq background).value
     Write-Decor "Backgrounds/$sky" 1 0 0 0
+    # Shared effect frames occupy sprite handles only, never scene nodes.
+    $frames = @(Get-ChildItem "$art/FX/ExplosionNormal/Explosion_*.png" | Sort-Object Name)
+    if ($frames.Count -ne 16) { throw 'Expected 16 cage explosion frames' }
+    foreach ($frame in $frames) { Write-Decor "FX/ExplosionNormal/$($frame.BaseName)" 10 0 0 0 }
     foreach ($layer in $map.objectgroup) {
         $z = [double]($layer.properties.property | Where-Object name -eq depth).value
         foreach ($obj in $layer.object) {
@@ -217,6 +240,15 @@ try {
                 $kind = if ($repeat -eq 'true') { 4 } else { 2 }
                 Write-Decor "Decor/$($obj.name)" $kind $x $y $z ([double]$obj.rotation) ([double]$obj.width) ([double]$obj.height)
             } elseif ($obj.type -eq 'terrain') { Write-Terrain }
+            elseif ($obj.name -eq 'help-totem-attacking') {
+                Write-Decor 'Objects/Interactive/Help/HelpTotem' 5 $x $y 0
+                Write-Hint $x ($y+208)
+            }
+            elseif ($obj.name -eq 'breakable-cage') {
+                Write-Decor 'Objects/Breakables/CageBottom' 7 $x ($y-48) 0
+                Write-Decor 'Objects/Breakables/CageSide' 8 $x $y 0
+                Write-Decor 'Objects/Breakables/CageTop' 9 ($x-4) ($y+58) 0
+            }
             elseif ($obj.name -eq 'squally') {
                 # The invisible spawn root owns the animated part span.
                 $root = [Drawing.Bitmap]::new(1,1)
