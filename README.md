@@ -499,6 +499,10 @@ rock and cross into Zone 2-1. Continue right to climb the first ridge.
 Hold S and A to swim back, then W and A to surface at the IOU ledge.
 Follow the road past the Hexus card totem. Press V beside Chiron to
 hear what happened to Elriel and Space or Enter to close the dialogue.
+With Guano in the party, Shift-click Chiron on the temple road to send
+Guano over. He brings back one or two distinct tier-one materials from
+the combined alchemy and smithing pool. The game saves when Guano reaches
+Chiron. Hold I to see the items again. This works once per profile.
 The life stone east of Chiron becomes the local R recall point. Before
 activating it, R recalls the party to the last active Zone 2-0 stone.
 Press V on the wooden bridge just east of Chiron to cross to the lower
@@ -561,8 +565,7 @@ cards and a different target on either side. Both players lose their
 last life on a draw. Press Enter to retry. You can replay either shrine
 after a win, but each awards its own prize only once.
 
-The upper crossing, upper temple, Chiron’s card match and pickpocket
-interaction are pending.
+The upper crossing, upper temple and Chiron’s card match are pending.
 
 Walking into the potion totem unlocks Quick Potion for this profile.
 Click the flask in the upper left or press P outside combat. The game
@@ -680,6 +683,11 @@ Hexus reward and byte 51 its complement. Byte 42 still holds the temple
 shrine reward and can be zero if that shrine is unsolved. Both card
 handles and the sum of the IOUs are restored on load.
 
+Chiron’s pocket writes SQPV. Byte 52 stores two four-bit material IDs.
+The first is in the low four bits. An empty upper half means only one
+item dropped. Byte 53 stores the complement. The two shrine rewards can
+still be zero, and Lycan’s original pocket and key fields stay intact.
+
 The lower wind tunnel, drops from the upper street, the docks,
 the rest of Sullen Forest, the rest of Elriel’s quest,
 the palace’s other exits, wind editing, foreground cells with
@@ -716,7 +724,7 @@ audio, inventory and other menu destinations are pending.
 
 The Omega tests cover profile selection, map decoding, slopes, jump and
 landing, camera bounds, respawn, save validation, clip changes, looping,
-rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 241 scenarios.
+rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 243 scenarios.
 A nonzero exit identifies the failed trip. Codes 1000–1005 indicate a setup,
 startup probe or cleanup failure. Each run uses
 isolated packs and saves. It exercises menu paths, slot isolation, restoration across launches,
@@ -794,7 +802,9 @@ and activate the swim hack to return through the arch. Trips 236–238
 swim to the high ledge, reload there, verify the rescue autosave, check
 that the empty cage awards nothing and recall to the temple stone.
 Trips 239–241 draw against the Troll, retry, win by overflow, replay
-using the mouse and check both shrine prizes after recall.
+using the mouse and check both shrine prizes after recall. Trips 242–243
+check Chiron’s dialogue and click target, the pocket autosave and the
+one-time reward across launches.
 Temple road trips test dialogue movement locks, stone activation, autosave
 and local recall after a restart. The rear passage trips check both
 bridge endpoints, the IOU autosave, reloading and recall across layers.
