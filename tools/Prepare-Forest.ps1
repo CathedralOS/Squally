@@ -212,7 +212,7 @@ function Write-Hint($X, $Y, $Label = 'Press Space to attack.', $Kind = 6) {
 # Overlay pages use a fixed screen-space rectangle. Text comes from the
 # same localized quest strings as the C++ intro.
 function Write-Dialogue([string]$Speaker, [string]$Line, [string]$Portrait, [string]$Foot, [int]$Kind = 13) {
-    $panelHeight = if ($Kind -eq 34) { 148 } else { 108 }
+    $panelHeight = if ($Kind -in 34,43) { 148 } else { 108 }
     $image = [Drawing.Bitmap]::new(784,$panelHeight)
     $g = [Drawing.Graphics]::FromImage($image)
     $face = [Drawing.Image]::FromFile("$art/Entities/$Portrait/Emblem.png")
@@ -226,7 +226,7 @@ function Write-Dialogue([string]$Speaker, [string]$Line, [string]$Portrait, [str
         $g.FillRectangle([Drawing.Brushes]::Goldenrod,0,0,784,2)
         $g.DrawImage($face,14,14,80,80)
         $g.DrawString($Speaker,$nameFont,[Drawing.Brushes]::Gold,108,12)
-        if ($Kind -eq 34) {
+        if ($Kind -in 34,43) {
             $box = [Drawing.RectangleF]::new(108,38,660,78)
             if ($g.MeasureString($Line,$font,660).Height -gt $box.Height) { throw "Guild dialogue overflows: $Line" }
             $g.DrawString($Line,$font,[Drawing.Brushes]::White,$box)
@@ -924,6 +924,7 @@ function Write-Zone([int]$Zone) {
                 }
             }
         }
+        if ($Zone -eq 5) { Write-Hexus 'Sarude' }
         if ($Zone -eq 6) { Write-Hexus 'Alder' }
         if ($Zone -eq 7) { Write-Hexus 'Aster' }
         if ($Zone -eq 8) { Write-Hexus 'Necron' }

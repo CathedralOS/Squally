@@ -65,7 +65,15 @@ try {
         Copy-Item -LiteralPath (Join-Path $directory $pack) -Destination $fixture
     }
     $first = Join-Path $fixture 'omega-1.sqp'
-    foreach ($trip in 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61) {
+    foreach ($trip in 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65) {
+        if ($trip -eq 62) {
+            # Sarude after his introduction, without any fixed lessons.
+            [IO.File]::WriteAllBytes($first, [byte[]](83,81,80,51,64,6,191,249,251,4,191,64))
+        }
+        if ($trip -eq 64) {
+            # All four lessons complete, Sarude's introduction preserved.
+            [IO.File]::WriteAllBytes($first, [byte[]](83,81,80,52,64,6,191,249,251,4,191,64,85,170))
+        }
         if ($trip -eq 58) {
             # X 1870 inside the locked exit of the last room.
             [IO.File]::WriteAllBytes($first, [byte[]](83,81,80,52,78,7,177,248,251,4,223,32,53,202))
@@ -193,6 +201,42 @@ try {
             Send-TitleMessage $window 514 160 414
             Start-Sleep -Milliseconds 450
             if ($game.HasExited) { throw "Title controls active behind selector on trip $trip" }
+            if ($trip -ge 62) {
+                Send-TitleClick $window 480 174
+                Start-Sleep -Milliseconds 400
+                if (![TitleTest]::PostMessage($window,256,86,0)) { throw 'Challenge Sarude failed' }
+                Start-Sleep -Milliseconds 200
+                if ($trip -ge 64) { Send-TitleClick $window 480 250; Send-TitleClick $window 480 250 }
+                Send-TitleClick $window 285 470
+                Send-TitleClick $window 815 440
+                $expected = if ($trip -in 62,64) { 1 } else { 2 }
+                # Pass without playing. Space keeps the hand or advances the round.
+                $deadline = [DateTime]::UtcNow.AddSeconds(14)
+                do {
+                    foreach ($key in 80,32) {
+                        if (![TitleTest]::PostMessage($window,256,$key,0)) { throw 'Pass to Sarude failed' }
+                        Start-Sleep -Milliseconds 110
+                    }
+                    $auto = [IO.File]::ReadAllBytes($first)
+                } until (($auto.Length -eq 16 -and $auto[14] -eq $expected) -or [DateTime]::UtcNow -ge $deadline)
+                if ($auto.Length -ne 16 -or $auto[14] -ne $expected) { throw "Sarude trip $trip did not autosave" }
+                if ($expected -eq 2) {
+                    foreach ($page in 1..6) {
+                        if (![TitleTest]::PostMessage($window,256,13,0)) { throw 'Sarude outro failed' }
+                        Start-Sleep -Milliseconds 75
+                    }
+                }
+                if (![TitleTest]::PostMessage($window,16,0,0)) { throw 'Close Sarude failed' }
+                if (!$game.WaitForExit(10000) -or $game.ExitCode -ne 0) { throw 'Sarude exit failed' }
+                $saved = [IO.File]::ReadAllBytes($first)
+                $wins = if ($trip -ge 64) { 85 } else { 0 }
+                if ($saved.Length -ne 16 -or $saved[3] -ne 53 -or $saved[10] -ne 191 -or
+                    $saved[12] -ne $wins -or $saved[13] -ne 255-$wins -or $saved[14] -ne $expected -or $saved[15] -ne 255-$expected) {
+                    throw "Sarude progress mismatch on trip $trip"
+                }
+                Write-Output "Sarude trip $trip passed with result $expected"
+                continue
+            }
             if ($trip -ge 45) {
                 Send-TitleClick $window 480 174
                 Start-Sleep -Milliseconds 400
