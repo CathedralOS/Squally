@@ -1,3 +1,4 @@
+use src/Objects/Platformer/Liquids/Water.omg as water;
 use src/Objects/Platformer/Interactables/HexusShrine/HexusShrine.omg as shrine;
 use src/Objects/Platformer/Interactables/Lights/Torch.omg as torch;
 use src/Objects/Platformer/Physics/Wind/Wind.omg as wind;
@@ -134,6 +135,7 @@ public data Level {
     shrine: |shrine|::Shrine;
     torches: |torch|::Lights;
     vase: |vase|::State;
+    lake: |water|::Lake;
     waterline: f32;
     bank: f32;
     shaft_wall: f32;
@@ -304,7 +306,12 @@ public machine load(level: @mutable Level, catalog: @mutable Catalog, arena: @mu
                 level.bank = |floats|::F32::from_u16(h);
                 level.shaft_wall = |floats|::F32::from_u16(word(bytes, at + 6));
                 level.waterline = |floats|::F32::from_u16(w);
-                transition { _ -> record(level, catalog, arena, pool, bytes, at + 14) }
+                let span: u16 = word(bytes,at + 8);
+                let left: f32 = |floats|::F32::from_u16(word(bytes,at + 10)) - 32768.0;
+                transition span == 0 || |water|::init(@mutable level.lake,@mutable level.scene,span,left) {
+                    true -> record(level, catalog, arena, pool, bytes, at + 14),
+                    false -> false
+                }
             },
             kind == 25 && level.objects.pending == 0 && word(bytes, at + 8) <= 1 -> {
                 let up: bool = word(bytes, at + 8) == 1;
@@ -890,6 +897,7 @@ machine place_party(level: @mutable Level, target: Point, checkpoint: u64, joine
     let deck: f32 = platform(level,target.x,0);
     let surface: f32 = match upper && deck > 0.0 { true -> deck, false -> ground(level,target.x) };
     let floor: f32 = surface + 176.0;
+    |water|::reset(@mutable level.lake);
     level.position = target;
     level.position.y = match upper { true -> floor, false -> target.y };
     level.recall = false;
@@ -1075,11 +1083,13 @@ machine move_player(level: @mutable Level, dt: f32) terminates? {
     let y: f32 = level.position.y + vy * dt;
     let roof: f32 = match on_top { true -> level.height - 112.0, false -> ceiling(level,x,0) - 112.0 };
     let landed: bool = y <= floor || (level.grounded && !launch && vy <= 0.0 && level.position.y <= floor + 48.0);
+    let wet: bool = level.position.y <= level.waterline + 112.0;
     level.on_platform = on_top;
     level.position.x = x;
     level.position.y = match landed { true -> floor, false -> clamp(y, floor, roof) };
     level.velocity_y = match landed || (y >= roof && vy > 0.0) { true -> 0.0, false -> vy };
     level.grounded = landed;
+    |water|::tick(@mutable level.lake,dt,x,wet,level.position.y <= level.waterline + 112.0);
     level.jump = false;
     sync(level, dx);
     interact(level, dt);
@@ -1346,7 +1356,7 @@ machine sync(level: @mutable Level, dx: f32) {
 public machine render(level: @Level, pixels: @mutable [u32], arena: @|sprites|::SpriteArena, pool: @[u32]) terminates? {
     let size: |renderer|::Size = |renderer|::Size { width: 960, height: 540 };
     let lens: |camera|::Camera = |camera|::perspective(level.eye);
-    |renderer|::render(pixels, size, @level.scene, arena, pool, lens);
+    draw_scene(level,pixels,arena,pool,size,lens);
     draw_wind(level,pixels);
     let hp: u16 = match { level.life.rank >= 3 -> (((level.life.health as u32) * 16 + 19) / 20) as u16, level.life.rank >= 2 -> (((level.life.health as u32) * 16 + 17) / 18) as u16, _ -> level.life.health };
     |hacking|::overlay(@level.corridor, pixels, arena, pool, hp);
@@ -1478,5 +1488,18 @@ machine draw_wind(level: @Level, pixels: @mutable [u32]) terminates? {
     transition eye > 0 && eye < 4096 && level.wind.count > 0 {
         true -> { |wind|::draw(@level.wind,pixels,level.scene.nodes[eye].position.x,level.scene.nodes[eye].position.y,0); },
         false -> {}
+    }
+}
+
+machine draw_scene(level: @Level, pixels: @mutable [u32], arena: @|sprites|::SpriteArena, pool: @[u32], size: |renderer|::Size, lens: |camera|::Camera) terminates? {
+    let eye: u64 = level.eye.index;
+    transition level.lake.layer.index > 0 && eye > 0 && eye < 4096 {
+        true -> {
+            let split: u64 = |water|::layer(@level.scene,level.lake.layer.index,0);
+            |renderer|::render_range(pixels,size,@level.scene,arena,pool,lens,0,split);
+            |water|::draw(@level.lake,pixels,level.scene.nodes[eye].position.x,level.scene.nodes[eye].position.y,level.waterline);
+            transition { _ -> |renderer|::render_range(pixels,size,@level.scene,arena,pool,lens,split,level.scene.count) }
+        },
+        false -> |renderer|::render(pixels,size,@level.scene,arena,pool,lens)
     }
 }
