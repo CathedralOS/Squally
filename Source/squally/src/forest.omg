@@ -89,6 +89,9 @@ public data Level {
     corridor: |hacking|::Corridor;
     portal: Exit;
     gate: Exit;
+    vertical: Exit;
+    return_y: f32;
+    air_swim: bool;
     doors: [Exit; 8];
     prompts: [|sprites|::SpriteHandle; 8];
     door_count: u64;
@@ -237,7 +240,7 @@ public machine load(level: @mutable Level, catalog: @mutable Catalog, arena: @mu
 
     machine record(level: @mutable Level, catalog: @mutable Catalog, arena: @mutable |sprites|::SpriteArena, pool: @mutable [u32], bytes: @[u8], at: u64) -> bool terminates? {
         transition {
-            at == bytes.length && level.player.index > 0 && level.objects.pending == 0 && (level.greeting.root.index == 0 || level.greeting.loaded == 2 || level.greeting.loaded == 4 || level.greeting.loaded == 6 || level.greeting.loaded == 5 || level.greeting.loaded == 8 || level.greeting.loaded == 11) && (level.frame_count == 0 || level.frame_count == 16) && (level.arrival.right == 0.0 || |arrival|::ready(@level.arrival)) && doors_ready(level) && complete(@level.encounter) && |training|::complete(@level.battle) && |hacking|::complete(@level.corridor) && |life_stones|::bind(@mutable level.life, @mutable level.scene) -> {
+            at == bytes.length && level.player.index > 0 && level.objects.pending == 0 && (level.greeting.root.index == 0 || level.greeting.loaded == 2 || level.greeting.loaded == 4 || level.greeting.loaded == 6 || level.greeting.loaded == 5 || level.greeting.loaded == 8 || level.greeting.loaded == 9 || level.greeting.loaded == 11) && (level.frame_count == 0 || level.frame_count == 16) && (level.arrival.right == 0.0 || |arrival|::ready(@level.arrival)) && doors_ready(level) && complete(@level.encounter) && |training|::complete(@level.battle) && |hacking|::complete(@level.corridor) && |life_stones|::bind(@mutable level.life, @mutable level.scene) -> {
                 mutable eye: |nodes|::Node;
                 let handle: |nodes|::NodeHandle = |nodes|::insert(@mutable level.scene, eye);
                 level.eye = handle;
@@ -359,6 +362,7 @@ public machine load(level: @mutable Level, catalog: @mutable Catalog, arena: @mu
             },
             kind == 23 && level.return_x == 0 && w >= 64 && |floats|::F32::from_u16(w) <= level.width - 64.0 -> {
                 level.return_x = w;
+                level.return_y = |floats|::F32::from_u16(h);
                 transition { _ -> record(level, catalog, arena, pool, bytes, at + 14) }
             },
             ((kind == 21 && level.portal.locked) || (kind == 26 && level.portal.west) || kind == 51 || kind == 76 || kind == 78 || kind == 93) && level.battle.x == 0.0 && level.objects.pending == 0 -> {
@@ -410,7 +414,7 @@ public machine load(level: @mutable Level, catalog: @mutable Catalog, arena: @mu
                     false -> false
                 }
             },
-            (kind == 14 || kind == 15 || kind == 28 || kind == 30 || kind == 62 || kind == 59 || kind == 70 || kind == 80) && level.objects.pending == 0 -> {
+            (kind == 14 || kind == 15 || kind == 28 || kind == 30 || kind == 62 || kind == 59 || kind == 70 || kind == 80 || kind == 94) && level.objects.pending == 0 -> {
                 let low: Point = Point { x: |floats|::F32::from_u16(w), y: |floats|::F32::from_u16(h) };
                 let high: Point = Point { x: |floats|::F32::from_u16(word(bytes, at + 6)), y: |floats|::F32::from_u16(word(bytes, at + 8)) };
                 let i: u64 = level.ceiling_count;
@@ -422,6 +426,12 @@ public machine load(level: @mutable Level, catalog: @mutable Catalog, arena: @mu
                         level.portal.destination = word(bytes, at + 10);
                         level.portal.locked = (word(bytes, at + 12) & 1) != 0;
                         level.portal.west = (word(bytes, at + 12) & 2) != 0;
+                        transition { _ -> record(level, catalog, arena, pool, bytes, at + 14) }
+                    },
+                    kind == 94 && low.y < high.y && level.vertical.destination == 0 && (word(bytes, at + 10) == 23 || word(bytes, at + 10) == 24) -> {
+                        level.vertical.low = low;
+                        level.vertical.high = high;
+                        level.vertical.destination = word(bytes, at + 10);
                         transition { _ -> record(level, catalog, arena, pool, bytes, at + 14) }
                     },
                     kind == 80 && low.y < high.y && level.gate.destination == 0 && (word(bytes, at + 10) == 21 || word(bytes, at + 10) == 23) -> {
@@ -760,10 +770,12 @@ public machine load_profile(level: @mutable Level, profile: u64, saved_x: u16, j
     level.corridor.warned = warned;
     |vase|::reset(@mutable level.vase,@mutable level.scene);
     mutable start: |interactions|::Player;
+    level.objects.hide_totems = level.greeting.loaded == 9 && !level.greeting.completed;
     |interactions|::update(@mutable level.objects, @mutable level.scene, start, 0.0, true);
+    level.air_swim = false;
     let target: Point = match saved_x == 0 {
         true -> level.spawn,
-        false -> Point { x: |floats|::F32::from_u16(saved_x), y: 0.0 }
+        false -> Point { x: |floats|::F32::from_u16(saved_x), y: match saved_x == level.return_x { true -> level.return_y, false -> 0.0 } }
     };
     place_party(level, target, checkpoint, joined, upper);
     let player: u64 = level.player.index;
@@ -986,12 +998,13 @@ public machine has_platform(level: @Level, x: f32) -> bool terminates? {
 }
 
 machine immersed(level: @Level) -> bool {
-    level.waterline > 0.0 && level.position.y <= level.waterline + 112.0
+    level.air_swim || (level.waterline > 0.0 && level.position.y <= level.waterline + 112.0)
 }
 
 machine stroke(level: @Level, dt: f32) -> f32 {
     // A held upward stroke at the surface carries Squally over the bank.
     transition {
+        level.air_swim && level.rise != level.dive -> match level.rise { true -> 720.0, false -> -720.0 },
         level.rise && !level.dive && level.position.y + 420.0 * dt >= level.waterline + 112.0 -> 720.0,
         level.rise != level.dive -> {
             let thrust: f32 = match level.rise { true -> 420.0, false -> -420.0 };
@@ -1180,6 +1193,7 @@ public machine use_action(level: @mutable Level) terminates? {
         },
         level.greeting.resident < 8 && can_talk(level) -> {
             level.greeting.page = match {
+                level.greeting.loaded == 9 && level.greeting.completed -> 4,
                 level.greeting.loaded == 6 && level.greeting.queen -> 4,
                 level.greeting.loaded == 8 && level.greeting.completed -> 6,
                 _ -> 1
@@ -1228,6 +1242,9 @@ public machine crossing(level: @Level) -> u16 {
     transition {
         level.guard.speaking || level.arrival.speaking || level.greeting.page != 0 || level.encounter.active || level.battle.active -> 0,
         level.requested != 0 -> level.requested,
+        level.rise != level.dive && level.position.x >= level.vertical.low.x && level.position.x <= level.vertical.high.x
+            && level.position.y - 112.0 <= level.vertical.high.y && level.position.y + 112.0 >= level.vertical.low.y
+            && ((level.dive && level.vertical.destination == 24) || (level.rise && level.vertical.destination == 23)) -> level.vertical.destination,
         level.left == level.right -> 0,
         inside(@level.portal, level.position, level.left) -> level.portal.destination,
         inside(@level.gate, level.position, level.left) -> level.gate.destination,
@@ -1255,6 +1272,7 @@ machine interact(level: @mutable Level, dt: f32) terminates? {
                 facing_left: level.scene.nodes[index].flip_x,
                 striking: level.attacking && level.attack_time >= 0.2 && level.attack_time < 0.35
             };
+            level.objects.hide_totems = level.greeting.loaded == 9 && !level.greeting.completed;
             |interactions|::update(@mutable level.objects, @mutable level.scene, actor, dt, false);
             |vase|::tick(@mutable level.vase,@mutable level.scene,@mutable level.life,@level.objects.frames,actor,level.seed,level.width,level.gravity,dt);
             |iou|::tick(@mutable level.iou,@mutable level.scene,actor,dt);
