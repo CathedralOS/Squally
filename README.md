@@ -70,7 +70,8 @@ Start-Process ./squally/build/omega-program.exe -WorkingDirectory ./squally/buil
 ```
 
 The app reads `title.rgba`, `save-select.rgba`, `squally.sqa`, `dummy.sqa`, `orc.sqa`,
-`zone-1-0.sqm`, `zone-1-1.sqm`, `zone-1-2.sqm`, `zone-1-3.sqm` and `mages-guild.sqm` from
+`zone-1-0.sqm`, `zone-1-1.sqm`, `zone-1-2.sqm`, `zone-1-3.sqm`, `mages-guild.sqm`,
+`gauntlet-entrance.sqm` and `gauntlet-1.sqm` from
 its working directory. The packers use Windows System.Drawing to resize
 the PNG layers and bake English labels into menu buttons. The generated
 files stay in the ignored build directory. No game artwork is included.
@@ -106,10 +107,10 @@ Jump and AttackOverworldPunch keyframes with one texture per part. Rebuild
 the SQM3 maps and SQA2/SQA3 motion packs with `Prepare-Forest.ps1`. The packer
 also reads English quest text from `Data/Strings` beside `Resources`.
 
-Regenerate all five maps together after updating the packer. SQM3 assigns
+Regenerate all seven maps together after updating the packer. SQM3 assigns
 a texture ID on first use in zone order. Later layers reference that ID
 and retain their own transform. The loader checks dimensions and an
-eight-byte fingerprint before reusing a sprite handle. Keep the five
+eight-byte fingerprint before reusing a sprite handle. Keep the seven
 maps from the same build together. Profile saves are independent.
 
 The tutorial totem displays a hint on approach. Face the cage just to
@@ -203,12 +204,21 @@ sequence. His walking speed is provisional.
 Press V near Marcel to talk. Space or Enter advances one page at a
 time. Leaving early restarts the conversation on your next interaction.
 Finishing all three pages autosaves the objective to speak with Sarude.
-The objective persists in the forest and the guild. Sarude's room,
-the other guild conversations, pickpocketing and town access are pending.
+The objective persists in the forest and the guild.
+
+Walk to the first staircase and press V to reach the Gauntlet Entrance.
+Marcel's conversation is optional. Press V near Sarude, then Space or
+Enter to advance through the nine pages. Dismissing the last page
+autosaves the new objective and opens the blue portal on the right.
+Press V there to meet Alder and Necron in the first challenge room.
+
+The Hexus matches and later rooms are pending. For now, press R in
+the first room to return to Sarude. The moon door leads back to
+the guild stairs. Pickpocketing and town access are also pending.
 
 After the orc fight, saves use SQP3. They preserve the dummy and orc
 victories, the checkpoint in each forest zone and the current map,
-including the guild interior. The loader still accepts SQP1 and SQP2 saves.
+including the guild and gauntlet rooms. The loader still accepts SQP1 and SQP2 saves.
 Combat takes place at the encounter point. Enemy patrols and loot are pending.
 
 Omega interpolates part positions, scales and shortest-arc rotations
@@ -216,12 +226,12 @@ into a contiguous span of nodes. The title uses a mirrored, half-speed
 Idle with a wooden wand. In the forest, Jump plays while rising. Idle or
 Walk resumes on descent. SQA2 clips share one part order. The orc uses
 SQA3 to change draw order between clips while reusing part textures.
-The guild map embeds six SQAI rigs with Idle and one SQAW rig for
-Marcel with Idle and Walk. Both clips reuse the same part textures.
+The guild and gauntlet maps embed SQAI rigs for stationary residents
+and SQAW rigs for pacing characters. Idle and Walk share part textures.
 Draw order within a clip stays fixed. Nonlinear curves are pending.
 
-Omega preloads five map node arenas. Menus, rigs and maps share a
-144 MiB sprite pool. Loading reuses a 32 MiB staging buffer. Movement,
+Omega preloads seven map node arenas. Menus, rigs and maps share a
+160 MiB sprite pool. Loading reuses a 32 MiB staging buffer. Movement,
 floor contact and the camera use logical map coordinates.
 Collision supports one continuous floor and sloped ceiling segments.
 The ridge uses a vertical collision edge at the lip of the cliff while
@@ -244,4 +254,5 @@ angle editing, crossing the swings, respawning after contact, reversing
 the flask, losing the orc fight, crossing the lantern gate in both directions,
 guild autosave and recall after relaunch, entering and leaving the hall,
 key repeat suppression, out-of-range interaction, interrupting Marcel's
-welcome, quest autosave and returning to the forest with the objective.
+welcome, quest autosave, Sarude's introduction, the locked and open
+portal, and the return route from the first challenge room.
