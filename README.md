@@ -555,8 +555,14 @@ Run the swim hack and hold W immediately to rise through the platform.
 Face the caged cow and press Space to break the cage. The rescue saves
 automatically. On later visits you can still break the empty cage.
 
-The upper crossing, upper temple, Chiron’s card match, pickpocket
-interaction and the second Hexus shrine on the high ledge are pending.
+Press V at the shrine just left of the cow. The Troll has passed with
+29 points to your 15. Press 2 to stage ADD, then pick one of your four
+cards and a different target on either side. Both players lose their
+last life on a draw. Press Enter to retry. You can replay either shrine
+after a win, but each awards its own prize only once.
+
+The upper crossing, upper temple, Chiron’s card match and pickpocket
+interaction are pending.
 
 Walking into the potion totem unlocks Quick Potion for this profile.
 Click the flask in the upper left or press P outside combat. The game
@@ -669,6 +675,11 @@ platform in room 9, and bit 2 preserves the Water Spellbook. Byte 49
 holds the complement. The platform flag clears when Squally leaves the
 ledge. Without it, the same horizontal position loads on the lower bank.
 
+Solving the waterfall shrine writes SQPU. Byte 50 holds the second
+Hexus reward and byte 51 its complement. Byte 42 still holds the temple
+shrine reward and can be zero if that shrine is unsolved. Both card
+handles and the sum of the IOUs are restored on load.
+
 The lower wind tunnel, drops from the upper street, the docks,
 the rest of Sullen Forest, the rest of Elriel’s quest,
 the palace’s other exits, wind editing, foreground cells with
@@ -705,7 +716,7 @@ audio, inventory and other menu destinations are pending.
 
 The Omega tests cover profile selection, map decoding, slopes, jump and
 landing, camera bounds, respawn, save validation, clip changes, looping,
-rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 238 scenarios.
+rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 241 scenarios.
 A nonzero exit identifies the failed trip. Codes 1000–1005 indicate a setup,
 startup probe or cleanup failure. Each run uses
 isolated packs and saves. It exercises menu paths, slot isolation, restoration across launches,
@@ -782,6 +793,8 @@ the sanctum, save the spellbook, reload, revisit Merlin, cancel an edit
 and activate the swim hack to return through the arch. Trips 236–238
 swim to the high ledge, reload there, verify the rescue autosave, check
 that the empty cage awards nothing and recall to the temple stone.
+Trips 239–241 draw against the Troll, retry, win by overflow, replay
+using the mouse and check both shrine prizes after recall.
 Temple road trips test dialogue movement locks, stone activation, autosave
 and local recall after a restart. The rear passage trips check both
 bridge endpoints, the IOU autosave, reloading and recall across layers.
