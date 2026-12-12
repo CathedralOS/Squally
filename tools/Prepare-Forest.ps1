@@ -457,7 +457,11 @@ function Write-Encounter {
 
 function Write-Terrain {
     $top = 2 * [Math]::Ceiling((($floor.Y | Measure-Object -Maximum).Maximum + 64) / 2)
-    $bottom = 2 * [Math]::Floor((($floor.Y | Measure-Object -Minimum).Minimum - 560) / 2)
+    # The eye sits 176 + 140 units above the floor. With a 540-unit
+    # half-view the lowest visible row is 224 below the lowest floor,
+    # unless the eye hits the top clamp. Leave 16 units for rounding.
+    $lowest = ($floor.Y | Measure-Object -Minimum).Minimum
+    $bottom = 2 * [Math]::Floor(([Math]::Min($lowest-224,$height-1080)-16) / 2)
     $image = [Drawing.Bitmap]::new(($width/2),(($top-$bottom)/2))
     $g = [Drawing.Graphics]::FromImage($image)
     $texture = [Drawing.Image]::FromFile("$art/Textures/BlueGrassTexture.png")
@@ -775,6 +779,14 @@ function Write-Door($Object, $X, $Y) {
     if ($Zone -eq 3 -and $target -eq 'MagesGuild/Mages_Guild' -and $transition -eq 'main') {
         $to = 4
         $hint = 'V   Enter Mages Guild'
+    } elseif ($Zone -eq 3 -and $target -eq 'EndianForest/Town_Main' -and $transition -eq 'main') {
+        if (($Object.properties.property | Where-Object name -eq 'item-required').value -ne 'town-key') { throw 'Unexpected town lock' }
+        $to = 11
+        $hint = 'V   Enter Elbridge'
+        Write-Hint $X $Y 'Town Key required' 44
+    } elseif ($Zone -eq 11 -and $target -eq 'EndianForest/Zone_1_3' -and $transition -eq 'town') {
+        $to = 3
+        $hint = 'V   Return to the forest'
     } elseif ($Zone -eq 4 -and $target -eq 'EndianForest/Zone_1_3' -and $transition -eq 'mages') {
         $to = 3
         $hint = 'V   Return to the forest'
@@ -822,6 +834,7 @@ function Write-Zone([int]$Zone) {
         8 { 'MagesGuild/Mages_Gauntlet_3' }
         9 { 'MagesGuild/Mages_Gauntlet_4' }
         10 { 'MagesGuild/Mages_Prison' }
+        11 { 'EndianForest/Town_Main' }
         default { "EndianForest/Zone_1_${Zone}" }
     }
     [xml]$tmx = Get-Content "$Resources/Public/Platformer/Maps/$name.tmx" -Raw
@@ -833,6 +846,12 @@ function Write-Zone([int]$Zone) {
     if ($Zone -eq 10) {
         $terrain = $map.objectgroup.object | Where-Object id -eq '962'
         if ($terrain.name -ne 'marble') { throw 'Missing prison floor' }
+    }
+    if ($Zone -eq 11) {
+        # The west landing ends at the first vertical wind shaft.
+        $shaft = $map.objectgroup.object | Where-Object id -eq '684'
+        if ($shaft.name -ne 'wind' -or $terrain.id -ne '945') { throw 'Missing Elbridge landing' }
+        $width = [int]$shaft.x
     }
     $points = if ($terrain.polygon) {
         foreach ($pair in $terrain.polygon.points.Split(' ')) {
@@ -918,6 +937,11 @@ function Write-Zone([int]$Zone) {
             Write-Corridor
             Write-Battle $false
         }
+        if ($Zone -eq 3) {
+            $town = $map.objectgroup.object | Where-Object { $_.name -eq 'spawn' -and $_.properties.property.value -contains 'town' }
+            if (!$town) { throw 'Missing town return spawn' }
+            foreach ($field in 57,([double]$town.x+[double]$town.width/2),0,0,0,0,0) { $writer.Write([uint16]$field) }
+        }
         if ($Zone -in 1,2,3,4,5) {
             $back = if ($Zone -ge 4) { 'gauntlet' } elseif ($Zone -eq 3) { 'mages' } else { 'left' }
             $return = $map.objectgroup.object | Where-Object { $_.name -eq 'spawn' -and $_.properties.property.value -contains $back }
@@ -931,7 +955,7 @@ function Write-Zone([int]$Zone) {
         }
         if ($Zone -eq 2) { Write-Swings; Write-Battle $true }
         if ($Zone -eq 10) { Write-Battle $true $true }
-        if ($Zone -in 1,2,3) {
+        if ($Zone -in 1,2,3,11) {
             $heal = @(Get-ChildItem "$art/FX/Heal/Heal_*.png" | Sort-Object Name)
             if ($heal.Count -ne 23) { throw 'Expected 23 life stone frames' }
             foreach ($frame in $heal) { Write-Decor "FX/Heal/$($frame.BaseName)" 16 0 0 0 }
@@ -943,6 +967,14 @@ function Write-Zone([int]$Zone) {
             foreach ($obj in $layer.object) {
                 $x = [double]$obj.x + [double]$obj.width/2
                 $y = $height - [double]$obj.y - [double]$obj.height/2
+                if ($Zone -eq 11) {
+                    if ($z -gt 0 -or [double]$obj.x -ge $width -or [double]$obj.y -lt 4500 -or [double]$obj.y -gt 6000) { continue }
+                    if ($obj.type -eq 'terrain' -and $obj.name -ne 'blue-grass') { continue }
+                    if ($obj.name -eq 'lantern-gate' -and $z -eq 0) {
+                        Write-Decor 'Objects/Doors/LanternGate/LanternLeft' 2 ($x-128) ($y+24) 0
+                        Write-Decor 'Objects/Doors/LanternGate/LanternRight' 2 ($x+128) ($y+24) 0
+                    }
+                }
                 if ($Zone -eq 10 -and ($obj.type -eq 'texture' -or ($obj.type -eq 'terrain' -and $obj.name -ne 'marble'))) {
                     Write-PrisonSurface $obj $x $y $z
                 } elseif ($obj.type -eq 'texture' -and $obj.name -eq 'marble') {
@@ -970,7 +1002,7 @@ function Write-Zone([int]$Zone) {
                 } elseif ($obj.type -eq 'terrain') {
                     if ($obj.name -eq 'marble') { Write-Marble $obj $x $y $z }
                     elseif ($obj.id -eq $terrain.id) { Write-Terrain }
-                    elseif ($Zone -eq 3) { Write-BackdropTerrain $obj $z }
+                    elseif ($Zone -in 3,11) { Write-BackdropTerrain $obj $z }
                     else { Write-Overhang $obj }
                 }
                 elseif ($Zone -eq 3 -and $obj.name -eq 'lycan') {
@@ -1054,8 +1086,9 @@ function Write-Zone([int]$Zone) {
                 }
                 elseif ($obj.name -eq 'squally') {
                     if ($Zone -ge 1) {
-                        $entrance = if ($Zone -in 1,4,5,6,7,8,9,10) { 'main' } else { 'right' }
-                        $spawn = $layer.object | Where-Object { $_.name -eq 'spawn' -and $_.properties.property.value -contains $entrance }
+                        $entrance = if ($Zone -in 1,4,5,6,7,8,9,10,11) { 'main' } else { 'right' }
+                        $sources = if ($Zone -eq 11) { $map.objectgroup.object } else { $layer.object }
+                        $spawn = $sources | Where-Object { $_.name -eq 'spawn' -and $_.properties.property.value -contains $entrance }
                         if (!$spawn) { throw "Missing spawn $entrance" }
                         $x = [double]$spawn.x + [double]$spawn.width/2
                         $y = $height - [double]$spawn.y - [double]$spawn.height/2
@@ -1066,6 +1099,10 @@ function Write-Zone([int]$Zone) {
                     try { Write-Layer $root 3 $x $y 0 } finally { $root.Dispose() }
                 }
             }
+        }
+        if ($Zone -eq 11) {
+            $elriel = Read-GuildString 'Entities/Names/Npcs/EndianForest/Elriel'
+            Write-Objective (Read-GuildString 'Objectives/EndianForest/EF_FindElriel').Replace('%s1',$elriel) 42
         }
         if ($Zone -eq 5) { Write-Hexus 'Sarude' }
         if ($Zone -eq 6) { Write-Hexus 'Alder' }
@@ -1087,6 +1124,7 @@ function Write-Zone([int]$Zone) {
             8 { 'gauntlet-3.sqm' }
             9 { 'gauntlet-4.sqm' }
             10 { 'mages-prison.sqm' }
+            11 { 'elbridge.sqm' }
             default { "zone-1-$Zone.sqm" }
         }
         [IO.File]::WriteAllBytes((Join-Path $dest $fileName),$stream.ToArray())
@@ -1114,6 +1152,7 @@ try {
         Write-Zone 8
         Write-Zone 9
         Write-Zone 10
+        Write-Zone 11
     } finally {
         if ($marbleBrush) { $marbleBrush.Dispose() }
         foreach ($image in $marble.Values) { $image.Dispose() }
