@@ -3,6 +3,7 @@ use {omega}/language/core/authority/presentation_authority.omg as presentation;
 
 
 public boundary trait Native {
+    machine GdipRotateWorldTransform(context: u64, degrees: f32, order: i32) -> i32 reaches |presentation|::SurfacePresentation;
     machine GdipBitmapGetPixel(image: u64, x: i32, y: i32, argb: @mutable u32) -> i32 reaches |presentation|::SurfacePresentation;
     machine GdipCreatePen1(color: u32, width: f32, unit: i32, pen: @mutable u64) -> i32 reaches |presentation|::SurfacePresentation;
     machine GdipDeletePen(pen: u64) -> i32 reaches |presentation|::SurfacePresentation;
@@ -53,6 +54,8 @@ public data Canvas {
     root: [u16; 1024];
     prefix: u64;
     pixels: [u8; 16777216];
+    source_width: u32;
+    source_height: u32;
     bitmap: u64;
     context: u64;
     json: [u8; 1048576];
@@ -119,13 +122,45 @@ reaches Native + |presentation|::SurfacePresentation {
 }
 
 public machine finish(c: @mutable Canvas) -> bool reaches Native + |presentation|::SurfacePresentation terminates? {
+    complete(c,false)
+}
+
+machine opposite(rows: u64, stride: u64, row: u64, column: u64) -> u64 {
+    transition {
+        row < rows && rows <= 2048 && column < stride && stride <= 8192 -> ((rows - 1 - row) * stride + column),
+        _ -> 16777216
+    }
+}
+
+public machine reflect(bytes: @mutable [u8], stride: u64, rows: u64, i: u64) -> bool terminates? {
+    transition {
+        stride == 0 || stride > 8192 || rows > 2048 -> false,
+        stride <= 8192 && rows <= 2048 && stride * rows > bytes.length -> false,
+        stride > 0 && stride <= 8192 && rows > 0 && rows <= 2048 && i < stride * (rows / 2) && i < bytes.length && i < 16777216 -> {
+            let other: u64 = opposite(rows,stride,i / stride,i % stride);
+            transition other < bytes.length {
+                true -> {
+                    let first: u8 = bytes[i];
+                    bytes[i] = bytes[other];
+                    bytes[other] = first;
+                    transition { _ -> reflect(bytes,stride,rows,i + 1) }
+                },
+                false -> false
+            }
+        },
+        _ -> true
+    }
+}
+
+public machine complete(c: @mutable Canvas, flip: bool) -> bool reaches Native + |presentation|::SurfacePresentation terminates? {
     let a: bool = c.context == 0 || Native::GdipDeleteGraphics(c.context) == 0;
     let b: bool = c.bitmap == 0 || Native::GdipDisposeImage(c.bitmap) == 0;
     c.context = 0;
     c.bitmap = 0;
     mutable algorithm: [u16; 1024];
     mutable count: u32 = 32;
-    transition a && b && c.width <= 2048 && c.height <= 2048 && append(@mutable algorithm, 0, "SHA256", 0) {
+    transition a && b && c.width <= 2048 && c.height <= 2048
+        && (!flip || reflect(@mutable c.pixels[..],(c.width as u64) * 4,c.height as u64,0)) && append(@mutable algorithm, 0, "SHA256", 0) {
         true -> (Native::CryptHashCertificate2(@algorithm, 0, 0, @c.pixels, c.width * c.height * 4, @mutable c.digest, @mutable count) == 1 && count == 32),
         false -> false
     }
@@ -266,6 +301,10 @@ machine decode(bytes: @mutable [u8], i: u64, n: u64) -> u64 terminates? {
 
 // Mirror edge samples when reducing full-resolution art to game pixels.
 public machine decor(c: @mutable Canvas, path: @[u8]) -> bool reaches Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead terminates? {
+    scenery(c,path,0.0)
+}
+
+public machine scenery(c: @mutable Canvas, path: @[u8], rotation: f32) -> bool reaches Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead terminates? {
     let image: u64 = open(c, path);
     mutable w: u32;
     mutable h: u32;
@@ -276,7 +315,10 @@ public machine decor(c: @mutable Canvas, path: @[u8]) -> bool reaches Native + |
         && Native::GdipSetImageAttributesWrapMode(attributes, 3, 0, 0) == 0;
     let ok: bool = ready && w <= 4096 && h <= 4096 && begin(c,(w + 1) / 2,(h + 1) / 2,0)
         && Native::GdipSetInterpolationMode(c.context,7) == 0 && Native::GdipSetPixelOffsetMode(c.context,2) == 0
+        && (rotation == 0.0 || Native::GdipRotateWorldTransform(c.context,rotation,0) == 0)
         && reduce(c.context,image,w as i32,h as i32,attributes);
+    c.source_width = w;
+    c.source_height = h;
     let a: bool = attributes == 0 || Native::GdipDisposeImageAttributes(attributes) == 0;
     let b: bool = image == 0 || Native::GdipDisposeImage(image) == 0;
     ok && a && b

@@ -1,5 +1,6 @@
 use src/packets.omg;
 use src/motion.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
 use src/drawing.omg;
 use src/overlays.omg;
 use src/prompts.omg;
@@ -22,7 +23,7 @@ data Workspace {
     motion: |motion|::Scratch;
     ids: [u16; 4096];
     textures: u16;
-    atlas: [Entry; 512];
+    atlas: [Entry; 4096];
     entries: u64;
     encoder: |packets|::Encoder;
     source: [u8; 33554432];
@@ -163,7 +164,7 @@ machine map(w: @mutable Workspace, length: u64) -> bool
 reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead terminates? {
     let header: u64 = 12 + 4 * (word(@w.source[..], 10) & 65535);
     let tag: @[u8] = "SQM3";
-    transition @w.source[0..4] == "SQB4" && header <= length && length <= 33554432 && tag.length == 4 {
+    transition @w.source[0..4] == "SQB5" && header <= length && length <= 33554432 && tag.length == 4 {
         true -> {
             w.bytes[0] = tag[0];
             w.bytes[1] = tag[1];
@@ -211,6 +212,7 @@ reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::Filesyst
                 || kind == 47 || kind == 48 || kind == 50 || kind == 53 || kind == 54 || kind == 56;
             let count: u64 = match {
                 kind >= 32768 -> 24,
+                kind >= 8192 && kind < 16384 && width <= 65535 -> 26 + width,
                 resident && width <= 65535 -> 14 + width,
                 sprite && width <= 65535 && height <= 65535 -> 24 + width * height * 4,
                 _ -> 14
@@ -219,6 +221,9 @@ reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::Filesyst
                 count > end - at -> false,
                 kind >= 16384 && kind < 32768 && prompts(w,at,(kind - 16384) as u16,width,0) -> layers(w,at + 14,end),
                 kind >= 16384 && kind < 32768 -> false,
+                kind >= 8192 && kind < 16384 && height <= 1 && at <= 33554406 && count > 26 && count <= end - at && at + count <= 33554432 && at + 26 < at + count
+                    && scenery(w,(kind - 8192) as u16,at,at + count,height == 1) -> layers(w,at + count,end),
+                kind >= 8192 && kind < 16384 -> false,
                 resident && height < 4 && count > 14 && count <= end - at && at + count <= 33554432 && embed(w,at,count,height) -> layers(w,at + count,end),
                 resident -> false,
                 sprite && count >= 28 && count <= end - at && count <= 33554432 && at <= 33554404 && at + count <= 33554432 && image(w, at, count) && remap(w, start, false) -> layers(w, at + count, end),
@@ -227,6 +232,44 @@ reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::Filesyst
             }
         },
         _ -> false
+    }
+}
+
+machine dimension(src: @[u8], at: u64) -> f64
+requires src.length >= 4 && at <= src.length - 4 {
+    let lo: u64 = word(src,at);
+    let hi: u64 = word(src,at + 2);
+    (|floats|::F64::from_u64(lo) + |floats|::F64::from_u64(hi) * 65536.0) / 1000.0
+}
+
+// Repeated rows keep the source texture period along X. Otherwise use
+// the larger of the two source-to-map ratios for both axes.
+machine scale(kind: u16, w: f64, h: f64, width: u32, height: u32) -> u64 {
+    let x: f64 = match kind == 4 || width == 0 { true -> 1.0, false -> w / |floats|::F64::from_u32(width) };
+    let y: f64 = match height == 0 { true -> 0.0, false -> h / |floats|::F64::from_u32(height) };
+    transition {
+        h == 0.0 -> 1024,
+        x > y -> |motion|::quantize(x * 1024.0),
+        _ -> |motion|::quantize(y * 1024.0)
+    }
+}
+
+machine scenery(w: @mutable Workspace, kind: u16, at: u64, end: u64, flip: bool) -> bool
+reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead terminates?
+requires at <= 33554406 && at + 26 < end && end <= 33554432 {
+    let start: u64 = w.used;
+    let width: f64 = dimension(@w.source[..],at + 14);
+    let height: f64 = dimension(@w.source[..],at + 18);
+    let angle: f32 = |floats|::F32::from_f64(dimension(@w.source[..],at + 22) - 360.0);
+    let ready: bool = |drawing|::scenery(@mutable w.canvas,@w.source[at + 26..end],angle);
+    let closed: bool = |drawing|::complete(@mutable w.canvas,flip);
+    let ratio: u64 = scale(kind,width,height,w.canvas.source_width,w.canvas.source_height);
+    transition ready && closed && start <= 33554408 && ratio > 0 && ratio < 65536 && emit(w,kind) {
+        true -> {
+            |packets|::put(@mutable w.bytes[..],start + 6,ratio as u16);
+            transition { _ -> transfer(@mutable w.bytes[start + 8..start + 14],@w.source[at + 8..at + 14],0) }
+        },
+        false -> false
     }
 }
 
@@ -403,7 +446,7 @@ machine sized(w: @mutable Workspace, kind: u16, width: u64, height: u64) -> bool
             transition {
                 !stamped -> false,
                 found != 0 -> true,
-                slot < 512 -> {
+                slot < 4096 -> {
                     w.textures = id;
                     w.atlas[slot].width = width;
                     w.atlas[slot].height = height;
@@ -421,8 +464,8 @@ machine sized(w: @mutable Workspace, kind: u16, width: u64, height: u64) -> bool
 machine lookup(w: @Workspace, width: u64, height: u64, i: u64) -> u16 terminates? {
     transition {
         i >= w.entries -> 0,
-        i < 512 && w.atlas[i].width == width && w.atlas[i].height == height && @w.atlas[i].digest[..] == @w.canvas.digest[..] -> w.atlas[i].id,
-        i < 512 -> lookup(w,width,height,i + 1),
+        i < 4096 && w.atlas[i].width == width && w.atlas[i].height == height && @w.atlas[i].digest[..] == @w.canvas.digest[..] -> w.atlas[i].id,
+        i < 4096 -> lookup(w,width,height,i + 1),
         _ -> 0
     }
 }

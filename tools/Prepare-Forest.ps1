@@ -51,33 +51,16 @@ function Get-Pixels([Drawing.Bitmap]$Image) {
 }
 
 function Write-Decor($PathName, $Kind, $X, $Y, $Z, $Rotation = 0, $MapWidth = 0, $MapHeight = 0, $FlipY = $false) {
-    $source = [Drawing.Image]::FromFile("$art/$PathName.png")
-    $w = [int][Math]::Ceiling($source.Width / 2)
-    $h = [int][Math]::Ceiling($source.Height / 2)
-    $image = [Drawing.Bitmap]::new($w,$h)
-    $g = [Drawing.Graphics]::FromImage($image)
-    try {
-        $g.InterpolationMode = 'HighQualityBicubic'
-        $g.PixelOffsetMode = 'HighQuality'
-        if ($Rotation) { $g.RotateTransform($Rotation) }
-        # Mirror edge samples during reduction to avoid transparent seams.
-        $attributes = [Drawing.Imaging.ImageAttributes]::new()
-        try {
-            $attributes.SetWrapMode([Drawing.Drawing2D.WrapMode]::TileFlipXY)
-            $rect = [Drawing.Rectangle]::new(0,0,$w,$h)
-            $g.DrawImage($source,$rect,0,0,$source.Width,$source.Height,[Drawing.GraphicsUnit]::Pixel,$attributes)
-        } finally { $attributes.Dispose() }
-        $g.Flush()
-        # Repeated axes retain the texture period. The larger of the
-        # two axis ratios controls both dimensions in the Rust loader.
-        $scale = 1
-        if ($MapHeight -gt 0) {
-            $sx = if ($Kind -eq 4) { 1 } else { $MapWidth / $source.Width }
-            $scale = [Math]::Max([double]$sx, [double]($MapHeight / $source.Height))
-        }
-        if ($FlipY) { $image.RotateFlip([Drawing.RotateFlipType]::RotateNoneFlipY) }
-        Write-Layer $image $Kind $X $Y $Z $scale
-    } finally { $g.Dispose(); $image.Dispose(); $source.Dispose() }
+    # Retain the source's fractional map dimensions until the native
+    # renderer knows the unscaled image size.
+    $name = [Text.Encoding]::ASCII.GetBytes("$PathName.png")
+    foreach ($field in ($Kind+8192),$name.Length,([int]$FlipY),0,($X+32768),($Y+32768),($Z+32768)) {
+        $writer.Write([uint16]$field)
+    }
+    $writer.Write([uint32]($MapWidth*1000))
+    $writer.Write([uint32]($MapHeight*1000))
+    $writer.Write([uint32](360000+$Rotation*1000))
+    $writer.Write($name)
 }
 
 # Bit 14 requests an Omega-rendered sequence at this place in the map.
@@ -363,7 +346,7 @@ function Write-Mage($Object, $X, $Y, $Z) {
             'pacing' -notin (($props | Where-Object name -eq components).value -split ',')) { throw "Missing $quest quest or pacing" }
         $kind = 33
     }
-    # SQB4 stores a resident's source name and flags. The Omega packer
+    # SQB5 stores a resident's source name and flags. The Omega packer
     # resolves its clips and writes the length-prefixed rig inline.
     $actor = [Text.Encoding]::ASCII.GetBytes($Object.name)
     $pace = 'pacing' -in (($Object.properties.property | Where-Object name -eq components).value -split ',')
@@ -520,7 +503,7 @@ function Write-Zone([int]$Zone) {
     $stream = [IO.MemoryStream]::new()
     $writer = [IO.BinaryWriter]::new($stream)
     try {
-        $writer.Write([Text.Encoding]::ASCII.GetBytes('SQB4'))
+        $writer.Write([Text.Encoding]::ASCII.GetBytes('SQB5'))
         $meta = ($map.objectgroup | Where-Object name -eq meta).properties.property
         $gravity = [double]($meta | Where-Object name -eq gravity).value
         foreach ($field in $width,$height,(-$gravity),$floor.Count) { $writer.Write([uint16]$field) }
