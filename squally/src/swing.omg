@@ -1,0 +1,262 @@
+use {omega}/language/core/math/math.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {squally_engine}/src/rendering/sprites.omg;
+
+data Motion {
+    links: |nodes|::HandleSpan;
+    tip: |nodes|::NodeHandle;
+    x: f32;
+    y: f32;
+    reach: f32;
+    up: bool;
+    start: f32;
+    target: f32;
+    duration: f32;
+    elapsed: f32;
+}
+
+public data Field {
+    items: [Motion; 16];
+    count: u64;
+    left: f32;
+    right: f32;
+    nearby: bool;
+    images: [|sprites|::SpriteHandle; 26];
+    loaded: u64;
+    floor: bool;
+    digits: u64;
+    value: u64;
+    invalid: bool;
+    ceiling_time: f32;
+    floor_time: f32;
+    ceiling_angle: f32;
+    floor_angle: f32;
+}
+
+public machine texture(field: @mutable Field, sprite: |sprites|::SpriteHandle) -> bool {
+    let i: u64 = field.loaded;
+    transition i < 26 {
+        true -> {
+            field.images[i] = sprite;
+            field.loaded = i + 1;
+            transition { _ -> true }
+        },
+        false -> false
+    }
+}
+
+// Chain links form a contiguous span in the scene. Only transforms change
+// during playback, including when the target changes or the party respawns.
+public machine add(field: @mutable Field, scene: @mutable |nodes|::NodeArena, x: f32, y: f32, reach: u16, up: bool) -> bool terminates? {
+    let i: u64 = field.count;
+    let stride: u64 = match up { true -> 48, false -> 45 };
+    let count: u64 = ((reach as u64) + stride - 1) / stride;
+    transition field.loaded == 26 && i < 16 && count > 0 && count <= 32 && scene.count < 4096 && scene.count <= 4093 - count {
+        true -> {
+            mutable part: |nodes|::Node;
+            part.sprite = match up { true -> field.images[3], false -> field.images[0] };
+            part.opacity = 255;
+            part.position.x = x * 0.5;
+            part.position.y = match up { true -> y * 0.5, false -> y * 0.5 + 4.0 };
+            let first: u64 = scene.count + 2;
+            let pivot: |nodes|::NodeHandle = |nodes|::insert(scene, part);
+            field.items[i].x = x;
+            field.items[i].y = y;
+            field.items[i].reach = |floats|::F32::from_u16(reach);
+            field.items[i].up = up;
+            field.items[i].links.first.index = first;
+            field.items[i].links.length = count;
+            part.sprite = match up { true -> field.images[4], false -> field.images[1] };
+            links(scene, part, count);
+            part.sprite = match up { true -> field.images[5], false -> field.images[2] };
+            field.items[i].tip = |nodes|::insert(scene, part);
+            field.left = match i == 0 || x < field.left { true -> x, false -> field.left };
+            field.right = match i == 0 || x > field.right { true -> x, false -> field.right };
+            field.count = i + 1;
+            transition { _ -> (pivot.index > 0 && field.items[i].tip.index != 0) }
+        },
+        false -> false
+    }
+
+    machine links(scene: @mutable |nodes|::NodeArena, part: |nodes|::Node, n: u64) terminates? {
+        transition n > 0 {
+            true -> {
+                let link: |nodes|::NodeHandle = |nodes|::insert(scene, part);
+                transition link.index > 0 { true -> links(scene, part, n - 1), false -> {} }
+            },
+            false -> {}
+        }
+    }
+}
+
+public machine select_group(field: @mutable Field, floor: bool) {
+    field.floor = floor;
+    field.digits = 0;
+    field.value = 0;
+    field.invalid = false;
+}
+
+// Numeric angle entry only. Apply on the next turn of each swing.
+public machine edit(field: @mutable Field, key: u64) -> bool {
+    let digit: u64 = match {
+        key >= 48 && key <= 57 -> key - 48,
+        key >= 96 && key <= 105 -> key - 96,
+        _ -> 10
+    };
+    transition {
+        key == 37 || key == 39 -> {
+            select_group(field, key == 39);
+            transition { _ -> false }
+        },
+        key == 8 && field.digits > 0 -> {
+            field.value = field.value / 10;
+            field.digits = field.digits - 1;
+            field.invalid = false;
+            transition { _ -> false }
+        },
+        digit < 10 && field.digits < 3 && field.value < 100 -> {
+            field.value = field.value * 10 + digit;
+            field.digits = field.digits + 1;
+            field.invalid = false;
+            transition { _ -> false }
+        },
+        key == 13 && field.digits > 0 && field.value < 360 && !field.invalid -> {
+            let angle: f32 = |floats|::F32::from_u64(field.value);
+            transition field.floor {
+                true -> {
+                    field.floor_angle = angle;
+                    field.floor_time = 20.0;
+                    transition { _ -> true }
+                },
+                false -> {
+                    field.ceiling_angle = angle;
+                    field.ceiling_time = 20.0;
+                    transition { _ -> true }
+                }
+            }
+        },
+        key == 13 || digit < 10 -> {
+            field.invalid = true;
+            transition { _ -> false }
+        },
+        _ -> false
+    }
+}
+
+public machine reset(field: @mutable Field) terminates? {
+    field.ceiling_time = 0.0;
+    field.floor_time = 0.0;
+    select_group(field, false);
+    transition { _ -> restart(field, 0) }
+
+    machine restart(field: @mutable Field, i: u64) terminates? {
+        transition i < field.count && i < 16 {
+            true -> {
+                let rest: f32 = match field.items[i].up { true -> 90.0, false -> 270.0 };
+                field.items[i].start = rest;
+                field.items[i].target = rest - 45.0;
+                field.items[i].elapsed = 0.0;
+                field.items[i].duration = duration(field.items[i].reach, 45.0);
+                transition { _ -> restart(field, i + 1) }
+            },
+            false -> {}
+        }
+    }
+}
+
+machine abs(v: f32) -> f32 {
+    match v < 0.0 { true -> 0.0 - v, false -> v }
+}
+
+machine duration(reach: f32, arc: f32) -> f32 {
+    let seconds: f32 = reach / 480.0 * abs(arc) / 90.0;
+    match { seconds < 0.5 -> 0.5, seconds > 5.0 -> 5.0, _ -> seconds }
+}
+
+public machine tick(field: @mutable Field, scene: @mutable |nodes|::NodeArena, x: f32, y: f32, dt: f32) -> bool terminates? {
+    field.nearby = x > field.left - 960.0 && x < field.right + 640.0;
+    field.ceiling_time = match field.ceiling_time > dt { true -> field.ceiling_time - dt, false -> 0.0 };
+    field.floor_time = match field.floor_time > dt { true -> field.floor_time - dt, false -> 0.0 };
+    transition { _ -> visit(field, scene, x, y, dt, 0, false) }
+
+    machine visit(field: @mutable Field, scene: @mutable |nodes|::NodeArena, x: f32, y: f32, dt: f32, i: u64, hit: bool) -> bool terminates? {
+        transition i < field.count && i < 16 {
+            true -> {
+                let up: bool = field.items[i].up;
+                let time: f32 = match up { true -> field.floor_time, false -> field.ceiling_time };
+                let angle: f32 = match up { true -> field.floor_angle, false -> field.ceiling_angle };
+                let contact: bool = step(@mutable field.items[i], scene, x, y, dt, time > 0.0, angle);
+                transition { _ -> visit(field, scene, x, y, dt, i + 1, hit || contact) }
+            },
+            false -> hit
+        }
+    }
+}
+
+machine step(item: @mutable Motion, scene: @mutable |nodes|::NodeArena, x: f32, y: f32, dt: f32, fixed: bool, angle: f32) -> bool terminates? {
+    let rest: f32 = match item.up { true -> 90.0, false -> 270.0 };
+    let elapsed: f32 = item.elapsed + dt;
+    let done: bool = elapsed >= item.duration;
+    let previous: f32 = item.target;
+    let next: f32 = match { fixed -> angle, previous > rest -> rest - 45.0, _ -> rest + 45.0 };
+    item.elapsed = match done { true -> elapsed - item.duration, false -> elapsed };
+    item.start = match done { true -> previous, false -> item.start };
+    item.target = match done { true -> next, false -> previous };
+    item.duration = match done { true -> duration(item.reach, next - previous), false -> item.duration };
+    let t: f32 = match item.elapsed < item.duration { true -> item.elapsed / item.duration, false -> 1.0 };
+    let ease: f32 = 0.5 - 0.5 * |floats|::F32::from_f64(|math|::cos(|floats|::F64::from_f32(t) * 3.141592653589793f64));
+    let diff: f32 = item.target - item.start;
+    let arc: f32 = match { diff > 180.0 -> diff - 360.0, diff < -180.0 -> diff + 360.0, _ -> diff };
+    let rotation: f32 = item.start + arc * ease - rest;
+    let radians: f64 = |floats|::F64::from_f32(rotation) * 0.017453292519943295f64;
+    let co: f32 = |floats|::F32::from_f64(|math|::cos(radians));
+    let sn: f32 = |floats|::F32::from_f64(|math|::sin(radians));
+    let dx: f32 = match item.up { true -> 0.0 - sn, false -> sn };
+    let dy: f32 = match item.up { true -> co, false -> 0.0 - co };
+    let px: f32 = item.x + dx * item.reach;
+    let py: f32 = item.y + dy * item.reach;
+    let tip: u64 = item.tip.index;
+    transition tip > 0 && tip < 4096 {
+        true -> {
+            scene.nodes[tip].position.x = px * 0.5;
+            scene.nodes[tip].position.y = py * 0.5;
+            scene.nodes[tip].rotation_deg = rotation;
+            pose(item, scene, dx, dy, rotation, 0);
+            transition { _ -> contact(x - px, y - py, item.up, co, sn) }
+        },
+        false -> false
+    }
+}
+
+machine pose(item: @Motion, scene: @mutable |nodes|::NodeArena, dx: f32, dy: f32, rotation: f32, i: u64) terminates? {
+    let first: u64 = item.links.first.index;
+    transition i < item.links.length && i < 32 && first > 0 && first < 4096 && first + i < 4096 {
+        true -> {
+            let stride: f32 = match item.up { true -> 48.0, false -> 45.0 };
+            let distance: f32 = 5.0 + (|floats|::F32::from_u64(i) + 0.5) * stride;
+            scene.nodes[first + i].position.x = (item.x + dx * distance) * 0.5;
+            scene.nodes[first + i].position.y = (item.y + dy * distance) * 0.5;
+            scene.nodes[first + i].rotation_deg = rotation;
+            transition { _ -> pose(item, scene, dx, dy, rotation, i + 1) }
+        },
+        false -> {}
+    }
+}
+
+// Player half extents are 64 by 112 logical pixels. Use closest point for
+// circles and test all four separating axes for the rotated rectangle.
+machine contact(x: f32, y: f32, up: bool, co: f32, sn: f32) -> bool {
+    let a: f32 = abs(x);
+    let b: f32 = abs(y);
+    let u: f32 = abs(co);
+    let v: f32 = abs(sn);
+    let dx: f32 = match a > 64.0 { true -> a - 64.0, false -> 0.0 };
+    let dy: f32 = match b > 112.0 { true -> b - 112.0, false -> 0.0 };
+    match up {
+        true -> dx * dx + dy * dy <= 3136.0,
+        false -> a <= 64.0 + 212.0 * u + 72.0 * v && b <= 112.0 + 212.0 * v + 72.0 * u
+            && abs(x * co + y * sn) <= 212.0 + 64.0 * u + 112.0 * v
+            && abs(y * co - x * sn) <= 72.0 + 64.0 * v + 112.0 * u
+    }
+}
