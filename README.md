@@ -94,7 +94,8 @@ The app reads `title.rgba`, `save-select.rgba`, `squally.sqa`, `dummy.sqa`, `orc
 `gauntlet-entrance.sqm`, `gauntlet-1.sqm`, `gauntlet-2.sqm`, `gauntlet-3.sqm`,
 `gauntlet-4.sqm`, `mages-prison.sqm`, `elbridge.sqm`, `gramps.sqm`,
 `elbridge-rear.sqm`, `liana-entrance.sqm`, `liana.sqm`, `elbridge-upper.sqm`,
-`elbridge-east.sqm`, `zone-2-0.sqm`, `zone-2-0-chest.sqm`, `zone-2-0-trail.sqm` and `zone-2-1.sqm`
+`elbridge-east.sqm`, `zone-2-0.sqm`, `zone-2-0-chest.sqm`, `zone-2-0-trail.sqm`,
+`zone-2-1.sqm` and `zone-2-1-temple.sqm`
 from its working directory. Game exit codes 30 through 50 identify a
 map decoding failure in the order listed above. Codes 60 through 65
 identify animation decoding failures for Squally, the dummy, Orc Grunt,
@@ -133,7 +134,7 @@ The forest packer reads `Zone_1_0.tmx` through `Zone_1_3.tmx`, seven
 guild maps, the three streets and eastern slope of `Town_Main.tmx`,
 `Home_Gramps.tmx`, `Town_Liana_Entrance.tmx`, `Town_Liana.tmx` and the main path through the
 horse and IOU ledges, the rear chest route and the high trail in `Zone_2_0.tmx`.
-The lower exit connects to the temple road in `Zone_2_1.tmx`. The packer extracts the
+The lower exit connects to the road and lower temple passage in `Zone_2_1.tmx`. The packer extracts the
 floor and ceiling edges and prepares terrain and decor sprites. It reads
 Spriter `Animations.scml` files for all seven
 standalone characters and the residents embedded in the maps. It resolves
@@ -146,7 +147,7 @@ ordered object references and fixed-point decimal attributes. Rebuild the
 maps and motion packs together with the forest commands above. The packer
 also reads English quest text from `Data/Strings` beside `Resources`.
 
-Regenerate all 22 maps together after updating the packer. SQM3 assigns
+Regenerate all 23 maps together after updating the packer. SQM3 assigns
 a texture ID on first use in zone order. Later layers reference that ID
 and retain their own transform. The loader checks dimensions and an
 eight-byte fingerprint before reusing a sprite handle. Keep the 21
@@ -500,8 +501,12 @@ Follow the road past the Hexus card totem. Press V beside Chiron to
 hear what happened to Elriel and Space or Enter to close the dialogue.
 The life stone east of Chiron becomes the local R recall point. Before
 activating it, R recalls the party to the last active Zone 2-0 stone.
-The upper crossing, rear temple, Chiron’s card match and pickpocket
-interaction, and the exit to Zone 2-2 are pending.
+Press V on the wooden bridge just east of Chiron to cross to the lower
+temple passage. Walk right under the torches for an IOU. Return over
+the same bridge or press R to recall to the active stone.
+
+The upper crossing, upper temple, shrine, vase, Chiron’s card match
+and pickpocket interaction, and the exit to Zone 2-2 are pending.
 
 Walking into the potion totem unlocks Quick Potion for this profile.
 Click the flask in the upper left or press P outside combat. The game
@@ -582,7 +587,9 @@ Earlier profiles retain their rewards and can collect the new IOU once.
 
 The temple stone writes SQPN. Bit 4 of byte 24 records its activation
 independently of both Zone 2-0 checkpoints. SQPN retains the 42-byte
-layout and allows an uncollected ledge IOU.
+layout and allows an uncollected ledge IOU. The temple passage uses room
+8. Collecting its IOU writes SQPO with bit 5 of byte 24 set independently
+of the stone and the other two IOUs.
 
 The lower wind tunnel, drops from the upper street, the docks,
 the rest of Sullen Forest, the rest of Elriel’s quest,
@@ -605,7 +612,7 @@ The horse’s SQAP rig also preserves the different draw order of each clip.
 The high trail lever uses an SQAL rig with Idle, PullBack and Reset clips.
 Draw order within a clip stays fixed. Nonlinear curves are pending.
 
-Omega preloads 22 map node arenas. Menus, rigs and maps share a
+Omega preloads 23 map node arenas. Menus, rigs and maps share a
 368 MiB sprite pool. Loading reuses a 32 MiB staging buffer. Movement,
 floor contact and the camera use logical map coordinates.
 Collision supports a continuous floor, sloped ceilings and a second
@@ -620,7 +627,7 @@ audio, inventory and other menu destinations are pending.
 
 The Omega tests cover profile selection, map decoding, slopes, jump and
 landing, camera bounds, respawn, save validation, clip changes, looping,
-rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 215 scenarios.
+rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 220 scenarios.
 A nonzero exit identifies the failed trip. Codes 1000–1005 indicate a setup,
 startup probe or cleanup failure. Each run uses
 isolated packs and saves. It exercises menu paths, slot isolation, restoration across launches,
@@ -691,4 +698,5 @@ past the horse, the second IOU autosave, the return jump and recall with
 a ten-IOU wallet. Channel trips cover diving east, reloading underwater,
 climbing the ridge, swimming back and recalling across the map boundary.
 Temple road trips test dialogue movement locks, stone activation, autosave
-and local recall after a restart.
+and local recall after a restart. The rear passage trips check both
+bridge endpoints, the IOU autosave, reloading and recall across layers.
