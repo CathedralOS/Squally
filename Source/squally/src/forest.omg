@@ -35,6 +35,7 @@ public data Exit {
     high: Point;
     destination: u16;
     needs_town_key: bool;
+    entry_x: u16;
     locked: bool;
     west: bool;
 }
@@ -75,6 +76,7 @@ public data Level {
     prompts: [|sprites|::SpriteHandle; 8];
     door_count: u64;
     requested: u16;
+    requested_x: u16;
     return_x: u16;
     prison_return: u16;
     town_return: u16;
@@ -358,7 +360,7 @@ public machine load(level: @mutable Level, catalog: @mutable Catalog, arena: @mu
                     false -> false
                 }
             },
-            (kind == 14 || kind == 15 || kind == 28 || kind == 30 || kind == 59) && level.objects.pending == 0 -> {
+            (kind == 14 || kind == 15 || kind == 28 || kind == 30 || kind == 62 || kind == 59) && level.objects.pending == 0 -> {
                 let low: Point = Point { x: |floats|::F32::from_u16(w), y: |floats|::F32::from_u16(h) };
                 let high: Point = Point { x: |floats|::F32::from_u16(word(bytes, at + 6)), y: |floats|::F32::from_u16(word(bytes, at + 8)) };
                 let i: u64 = level.ceiling_count;
@@ -386,9 +388,11 @@ public machine load(level: @mutable Level, catalog: @mutable Catalog, arena: @mu
                         level.arrival.top = high.y;
                         transition { _ -> record(level, catalog, arena, pool, bytes, at + 14) }
                     },
-                    kind == 30 && low.y < high.y && high.x <= level.width && high.y <= level.height
-                        && level.door_count < 8 && doors_ready(level) && word(bytes, at + 10) > 0 && word(bytes, at + 10) < 13
-                        && (word(bytes, at + 12) == 0 || (word(bytes, at + 12) == 1 && word(bytes, at + 10) == 11)) -> {
+                    (kind == 30 || kind == 62) && low.y < high.y && high.x <= level.width && high.y <= level.height
+                        && level.door_count < 8 && doors_ready(level) && word(bytes, at + 10) > 0 && word(bytes, at + 10) < 14
+                        && ((kind == 30 && (word(bytes, at + 12) == 0 || (word(bytes, at + 12) == 1 && word(bytes, at + 10) == 11)))
+                            || (kind == 62 && word(bytes, at + 12) >= 64)) -> {
+                        level.doors[level.door_count].entry_x = match kind == 62 { true -> word(bytes, at + 12), false -> 0 };
                         level.doors[level.door_count].needs_town_key = word(bytes, at + 12) == 1;
                         level.doors[level.door_count].low = low;
                         level.doors[level.door_count].high = high;
@@ -602,7 +606,7 @@ public machine ground(level: @Level, x: f32) -> f32 terminates? {
                 // coordinates. Never interpolate a foothold inside the wall.
                 transition {
                     x > b.x -> segment(level, x, i + 1),
-                    b.x - a.x == 1.0 && a.y - b.y > 48.0 -> match x < a.x + 0.5 { true -> a.y, false -> b.y },
+                    b.x - a.x == 1.0 && (a.y - b.y > 48.0 || b.y - a.y > 48.0) -> match x < a.x + 0.5 { true -> a.y, false -> b.y },
                     _ -> (a.y + (b.y - a.y) * ((x - a.x) / (b.x - a.x)))
                 }
             },
@@ -731,6 +735,7 @@ machine place_party(level: @mutable Level, target: Point, checkpoint: u64, joine
     let floor: f32 = ground(level, target.x) + 176.0;
     level.position = target;
     level.recall = false;
+    level.requested_x = 0;
     level.requested = 0;
     level.defeated = 0.0;
     level.grounded = false;
@@ -826,7 +831,7 @@ machine move_player(level: @mutable Level, dt: f32) terminates? {
     };
     let y: f32 = level.position.y + vy * dt;
     let roof: f32 = ceiling(level, x, 0) - 112.0;
-    let landed: bool = y <= floor || (level.grounded && !launch && level.position.y <= floor + 48.0);
+    let landed: bool = y <= floor || (level.grounded && !launch && vy <= 0.0 && level.position.y <= floor + 48.0);
     level.position.x = x;
     level.position.y = match landed { true -> floor, false -> clamp(y, floor, roof) };
     level.velocity_y = match landed || (y >= roof && vy > 0.0) { true -> 0.0, false -> vy };
@@ -861,6 +866,21 @@ machine ceiling(level: @Level, x: f32, i: u64) -> f32 terminates? {
         },
         false -> level.height
     }
+}
+
+// A paired warp must land on walkable ground inside the return trigger.
+public machine paired(front: @Level, i: u64, rear: @Level, j: u64) -> bool terminates? {
+    i < front.door_count && i < 8 && j < rear.door_count && j < 8
+        && lands(rear,j,front.doors[i].entry_x) && lands(front,i,rear.doors[j].entry_x)
+}
+
+machine lands(level: @Level, i: u64, entry: u16) -> bool terminates?
+requires i < 8 {
+    let x: f32 = |floats|::F32::from_u16(entry);
+    let y: f32 = ground(level,x) + 176.0;
+    x >= 64.0 && x <= level.width - 64.0
+        && x >= level.doors[i].low.x && x <= level.doors[i].high.x
+        && y >= level.doors[i].low.y && y <= level.doors[i].high.y
 }
 
 machine doors_ready(level: @Level) -> bool {
@@ -967,7 +987,10 @@ public machine enter_door(level: @mutable Level) terminates? {
             level.prison_open = |inventory|::contains(@level.rewards, level.rewards.prison_key, 1);
             level.unlock_pending = level.prison_open;
         },
-        _ -> { level.requested = to; }
+        _ -> {
+            level.requested = to;
+            level.requested_x = match i < 8 { true -> level.doors[i].entry_x, false -> 0 };
+        }
     }
 }
 
