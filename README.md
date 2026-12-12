@@ -134,7 +134,7 @@ The forest packer reads `Zone_1_0.tmx` through `Zone_1_3.tmx`, seven
 guild maps, the three streets and eastern slope of `Town_Main.tmx`,
 `Home_Gramps.tmx`, `Town_Liana_Entrance.tmx`, `Town_Liana.tmx` and the main path through the
 horse and IOU ledges, the rear chest route and the high trail in `Zone_2_0.tmx`.
-The lower exit connects to the road and lower temple passage in `Zone_2_1.tmx`. The packer extracts the
+The lower exit connects to the road and both levels of the temple in `Zone_2_1.tmx`. The packer extracts the
 floor and ceiling edges and prepares terrain and decor sprites. It reads
 Spriter `Animations.scml` files for all seven
 standalone characters and the residents embedded in the maps. It resolves
@@ -577,8 +577,13 @@ Walk left to return or drop off the eastern end toward the lower road.
 Both crossings preserve HP and MP and save at the destination spawn.
 
 Press V beside the metal chest on the upper shelf to collect two Copper
-and sometimes one Quartz. Hold I to review the haul. The upper temple
-is still pending.
+and sometimes one Quartz. Hold I to review the haul.
+
+Inside the temple, head left from the wooden bridge to the low end of
+the stairs. Cast the swim hack and hold W to rise through the stone.
+Jump right with W and D to climb the steps. Walk off the left edge
+to drop back into the passage. The upper chest, goblin encounter and
+doors are still pending.
 
 Walking into the potion totem unlocks Quick Potion for this profile.
 Click the flask in the upper left or press P outside combat. The game
@@ -688,7 +693,7 @@ swim time and cooldown reset on profile load.
 Saving on the high ledge, opening its chest or rescuing the cow writes a 50-byte SQPT
 record. Bit 0 of byte 48 marks the rescued cow, bit 1 selects the upper
 platform in room 9, bit 2 preserves the Water Spellbook and bit 3 selects
-the upper shelf in room 7. Bit 4 records two Copper and bit 5 records
+the upper shelf in room 7 or the stairs in room 8. Bit 4 records two Copper and bit 5 records
 two Copper plus one Quartz. Both bits clear means unopened, including
 in older saves. Both set is invalid. Byte 49 holds the complement. The platform
 flags clear when Squally leaves the ledge. Without them, the same
@@ -764,7 +769,7 @@ audio, inventory and other menu destinations are pending.
 
 The Omega tests cover profile selection, map decoding, slopes, jump and
 landing, camera bounds, respawn, save validation, clip changes, looping,
-rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 251 scenarios.
+rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 254 scenarios.
 A nonzero exit identifies the failed trip. Codes 1000–1005 indicate a setup,
 startup probe or cleanup failure. Each run uses
 isolated packs and saves. It exercises menu paths, slot isolation, restoration across launches,
@@ -850,6 +855,8 @@ Trips 246–249 use the swim hack to reach the high crossing, reload on
 both sides and drop from the shelf onto the lower route.
 Trips 250–251 open the metal chest and verify that trying again after a
 restart leaves the save unchanged.
+Trips 252–254 swim onto the temple stairs, reload and jump up a step,
+then reload again and drop back to the lower passage.
 Temple road trips test dialogue movement locks, stone activation, autosave
 and local recall after a restart. The rear passage trips check both
 bridge endpoints, the IOU autosave, reloading and recall across layers.
