@@ -513,7 +513,13 @@ The two PNGs in `Resources/Public/Particles/Objects` used for this
 effect are the embedded textures from ManaOrb.plist and VaseBreak.plist.
 Crossing the temple bridge preserves HP and MP.
 
-The upper crossing, upper temple, shrine, Chiron’s card match
+Press V at the jigsaw shrine between the IOU and the vase. The Orc Grunt
+has passed with 20 points. Press 2 to stage ADD, then choose a source
+from your row (1–3) and a different target (1–6). You can also click
+the card and targets. Card values wrap at 16. Press P to finish or Esc
+to back up one selection. Enter retries a loss.
+
+The upper crossing, upper temple, Chiron’s card match
 and pickpocket interaction, and the exit to Zone 2-2 are pending.
 
 Walking into the potion totem unlocks Quick Potion for this profile.
@@ -602,6 +608,11 @@ SQPP. Byte 24 uses bit 6 for mana or bit 7 for an IOU. The loader rejects
 records with both bits set. The vase reappears on a new visit, but a claimed reward
 cannot be collected twice.
 
+The first shrine win writes a 44-byte SQPQ record. Byte 42 stores
+3 or 4 IOUs in the high three bits and the Tier 1 card index in the low
+five bits. Zero means the card roll missed. Byte 43 is its complement.
+The completed shrine allows replays without another award.
+
 The lower wind tunnel, drops from the upper street, the docks,
 the rest of Sullen Forest, the rest of Elriel’s quest,
 the palace’s other exits, wind editing, foreground cells with
@@ -624,7 +635,7 @@ The high trail lever uses an SQAL rig with Idle, PullBack and Reset clips.
 Draw order within a clip stays fixed. Nonlinear curves are pending.
 
 Omega preloads 23 map node arenas. Menus, rigs and maps share a
-368 MiB sprite pool. Loading reuses a 32 MiB staging buffer. Movement,
+384 MiB sprite pool. Loading reuses a 32 MiB staging buffer. Movement,
 floor contact and the camera use logical map coordinates.
 Collision supports a continuous floor, sloped ceilings and a second
 walkable surface over the tunnel. The eastern lip extends 43 logical
@@ -638,7 +649,7 @@ audio, inventory and other menu destinations are pending.
 
 The Omega tests cover profile selection, map decoding, slopes, jump and
 landing, camera bounds, respawn, save validation, clip changes, looping,
-rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 224 scenarios.
+rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 227 scenarios.
 A nonzero exit identifies the failed trip. Codes 1000–1005 indicate a setup,
 startup probe or cleanup failure. Each run uses
 isolated packs and saves. It exercises menu paths, slot isolation, restoration across launches,
