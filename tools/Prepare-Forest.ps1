@@ -1,6 +1,7 @@
 param([string]$Resources = "$PSScriptRoot/../../Squally/Resources")
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
+. "$PSScriptRoot/Hexus.ps1"
 $art = (Resolve-Path "$Resources/Private/Platformer").Path
 $dest = Join-Path $PSScriptRoot '../squally/build'
 New-Item -ItemType Directory -Force -Path $dest | Out-Null
@@ -622,6 +623,7 @@ function Write-Mage($Object, $X, $Y, $Z) {
     $offset = if ($inverted) { 64 } else { -64 }
     $start = $stream.Position
     $kind = 32
+    if ($Zone -eq 6 -and $Object.name -eq 'alder' -and $Object.properties.property.value -contains 'beat-tutorial-A') { $kind = 38 }
     if ($Object.name -in 'marcel','sarude') {
         $quest = if ($Object.name -eq 'sarude') { 'talk-to-sarude' } else { 'mages-guild' }
         $props = $Object.properties.property
@@ -691,6 +693,10 @@ function Write-Door($Object, $X, $Y) {
         $to = 6
         $hint = 'V   Enter the gauntlet'
         Write-FrostPortal $X $Y
+    } elseif ($Zone -eq 6 -and $target -eq 'MagesGuild/Mages_Gauntlet_2' -and $transition -eq 'main') {
+        $to = 7
+        $hint = 'V   Next challenge'
+        Write-FrostPortal $X $Y
     } else { return }
     $top = $height-[double]$Object.y
     foreach ($field in 30,$Object.x,($top-[double]$Object.height),([double]$Object.x+[double]$Object.width),$top,$to,0) {
@@ -704,6 +710,7 @@ function Write-Zone([int]$Zone) {
         4 { 'MagesGuild/Mages_Guild' }
         5 { 'MagesGuild/Mages_Gauntlet_Entrance' }
         6 { 'MagesGuild/Mages_Gauntlet_1' }
+        7 { 'MagesGuild/Mages_Gauntlet_2' }
         default { "EndianForest/Zone_1_${Zone}" }
     }
     [xml]$tmx = Get-Content "$Resources/Public/Platformer/Maps/$name.tmx" -Raw
@@ -888,7 +895,7 @@ function Write-Zone([int]$Zone) {
                 }
                 elseif ($obj.name -eq 'squally') {
                     if ($Zone -ge 1) {
-                        $entrance = if ($Zone -in 1,4,5,6) { 'main' } else { 'right' }
+                        $entrance = if ($Zone -in 1,4,5,6,7) { 'main' } else { 'right' }
                         $spawn = $layer.object | Where-Object { $_.name -eq 'spawn' -and $_.properties.property.value -contains $entrance }
                         if (!$spawn) { throw "Missing spawn $entrance" }
                         $x = [double]$spawn.x + [double]$spawn.width/2
@@ -901,12 +908,14 @@ function Write-Zone([int]$Zone) {
                 }
             }
         }
+        if ($Zone -eq 6) { Write-Hexus }
+        if ($Zone -in 6,7) { Write-Hint 0 0 'R   Return to Sarude' 36 }
         if ($stream.Length -ge 33554432) { throw "Map size $($stream.Length) exceeds staging buffer" }
-        if ($Zone -eq 6) { Write-Hint 0 0 'R   Return to Sarude' 36 }
         $fileName = switch ($Zone) {
             4 { 'mages-guild.sqm' }
             5 { 'gauntlet-entrance.sqm' }
             6 { 'gauntlet-1.sqm' }
+            7 { 'gauntlet-2.sqm' }
             default { "zone-1-$Zone.sqm" }
         }
         [IO.File]::WriteAllBytes((Join-Path $dest $fileName),$stream.ToArray())
@@ -930,6 +939,7 @@ try {
         Write-Zone 4
         Write-Zone 5
         Write-Zone 6
+        Write-Zone 7
     } finally {
         if ($marbleBrush) { $marbleBrush.Dispose() }
         foreach ($image in $marble.Values) { $image.Dispose() }
