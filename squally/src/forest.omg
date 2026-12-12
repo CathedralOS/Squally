@@ -1,3 +1,4 @@
+use src/interactions.omg;
 use {squally_engine}/src/nodes/node_arena.omg as nodes;
 use {squally_engine}/src/rendering/sprites.omg;
 use {squally_engine}/src/rendering/renderer.omg;
@@ -26,6 +27,10 @@ public data Level {
     right: bool;
     jump: bool;
     profile: u64;
+    objects: |interactions|::Arena;
+    punch: bool;
+    attacking: bool;
+    attack_time: f32;
 }
 
 machine word(bytes: @[u8], at: u64) -> u16
@@ -40,7 +45,7 @@ machine signed(value: u16) -> f32 {
 // SQM1 stores logical world coordinates, with signed values biased by 32768.
 // The surface is a monotone chain extracted from the TMX terrain polygon.
 public machine load(level: @mutable Level, arena: @mutable |sprites|::SpriteArena, pool: @mutable [u32], bytes: @[u8]) -> bool terminates? {
-    transition bytes.length >= 12 && bytes[0] == 83 && bytes[1] == 81 && bytes[2] == 77 && bytes[3] == 49 {
+    transition bytes.length >= 12 && bytes[0] == 83 && bytes[1] == 81 && bytes[2] == 77 && bytes[3] == 50 {
         true -> {
             level.width = |floats|::F32::from_u16(word(bytes, 4));
             level.height = |floats|::F32::from_u16(word(bytes, 6));
@@ -73,7 +78,7 @@ public machine load(level: @mutable Level, arena: @mutable |sprites|::SpriteAren
 
     machine record(level: @mutable Level, arena: @mutable |sprites|::SpriteArena, pool: @mutable [u32], bytes: @[u8], at: u64) -> bool terminates? {
         transition {
-            at == bytes.length && level.player.index > 0 -> {
+            at == bytes.length && level.player.index > 0 && level.objects.pending == 0 -> {
                 mutable eye: |nodes|::Node;
                 let handle: |nodes|::NodeHandle = |nodes|::insert(@mutable level.scene, eye);
                 level.eye = handle;
@@ -94,7 +99,7 @@ public machine load(level: @mutable Level, arena: @mutable |sprites|::SpriteAren
         let y: f32 = signed(word(bytes, at + 10));
         let z: f32 = signed(word(bytes, at + 12));
         let end: u64 = at + 14 + (w as u64) * (h as u64) * 4;
-        transition scale > 0.0 && end <= bytes.length && end > at + 14 && kind >= 1 && kind <= 4 && ((kind == 1) == (level.scene.count == 0)) {
+        transition scale > 0.0 && end <= bytes.length && end > at + 14 && kind >= 1 && kind <= 10 && ((kind == 1) == (level.scene.count == 0)) {
             true -> {
                 let sprite: |sprites|::SpriteHandle = |sprites|::upload(arena, pool, w, h, @bytes[at + 14..end]);
                 mutable node: |nodes|::Node;
@@ -114,15 +119,23 @@ public machine load(level: @mutable Level, arena: @mutable |sprites|::SpriteAren
 }
 
 machine spawn(level: @mutable Level, node: |nodes|::Node, kind: u16, width: f32) -> bool terminates? {
+    transition kind == 10 {
+        true -> |interactions|::frame(@mutable level.objects, node.sprite),
+        false -> place(level, node, kind, width)
+    }
+}
+
+machine place(level: @mutable Level, node: |nodes|::Node, kind: u16, width: f32) -> bool terminates? {
     let handle: |nodes|::NodeHandle = |nodes|::insert(@mutable level.scene, node);
     transition {
-        handle.index == 0 -> false,
+        handle.index == 0 || !|interactions|::attach(@mutable level.objects, handle, kind, node.position) -> false,
         kind == 3 && level.player.index != 0 -> false,
         kind == 3 -> {
             level.player = handle;
             level.spawn = Point { x: node.position.x * 2.0, y: node.position.y * 2.0 };
             transition { _ -> true }
         },
+        kind == 9 -> |interactions|::effect(@mutable level.objects, @mutable level.scene),
         kind == 4 -> repeat_layer(level, node, width, 1.0),
         _ -> true
     }
@@ -171,6 +184,11 @@ public machine begin(level: @mutable Level, profile: u64) terminates? {
 
 public machine resume(level: @mutable Level, profile: u64, saved_x: u16) terminates? {
     level.profile = profile;
+    level.punch = false;
+    level.attacking = false;
+    level.attack_time = 0.0;
+    mutable start: |interactions|::Player;
+    |interactions|::update(@mutable level.objects, @mutable level.scene, start, 0.0, true);
     level.position = match saved_x == 0 {
         true -> level.spawn,
         false -> Point { x: |floats|::F32::from_u16(saved_x), y: 0.0 }
@@ -209,6 +227,27 @@ public machine tick(level: @mutable Level, dt: f32) terminates? {
     level.grounded = landed;
     level.jump = false;
     sync(level, dx);
+    interact(level, dt);
+}
+
+machine interact(level: @mutable Level, dt: f32) terminates? {
+    let elapsed: f32 = level.attack_time + dt;
+    let start: bool = level.punch && !level.attacking;
+    level.attacking = start || (level.attacking && elapsed < 0.45);
+    level.attack_time = match start || !level.attacking { true -> 0.0, false -> elapsed };
+    level.punch = false;
+    let index: u64 = level.player.index;
+    transition index > 0 && index < 4096 {
+        true -> {
+            let actor: |interactions|::Player = |interactions|::Player {
+                x: level.position.x, y: level.position.y,
+                facing_left: level.scene.nodes[index].flip_x,
+                striking: level.attacking && level.attack_time >= 0.2 && level.attack_time < 0.35
+            };
+            |interactions|::update(@mutable level.objects, @mutable level.scene, actor, dt, false);
+        },
+        false -> {}
+    }
 }
 
 machine sync(level: @mutable Level, dx: f32) {
@@ -233,10 +272,11 @@ public machine render(level: @Level, pixels: @mutable [u32], arena: @|sprites|::
     |renderer|::render(pixels, size, @level.scene, arena, pool, lens);
 }
 
-// Clip order in the SQA pack is Idle, Walk, Jump. As in the Rust
+// Clip order in the SQA pack is Idle, Walk, Jump, AttackOverworldPunch. As in the Rust
 // platformer system, the descending arc resumes locomotion immediately.
 public machine motion_clip(level: @Level) -> u64 {
     transition {
+        level.attacking -> 3,
         !level.grounded && level.velocity_y > 0.01 -> 2,
         level.left != level.right -> 1,
         _ -> 0

@@ -170,7 +170,9 @@ try {
             }
             if (![TitleTest]::PostMessage($window, 256, 68, 0)) { throw 'Right key failed' }
             Start-Sleep -Milliseconds 300
-            if (![TitleTest]::PostMessage($window, 256, 32, 0)) { throw 'Jump failed' }
+            if (![TitleTest]::PostMessage($window, 256, 32, 0)) { throw 'Attack failed' }
+            Start-Sleep -Milliseconds 480
+            if (![TitleTest]::PostMessage($window, 256, 87, 0)) { throw 'Jump failed' }
             Start-Sleep -Milliseconds 250
             if (![TitleTest]::PostMessage($window, 257, 68, 0)) { throw 'Right release failed' }
             if (![TitleTest]::PostMessage($window, 256, 27, 0)) { throw 'Map Escape failed' }
