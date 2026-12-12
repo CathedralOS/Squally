@@ -132,7 +132,7 @@ if the write fails. Forced exits can lose progress since the last save.
 The forest packer reads `Zone_1_0.tmx` through `Zone_1_3.tmx`, seven
 guild maps, the three streets and eastern slope of `Town_Main.tmx`,
 `Home_Gramps.tmx`, `Town_Liana_Entrance.tmx`, `Town_Liana.tmx` and the main path through the
-east bank, the rear chest route and the high trail in `Zone_2_0.tmx`. It extracts the
+horse and IOU ledges, the rear chest route and the high trail in `Zone_2_0.tmx`. It extracts the
 floor and ceiling edges and prepares terrain and decor sprites. It reads
 Spriter `Animations.scml` files for all seven
 standalone characters and the residents embedded in the maps. It resolves
@@ -485,7 +485,12 @@ for the rest of its 16-second duration. The Troll can renew it.
 Bring health potions from the rear and island chests. Save Pound for
 the Troll while Fortitude is reversed. Winning grants 44 XP, 2–4 IOUs
 and an independent roll from the same material pools as the Ogre.
-The path continues down the slope to the next terrain point.
+
+Follow the slope east until you reach a rock face. Hold D and tap W
+to jump onto the grassy ledge. A horse paces here between the map’s
+two NPC barriers. Keep walking right across the narrow gap to collect
+the second IOU. Hold I to see the wallet total. To return, jump left
+at the step between the ledges, or press R to recall to the last stone.
 
 Walking into the potion totem unlocks Quick Potion for this profile.
 Click the flask in the upper left or press P outside combat. The game
@@ -559,6 +564,11 @@ It preserves the SQPK fields and adds the Warrior’s payout in bytes
 38–39 and their complements in bytes 40–41. A valid payout marks the
 encounter cleared. Hold I to see both encounters’ rewards.
 
+Picking up the ledge IOU writes SQPM with the same 42-byte layout.
+Bit 3 of byte 24 records this pickup separately from the cavern IOU.
+The bank payout can be zero if Squally reached the ledge without a fight.
+Earlier profiles retain their rewards and can collect the new IOU once.
+
 The lower wind tunnel, drops from the upper street, the docks,
 the rest of Sullen Forest, the rest of Elriel’s quest,
 the palace’s other exits, wind editing, foreground cells with
@@ -576,6 +586,7 @@ SQA3 to change draw order between clips while reusing part textures.
 The Warrior uses SQAB to keep AttackThrow and ThrowItem separate.
 The guild, prison and gauntlet maps embed SQAI rigs for stationary residents
 and SQAW rigs for pacing characters. Idle and Walk share part textures.
+The horse’s SQAP rig also preserves the different draw order of each clip.
 The high trail lever uses an SQAL rig with Idle, PullBack and Reset clips.
 Draw order within a clip stays fixed. Nonlinear curves are pending.
 
@@ -594,7 +605,7 @@ audio, inventory and other menu destinations are pending.
 
 The Omega tests cover profile selection, map decoding, slopes, jump and
 landing, camera bounds, respawn, save validation, clip changes, looping,
-rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 203 scenarios.
+rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 207 scenarios.
 A nonzero exit identifies the failed trip. Codes 1000–1005 indicate a setup,
 startup probe or cleanup failure. Each run uses
 isolated packs and saves. It exercises menu paths, slot isolation, restoration across launches,
@@ -660,4 +671,6 @@ The combat potion trips start with 5 HP and 4 MP, throw both potions,
 use Pound, win the fight and check inventory and the locked totem on reload.
 East bank trips continue from an old save at the previous boundary, defeat
 the Warrior and Troll, walk past them after reloading and recall to the
-island with both payouts intact.
+island with both payouts intact. Ledge trips test the rock face, the jump
+past the horse, the second IOU autosave, the return jump and recall with
+a ten-IOU wallet.
