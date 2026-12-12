@@ -142,7 +142,7 @@ function Write-Motion {
         }
     }
 }
-function Write-Hint($X, $Y) {
+function Write-Hint($X, $Y, $Label = 'Press Space to attack.') {
     $image = [Drawing.Bitmap]::new(208,48)
     $g = [Drawing.Graphics]::FromImage($image)
     $font = [Drawing.Font]::new('Segoe UI',16,[Drawing.FontStyle]::Bold,[Drawing.GraphicsUnit]::Pixel)
@@ -155,7 +155,7 @@ function Write-Hint($X, $Y) {
         $g.FillPolygon($brush,[Drawing.Point[]]@([Drawing.Point]::new(95,39),[Drawing.Point]::new(113,39),[Drawing.Point]::new(104,48)))
         $format.Alignment = 'Center'
         $format.LineAlignment = 'Center'
-        $g.DrawString('Press Space to attack.', $font, [Drawing.Brushes]::White, [Drawing.PointF]::new(104,19), $format)
+        $g.DrawString($Label, $font, [Drawing.Brushes]::White, [Drawing.PointF]::new(104,19), $format)
         $g.Flush()
         Write-Layer $image 6 $X $Y 0
     } finally { $format.Dispose(); $brush.Dispose(); $font.Dispose(); $g.Dispose(); $image.Dispose() }
@@ -163,7 +163,7 @@ function Write-Hint($X, $Y) {
 
 # Overlay pages use a fixed screen-space rectangle. Text comes from the
 # same localized quest strings as the C++ intro.
-function Write-Dialogue([string]$Speaker, [string]$Line, [string]$Portrait, [string]$Foot) {
+function Write-Dialogue([string]$Speaker, [string]$Line, [string]$Portrait, [string]$Foot, [int]$Kind = 13) {
     $image = [Drawing.Bitmap]::new(784,108)
     $g = [Drawing.Graphics]::FromImage($image)
     $face = [Drawing.Image]::FromFile("$art/Entities/$Portrait/Emblem.png")
@@ -180,8 +180,63 @@ function Write-Dialogue([string]$Speaker, [string]$Line, [string]$Portrait, [str
         $g.DrawString($Line,$font,[Drawing.Brushes]::White,108,38)
         $g.DrawString($Foot,$small,[Drawing.Brushes]::LightSteelBlue,108,75)
         $g.Flush()
-        Write-Layer $image 13 0 0 0
+        Write-Layer $image $Kind 0 0 0
     } finally { $small.Dispose(); $nameFont.Dispose(); $font.Dispose(); $face.Dispose(); $g.Dispose(); $image.Dispose() }
+}
+
+function Write-PuzzlePanel([string]$InputText, [string]$Hint) {
+    $image = [Drawing.Bitmap]::new(520,218)
+    $g = [Drawing.Graphics]::FromImage($image)
+    $font = [Drawing.Font]::new('Segoe UI',16,[Drawing.FontStyle]::Regular,[Drawing.GraphicsUnit]::Pixel)
+    $code = [Drawing.Font]::new('Consolas',23,[Drawing.FontStyle]::Bold,[Drawing.GraphicsUnit]::Pixel)
+    $small = [Drawing.Font]::new('Segoe UI',13,[Drawing.FontStyle]::Bold,[Drawing.GraphicsUnit]::Pixel)
+    try {
+        $g.Clear([Drawing.Color]::FromArgb(250,10,26,32))
+        $g.TextRenderingHint = 'AntiAliasGridFit'
+        $g.FillRectangle([Drawing.Brushes]::SpringGreen,0,0,520,3)
+        $g.DrawString('HACKER MODE     /     FOREST TRAPS',$small,[Drawing.Brushes]::SpringGreen,24,18)
+        $g.DrawString('Pause the corridor timers for 12 seconds.',$font,[Drawing.Brushes]::White,24,48)
+        $g.FillRectangle([Drawing.Brushes]::Black,26,84,468,46)
+        $g.DrawString("> $InputText",$code,[Drawing.Brushes]::SpringGreen,38,93)
+        $g.DrawString($Hint,$font,[Drawing.Brushes]::White,24,140)
+        $g.DrawString('Enter   Apply          Backspace   Edit          Tab   Cancel',$small,[Drawing.Brushes]::LightSteelBlue,24,182)
+        Write-Layer $image 20 0 0 0
+    } finally { $small.Dispose(); $code.Dispose(); $font.Dispose(); $g.Dispose(); $image.Dispose() }
+}
+
+function Write-Corridor {
+    $trigger = $map.objectgroup.object | Where-Object { $_.name -eq 'trigger' -and $_.properties.property.value -contains 'teach-hacker-mode' }
+    if (!$trigger) { throw 'Missing tutorial trigger' }
+    $top = $height - [double]$trigger.y
+    foreach ($field in 18,$trigger.x,($top-[double]$trigger.height),([double]$trigger.x+[double]$trigger.width),$top,0,0) {
+        $writer.Write([uint16][double]$field)
+    }
+    Write-Decor 'Objects/Traps/DartLauncher/CANON' 20 0 0 0
+    Write-Decor 'Objects/Traps/DartLauncher/WHEEL' 20 0 0 0
+    Write-Decor 'Objects/Traps/DartTripodLauncher/DART' 20 0 0 0
+    $line = (Get-Content "$Resources/../Data/Strings/Platformer/Quests/EndianForest/Intro/J_TrapAhead.json" -Raw -Encoding UTF8 | ConvertFrom-Json).en
+    Write-Dialogue 'Scrappy' $line 'Helpers/EndianForest/Scrappy' 'Tab   Open hacker mode' 20
+    foreach ($text in '_','n_','no_','nop') {
+        Write-PuzzlePanel $text 'Type nop to make each timer do nothing.'
+    }
+    Write-PuzzlePanel '_' 'Try again. Type N, O, P in order, then press Enter.'
+    Write-Dialogue 'Squally' 'Returning to the last checkpoint...' 'Squally' 'Health depleted' 20
+    foreach ($mode in 'Health','Timers paused') {
+        $image = [Drawing.Bitmap]::new(226,44)
+        $g = [Drawing.Graphics]::FromImage($image)
+        $font = [Drawing.Font]::new('Segoe UI',13,[Drawing.FontStyle]::Bold,[Drawing.GraphicsUnit]::Pixel)
+        try {
+            $g.Clear([Drawing.Color]::FromArgb(230,10,26,32))
+            $g.DrawString($mode,$font,[Drawing.Brushes]::White,10,3)
+            Write-Layer $image 20 0 0 0
+        } finally { $font.Dispose(); $g.Dispose(); $image.Dispose() }
+    }
+    foreach ($color in [Drawing.Color]::Coral,[Drawing.Color]::SpringGreen) {
+        $image = [Drawing.Bitmap]::new(11,10)
+        $g = [Drawing.Graphics]::FromImage($image)
+        try { $g.Clear($color); Write-Layer $image 20 0 0 0 }
+        finally { $g.Dispose(); $image.Dispose() }
+    }
 }
 
 function Write-Encounter {
@@ -336,6 +391,7 @@ function Write-Zone([int]$Zone) {
             foreach ($frame in $frames) { Write-Decor "FX/ExplosionNormal/$($frame.BaseName)" 10 0 0 0 }
         }
         if ($Zone -eq 1) {
+            Write-Corridor
             $heal = @(Get-ChildItem "$art/FX/Heal/Heal_*.png" | Sort-Object Name)
             if ($heal.Count -ne 23) { throw 'Expected 23 life stone frames' }
             foreach ($frame in $heal) { Write-Decor "FX/Heal/$($frame.BaseName)" 16 0 0 0 }
@@ -351,6 +407,16 @@ function Write-Zone([int]$Zone) {
                     Write-Decor "Decor/$($obj.name)" $kind $x $y $z ([double]$obj.rotation) ([double]$obj.width) ([double]$obj.height)
                 } elseif ($obj.type -eq 'terrain') {
                     if ($obj.id -eq $terrain.id) { Write-Terrain } else { Write-Overhang $obj }
+                }
+                elseif ($obj.name -eq 'help-totem-hacking') {
+                    Write-Decor 'Objects/Interactive/Help/HelpTotem' 5 $x $y 0
+                    Write-Hint $x ($y+208) 'Tab for hacker mode'
+                }
+                elseif ($obj.name -eq 'dart-launcher') {
+                    $angle = [int]($obj.properties.property | Where-Object name -eq 'fixed').value
+                    $speed = [int]($obj.properties.property | Where-Object name -eq 'speed').value
+                    if ($angle -notin -90,90) { throw 'Expected vertical forest trap' }
+                    foreach ($field in 19,$x,$y,($angle -gt 0),$speed,$obj.id,0) { $writer.Write([uint16][double]$field) }
                 }
                 elseif ($obj.name -eq 'life-stone') {
                     $key = ($obj.properties.property | Where-Object name -eq 'transition').value

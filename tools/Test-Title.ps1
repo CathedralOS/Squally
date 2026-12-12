@@ -63,7 +63,14 @@ try {
         Copy-Item -LiteralPath (Join-Path $directory $pack) -Destination $fixture
     }
     $first = Join-Path $fixture 'omega-1.sqp'
-    foreach ($trip in 1,2,3,4,5,6,7,8,9,10,11,12,13) {
+    foreach ($trip in 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15) {
+        if ($trip -eq 14 -or $trip -eq 15) {
+            # A party with the first life stone, inside the tutorial trigger or in the first hazard.
+            $x = if ($trip -eq 14) { 2290 } else { 3465 }
+            $lo = $x % 256
+            $hi = $x -shr 8
+            [IO.File]::WriteAllBytes($first, [byte[]](83,81,80,50,$lo,$hi,(255-$lo),(255-$hi),7,248))
+        }
         if ($trip -eq 11) {
             # X 960 is just outside the first life stone.
             [IO.File]::WriteAllBytes($first, [byte[]](83,81,80,50,192,3,63,252,3,252))
@@ -117,6 +124,32 @@ try {
             Send-TitleMessage $window 514 160 414
             Start-Sleep -Milliseconds 450
             if ($game.HasExited) { throw "Title controls active behind selector on trip $trip" }
+            if ($trip -ge 14) {
+                Send-TitleClick $window 480 174
+                Start-Sleep -Milliseconds 350
+                if ($trip -eq 14) {
+                    # Cancel an invalid answer, reopen, edit and submit nop.
+                    foreach ($key in 9,68,13,27,9,78,79,8,79,80,13,68) {
+                        if (![TitleTest]::PostMessage($window, 256, $key, 0)) { throw 'Hacker input failed' }
+                        Start-Sleep -Milliseconds 40
+                    }
+                    Start-Sleep -Milliseconds 6200
+                    if (![TitleTest]::PostMessage($window, 257, 68, 0)) { throw 'Stop failed' }
+                } else {
+                    # Without input, repeated hits deplete health and return the party.
+                    Start-Sleep -Seconds 16
+                }
+                if (![TitleTest]::PostMessage($window, 16, 0, 0)) { throw 'Close failed' }
+                if (!$game.WaitForExit(10000) -or $game.ExitCode -ne 0) { throw 'Tutorial exit failed' }
+                $saved = [IO.File]::ReadAllBytes($first)
+                $at = [BitConverter]::ToUInt16($saved,4)
+                $flags = if ($trip -eq 14) { 23 } else { 7 }
+                if ($saved[8] -ne $flags) { throw 'Lost first checkpoint, tutorial progress or Scrappy' }
+                if ($trip -eq 14 -and $at -lt 5450) { throw "Corridor crossing failed at X=$at" }
+                if ($trip -eq 15 -and $at -ne 1182) { throw "Defeat failed to respawn at first stone, X=$at" }
+                Write-Output "Corridor trip $trip passed at X=$at"
+                continue
+            }
             if ($trip -ge 11) {
                 Send-TitleClick $window 480 174
                 Start-Sleep -Milliseconds 300

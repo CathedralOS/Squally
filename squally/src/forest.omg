@@ -1,3 +1,4 @@
+use src/hacker_mode.omg as hacking;
 use src/life_stones.omg;
 use src/scrappy.omg;
 use src/interactions.omg;
@@ -25,6 +26,7 @@ public data Exit {
 }
 
 public data Level {
+    corridor: |hacking|::Corridor;
     portal: Exit;
     life: |life_stones|::State;
     recall: bool;
@@ -99,7 +101,7 @@ public machine load(level: @mutable Level, arena: @mutable |sprites|::SpriteAren
 
     machine record(level: @mutable Level, arena: @mutable |sprites|::SpriteArena, pool: @mutable [u32], bytes: @[u8], at: u64) -> bool terminates? {
         transition {
-            at == bytes.length && level.player.index > 0 && level.objects.pending == 0 && complete(@level.encounter) && |life_stones|::bind(@mutable level.life, @mutable level.scene) -> {
+            at == bytes.length && level.player.index > 0 && level.objects.pending == 0 && complete(@level.encounter) && |hacking|::complete(@level.corridor) && |life_stones|::bind(@mutable level.life, @mutable level.scene) -> {
                 mutable eye: |nodes|::Node;
                 let handle: |nodes|::NodeHandle = |nodes|::insert(@mutable level.scene, eye);
                 level.eye = handle;
@@ -126,6 +128,25 @@ public machine load(level: @mutable Level, arena: @mutable |sprites|::SpriteAren
         let z: f32 = signed(word(bytes, at + 12));
         let end: u64 = at + 14 + (w as u64) * (h as u64) * 4;
         transition {
+            kind == 18 && level.corridor.right == 0.0 && level.objects.pending == 0 -> {
+                level.corridor.left = |floats|::F32::from_u16(w);
+                level.corridor.bottom = |floats|::F32::from_u16(h);
+                level.corridor.right = |floats|::F32::from_u16(word(bytes, at + 6));
+                level.corridor.top = |floats|::F32::from_u16(word(bytes, at + 8));
+                transition level.corridor.right > level.corridor.left && level.corridor.top > level.corridor.bottom {
+                    true -> record(level, arena, pool, bytes, at + 14),
+                    false -> false
+                }
+            },
+            kind == 19 && level.objects.pending == 0 -> {
+                let up: bool = word(bytes, at + 6) == 1;
+                let speed: f32 = |floats|::F32::from_u16(word(bytes, at + 8));
+                let seed: u16 = word(bytes, at + 10);
+                transition |hacking|::add(@mutable level.corridor, @mutable level.scene, |floats|::F32::from_u16(w), |floats|::F32::from_u16(h), up, speed, seed) {
+                    true -> record(level, arena, pool, bytes, at + 14),
+                    false -> false
+                }
+            },
             kind == 17 && level.objects.pending == 0 -> {
                 let stone: |life_stones|::Stone = |life_stones|::Stone {
                     x: |floats|::F32::from_u16(h),
@@ -170,7 +191,7 @@ public machine load(level: @mutable Level, arena: @mutable |sprites|::SpriteAren
                 level.encounter.marker_y = |floats|::F32::from_u16(word(bytes, at + 12));
                 transition { _ -> record(level, arena, pool, bytes, at + 14) }
             },
-            scale > 0.0 && end <= bytes.length && end > at + 14 && ((kind >= 1 && kind <= 13 && kind != 11) || kind == 16) && ((kind == 1) == (level.scene.count == 0)) -> {
+            scale > 0.0 && end <= bytes.length && end > at + 14 && ((kind >= 1 && kind <= 13 && kind != 11) || kind == 16 || kind == 20) && ((kind == 1) == (level.scene.count == 0)) -> {
                 let sprite: |sprites|::SpriteHandle = |sprites|::upload(arena, pool, w, h, @bytes[at + 14..end]);
                 mutable node: |nodes|::Node;
                 node.sprite = sprite;
@@ -191,6 +212,7 @@ public machine load(level: @mutable Level, arena: @mutable |sprites|::SpriteAren
 machine spawn(level: @mutable Level, node: |nodes|::Node, kind: u16, width: f32) -> bool terminates? {
     transition {
         kind >= 12 && level.objects.pending != 0 -> false,
+        kind == 20 -> |hacking|::texture(@mutable level.corridor, node.sprite),
         kind == 16 -> |life_stones|::texture(@mutable level.life, node.sprite),
         kind == 13 -> |scrappy|::add_page(@mutable level.encounter, node.sprite),
         kind == 12 && level.encounter.actor.index == 0 -> {
@@ -267,11 +289,12 @@ public machine resume(level: @mutable Level, profile: u64, saved_x: u16) termina
 }
 
 public machine restore(level: @mutable Level, profile: u64, saved_x: u16, joined: bool) terminates? {
-    load_profile(level, profile, saved_x, joined, 0);
+    load_profile(level, profile, saved_x, joined, 0, false);
 }
 
-public machine load_profile(level: @mutable Level, profile: u64, saved_x: u16, joined: bool, checkpoint: u64) terminates? {
+public machine load_profile(level: @mutable Level, profile: u64, saved_x: u16, joined: bool, checkpoint: u64, warned: bool) terminates? {
     level.profile = profile;
+    level.corridor.warned = warned;
     mutable start: |interactions|::Player;
     |interactions|::update(@mutable level.objects, @mutable level.scene, start, 0.0, true);
     let target: Point = match saved_x == 0 {
@@ -289,6 +312,7 @@ public machine load_profile(level: @mutable Level, profile: u64, saved_x: u16, j
 // Physics uses full logical pixels. The scene uses half-resolution artwork.
 public machine tick(level: @mutable Level, dt: f32) terminates? {
     transition {
+        level.corridor.open -> {},
         level.life.health == 0 && level.defeated + dt < 1.5 -> { level.defeated = level.defeated + dt; },
         level.life.health == 0 || level.recall -> respawn(level),
         _ -> move_player(level, dt)
@@ -318,6 +342,7 @@ machine place_party(level: @mutable Level, target: Point, checkpoint: u64, joine
     level.attack_time = 0.0;
     level.left = false;
     level.right = false;
+    |hacking|::reset(@mutable level.corridor, @mutable level.scene);
     |life_stones|::reset(@mutable level.life, checkpoint);
     |scrappy|::reset(@mutable level.encounter, joined, target.x, floor);
     move_player(level, 0.0);
@@ -345,6 +370,7 @@ machine move_player(level: @mutable Level, dt: f32) terminates? {
     level.jump = false;
     sync(level, dx);
     interact(level, dt);
+    level.life.health = |hacking|::tick(@mutable level.corridor, @mutable level.scene, x, level.position.y, dt, level.encounter.joined, level.life.health);
     |life_stones|::tick(@mutable level.life, @mutable level.scene, x, level.position.y, dt, level.encounter.joined);
 }
 
@@ -430,6 +456,7 @@ public machine render(level: @Level, pixels: @mutable [u32], arena: @|sprites|::
     let size: |renderer|::Size = |renderer|::Size { width: 960, height: 540 };
     let lens: |camera|::Camera = |camera|::perspective(level.eye);
     |renderer|::render(pixels, size, @level.scene, arena, pool, lens);
+    |hacking|::overlay(@level.corridor, pixels, arena, pool, level.life.health);
     let page: u64 = |scrappy|::page(@level.encounter);
     transition page > 0 && page <= 6 {
         true -> {

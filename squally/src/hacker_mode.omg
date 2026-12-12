@@ -1,0 +1,225 @@
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {squally_engine}/src/rendering/sprites.omg;
+use {squally_engine}/src/rendering/renderer.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/numeric/numeric_policy.omg as numeric;
+
+data Trap {
+    sprite: |nodes|::NodeHandle;
+    x: f32;
+    y: f32;
+    velocity: f32;
+    period: f32;
+    timer: f32;
+    travel: f32;
+}
+
+public data Corridor {
+    traps: [Trap; 32];
+    count: u64;
+    textures: [|sprites|::SpriteHandle; 14];
+    loaded: u64;
+    left: f32;
+    bottom: f32;
+    right: f32;
+    top: f32;
+    warned: bool;
+    speech: f32;
+    open: bool;
+    typed: u64;
+    paused: f32;
+    immune: f32;
+}
+
+public machine complete(state: @Corridor) -> bool {
+    (state.loaded == 0 && state.count == 0 && state.right == 0.0)
+        || (state.loaded == 14 && state.count > 0 && state.right > state.left)
+}
+
+public machine texture(state: @mutable Corridor, sprite: |sprites|::SpriteHandle) -> bool {
+    let i: u64 = state.loaded;
+    transition i < 14 {
+        true -> {
+            state.textures[i] = sprite;
+            state.loaded = i + 1;
+            transition { _ -> true }
+        },
+        false -> false
+    }
+}
+
+public machine add(state: @mutable Corridor, scene: @mutable |nodes|::NodeArena, x: f32, y: f32, up: bool, speed: f32, seed: u16) -> bool {
+    let i: u64 = state.count;
+    transition i < 32 && state.loaded == 14 && speed > 0.0 && scene.count <= 4092 {
+        true -> {
+            mutable part: |nodes|::Node;
+            part.position.x = x * 0.5;
+            part.position.y = y * 0.5;
+            part.sprite = state.textures[0];
+            part.flip_y = !up;
+            part.opacity = 255;
+            let body: |nodes|::NodeHandle = |nodes|::insert(scene, part);
+            part.sprite = state.textures[1];
+            let wheel: |nodes|::NodeHandle = |nodes|::insert(scene, part);
+            part.sprite = state.textures[2];
+            part.opacity = 0;
+            part.rotation_deg = match up { true -> 90.0, false -> -90.0 };
+            state.traps[i].sprite = |nodes|::insert(scene, part);
+            state.traps[i].x = x;
+            state.traps[i].y = y;
+            state.traps[i].velocity = match up { true -> speed, false -> -speed };
+            // Deterministic stagger within the source's 2-4 second range.
+            state.traps[i].period = 2.0 + |floats|::F32::from_u16(seed % 11) * 0.2;
+            state.count = i + 1;
+            transition { _ -> (body.index > 0 && wheel.index > 0 && state.traps[i].sprite.index > 0) }
+        },
+        false -> false
+    }
+}
+
+public machine reset(state: @mutable Corridor, scene: @mutable |nodes|::NodeArena) terminates? {
+    state.open = false;
+    state.speech = 0.0;
+    state.immune = 0.0;
+    state.paused = 0.0;
+    transition { _ -> clear(state, scene, 0) }
+
+    machine clear(state: @mutable Corridor, scene: @mutable |nodes|::NodeArena, i: u64) terminates? {
+        transition i < state.count && i < 32 {
+            true -> {
+                let id: u64 = state.traps[i].sprite.index;
+                state.traps[i].timer = 0.1 + |floats|::F32::from_u64((i * 7) % 13) * 0.15;
+                state.traps[i].travel = 0.0;
+                transition id > 0 && id < 4096 {
+                    true -> {
+                        scene.nodes[id].opacity = 0;
+                        transition { _ -> clear(state, scene, i + 1) }
+                    },
+                    false -> {}
+                }
+            },
+            false -> {}
+        }
+    }
+}
+
+// This tutorial recognizes one three-letter answer. It never evaluates code.
+public machine input(state: @mutable Corridor, key: u64) {
+    transition {
+        key == 9 || key == 27 -> {
+            state.open = !state.open && key == 9;
+            state.typed = 0;
+            state.speech = 0.0;
+        },
+        !state.open -> {},
+        key == 13 && state.typed == 3 -> {
+            state.open = false;
+            state.paused = 12.0;
+        },
+        key == 8 -> {
+            state.typed = match state.typed > 0 && state.typed <= 3 { true -> state.typed - 1, false -> 0 };
+        },
+        key == 78 && (state.typed == 0 || state.typed == 4) -> { state.typed = 1; },
+        key == 79 && state.typed == 1 -> { state.typed = 2; },
+        key == 80 && state.typed == 2 -> { state.typed = 3; },
+        key == 13 || (key >= 65 && key <= 90) -> { state.typed = 4; },
+        _ -> {}
+    }
+}
+
+machine decrease(value: f32, dt: f32) -> f32 {
+    match value > dt { true -> value - dt, false -> 0.0 }
+}
+
+public machine tick(state: @mutable Corridor, scene: @mutable |nodes|::NodeArena, x: f32, y: f32, dt: f32, joined: bool, hp: u16) -> u16 terminates? {
+    state.paused = decrease(state.paused, dt);
+    state.immune = decrease(state.immune, dt);
+    state.speech = decrease(state.speech, dt);
+    transition joined && !state.warned && x >= state.left && x <= state.right && y >= state.bottom && y <= state.top {
+        true -> {
+            state.speech = 4.0;
+            state.warned = true;
+            transition { _ -> visit(state, scene, x, y, dt, hp, 0) }
+        },
+        false -> visit(state, scene, x, y, dt, hp, 0)
+    }
+
+    machine visit(state: @mutable Corridor, scene: @mutable |nodes|::NodeArena, x: f32, y: f32, dt: f32, hp: u16, i: u64) -> u16 terminates? {
+        transition i < state.count && i < 32 {
+            true -> {
+                let paused: bool = state.paused > 0.0;
+                let hit: bool = step(@mutable state.traps[i], scene, x, y, dt, paused);
+                transition hit && state.immune == 0.0 {
+                    true -> {
+                        state.immune = 0.75;
+                        let remaining: u16 = match hp >= 4 { true -> hp - 4, false -> 0 };
+                        transition { _ -> visit(state, scene, x, y, dt, remaining, i + 1) }
+                    },
+                    false -> visit(state, scene, x, y, dt, hp, i + 1)
+                }
+            },
+            false -> hp
+        }
+    }
+}
+
+machine step(item: @mutable Trap, scene: @mutable |nodes|::NodeArena, x: f32, y: f32, dt: f32, paused: bool) -> bool {
+    let id: u64 = item.sprite.index;
+    let delta: f32 = match paused { true -> 0.0, false -> dt };
+    item.timer = decrease(item.timer, delta);
+    transition id > 0 && id <= scene.count && id < 4096 {
+        true -> {
+            let start: bool = !paused && item.timer == 0.0;
+            item.timer = match start { true -> item.period, false -> item.timer };
+            let active: bool = start || scene.nodes[id].opacity > 0;
+            item.travel = match start { true -> 0.0, false -> item.travel + dt };
+            let py: f32 = item.y + item.velocity * item.travel;
+            let visible: bool = active && py > item.y - 680.0 && py < item.y + 680.0;
+            let hit: bool = visible && x > item.x - 66.0 && x < item.x + 66.0 && y > py - 118.0 && y < py + 118.0;
+            scene.nodes[id].position.y = py * 0.5;
+            scene.nodes[id].opacity = match visible && !hit { true -> 255, false -> 0 };
+            transition { _ -> hit }
+        },
+        false -> false
+    }
+}
+
+public machine overlay(state: @Corridor, pixels: @mutable [u32], arena: @|sprites|::SpriteArena, pool: @[u32], hp: u16) terminates? {
+    transition state.loaded == 14 {
+        true -> {
+            draw(pixels, arena, pool, state.textures[10], 18, 16);
+            bar(pixels, arena, pool, state.textures[12], hp, 0, 40);
+            transition {
+                hp == 0 -> draw(pixels, arena, pool, state.textures[9], 88, 414),
+                state.open && state.typed < 5 -> draw(pixels, arena, pool, state.textures[4 + state.typed], 220, 161),
+                state.paused > 0.0 -> {
+                    let raw: u16 in |numeric|::Saturating = |floats|::U16::from_f32(state.paused * 1.333333 + 0.999);
+                    draw(pixels, arena, pool, state.textures[11], 18, 66);
+                    bar(pixels, arena, pool, state.textures[13], raw as - |numeric|::Saturating, 0, 90);
+                },
+                state.speech > 0.0 -> draw(pixels, arena, pool, state.textures[3], 88, 414),
+                _ -> {}
+            }
+        },
+        false -> {}
+    }
+}
+
+machine bar(pixels: @mutable [u32], arena: @|sprites|::SpriteArena, pool: @[u32], sprite: |sprites|::SpriteHandle, count: u16, i: u16, y: i32) terminates? {
+    transition i < count && i < 16 {
+        true -> {
+            draw(pixels, arena, pool, sprite, 28 + (i as i32) * 13, y);
+            transition { _ -> bar(pixels, arena, pool, sprite, count, i + 1, y) }
+        },
+        false -> {}
+    }
+}
+
+machine draw(pixels: @mutable [u32], arena: @|sprites|::SpriteArena, pool: @[u32], sprite: |sprites|::SpriteHandle, x: i32, y: i32) terminates? {
+    mutable item: |renderer|::Draw;
+    item.sprite = sprite;
+    item.x = x;
+    item.y = y;
+    item.opacity = 255;
+    |renderer|::blit(pixels, |renderer|::Size { width: 960, height: 540 }, arena, pool, item);
+}
