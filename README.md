@@ -78,7 +78,7 @@ Click Story Mode or press Enter or Space. Choose any New Game slot to
 enter Endian Forest. Move with A/D or the left/right arrows. Jump with
 Space, W or the up arrow. Escape takes you back one screen and closes the
 game from the title. Rebuild the selector pack with `Prepare-Title.ps1`
-after upgrading from SQS1.
+after upgrading from SQS1 or SQS2.
 
 New games start at the TMX spawn. Leaving the forest with Escape or
 closing its window saves the active slot. Continue restores Squally on
@@ -88,7 +88,12 @@ working directory. Back them up before cleaning `squally/build` if you
 launch as shown above. The C++ and Rust saves are independent.
 
 Unreadable or malformed slots display Save unavailable and cannot be
-opened. Writes flush a temporary file before replacing the slot. If
+opened. Use the trash icon beside an occupied slot to open a numbered
+confirmation. Cancel or Escape keeps the save. Accept permanently
+deletes that slot and returns its row to New Game. If deletion fails,
+the dialog stays open so you can retry or cancel.
+
+Writes flush a temporary file before replacing the slot. If
 Escape shows Save unavailable, check directory permissions and try
 Escape again. Closing the window retries once and exits with code 13
 if the write fails. Forced exits can lose progress since the last save.
@@ -111,10 +116,10 @@ The current collision model handles one continuous floor. It does not
 implement arbitrary polygons, obstacles, triggers or portals yet.
 
 This is an exploration build. The ship intro, NPCs, combat,
-audio, inventory, profile deletion and other menu destinations are pending.
+audio, inventory and other menu destinations are pending.
 
 The Omega tests cover profile selection, map decoding, slopes, jump and
 landing, camera bounds, respawn, save validation, clip changes, looping
 and rotated pixels. The Windows smoke test runs with isolated packs and
 saves. It exercises menu paths, slot isolation, restoration across launches,
-write failure and retry, and preservation of a damaged slot.
+write failure and retry, damaged saves, deletion and slot reuse.
