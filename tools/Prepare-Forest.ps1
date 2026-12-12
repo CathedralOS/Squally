@@ -87,36 +87,6 @@ function Write-Prompts($Kind, $Variant = 0, $X = 0, $Y = 0) {
     }
 }
 
-function Write-PuzzlePanel([string]$InputText, [string]$Hint, [int]$Kind = 20, [string]$Group = '') {
-    $image = [Drawing.Bitmap]::new(520,218)
-    $g = [Drawing.Graphics]::FromImage($image)
-    $font = [Drawing.Font]::new('Segoe UI',16,[Drawing.FontStyle]::Regular,[Drawing.GraphicsUnit]::Pixel)
-    $code = [Drawing.Font]::new('Consolas',23,[Drawing.FontStyle]::Bold,[Drawing.GraphicsUnit]::Pixel)
-    $small = [Drawing.Font]::new('Segoe UI',13,[Drawing.FontStyle]::Bold,[Drawing.GraphicsUnit]::Pixel)
-    try {
-        $g.Clear([Drawing.Color]::FromArgb(250,10,26,32))
-        $g.TextRenderingHint = 'AntiAliasGridFit'
-        $g.FillRectangle([Drawing.Brushes]::SpringGreen,0,0,520,3)
-        $title = if ($Kind -eq 22) { 'HEALING EFFECT' } else { 'FOREST TRAPS' }
-        $task = if ($Kind -eq 22) { 'Reverse the effect to drain health with each pulse.' } else { 'Pause the corridor timers for 12 seconds.' }
-        if ($Group -eq 'Fortitude') {
-            $title = 'FORTITUDE'
-            $task = 'The shield subtracts 3 from each hit. Make it add 3.'
-        }
-        if ($Kind -eq 24) {
-            $title = "$Group SWINGS"
-            $task = 'Choose an angle for 20 seconds. Left / Right changes group.'
-        }
-        $g.DrawString("HACKER MODE     /     $title",$small,[Drawing.Brushes]::SpringGreen,24,18)
-        $g.DrawString($task,$font,[Drawing.Brushes]::White,24,48)
-        $g.FillRectangle([Drawing.Brushes]::Black,26,84,468,46)
-        $g.DrawString("> $InputText",$code,[Drawing.Brushes]::SpringGreen,38,93)
-        $g.DrawString($Hint,$font,[Drawing.Brushes]::White,24,140)
-        $g.DrawString('Enter   Apply          Backspace   Edit          Tab   Cancel',$small,[Drawing.Brushes]::LightSteelBlue,24,182)
-        Write-Layer $image $Kind 0 0 0
-    } finally { $small.Dispose(); $code.Dispose(); $font.Dispose(); $g.Dispose(); $image.Dispose() }
-}
-
 function Write-Battle([bool]$Orc, [bool]$Troll = $false) {
     $key = if ($Orc) { 'orc-grunt' } else { 'training-dummy' }
     $tag = if ($Orc) { 26 } else { 21 }
@@ -139,59 +109,6 @@ function Write-Battle([bool]$Orc, [bool]$Troll = $false) {
     }
     $battle = if ($Troll) { 2 } elseif ($Orc) { 1 } else { 0 }
     Write-Prompts 22 $battle
-    # Only the short editable line changes between keystrokes.
-    $words = if ($Orc) { 'inc','d_','de_','dec','Retry' } else { 'add','s_','su_','sub','Retry' }
-    Write-BattleWords $words
-    $heal = if ($Orc) { 'Flask     /     +1' } else { 'Training Heal     /     +255' }
-    $drain = if ($Orc) { 'Flask     /     -1' } else { 'Training Heal     /     -255' }
-    $title = if ($Troll) { 'Prison Troll' } elseif ($Orc) { 'Orc Grunt' } else { 'Cursed Training Dummy' }
-    $victory = if ($Troll) { 'Victory     /     Troll defeated' } else { 'Victory     /     East exit unlocked' }
-    Write-BattleLabels @('Your turn     /     Space to punch',$heal,$drain,$victory,$title)
-    Write-HealthPip
-    Write-PuzzlePanel '' 'Change add to sub or inc to dec.' 22
-    if ($Orc) { Write-Decor 'Items/Consumables/Potions/HealthFlaskIncrement' 22 0 0 0 }
-    if ($Troll) {
-        Write-BattleWords @('sub','a_','ad_','add','Retry')
-        Write-PuzzlePanel '     damage, 3' 'Type ADD to reverse the effect.' 22 'Fortitude'
-        Write-BattleLabels @('Fortitude   -3     /     Tab to edit','Fortitude   +3     /     Reversed')
-        Write-Decor 'FX/Auras/DefendAura' 22 0 0 0
-        Write-BattleLabels @('Squally','Defeated     /     Returning...')
-        Write-HealthPip ([Drawing.Color]::MediumPurple)
-    }
-}
-
-function Write-BattleWords($words) {
-    foreach ($text in $words) {
-        $image = [Drawing.Bitmap]::new(96,36)
-        $g = [Drawing.Graphics]::FromImage($image)
-        $code = [Drawing.Font]::new('Consolas',23,[Drawing.FontStyle]::Bold,[Drawing.GraphicsUnit]::Pixel)
-        try {
-            $g.TextRenderingHint = 'AntiAliasGridFit'
-            $g.DrawString($text,$code,[Drawing.Brushes]::SpringGreen,0,0)
-            Write-Layer $image 22 0 0 0
-        } finally { $code.Dispose(); $g.Dispose(); $image.Dispose() }
-    }
-}
-
-function Write-BattleLabels($labels) {
-    foreach ($mode in $labels) {
-        $image = [Drawing.Bitmap]::new(300,44)
-        $g = [Drawing.Graphics]::FromImage($image)
-        $font = [Drawing.Font]::new('Segoe UI',16,[Drawing.FontStyle]::Bold,[Drawing.GraphicsUnit]::Pixel)
-        try {
-            $g.Clear([Drawing.Color]::FromArgb(234,10,26,32))
-            $g.TextRenderingHint = 'AntiAliasGridFit'
-            $g.DrawString($mode,$font,[Drawing.Brushes]::White,14,7)
-            Write-Layer $image 22 0 0 0
-        } finally { $font.Dispose(); $g.Dispose(); $image.Dispose() }
-    }
-}
-
-function Write-HealthPip($Color = [Drawing.Color]::Coral) {
-    $image = [Drawing.Bitmap]::new(15,6)
-    $g = [Drawing.Graphics]::FromImage($image)
-    try { $g.Clear($Color); Write-Layer $image 22 0 0 0 }
-    finally { $g.Dispose(); $image.Dispose() }
 }
 
 function Write-Corridor {
@@ -205,32 +122,11 @@ function Write-Corridor {
     Write-Decor 'Objects/Traps/DartLauncher/WHEEL' 20 0 0 0
     Write-Decor 'Objects/Traps/DartTripodLauncher/DART' 20 0 0 0
     Write-Prompts 20
-    foreach ($text in '_','n_','no_','nop') {
-        Write-PuzzlePanel $text 'Type nop to make each timer do nothing.'
-    }
-    Write-PuzzlePanel '_' 'Try again. Type N, O, P in order, then press Enter.'
-    Write-Prompts 20 1
 }
 
 function Write-Swings {
     foreach ($part in 'PendulumBlade/Neck','PendulumBlade/Chain','PendulumBlade/Blade','MechanicalFlail/Joint','MechanicalFlail/Shaft','MechanicalFlail/STEEL-BALL') {
         Write-Decor "Objects/Traps/$part" 24 0 0 0
-    }
-    Write-PuzzlePanel '' 'Try 90 degrees to point the ceiling swings up.' 24 'CEILING'
-    Write-PuzzlePanel '' 'Point the floor swings down. Try 270 degrees.' 24 'FLOOR'
-    foreach ($text in '0','1','2','3','4','5','6','7','8','9','Enter 0 to 359','Tab    Adjust swing angles') {
-        $digit = $text.Length -eq 1
-        $w = if ($digit) { 18 } else { 252 }
-        $size = if ($digit) { 23 } else { 16 }
-        $image = [Drawing.Bitmap]::new($w,36)
-        $g = [Drawing.Graphics]::FromImage($image)
-        $font = [Drawing.Font]::new('Consolas',$size,[Drawing.FontStyle]::Bold,[Drawing.GraphicsUnit]::Pixel)
-        try {
-            if (!$digit) { $g.Clear([Drawing.Color]::FromArgb(240,10,26,32)) }
-            $g.TextRenderingHint = 'AntiAliasGridFit'
-            $g.DrawString($text,$font,[Drawing.Brushes]::SpringGreen,0,4)
-            Write-Layer $image 24 0 0 0
-        } finally { $font.Dispose(); $g.Dispose(); $image.Dispose() }
     }
     Write-Prompts 24
 }
@@ -467,7 +363,7 @@ function Write-Mage($Object, $X, $Y, $Z) {
             'pacing' -notin (($props | Where-Object name -eq components).value -split ',')) { throw "Missing $quest quest or pacing" }
         $kind = 33
     }
-    # SQB3 stores a resident's source name and flags. The Omega packer
+    # SQB4 stores a resident's source name and flags. The Omega packer
     # resolves its clips and writes the length-prefixed rig inline.
     $actor = [Text.Encoding]::ASCII.GetBytes($Object.name)
     $pace = 'pacing' -in (($Object.properties.property | Where-Object name -eq components).value -split ',')
@@ -624,7 +520,7 @@ function Write-Zone([int]$Zone) {
     $stream = [IO.MemoryStream]::new()
     $writer = [IO.BinaryWriter]::new($stream)
     try {
-        $writer.Write([Text.Encoding]::ASCII.GetBytes('SQB3'))
+        $writer.Write([Text.Encoding]::ASCII.GetBytes('SQB4'))
         $meta = ($map.objectgroup | Where-Object name -eq meta).properties.property
         $gravity = [double]($meta | Where-Object name -eq gravity).value
         foreach ($field in $width,$height,(-$gravity),$floor.Count) { $writer.Write([uint16]$field) }

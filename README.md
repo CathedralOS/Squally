@@ -131,7 +131,7 @@ maps from the same build together. Profile saves are independent.
 
 The forest drawing step stages BGRA layers in `tools/forest/build`.
 The Omega packer reads quest strings and renders dialogue, objectives,
-door prompts, status indicators, the five Hexus boards, cards, lessons,
+door prompts, combat labels, puzzle panels, status indicators, Hexus boards, cards, lessons,
 rewards, Lycan's loot and Guano's puzzle.
 It shares identical overlay textures across rooms, publishes SQM3
 files and removes the staged layers on success. Exit codes 4 through 8
