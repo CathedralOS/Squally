@@ -65,7 +65,7 @@ try {
         Copy-Item -LiteralPath (Join-Path $directory $pack) -Destination $fixture
     }
     $first = Join-Path $fixture 'omega-1.sqp'
-    foreach ($trip in 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71) {
+    foreach ($trip in 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71,72) {
         if ($trip -in 66,67,71) {
             # Guild prison door at X 3762. Exercise both SQP5 award paths.
             $result = switch ($trip) { 66 { 1 } 67 { 2 } 71 { 3 } }
@@ -224,12 +224,29 @@ try {
                         Start-Sleep -Milliseconds 400
                     }
                 }
+                if ($trip -in 68,72) {
+                    # V during the warning cannot return to the hall. Trip 72
+                    # restarts a visit interrupted before Merlin reached the marker.
+                    if (![TitleTest]::PostMessage($window,256,86,0)) { throw 'Test locked prison exit failed' }
+                    $deadline = [DateTime]::UtcNow.AddSeconds(7)
+                    $flag = if ($trip -eq 68) { 30 } else { 31 }
+                    do {
+                        Start-Sleep -Milliseconds 100
+                        $auto = [IO.File]::ReadAllBytes($first)
+                    } until ($auto[14] -eq $flag -or [DateTime]::UtcNow -ge $deadline)
+                    if ($auto[14] -ne $flag) { throw 'Merlin warning did not autosave in prison' }
+                    if ($trip -eq 72) {
+                        Start-Sleep -Milliseconds 4700
+                        if (![TitleTest]::PostMessage($window,256,86,0)) { throw 'Leave after Merlin failed' }
+                        Start-Sleep -Milliseconds 400
+                    }
+                }
                 if (![TitleTest]::PostMessage($window,16,0,0)) { throw 'Close prison failed' }
                 if (!$game.WaitForExit(10000) -or $game.ExitCode -ne 0) { throw 'Prison exit failed' }
                 $saved = [IO.File]::ReadAllBytes($first)
-                $expected = switch ($trip) { 66 { 1 } 67 { 6 } 68 { 14 } 69 { 6 } 70 { 14 } 71 { 15 } }
+                $expected = switch ($trip) { 66 { 1 } 67 { 6 } 68 { 30 } 69 { 22 } 70 { 30 } 71 { 15 } 72 { 23 } }
                 $at = $saved[4]+256*$saved[5]
-                $spawn = if ($expected -ge 14) { 275 } else { 3762 }
+                $spawn = if ($expected -band 8) { 275 } else { 3762 }
                 if ($saved.Length -ne 16 -or $saved[14] -ne $expected -or $saved[15] -ne 255-$expected -or
                     $saved[10] -ne 159 -or $at -ne $spawn) { throw "Prison trip $trip failed at X=$at, flags $($saved[14])" }
                 Write-Output "Prison trip $trip passed at X=$at"
