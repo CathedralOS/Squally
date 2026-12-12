@@ -2,7 +2,7 @@ use src/hacker_mode.omg as ui;
 use {squally_engine}/src/rendering/sprites.omg;
 
 // Slot zero is empty. The hand and rows hold handles into one card arena.
-// Rows 0..2 belong to Alder, 3..5 to Squally, in binary/decimal/hex order.
+// Rows 0..2 belong to the opponent, 3..5 to Squally, in binary/decimal/hex order.
 public data Card [copy] {
     suit: u64;
     value: u64;
@@ -19,18 +19,22 @@ public data Match {
     cards: [Card; 32];
     rows: [Row; 6];
     hand: [u64; 3];
-    images: [|sprites|::SpriteHandle; 57];
+    images: [|sprites|::SpriteHandle; 64];
+    aster: bool;
+    final_round: bool;
+    enemy_hand: u64;
     loaded: u64;
     opponent: u64;
     active: bool;
     // 0..6 lesson, 7 play, 8..10 staged, 11 claim, 12 win, 13 loss.
+    // Aster adds 14 round won, 15 final play, 16 empty hands, 17 draw.
     page: u64;
     won: bool;
     pending: bool;
 }
 
 public machine texture(game: @mutable Match, sprite: |sprites|::SpriteHandle) -> bool {
-    transition game.loaded < 57 && sprite.index != 0 {
+    transition game.loaded < 64 && sprite.index != 0 {
         true -> {
             game.images[game.loaded] = sprite;
             game.loaded = game.loaded + 1;
@@ -77,8 +81,7 @@ machine clear_rows(game: @mutable Match, i: u64) terminates? {
 
 // Tutorial A starts in the deciding round. Alder has passed, both
 // players have lost one life and no more cards can be drawn.
-public machine begin(game: @mutable Match, lesson: bool) terminates? {
-    clear_rows(game, 0);
+machine alder_deal(game: @mutable Match) {
     deal(game, 1, 0, 0, 2);
     deal(game, 2, 0, 8, 3);
     deal(game, 3, 1, 11, 6);
@@ -91,8 +94,31 @@ public machine begin(game: @mutable Match, lesson: bool) terminates? {
     deal(game, 10, 6, 12, 4);
     deal(game, 11, 7, 11, 6);
     deal(game, 12, 8, 13, 9);
+}
+
+// Tutorial B starts one round earlier with one card in each hand.
+machine aster_deal(game: @mutable Match) {
+    deal(game, 1, 0, 0, 2);
+    deal(game, 2, 0, 8, 3);
+    deal(game, 3, 2, 4, 7);
+    deal(game, 4, 4, 7, 5);
+    deal(game, 5, 4, 9, 6);
+    deal(game, 6, 5, 12, 9);
+    deal(game, 7, 7, 15, 4);
+    game.cards[8] = Card { suit: 2, value: 7, face: 8 };
+    game.enemy_hand = 8;
+}
+
+public machine begin(game: @mutable Match, lesson: bool) terminates? {
+    clear_rows(game, 0);
+    game.final_round = !game.aster;
+    game.hand[0] = 0;
+    game.hand[1] = 0;
+    game.hand[2] = 0;
+    game.enemy_hand = 0;
     game.active = true;
     game.page = match lesson { true -> 0, false -> 7 };
+    transition game.aster { true -> aster_deal(game), false -> alder_deal(game) }
 }
 
 public machine score(game: @Match, player: bool) -> u64 {
@@ -111,7 +137,10 @@ public machine play(game: @mutable Match, row: u64) {
             transition place(game, id, row) {
                 true -> {
                     game.hand[i] = 0;
-                    game.page = match score(game, true) > score(game, false) { true -> 11, false -> 7 };
+                    transition game.final_round {
+                        false -> defend(game),
+                        true -> { game.page = match score(game, true) > score(game, false) { true -> 11, false -> 7 }; }
+                    }
                 },
                 false -> {}
             }
@@ -120,20 +149,45 @@ public machine play(game: @mutable Match, row: u64) {
     }
 }
 
+// Aster's only reply is Hex 7. Both possible leads are below the
+// surrender threshold of 37 for a full-strength deck.
+machine defend(game: @mutable Match) {
+    let reply: u64 = game.enemy_hand;
+    transition place(game, reply, 2) {
+        true -> {
+            game.enemy_hand = 0;
+            game.page = match score(game, true) > score(game, false) { true -> 14, false -> 13 };
+        },
+        false -> {}
+    }
+}
+
+machine next_round(game: @mutable Match) terminates? {
+    // Binary zero survives the field cleanup. Neither deck has any draws.
+    let zero: u64 = game.rows[0].cards[0];
+    clear_rows(game, 0);
+    let kept: bool = place(game, zero, 0);
+    game.final_round = true;
+    game.page = match game.hand[1] != 0 { true -> 15, false -> 16 };
+}
+
 public machine input(game: @mutable Match, key: u64) terminates? {
     let page: u64 = game.page;
     let confirm: bool = key == 13 || key == 32;
     transition {
         !game.active -> {},
-        key == 27 && game.page >= 8 && game.page <= 10 -> { game.page = 7; },
+        key == 27 && game.page >= 8 && game.page <= 10 -> { game.page = match game.aster && game.final_round { true -> 15, false -> 7 }; },
         key == 27 || (confirm && game.page == 12) -> { game.active = false; },
-        confirm && game.page == 13 -> begin(game, false),
-        game.page < 7 && key == 83 -> { game.page = 7; },
+        confirm && game.page == 14 -> next_round(game),
+        confirm && (game.page == 13 || game.page == 17) -> begin(game, false),
+        game.page < 7 && (key == 83 || (game.aster && confirm && page == 2)) -> { game.page = 7; },
         game.page < 7 && confirm -> { game.page = game.page + 1; },
-        game.page >= 7 && game.page <= 10 && key >= 49 && key <= 51 && game.hand[key - 49] != 0 -> {
+        (page == 15 || (game.page >= 7 && game.page <= 10)) && key >= 49 && key <= 51 && game.hand[key - 49] != 0 -> {
             game.page = key - 41;
         },
         page >= 8 && page <= 10 && confirm -> play(game, page - 5),
+        game.aster && page == 7 && key == 80 -> defend(game),
+        (page == 15 || page == 16) && key == 80 -> { game.page = 17; },
         game.page == 7 && key == 80 -> { game.page = 13; },
         game.page == 11 && (key == 80 || confirm) && score(game, true) > score(game, false) -> {
             game.page = 12;
@@ -145,12 +199,15 @@ public machine input(game: @mutable Match, key: u64) terminates? {
 }
 
 public machine click(game: @mutable Match, x: u64, y: u64) terminates? {
-    let button: u64 = match game.page == 7 { true -> 80, false -> 13 };
+    let button: u64 = match game.page == 7 || game.page == 16 { true -> 80, false -> 13 };
     transition {
         !game.active -> {},
+        x >= 744 && x < 934 && y >= 415 && y < 469 && game.page == 15 -> input(game, 50),
         x >= 744 && x < 934 && y >= 415 && y < 469 -> input(game, button),
         x >= 736 && x < 942 && y >= 364 && y < 400 && game.page < 7 -> input(game, 83),
-        x >= 736 && x < 942 && y >= 364 && y < 400 && game.page >= 8 && game.page != 11 -> input(game, 27),
+        x >= 736 && x < 942 && y >= 364 && y < 400 && game.page == 7 && game.aster -> input(game, 50),
+        x >= 736 && x < 942 && y >= 364 && y < 400 && game.page == 15 -> input(game, 80),
+        x >= 736 && x < 942 && y >= 364 && y < 400 && ((game.page >= 8 && game.page <= 10) || game.page == 12 || game.page == 13 || game.page == 17) -> input(game, 27),
         y >= 430 && y < 530 && x >= 342 && x < 410 -> input(game, 49),
         y >= 430 && y < 530 && x >= 446 && x < 514 -> input(game, 50),
         y >= 430 && y < 530 && x >= 550 && x < 618 -> input(game, 51),
@@ -161,18 +218,20 @@ public machine click(game: @mutable Match, x: u64, y: u64) terminates? {
 
 public machine render(game: @Match, pixels: @mutable [u32], arena: @|sprites|::SpriteArena, pool: @[u32]) terminates? {
     |ui|::draw(pixels, arena, pool, game.images[0], 0, 0);
-    let status: u64 = match { game.page == 12 -> 55, game.page == 13 -> 56, _ -> 54 };
-    |ui|::draw(pixels, arena, pool, game.images[status % 57], 101, 326);
+    let status: u64 = match { game.page == 12 -> 55, game.page == 13 -> 56, game.page == 14 -> 58, game.page == 17 -> 59, _ -> 54 };
+    |ui|::draw(pixels, arena, pool, game.images[status % 64], 101, 326);
     rows(game, pixels, arena, pool, 0);
     hand(game, pixels, arena, pool, 0);
     number(game, pixels, arena, pool, score(game, false), 15, 156, 172);
     number(game, pixels, arena, pool, score(game, true), 15, 156, 365);
-    let enemy: u64 = match game.page == 12 { true -> 52, false -> 53 };
-    let player: u64 = match game.page == 13 { true -> 52, false -> 53 };
-    |ui|::draw(pixels, arena, pool, game.images[enemy % 54], 121, 222);
+    let enemy: u64 = match { game.page == 12 || game.page == 17 -> 52, !game.final_round && game.page != 14 -> 57, _ -> 53 };
+    let player: u64 = match game.page == 13 || game.page == 17 { true -> 52, false -> 53 };
+    |ui|::draw(pixels, arena, pool, game.images[enemy % 64], 121, 222);
     |ui|::draw(pixels, arena, pool, game.images[player % 54], 121, 415);
-    |ui|::draw(pixels, arena, pool, game.images[35 + game.page % 14], 730, 12);
+    let panel: u64 = match { game.page >= 14 && game.page <= 17 -> 60 + (game.page - 14), _ -> 35 + game.page % 14 };
+    |ui|::draw(pixels, arena, pool, game.images[panel % 64], 730, 12);
     transition {
+        game.aster && game.page == 1 -> |ui|::draw(pixels, arena, pool, game.images[51], 248, 424),
         game.page < 2 -> {
             let y: i32 = match game.page == 0 { true -> 171, false -> 218 };
             |ui|::draw(pixels, arena, pool, game.images[49 + game.page], 24, y);
@@ -210,7 +269,7 @@ machine rows(game: @Match, pixels: @mutable [u32], arena: @|sprites|::SpriteAren
 
 machine highlight(game: @Match, pixels: @mutable [u32], arena: @|sprites|::SpriteArena, pool: @[u32], i: u64, y: i32) terminates?
 requires i < 6 {
-    transition (game.page == 2 && i >= 3) || game.page == 3 + i % 3 || (i >= 3 && game.page == 5 + i) {
+    transition (!game.aster && game.page == 2 && i >= 3) || game.page == 3 + i % 3 || (i >= 3 && game.page == 5 + i) {
         true -> |ui|::draw(pixels, arena, pool, game.images[14], 246, y),
         false -> {}
     }

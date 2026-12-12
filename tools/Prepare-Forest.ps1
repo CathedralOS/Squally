@@ -111,7 +111,8 @@ function Get-Parts($Clip, $Pose) {
         $file = $rig.spriter_data.folder.file[[int]$obj.file]
         $wand = !$Enemy -and $timeline.name -eq 'mainhand'
         if (!$wand -and $file.name -like '*PLACEHOLDER*') { continue }
-        $part = Get-Transform $obj $bones[$ref.parent]
+        $parent = if ($ref.HasAttribute('parent')) { $bones[$ref.parent] } else { @{X=0;Y=0;Angle=0;SX=1;SY=1} }
+        $part = Get-Transform $obj $parent
         $px = if ($obj.HasAttribute('pivot_x')) { [double]$obj.pivot_x } else { [double]$file.pivot_x }
         $py = if ($obj.HasAttribute('pivot_y')) { [double]$obj.pivot_y } else { [double]$file.pivot_y }
         $dx = (0.5-$px)*[double]$file.width*$part.SX
@@ -134,7 +135,8 @@ function Write-Motion([string]$Actor, $Mage = $false, $Inverted = $false, $Pacin
     $dir = if ($Enemy) { "$art/Entities/Misc/EndianForest/TrainingDummy" } else { "$art/Entities/Squally" }
     $names = if ($Enemy) { 'Idle','Walk','AttackCast','Death' } else { 'Idle','Walk','Jump','AttackOverworldPunch' }
     if ($Mage) {
-        $dir = "$art/Entities/Npcs/Mages/$Actor"
+        $group = if ($Actor -eq 'luna') { 'BallmerPeaks' } else { 'Mages' }
+        $dir = "$art/Entities/Npcs/$group/$Actor"
         $names = if ($Pacing) { 'Idle','Walk' } else { 'Idle' }
     }
     if ($Actor -eq 'orc') {
@@ -624,6 +626,7 @@ function Write-Mage($Object, $X, $Y, $Z) {
     $start = $stream.Position
     $kind = 32
     if ($Zone -eq 6 -and $Object.name -eq 'alder' -and $Object.properties.property.value -contains 'beat-tutorial-A') { $kind = 38 }
+    if ($Zone -eq 7 -and $Object.name -eq 'aster' -and $Object.properties.property.value -contains 'beat-tutorial-B') { $kind = 39 }
     if ($Object.name -in 'marcel','sarude') {
         $quest = if ($Object.name -eq 'sarude') { 'talk-to-sarude' } else { 'mages-guild' }
         $props = $Object.properties.property
@@ -693,8 +696,8 @@ function Write-Door($Object, $X, $Y) {
         $to = 6
         $hint = 'V   Enter the gauntlet'
         Write-FrostPortal $X $Y
-    } elseif ($Zone -eq 6 -and $target -eq 'MagesGuild/Mages_Gauntlet_2' -and $transition -eq 'main') {
-        $to = 7
+    } elseif ($Zone -in 6,7 -and $target -eq "MagesGuild/Mages_Gauntlet_$($Zone-4)" -and $transition -eq 'main') {
+        $to = $Zone+1
         $hint = 'V   Next challenge'
         Write-FrostPortal $X $Y
     } else { return }
@@ -711,6 +714,7 @@ function Write-Zone([int]$Zone) {
         5 { 'MagesGuild/Mages_Gauntlet_Entrance' }
         6 { 'MagesGuild/Mages_Gauntlet_1' }
         7 { 'MagesGuild/Mages_Gauntlet_2' }
+        8 { 'MagesGuild/Mages_Gauntlet_3' }
         default { "EndianForest/Zone_1_${Zone}" }
     }
     [xml]$tmx = Get-Content "$Resources/Public/Platformer/Maps/$name.tmx" -Raw
@@ -895,7 +899,7 @@ function Write-Zone([int]$Zone) {
                 }
                 elseif ($obj.name -eq 'squally') {
                     if ($Zone -ge 1) {
-                        $entrance = if ($Zone -in 1,4,5,6,7) { 'main' } else { 'right' }
+                        $entrance = if ($Zone -in 1,4,5,6,7,8) { 'main' } else { 'right' }
                         $spawn = $layer.object | Where-Object { $_.name -eq 'spawn' -and $_.properties.property.value -contains $entrance }
                         if (!$spawn) { throw "Missing spawn $entrance" }
                         $x = [double]$spawn.x + [double]$spawn.width/2
@@ -908,14 +912,16 @@ function Write-Zone([int]$Zone) {
                 }
             }
         }
-        if ($Zone -eq 6) { Write-Hexus }
-        if ($Zone -in 6,7) { Write-Hint 0 0 'R   Return to Sarude' 36 }
+        if ($Zone -eq 6) { Write-Hexus 'Alder' }
+        if ($Zone -eq 7) { Write-Hexus 'Aster' }
+        if ($Zone -in 6,7,8) { Write-Hint 0 0 'R   Return to Sarude' 36 }
         if ($stream.Length -ge 33554432) { throw "Map size $($stream.Length) exceeds staging buffer" }
         $fileName = switch ($Zone) {
             4 { 'mages-guild.sqm' }
             5 { 'gauntlet-entrance.sqm' }
             6 { 'gauntlet-1.sqm' }
             7 { 'gauntlet-2.sqm' }
+            8 { 'gauntlet-3.sqm' }
             default { "zone-1-$Zone.sqm" }
         }
         [IO.File]::WriteAllBytes((Join-Path $dest $fileName),$stream.ToArray())
@@ -940,6 +946,7 @@ try {
         Write-Zone 5
         Write-Zone 6
         Write-Zone 7
+        Write-Zone 8
     } finally {
         if ($marbleBrush) { $marbleBrush.Dispose() }
         foreach ($image in $marble.Values) { $image.Dispose() }
