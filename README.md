@@ -70,6 +70,7 @@ Start-Process ./squally/build/omega-program.exe -WorkingDirectory ./squally/buil
 ```
 
 The app reads `title.rgba`, `save-select.rgba`, `squally.sqa`, `dummy.sqa`, `orc.sqa`,
+`troll.sqa`,
 `zone-1-0.sqm`, `zone-1-1.sqm`, `zone-1-2.sqm`, `zone-1-3.sqm`, `mages-guild.sqm`,
 `gauntlet-entrance.sqm`, `gauntlet-1.sqm`, `gauntlet-2.sqm`, `gauntlet-3.sqm`,
 `gauntlet-4.sqm` and `mages-prison.sqm` from its working directory.
@@ -278,15 +279,23 @@ before the warning replays the sequence. Restarting after it leaves the
 exit open. SQP1 through SQP5 remain readable. Completed SQP5 saves
 receive both rewards when loaded.
 
-The prison corridor includes the troll and Guano. The rest of the rescue
-quest, troll battle, foreground cells with depth fading, deck editing,
+Walk right to fight the prison troll. Press Tab, type ADD and press
+Enter to change Fortitude from subtracting three damage to adding three.
+The purple bar counts down its 16 seconds. The editor pauses the timer.
+Press Space on each turn. At 20 HP or below the troll uses its flask.
+Press Tab, type DEC and press Enter to reverse its remaining pulses.
+The flask uses up the troll's turn. Defeat returns you to the prison
+entrance. Victory autosaves after the death animation and the troll
+stays gone on later visits.
+
+Guano's rescue, foreground cells with depth fading, deck editing,
 general inventory, pickpocketing and town access are pending.
 Combat takes place at the encounter point. Enemy patrols and loot are pending.
 
 Omega interpolates part positions, scales and shortest-arc rotations
 into a contiguous span of nodes. The title uses a mirrored, half-speed
 Idle with a wooden wand. In the forest, Jump plays while rising. Idle or
-Walk resumes on descent. SQA2 clips share one part order. The orc uses
+Walk resumes on descent. SQA2 clips share one part order. The orc and troll use
 SQA3 to change draw order between clips while reusing part textures.
 The guild, prison and gauntlet maps embed SQAI rigs for stationary residents
 and SQAW rigs for pacing characters. Idle and Walk share part textures.
@@ -324,4 +333,5 @@ all four victory portals after relaunch, returning from each room and
 finishing Sarude's quest across launches with and without the lessons.
 The prison trips check key requirements, unlock autosave, held-key repeat
 suppression, entry, Merlin's warning, interrupted visits, return and
-re-entry across launches.
+re-entry across launches. They also check troll defeat, reversing both
+effects, victory autosave and crossing the cleared encounter after reload.

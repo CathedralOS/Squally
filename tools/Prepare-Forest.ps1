@@ -137,9 +137,12 @@ function Write-Motion([string]$Actor, $Mage = $false, $Inverted = $false, $Pacin
     if ($Mage) {
         $group = if ($Actor -eq 'luna') { 'BallmerPeaks' } else { 'Mages' }
         $dir = "$art/Entities/Npcs/$group/$Actor"
-        if ($Actor -eq 'troll') { $dir = "$art/Entities/Enemies/EndianForest/Troll" }
         if ($Actor -eq 'guano') { $dir = "$art/Entities/Helpers/EndianForest/Guano" }
         $names = if ($Pacing) { 'Idle','Walk' } else { 'Idle' }
+    }
+    if ($Actor -eq 'troll') {
+        $dir = "$art/Entities/Enemies/EndianForest/Troll"
+        $names = 'Idle','ThrowItem','Attack','Death'
     }
     if ($Actor -eq 'orc') {
         $dir = "$art/Entities/Enemies/EndianForest/OrcGrunt"
@@ -150,7 +153,7 @@ function Write-Motion([string]$Actor, $Mage = $false, $Inverted = $false, $Pacin
         $rig.spriter_data.entity.animation | Where-Object name -eq $name
     })
     $parts = @(Get-Parts $clips[0] $clips[0].mainline.key[0])
-    $format = if ($Mage -and $clips.Count -eq 2) { 'SQAW' } elseif ($Mage) { 'SQAI' } elseif ($Actor -eq 'orc') { 'SQA3' } else { 'SQA2' }
+    $format = if ($Mage -and $clips.Count -eq 2) { 'SQAW' } elseif ($Mage) { 'SQAI' } elseif ($Actor -in 'orc','troll') { 'SQA3' } else { 'SQA2' }
     $writer.Write([Text.Encoding]::ASCII.GetBytes($format))
     $writer.Write([uint16]$parts.Count)
     foreach ($part in $parts) {
@@ -251,6 +254,10 @@ function Write-PuzzlePanel([string]$InputText, [string]$Hint, [int]$Kind = 20, [
         $g.FillRectangle([Drawing.Brushes]::SpringGreen,0,0,520,3)
         $title = if ($Kind -eq 22) { 'HEALING EFFECT' } else { 'FOREST TRAPS' }
         $task = if ($Kind -eq 22) { 'Reverse the effect to drain health with each pulse.' } else { 'Pause the corridor timers for 12 seconds.' }
+        if ($Group -eq 'Fortitude') {
+            $title = 'FORTITUDE'
+            $task = 'The shield subtracts 3 from each hit. Make it add 3.'
+        }
         if ($Kind -eq 24) {
             $title = "$Group SWINGS"
             $task = 'Choose an angle for 20 seconds. Left / Right changes group.'
@@ -265,28 +272,56 @@ function Write-PuzzlePanel([string]$InputText, [string]$Hint, [int]$Kind = 20, [
     } finally { $small.Dispose(); $code.Dispose(); $font.Dispose(); $g.Dispose(); $image.Dispose() }
 }
 
-function Write-Battle([bool]$Orc) {
+function Write-Battle([bool]$Orc, [bool]$Troll = $false) {
     $key = if ($Orc) { 'orc-grunt' } else { 'training-dummy' }
     $tag = if ($Orc) { 26 } else { 21 }
     $gate = if ($Orc) { 'edge-lantern-gate' } else { 'edge-portal' }
     $trigger = $map.objectgroup.object | Where-Object { $_.name -eq 'trigger' -and $_.properties.property.value -contains "spot-$key" }
     $enemy = $map.objectgroup.object | Where-Object name -eq $key
     $door = $map.objectgroup.object | Where-Object name -eq $gate
-    if (!$trigger -or !$enemy -or ($enemy.properties.property | Where-Object name -eq 'send-event').value -ne 'event-door-open' -or
+    if ($Troll) {
+        $tag = 51
+        $enemy = $map.objectgroup.object | Where-Object name -eq 'troll'
+        if (!$enemy -or $enemy.properties.property.value -notcontains 'fight-troll') { throw 'Missing prison troll' }
+        # The prison uses proximity aggro. Give Scrappy an approach band.
+        $trigger = @{ x = [double]$enemy.x-800; width = 500; y = 0; height = $height }
+    } elseif (!$trigger -or !$enemy -or ($enemy.properties.property | Where-Object name -eq 'send-event').value -ne 'event-door-open' -or
         ($door.properties.property | Where-Object name -eq 'listen-event').value -ne 'event-door-open') { throw "Missing $key door event" }
     $top = $height - [double]$trigger.y
-    foreach ($field in $tag,$trigger.x,([double]$trigger.x+[double]$trigger.width),($top-[double]$trigger.height),$top,([double]$enemy.x+[double]$enemy.width/2),($height-[double]$enemy.y-[double]$enemy.height/2)) {
+    $anchor = if ($Troll) { $floor[0].Y } else { $height-[double]$enemy.y-[double]$enemy.height/2 }
+    foreach ($field in $tag,$trigger.x,([double]$trigger.x+[double]$trigger.width),($top-[double]$trigger.height),$top,([double]$enemy.x+[double]$enemy.width/2),$anchor) {
         $writer.Write([uint16][double]$field)
     }
     $intro = "$Resources/../Data/Strings/Platformer/Quests/EndianForest/Intro"
     $page = if ($Orc) { 'V_OrcGruntSpotted' } else { 'N_TrainingDummySpotted' }
     $line = (Get-Content "$intro/$page.json" -Raw -Encoding UTF8 | ConvertFrom-Json).en
+    if ($Troll) { $line = 'The troll has Fortitude. Try changing how much damage it takes.' }
     Write-Dialogue 'Scrappy' $line 'Helpers/EndianForest/Scrappy' 'Move closer to begin.' 22
     $line = (Get-Content "$intro/Z_HackerModeCombat.json" -Raw -Encoding UTF8 | ConvertFrom-Json).en.Replace('%s1','Tab')
     $split = $line.LastIndexOf('Press')
     Write-Dialogue 'Scrappy' $line.Substring(0,$split) 'Helpers/EndianForest/Scrappy' $line.Substring($split) 22
     # Only the short editable line changes between keystrokes.
     $words = if ($Orc) { 'inc','d_','de_','dec','Retry' } else { 'add','s_','su_','sub','Retry' }
+    Write-BattleWords $words
+    $heal = if ($Orc) { 'Flask     /     +1' } else { 'Training Heal     /     +255' }
+    $drain = if ($Orc) { 'Flask     /     -1' } else { 'Training Heal     /     -255' }
+    $title = if ($Troll) { 'Prison Troll' } elseif ($Orc) { 'Orc Grunt' } else { 'Cursed Training Dummy' }
+    $victory = if ($Troll) { 'Victory     /     Troll defeated' } else { 'Victory     /     East exit unlocked' }
+    Write-BattleLabels @('Your turn     /     Space to punch',$heal,$drain,$victory,$title)
+    Write-HealthPip
+    Write-PuzzlePanel '' 'Change add to sub or inc to dec.' 22
+    if ($Orc) { Write-Decor 'Items/Consumables/Potions/HealthFlaskIncrement' 22 0 0 0 }
+    if ($Troll) {
+        Write-BattleWords @('sub','a_','ad_','add','Retry')
+        Write-PuzzlePanel '     damage, 3' 'Type ADD to reverse the effect.' 22 'Fortitude'
+        Write-BattleLabels @('Fortitude   -3     /     Tab to edit','Fortitude   +3     /     Reversed')
+        Write-Decor 'FX/Auras/DefendAura' 22 0 0 0
+        Write-BattleLabels @('Squally','Defeated     /     Returning...')
+        Write-HealthPip ([Drawing.Color]::MediumPurple)
+    }
+}
+
+function Write-BattleWords($words) {
     foreach ($text in $words) {
         $image = [Drawing.Bitmap]::new(96,36)
         $g = [Drawing.Graphics]::FromImage($image)
@@ -297,10 +332,10 @@ function Write-Battle([bool]$Orc) {
             Write-Layer $image 22 0 0 0
         } finally { $code.Dispose(); $g.Dispose(); $image.Dispose() }
     }
-    $heal = if ($Orc) { 'Flask     /     +1' } else { 'Training Heal     /     +255' }
-    $drain = if ($Orc) { 'Flask     /     -1' } else { 'Training Heal     /     -255' }
-    $title = if ($Orc) { 'Orc Grunt' } else { 'Cursed Training Dummy' }
-    foreach ($mode in 'Your turn     /     Space to punch',$heal,$drain,'Victory     /     East exit unlocked',$title) {
+}
+
+function Write-BattleLabels($labels) {
+    foreach ($mode in $labels) {
         $image = [Drawing.Bitmap]::new(300,44)
         $g = [Drawing.Graphics]::FromImage($image)
         $font = [Drawing.Font]::new('Segoe UI',16,[Drawing.FontStyle]::Bold,[Drawing.GraphicsUnit]::Pixel)
@@ -311,12 +346,13 @@ function Write-Battle([bool]$Orc) {
             Write-Layer $image 22 0 0 0
         } finally { $font.Dispose(); $g.Dispose(); $image.Dispose() }
     }
+}
+
+function Write-HealthPip($Color = [Drawing.Color]::Coral) {
     $image = [Drawing.Bitmap]::new(15,6)
     $g = [Drawing.Graphics]::FromImage($image)
-    try { $g.Clear([Drawing.Color]::Coral); Write-Layer $image 22 0 0 0 }
+    try { $g.Clear($Color); Write-Layer $image 22 0 0 0 }
     finally { $g.Dispose(); $image.Dispose() }
-    Write-PuzzlePanel '' 'Change add to sub or inc to dec.' 22
-    if ($Orc) { Write-Decor 'Items/Consumables/Potions/HealthFlaskIncrement' 22 0 0 0 }
 }
 
 function Write-Corridor {
@@ -879,6 +915,7 @@ function Write-Zone([int]$Zone) {
             foreach ($field in 46,([double]$entry.x+[double]$entry.width/2),0,0,0,0,0) { $writer.Write([uint16]$field) }
         }
         if ($Zone -eq 2) { Write-Swings; Write-Battle $true }
+        if ($Zone -eq 10) { Write-Battle $true $true }
         if ($Zone -in 1,2,3) {
             $heal = @(Get-ChildItem "$art/FX/Heal/Heal_*.png" | Sort-Object Name)
             if ($heal.Count -ne 23) { throw 'Expected 23 life stone frames' }
@@ -926,7 +963,7 @@ function Write-Zone([int]$Zone) {
                         $warning = Read-GuildString 'Quests/EndianForest/RescueGuano/Alder/A_TrollInTheDungeon'
                         Write-Dialogue 'Merlin' $warning 'Npcs/Mages/Merlin' '' 50
                     }
-                    if ($Zone -ne 10 -or $obj.name -in 'merlin','guano','troll') { Write-Mage $obj $x $y $z }
+                    if ($Zone -ne 10 -or $obj.name -in 'merlin','guano') { Write-Mage $obj $x $y $z }
                 }
                 elseif ($obj.name -eq 'water') { Write-Water $obj $x $y $z }
                 elseif ($obj.name -eq 'edge-lantern-gate' -and $Zone -eq 3) {
@@ -1054,7 +1091,7 @@ try {
     }
 } finally { $hash.Dispose() }
 
-foreach ($name in 'squally','dummy','orc') {
+foreach ($name in 'squally','dummy','orc','troll') {
     $stream = [IO.MemoryStream]::new()
     $writer = [IO.BinaryWriter]::new($stream)
     try {
