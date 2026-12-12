@@ -722,6 +722,18 @@ Draw order within a clip stays fixed. Nonlinear curves are pending.
 Omega preloads 25 map node arenas. Menus, rigs and maps share a
 416 MiB sprite pool. Loading reuses a 32 MiB staging buffer. Movement,
 floor contact and the camera use logical map coordinates.
+
+Swimmable water in Zones 2-0, 2-1 and 2-2 uses one spring per 16 logical
+units. The simulation runs at 60 Hz and interpolates between columns.
+Entering the water sends a narrower, stronger wave than leaving it.
+The first second suppresses player splashes during spawn. Background
+ripples continue independently of the player and the swim hack.
+
+The map importer stores the width and left edge in record 68. A node
+marks its draw order so the software renderer can draw the surface and
+translucent body between sprite layers. Rebuild the forest assets to
+enable ripples. Older packs with a zero width keep their tiled water.
+
 Collision supports a continuous floor, sloped ceilings and a second
 walkable surface over the tunnel. The eastern lip extends 43 logical
 units to the edge of the roof for collision.
