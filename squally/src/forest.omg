@@ -1,3 +1,4 @@
+use src/Objects/Platformer/Physics/Wind/Wind.omg as wind;
 use src/guano.omg;
 use src/pocket.omg;
 use src/prison.omg;
@@ -44,6 +45,7 @@ public data Resident {
 }
 
 public data Level {
+    wind: |wind|::Field;
     warning: |prison|::Warning;
     pocket: |pocket|::Task;
     cell: |guano|::Cell;
@@ -282,6 +284,18 @@ public machine load(level: @mutable Level, catalog: @mutable Catalog, arena: @mu
                 level.warning.pause_x = |floats|::F32::from_u16(w);
                 level.warning.exit_x = |floats|::F32::from_u16(h);
                 transition { _ -> record(level, catalog, arena, pool, bytes, at + 14) }
+            },
+            kind == 58 && h > w && |floats|::F32::from_u16(h) <= level.width && word(bytes, at + 8) > word(bytes, at + 6)
+                && |floats|::F32::from_u16(word(bytes, at + 8)) <= level.height && word(bytes, at + 12) == 0 -> {
+                let c: |wind|::Column = |wind|::Column {
+                    left: |floats|::F32::from_u16(w), right: |floats|::F32::from_u16(h),
+                    bottom: |floats|::F32::from_u16(word(bytes, at + 6)), top: |floats|::F32::from_u16(word(bytes, at + 8)),
+                    speed: y / 1024.0
+                };
+                transition |wind|::add(@mutable level.wind,c) {
+                    true -> record(level, catalog, arena, pool, bytes, at + 14),
+                    false -> false
+                }
             },
             kind == 57 && level.town_return == 0 && w >= 64 && |floats|::F32::from_u16(w) <= level.width - 64.0 -> {
                 level.town_return = w;
@@ -564,9 +578,12 @@ public machine ground(level: @Level, x: f32) -> f32 terminates? {
             true -> {
                 let a: Point = level.surface[i - 1];
                 let b: Point = level.surface[i];
-                transition x <= b.x {
-                    true -> (a.y + (b.y - a.y) * ((x - a.x) / (b.x - a.x))),
-                    false -> segment(level, x, i + 1)
+                // The packer encodes a vertical cliff with adjacent integer X
+                // coordinates. Never interpolate a foothold inside the wall.
+                transition {
+                    x > b.x -> segment(level, x, i + 1),
+                    b.x - a.x == 1.0 && a.y - b.y > 48.0 -> match x < a.x + 0.5 { true -> a.y, false -> b.y },
+                    _ -> (a.y + (b.y - a.y) * ((x - a.x) / (b.x - a.x)))
                 }
             },
             false -> 0.0
@@ -781,9 +798,11 @@ machine move_player(level: @mutable Level, dt: f32) terminates? {
     let x: f32 = match blocked { true -> level.position.x, false -> next };
     let floor: f32 = match blocked { true -> ground(level, x) + 176.0, false -> surface };
     let launch: bool = level.jump && level.grounded && !level.encounter.active;
+    |wind|::advance(@mutable level.wind,dt);
+    let gust: f32 = |wind|::acceleration(@level.wind,x,level.position.y,0);
     let vy: f32 = match launch {
         true -> 720.0,
-        false -> clamp(level.velocity_y - level.gravity * dt, -840.0, 720.0)
+        false -> clamp(level.velocity_y + (gust - level.gravity) * dt, -840.0, 720.0)
     };
     let y: f32 = level.position.y + vy * dt;
     let roof: f32 = ceiling(level, x, 0) - 112.0;
@@ -1007,6 +1026,7 @@ public machine render(level: @Level, pixels: @mutable [u32], arena: @|sprites|::
     let size: |renderer|::Size = |renderer|::Size { width: 960, height: 540 };
     let lens: |camera|::Camera = |camera|::perspective(level.eye);
     |renderer|::render(pixels, size, @level.scene, arena, pool, lens);
+    draw_wind(level,pixels);
     |hacking|::overlay(@level.corridor, pixels, arena, pool, level.life.health);
     |training|::overlay(@level.battle, level.life.health, pixels, arena, pool);
     let page: u64 = |scrappy|::page(@level.encounter);
@@ -1119,5 +1139,13 @@ public machine companion(level: @mutable Level, joined: bool, rig: @|animation|:
             },
             _ -> { level.scene.nodes[id].position.x = -2048.0; }
         }
+    }
+}
+
+machine draw_wind(level: @Level, pixels: @mutable [u32]) terminates? {
+    let eye: u64 = level.eye.index;
+    transition eye > 0 && eye < 4096 && level.wind.count > 0 {
+        true -> { |wind|::draw(@level.wind,pixels,level.scene.nodes[eye].position.x,level.scene.nodes[eye].position.y,0); },
+        false -> {}
     }
 }

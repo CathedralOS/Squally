@@ -112,7 +112,7 @@ Escape again. Closing the window retries once and exits with code 13
 if the write fails. Forced exits can lose progress since the last save.
 
 The forest packer reads `Zone_1_0.tmx` through `Zone_1_3.tmx`, seven
-guild maps and the western landing of `Town_Main.tmx`. It extracts the
+guild maps and the western approach and lower road of `Town_Main.tmx`. It extracts the
 floor and ceiling edges and prepares terrain and decor sprites. It reads
 Spriter `Animations.scml` files for all five
 standalone characters and the residents embedded in the maps. It resolves
@@ -347,10 +347,12 @@ With the Town Key, stand at the wooden door east of Lycan and press V
 to enter Elbridge. Press V inside the gate to return. Both crossings
 autosave. Walk right to activate the life stone and press R to recall
 the party. SQP8 keeps the guard roll, visit and checkpoint in 18 bytes.
-The current landing ends at the first wind shaft. The quest to find
-Elriel continues beyond that boundary in the original game.
+Walk east past the stone to drop through the wind shaft onto the road
+by Gramps’s house. The road ends at the first rise. Press R to return
+to the upper ledge. The house interior and the rest of Elriel’s quest
+are pending.
 
-Wind shafts, depth changes between town streets, foreground cells with
+Wind editing, depth changes between town streets, foreground cells with
 depth fading, deck editing, general inventory and other pickpocket
 targets are pending.
 Combat takes place at the encounter point. Enemy patrols and loot are pending.
@@ -365,7 +367,7 @@ and SQAW rigs for pacing characters. Idle and Walk share part textures.
 Draw order within a clip stays fixed. Nonlinear curves are pending.
 
 Omega preloads twelve map node arenas. Menus, rigs and maps share a
-232 MiB sprite pool. Loading reuses a 32 MiB staging buffer. Movement,
+256 MiB sprite pool. Loading reuses a 32 MiB staging buffer. Movement,
 floor contact and the camera use logical map coordinates.
 Collision supports one continuous floor and sloped ceiling segments.
 The ridge uses a vertical collision edge at the lip of the cliff while
@@ -377,7 +379,7 @@ audio, inventory and other menu destinations are pending.
 
 The Omega tests cover profile selection, map decoding, slopes, jump and
 landing, camera bounds, respawn, save validation, clip changes, looping,
-rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 91 scenarios.
+rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 94 scenarios.
 A nonzero exit identifies the failed trip. Codes 100–105 indicate a setup,
 startup probe or cleanup failure. Each run uses
 isolated packs and saves. It exercises menu paths, slot isolation, restoration across launches,
@@ -405,4 +407,5 @@ edit, try a wrong answer, recruit Guano, walk back through the prison
 and cross the guild door in both directions. Guard trips check recruitment,
 Shift and target requirements, dialogue blocking, autosave and repeat
 attempts after reloading. Elbridge tests cover the lock, both directions
-through the gate and recall to the town stone before and after relaunch.
+through the gate, the lower road, the cliff blocking the climb back up,
+and recall to the town stone before and after relaunch.
