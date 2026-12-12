@@ -126,10 +126,13 @@ machine image_kind(kind: u16) -> bool {
 }
 
 machine define(catalog: @mutable Catalog, arena: @mutable |sprites|::SpriteArena, pool: @mutable [u32],
-    id: u64, stamp: u64, w: u16, h: u16, pixels: @[u8]) -> |sprites|::SpriteHandle terminates? {
+    id: u64, stamp: u64, w: u16, h: u16, packets: bool, pixels: @[u8]) -> |sprites|::SpriteHandle terminates? {
     transition id > 0 && id < 4096 && catalog.count == id - 1 {
         true -> {
-            let sprite: |sprites|::SpriteHandle = |sprites|::upload(arena, pool, w, h, pixels);
+            let sprite: |sprites|::SpriteHandle = match packets {
+                true -> |sprites|::upload_packets(arena, pool, w, h, pixels),
+                false -> |sprites|::upload(arena, pool, w, h, pixels)
+            };
             transition sprite.index != 0 {
                 true -> {
                     catalog.count = id;
@@ -213,7 +216,8 @@ public machine load(level: @mutable Level, catalog: @mutable Catalog, arena: @mu
     machine layer(level: @mutable Level, catalog: @mutable Catalog, arena: @mutable |sprites|::SpriteArena, pool: @mutable [u32], bytes: @[u8], at: u64) -> bool terminates?
     requires bytes.length >= 14 && at <= bytes.length - 14 && at < 33554432 {
         let tag: u16 = word(bytes, at);
-        let kind: u16 = tag & 32767;
+        let kind: u16 = tag & 16383;
+        let packed: bool = (tag & 16384) != 0;
         let w: u16 = word(bytes, at + 2);
         let h: u16 = word(bytes, at + 4);
         let scale: f32 = |floats|::F32::from_u16(word(bytes, at + 6)) / 1024.0;
@@ -222,7 +226,8 @@ public machine load(level: @mutable Level, catalog: @mutable Catalog, arena: @mu
         let z: f32 = signed(word(bytes, at + 12));
         let reference: bool = tag >= 32768;
         transition {
-            reference && !image_kind(kind) -> false,
+            (reference || packed) && !image_kind(kind) -> false,
+            packed && (reference || bytes.length < 28 || at > bytes.length - 28) -> false,
             (kind == 32 || kind == 33 || kind >= 38 && kind <= 41) && level.scene.count > 0 && level.objects.pending == 0 && level.resident_count < 8 -> {
                 let end: u64 = at + 14 + (w as u64) + (h as u64) * 65536;
                 let style: u16 = word(bytes, at + 6);
@@ -380,11 +385,17 @@ public machine load(level: @mutable Level, catalog: @mutable Catalog, arena: @mu
                 let id: u64 = word(bytes, at + 14) as u64;
                 let stamp: u64 = (word(bytes, at + 16) as u64) | ((word(bytes, at + 18) as u64) * 65536)
                     | ((word(bytes, at + 20) as u64) * 4294967296) | ((word(bytes, at + 22) as u64) * 281474976710656);
-                let size: u64 = match reference { true -> 0, false -> (w as u64) * (h as u64) * 4 };
-                let end: u64 = at + 24 + size;
+                let start: u64 = match packed { true -> at + 28, false -> at + 24 };
+                let size: u64 = match {
+                    reference -> 0,
+                    packed && bytes.length >= 28 && at <= bytes.length - 28 ->
+                        (word(bytes, at + 24) as u64) + (word(bytes, at + 26) as u64) * 65536,
+                    _ -> (w as u64) * (h as u64) * 4
+                };
+                let end: u64 = start + size;
                 let sprite: |sprites|::SpriteHandle = match {
                     reference -> lookup(catalog, arena, id, stamp, w, h),
-                    end <= bytes.length -> define(catalog, arena, pool, id, stamp, w, h, @bytes[at + 24..end]),
+                    end <= bytes.length -> define(catalog, arena, pool, id, stamp, w, h, packed, @bytes[start..end]),
                     _ -> |sprites|::SpriteHandle { index: 0 }
                 };
                 mutable node: |nodes|::Node;

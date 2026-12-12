@@ -102,8 +102,8 @@ Escape shows Save unavailable, check directory permissions and try
 Escape again. Closing the window retries once and exits with code 13
 if the write fails. Forced exits can lose progress since the last save.
 
-The forest packer reads `Zone_1_0.tmx` through `Zone_1_2.tmx`, extracts the
-floor and ceiling edges, and prepares textured terrain and individual decor
+The forest packer reads `Zone_1_0.tmx` through `Zone_1_3.tmx` and seven
+guild maps. It extracts the floor and ceiling edges and prepares terrain and decor
 sprites. It also reads Squally's Spriter rig and packs the Idle, Walk,
 Jump and AttackOverworldPunch keyframes with one texture per part. Rebuild
 the SQM3 maps and SQA2/SQA3 motion packs with `Prepare-Forest.ps1`. The packer
@@ -114,6 +114,20 @@ a texture ID on first use in zone order. Later layers reference that ID
 and retain their own transform. The loader checks dimensions and an
 eight-byte fingerprint before reusing a sprite handle. Keep the eleven
 maps from the same build together. Profile saves are independent.
+
+The packer uses `tools/SpritePackets.cs` for new sprite definitions.
+Bit 14 of the SQM3 record tag marks compressed sprites. The payload starts
+with a 32-bit byte length followed by little-endian 16-bit packet headers.
+The lower 15 bits count pixels. A clear high bit introduces literal RGBA
+pixels. A set high bit introduces a 16-bit backward distance in pixels
+within that sprite. Overlap is allowed. The packer keeps raw RGBA whenever
+the encoded data and length prefix would take at least as much space.
+
+Omega decodes directly into the unused tail of the pixel pool and copies
+already premultiplied pixels for repeats. It publishes a handle only when
+the input and destination both end exactly at a packet boundary. Existing
+raw sprites and texture references still load. Compression reduces the
+map files on disk. The renderer uses the same pixel layout as before.
 
 The tutorial totem displays a hint on approach. Face the cage just to
 its right and press Space at close range. The punch lasts 450 ms and
