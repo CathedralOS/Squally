@@ -424,8 +424,14 @@ shaft beyond the traps. Swim along the bottom or punch toward the IOU
 to pick it up. Hold I to see the balance. The pickup autosaves and
 can only be collected once per profile.
 
-Saves retain horizontal position and place
-Squally on the cavern floor when reloading underwater.
+Swim straight up the eastern shaft until you clear the tunnel roof.
+Keep holding Up and steer left to land on the low end of the island.
+Climb the slope to activate the second life stone. R recalls the party
+to the last stone touched, including from the rear path. Walk off either
+end to drop back into the water.
+
+Saves retain horizontal position and distinguish the island from the
+tunnel below it. Reloading underwater places Squally on the cavern floor.
 
 Press V near the first ledge to cross to the rear path. Walk left up
 the slope and press V beside the chest. Hold I to review its contents.
@@ -438,9 +444,10 @@ party to the activated forest stone.
 SQPC extends the town record to 20 bytes in the palace, on the upper
 street, on the hill or after receiving directions or finishing the audience.
 Byte 18 stores the room in the low four bits (1 for the upper street,
-2 for the slope, 3 for Sullen Forest, 4 for its rear path, 11–15 for town and
-zero elsewhere). Bit 5 records directions until the audience replaces
-it with bit 4. Bit 6 records the forest stone. Byte 19 is the complement.
+2 for the slope, 3 for Sullen Forest, 4 for its rear path, 5 for the island,
+11–15 for town and zero elsewhere). Bit 5 records directions until the
+audience replaces it with bit 4. Bits 6–7 store the forest checkpoint
+(0 for none, 1 for the first stone, 2 for the island). Byte 19 is the complement.
 
 Opening the chest before collecting the IOU saves a 24-byte SQPD record. Bytes 20–21 store
 the twelve item flags and an opened flag in bit 12. Bytes 22–23 store
@@ -453,7 +460,7 @@ flag and byte 25 its complement. The balance comes from the collected
 drop, so loading a profile never grants it a second time.
 
 The lower wind tunnel, drops from the upper street, the docks,
-the rest of Sullen Forest beyond the flooded cavern, the rest of Elriel’s quest,
+the island chest and bridge, the rest of Sullen Forest, the rest of Elriel’s quest,
 the palace’s other exits, wind editing, foreground cells with
 depth fading, deck editing, general inventory and other pickpocket
 targets are pending.
@@ -472,7 +479,9 @@ Draw order within a clip stays fixed. Nonlinear curves are pending.
 Omega preloads twenty map node arenas. Menus, rigs and maps share a
 320 MiB sprite pool. Loading reuses a 32 MiB staging buffer. Movement,
 floor contact and the camera use logical map coordinates.
-Collision supports one continuous floor and sloped ceiling segments.
+Collision supports a continuous floor, sloped ceilings and a second
+walkable surface over the tunnel. The eastern lip extends 43 logical
+units to the edge of the roof for collision.
 The ridge uses a vertical collision edge at the lip of the cliff while
 the renderer follows the original overhang. General polygon collision
 is pending.
@@ -482,7 +491,7 @@ audio, inventory and other menu destinations are pending.
 
 The Omega tests cover profile selection, map decoding, slopes, jump and
 landing, camera bounds, respawn, save validation, clip changes, looping,
-rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 153 scenarios.
+rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 158 scenarios.
 A nonzero exit identifies the failed trip. Codes 1000–1005 indicate a setup,
 startup probe or cleanup failure. Each run uses
 isolated packs and saves. It exercises menu paths, slot isolation, restoration across launches,
@@ -529,3 +538,5 @@ autosaving and retaining the same items after reloading and recall.
 Cavern trips check the overhang, crossing after editing both trap groups,
 the submerged cliff, swimming back onto the ledge and recalling from the far shaft.
 IOU trips verify punch collection, autosave, relaunch and recall.
+Island trips climb out of the eastern shaft, verify the second stone
+autosave, reload on top, drop off both sides and recall from the rear path.
