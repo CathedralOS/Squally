@@ -1,0 +1,238 @@
+use src/xml.omg as xml;
+use src/drawing.omg as d;
+use {omega}/language/core/authority/filesystem_authority.omg as fs;
+
+public data Object [copy] {
+    id: u64;
+    group: u64;
+    node: |xml|::Span;
+    name: |xml|::Span;
+    kind: |xml|::Span;
+    end: u64;
+    x: f64;
+    y: f64;
+    z: f64;
+    width: f64;
+    height: f64;
+}
+
+// Imported objects borrow names, properties and polygon strings by offset.
+// Index zero is the missing object. Preserve Tiled's exact layer order.
+public data Map {
+    bytes: [u8; 1048576];
+    objects: [Object; 1024];
+    count: u64;
+    zone: u64;
+    width: f64;
+    height: f64;
+    gravity: f64;
+    sky: |xml|::Span;
+    ground: u64;
+}
+
+public machine load(m: @mutable Map, c: @mutable |d|::Canvas, zone: u64, path: @[u8]) -> bool
+reaches |d|::Native + |fs|::FilesystemContentRead terminates? {
+    let prefix: u64 = c.prefix;
+    let ready: bool = |d|::append(@mutable c.root,prefix,path,0);
+    let file: u64 = match ready {
+        true -> |d|::Native::CreateFileW(@c.root,2147483648,1,0,3,128,0),
+        false -> 18446744073709551615
+    };
+    mutable count: u32;
+    let ok: bool = file != 18446744073709551615 && |d|::Native::ReadFile(file,@mutable m.bytes,1048576,@mutable count,0) == 1;
+    let closed: bool = file != 18446744073709551615 && |d|::Native::CloseHandle(file) == 1;
+    transition {
+        ok && closed && count > 0 && count < 1048576 -> parse(m,zone,count as u64),
+        _ -> false
+    }
+}
+
+machine parse(m: @mutable Map, zone: u64, end: u64) -> bool terminates? {
+    let root: |xml|::Span = |xml|::tag(@m.bytes[..],0,end,"<map ");
+    let width: f64 = |xml|::number(@m.bytes[..],root," width=\"",0.0) * |xml|::number(@m.bytes[..],root," tilewidth=\"",0.0);
+    let height: f64 = |xml|::number(@m.bytes[..],root," height=\"",0.0) * |xml|::number(@m.bytes[..],root," tileheight=\"",0.0);
+    m.width = width;
+    m.height = height;
+    m.zone = zone;
+    m.count = 0;
+    m.ground = 0;
+    m.gravity = 0.0;
+    m.sky = |xml|::Span { start: 0, end: 0 };
+    transition {
+        width > 0.0 && height > 0.0 && groups(m,root.end,end) && (zone == 10 || m.ground > 0) && m.gravity < 0.0 && m.sky.start < m.sky.end -> bounds(m),
+        _ -> false
+    }
+}
+
+machine bounds(m: @mutable Map) -> bool terminates? {
+    let ground: u64 = m.ground;
+    transition m.zone {
+        10 -> {
+            let floor: u64 = by_id(m,962,1);
+            transition floor > 0 && floor < 1024 && named(m,m.objects[floor],"marble") {
+                true -> {
+                    m.ground = floor;
+                    transition { _ -> true }
+                },
+                false -> false
+            }
+        },
+        11 -> {
+            let shaft: u64 = by_id(m,684,1);
+            transition shaft > 0 && shaft < 1024 && named(m,m.objects[shaft],"wind") && ground < 1024 && m.objects[ground].id == 945 {
+                true -> {
+                    let x: f64 = landing(m,shaft);
+                    m.width = x;
+                    transition { _ -> true }
+                },
+                false -> false
+            }
+        },
+        _ -> true
+    }
+}
+
+machine landing(m: @Map, shaft: u64) -> f64 {
+    transition shaft < 1024 { true -> m.objects[shaft].x, false -> 0.0 }
+}
+
+machine empty(src: @[u8], node: |xml|::Span) -> bool {
+    node.end >= 2 && node.end <= src.length && @src[node.end - 2..node.end] == "/>"
+}
+
+machine groups(m: @mutable Map, at: u64, end: u64) -> bool terminates? {
+    let layer: |xml|::Span = |xml|::tag(@m.bytes[..],at,end,"<objectgroup ");
+    transition {
+        layer.start == end -> true,
+        empty(@m.bytes[..],layer) -> groups(m,layer.end,end),
+        _ -> {
+            let stop: u64 = |xml|::find(@m.bytes[..],layer.end,end,"</objectgroup>");
+            let first: u64 = |xml|::find(@m.bytes[..],layer.end,stop,"<object ");
+            let name: |xml|::Span = |xml|::attr(@m.bytes[..],layer," name=\"");
+            let z: f64 = |xml|::value(@m.bytes[..],property(@m.bytes[..],layer.end,first,"depth"),0.0);
+            let ground: bool = |xml|::equals(@m.bytes[..],name,"terrain");
+            transition {
+                stop >= end -> false,
+                |xml|::equals(@m.bytes[..],name,"meta") -> {
+                    let sky: |xml|::Span = property(@m.bytes[..],layer.end,first,"background");
+                    let gravity: f64 = |xml|::value(@m.bytes[..],property(@m.bytes[..],layer.end,first,"gravity"),0.0);
+                    m.sky = sky;
+                    m.gravity = gravity;
+                    transition { _ -> groups(m,stop,end) }
+                },
+                objects(m,first,stop,layer.start,z,ground) -> groups(m,stop,end),
+                _ -> false
+            }
+        }
+    }
+}
+
+machine objects(m: @mutable Map, at: u64, end: u64, group: u64, depth: f64, ground: bool) -> bool terminates? {
+    let node: |xml|::Span = |xml|::tag(@m.bytes[..],at,end,"<object ");
+    let n: u64 = m.count;
+    transition {
+        node.start == end -> true,
+        n < 1023 -> {
+            let last: u64 = match empty(@m.bytes[..],node) {
+                true -> node.end,
+                false -> |xml|::find(@m.bytes[..],node.end,end,"</object>")
+            };
+            let item: Object = Object {
+                id: |xml|::integer(@m.bytes[..],node," id=\"",0),
+                group: group, node: node, end: last,
+                name: |xml|::attr(@m.bytes[..],node," name=\""),
+                kind: |xml|::attr(@m.bytes[..],node," type=\""),
+                x: |xml|::number(@m.bytes[..],node," x=\"",0.0),
+                y: |xml|::number(@m.bytes[..],node," y=\"",0.0),
+                z: depth,
+                width: |xml|::number(@m.bytes[..],node," width=\"",0.0),
+                height: |xml|::number(@m.bytes[..],node," height=\"",0.0)
+            };
+            let floor: u64 = match ground && m.ground == 0 { true -> n + 1, false -> m.ground };
+            m.objects[n + 1] = item;
+            m.ground = floor;
+            m.count = n + 1;
+            transition {
+                last < end || empty(@m.bytes[..],node) -> objects(m,last,end,group,depth,false),
+                _ -> false
+            }
+        },
+        _ -> false
+    }
+}
+
+public machine property(src: @[u8], start: u64, end: u64, key: @[u8]) -> |xml|::Span terminates? {
+    let node: |xml|::Span = |xml|::tag(src,start,end,"<property ");
+    transition {
+        node.start == end -> |xml|::Span { start: 0, end: 0 },
+        |xml|::equals(src,|xml|::attr(src,node," name=\""),key) -> |xml|::attr(src,node," value=\""),
+        _ -> property(src,node.end,end,key)
+    }
+}
+
+public machine prop(m: @Map, o: Object, key: @[u8]) -> |xml|::Span terminates? {
+    property(@m.bytes[..],o.node.end,o.end,key)
+}
+
+public machine has(m: @Map, o: Object, key: @[u8], text: @[u8]) -> bool terminates? {
+    |xml|::equals(@m.bytes[..],prop(m,o,key),text)
+}
+
+public machine named(m: @Map, o: Object, text: @[u8]) -> bool {
+    |xml|::equals(@m.bytes[..],o.name,text)
+}
+
+public machine typed(m: @Map, o: Object, text: @[u8]) -> bool {
+    |xml|::equals(@m.bytes[..],o.kind,text)
+}
+
+public machine tagged(m: @Map, o: Object, text: @[u8]) -> bool terminates? {
+    includes(@m.bytes[..],o.node.end,o.end,text)
+}
+
+machine includes(src: @[u8], start: u64, end: u64, text: @[u8]) -> bool terminates? {
+    let node: |xml|::Span = |xml|::tag(src,start,end,"<property ");
+    transition {
+        node.start == end -> false,
+        |xml|::equals(src,|xml|::attr(src,node," value=\""),text) -> true,
+        _ -> includes(src,node.end,end,text)
+    }
+}
+
+public machine contains(m: @Map, o: Object, key: @[u8], text: @[u8]) -> bool terminates? {
+    let list: |xml|::Span = prop(m,o,key);
+    member(@m.bytes[..],list.start,list.end,text)
+}
+
+machine member(src: @[u8], start: u64, end: u64, text: @[u8]) -> bool terminates? {
+    let sep: u64 = |xml|::find(src,start,end,",");
+    transition {
+        start < sep && sep <= src.length && @src[start..sep] == text -> true,
+        sep < end -> member(src,sep + 1,end,text),
+        _ -> false
+    }
+}
+
+public machine by_id(m: @Map, id: u64, i: u64) -> u64 terminates? {
+    transition {
+        i > m.count || i >= 1024 -> 0,
+        i < 1024 && m.objects[i].id == id -> i,
+        _ -> by_id(m,id,i + 1)
+    }
+}
+
+public machine find(m: @Map, name: @[u8], label: @[u8]) -> u64 terminates? {
+    search(m,name,label,0,1)
+}
+
+public machine search(m: @Map, name: @[u8], label: @[u8], group: u64, i: u64) -> u64 terminates? {
+    transition {
+        i > m.count || i >= 1024 -> 0,
+        i < 1024 && (group == 0 || m.objects[i].group == group) && named(m,m.objects[i],name)
+            && (label.length == 0 || tagged(m,m.objects[i],label)) -> i,
+        _ -> search(m,name,label,group,i + 1)
+    }
+}
+
+public machine center(o: Object) -> f64 { o.x + o.width * 0.5 }
+public machine anchor(m: @Map, o: Object) -> f64 { m.height - o.y - o.height * 0.5 }

@@ -70,7 +70,6 @@ omega squally/build.omg
 omega tools/menus/build.omg
 ./tools/menus/build/omega-program.exe
 omega tools/forest/build.omg
-./tools/Prepare-Forest.ps1
 ./tools/forest/build/omega-program.exe
 omega tools/smoke/build.omg
 ./tools/smoke/build/omega-program.exe
@@ -113,8 +112,9 @@ Escape again. Closing the window retries once and exits with code 13
 if the write fails. Forced exits can lose progress since the last save.
 
 The forest packer reads `Zone_1_0.tmx` through `Zone_1_3.tmx`, seven
-guild maps and the western landing of `Town_Main.tmx`. It extracts the floor and ceiling edges and prepares terrain and decor
-sprites. The Omega packer reads Spriter `Animations.scml` files for all five
+guild maps and the western landing of `Town_Main.tmx`. It extracts the
+floor and ceiling edges and prepares terrain and decor sprites. It reads
+Spriter `Animations.scml` files for all five
 standalone characters and the residents embedded in the maps. It resolves
 bone transforms and pivots one pose at a time, sharing part textures across
 clips. Squally uses Idle, Walk, Jump and AttackOverworldPunch. The importer
@@ -129,18 +129,17 @@ and retain their own transform. The loader checks dimensions and an
 eight-byte fingerprint before reusing a sprite handle. Keep the twelve
 maps from the same build together. Profile saves are independent.
 
-The map reader stages geometry and asset references in `tools/forest/build`.
-Omega draws terrain, water and frost portals from these records.
-Omega loads scenery and effects from their original PNGs. It preserves the
-map scale, rotation, vertical flips and tile period when reducing the art.
-The Omega packer reads quest strings and renders dialogue, objectives,
-door prompts, combat labels, puzzle panels, status indicators, Hexus boards, cards, lessons,
-rewards, Lycan's loot and Guano's puzzle.
-It shares identical overlay textures across rooms, publishes SQM3
-files and removes the staged records on success. Exit codes 4 through 8
+The Omega packer reads Tiled object groups directly from the source TMX
+files. It keeps one map in memory and builds an ordered list of geometry,
+art and gameplay records. It uses the original PNGs to draw terrain and
+scenery, preserving scale, rotation, vertical flips and tile period. It also
+renders water, frost portals, dialogue, objectives, combat and puzzle panels,
+and the Hexus boards, cards and lessons.
+
+Each pack is published from a temporary file. Exit codes 4 through 8
 identify failures for Squally, the dummy, the orc, the troll and Guano
 in that order. Codes 10 through 21 identify the failed map in load order.
-Rerun the map reader before retrying a failed batch.
+After correcting the source assets, rerun the forest packer to regenerate the full set.
 
 Bit 14 of the SQM3 record tag marks compressed sprites. The payload starts
 with a 32-bit byte length followed by little-endian 16-bit packet headers.
