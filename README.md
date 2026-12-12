@@ -93,7 +93,9 @@ The app reads `title.rgba`, `save-select.rgba`, `squally.sqa`, `dummy.sqa`, `orc
 `zone-1-0.sqm`, `zone-1-1.sqm`, `zone-1-2.sqm`, `zone-1-3.sqm`, `mages-guild.sqm`,
 `gauntlet-entrance.sqm`, `gauntlet-1.sqm`, `gauntlet-2.sqm`, `gauntlet-3.sqm`,
 `gauntlet-4.sqm`, `mages-prison.sqm`, `elbridge.sqm`, `gramps.sqm`,
-`elbridge-rear.sqm`, `liana-entrance.sqm` and `liana.sqm` from its working directory.
+`elbridge-rear.sqm`, `liana-entrance.sqm`, `liana.sqm` and `elbridge-upper.sqm`
+from its working directory. Game exit codes 30 through 46 identify a
+map decoding failure in the order listed above.
 The Omega menu packer uses Windows GDI+ to resize PNG layers and draw
 English labels. It publishes each pack from a temporary file. Exit codes
 4 and 6 indicate a rendering or input error for the title and selector
@@ -125,7 +127,7 @@ Escape again. Closing the window retries once and exits with code 13
 if the write fails. Forced exits can lose progress since the last save.
 
 The forest packer reads `Zone_1_0.tmx` through `Zone_1_3.tmx`, seven
-guild maps, the front and rear streets of `Town_Main.tmx`,
+guild maps, the front, rear and upper streets of `Town_Main.tmx`,
 `Home_Gramps.tmx`, `Town_Liana_Entrance.tmx` and `Town_Liana.tmx`. It extracts the
 floor and ceiling edges and prepares terrain and decor sprites. It reads
 Spriter `Animations.scml` files for all five
@@ -137,10 +139,10 @@ ordered object references and fixed-point decimal attributes. Rebuild the
 maps and motion packs together with the forest commands above. The packer
 also reads English quest text from `Data/Strings` beside `Resources`.
 
-Regenerate all sixteen maps together after updating the packer. SQM3 assigns
+Regenerate all seventeen maps together after updating the packer. SQM3 assigns
 a texture ID on first use in zone order. Later layers reference that ID
 and retain their own transform. The loader checks dimensions and an
-eight-byte fingerprint before reusing a sprite handle. Keep the sixteen
+eight-byte fingerprint before reusing a sprite handle. Keep the seventeen
 maps from the same build together. Profile saves are independent.
 
 The Omega packer reads Tiled object groups directly from the source TMX
@@ -152,7 +154,7 @@ and the Hexus boards, cards and lessons.
 
 Each pack is published from a temporary file. Exit codes 4 through 8
 identify failures for Squally, the dummy, the orc, the troll and Guano
-in that order. Codes 10 through 25 identify the failed map in load order.
+in that order. Codes 10 through 26 identify the failed map in load order.
 After correcting the source assets, rerun the forest packer to regenerate the full set.
 
 Bit 14 of the SQM3 record tag marks compressed sprites. The payload starts
@@ -380,13 +382,19 @@ location and preserves the life stone.
 Press V between the western lanterns to cross to the rear street near
 Mara. The lower crossing is between the downdraft and Gramps’s shack.
 Cross there and let the updraft carry you above the ledge, then steer
-left or right. Press R on either street to recall the party to the
+left or right. Press R on any street to recall the party to the
 activated stone. The front road ends at the first rise.
 
 Each street has its own scene and collision data. The packer matches
 the bridge endpoints by their Tiled names. SQPA stores the rear street
 position in local coordinates with the same event fields as SQP8.
-Crossing back restores the front street’s coordinates and SQP8 format.
+Crossing back restores the front street’s coordinates.
+
+At the eastern lanterns past Liana’s door, press V to cross to the upper
+street. The Bard stands to the left of the crossing. Press V near him
+or Mara to ask about the docks. Finish the exchange with Space or Enter
+to change the objective to visiting the Queen. After the audience, Mara
+has a new line about Elriel and the Bard stops offering directions.
 
 Press V at the wooden door on the rear street’s east ledge to enter
 Liana’s hall. Use the same door to return. SQPB preserves the town
@@ -398,12 +406,14 @@ press V near Queen Liana. Space or Enter advances the conversation.
 Finishing it autosaves the new objective to find Elriel. Speaking to
 her again repeats her directions. The western door leads back to the hall.
 
-SQPC extends the town record to 20 bytes while inside the palace or
-after the audience. Byte 18 stores the town room in the low four bits
-(zero outside town) and quest completion in bit 4. Byte 19 is its
-complement. Older slots keep their existing format until the palace visit.
+SQPC extends the town record to 20 bytes in the palace, on the upper
+street or after receiving directions or finishing the audience. Byte 18
+stores the town room in the low four bits (zero outside town, one on
+the upper street, 11–15 for the earlier rooms). Bit 5 records directions
+until the audience replaces it with bit 4. Byte 19 is its complement.
 
-The lower wind tunnel, the eastern bridge, the rest of Elriel’s quest,
+The lower wind tunnel, drops from the upper street, the crossing to
+Chiron’s slope, the docks, the rest of Elriel’s quest,
 the palace’s other exits, wind editing, foreground cells with
 depth fading, deck editing, general inventory and other pickpocket
 targets are pending.
@@ -418,8 +428,8 @@ The guild, prison and gauntlet maps embed SQAI rigs for stationary residents
 and SQAW rigs for pacing characters. Idle and Walk share part textures.
 Draw order within a clip stays fixed. Nonlinear curves are pending.
 
-Omega preloads sixteen map node arenas. Menus, rigs and maps share a
-288 MiB sprite pool. Loading reuses a 32 MiB staging buffer. Movement,
+Omega preloads seventeen map node arenas. Menus, rigs and maps share a
+320 MiB sprite pool. Loading reuses a 32 MiB staging buffer. Movement,
 floor contact and the camera use logical map coordinates.
 Collision supports one continuous floor and sloped ceiling segments.
 The ridge uses a vertical collision edge at the lip of the cliff while
@@ -431,7 +441,7 @@ audio, inventory and other menu destinations are pending.
 
 The Omega tests cover profile selection, map decoding, slopes, jump and
 landing, camera bounds, respawn, save validation, clip changes, looping,
-rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 116 scenarios.
+rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 125 scenarios.
 A nonzero exit identifies the failed trip. Codes 1000–1005 indicate a setup,
 startup probe or cleanup failure. Each run uses
 isolated packs and saves. It exercises menu paths, slot isolation, restoration across launches,
@@ -469,3 +479,5 @@ east ledge, walking back over the shaft and recalling to the front street.
 Hall trips check both door transitions and the east wall after reloading.
 Palace trips interrupt and resume the audience from the start, verify
 the completion autosave and repeat reminder, and return down the stairs.
+Upper street tests cover both bridge directions, each guide before and
+after the audience, the road boundary and recall across street levels.
