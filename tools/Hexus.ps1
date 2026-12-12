@@ -1,6 +1,8 @@
 # Hexus sprites are packed once into the challenge room. Card faces come
 # from the source deck and are shared by all matching card handles.
-function Write-Hexus {
+function Write-Hexus($Mage) {
+    $second = $Mage -eq 'Aster'
+    $roomNumber = if ($second) { '02' } else { '01' }
     $deck = "$Resources/Private/Hexus"
     $tutorial = "$Resources/../Data/Strings/Hexus/Tutorials/A"
     $gold = '#ffdb80'
@@ -52,16 +54,16 @@ function Write-Hexus {
             Draw-Box 12 12 218 516 '#140f1b' 207
             Draw-Rim 12 12 218 516 '#866741'
             Draw-TextBox 'H E X U S' 18 19 206 37 26 $gold
-            Draw-TextBox 'GAUNTLET   /   01' 18 54 206 22 12 $paper
+            Draw-TextBox "GAUNTLET   /   $roomNumber" 18 54 206 22 12 $paper
             foreach ($side in 0,1) {
                 $y = 90+193*$side
-                $label = 'Alder','Squally'
-                $face = 'Npcs/Mages/Alder','Squally'
+                $label = $Mage,'Squally'
+                $face = "Npcs/Mages/$Mage",'Squally'
                 Draw-Box 26 $y 190 168 '#302433' 202
                 Draw-Rim 26 $y 190 168 '#735842' 1
                 Draw-Picture "$art/Entities/$($face[$side])/Emblem.png" 37 ($y+13) 62 62
                 Draw-TextBox $label[$side] 101 ($y+13) 108 30 20 $paper
-                if ($side -eq 0) { Draw-TextBox 'PASSED' 101 ($y+43) 108 22 12 $blue }
+                if ($side -eq 0 -and !$second) { Draw-TextBox 'PASSED' 101 ($y+43) 108 22 12 $blue }
                 Draw-TextBox 'TOTAL' 35 ($y+91) 80 28 14 $gold
                 Draw-TextBox 'LIVES' 35 ($y+132) 80 24 12 $paper
             }
@@ -79,12 +81,17 @@ function Write-Hexus {
             Draw-Box 246 209 468 3 $gold
             Draw-Box 246 422 468 118 '#19131d' 209
             Draw-TextBox 'HAND' 251 448 73 36 15 $gold
-            Draw-TextBox '1   2   3' 251 479 73 26 13 $paper
+            $keys = if ($second) { 'KEY 2' } else { '1   2   3' }
+            Draw-TextBox $keys 251 479 73 26 13 $paper
         }
-        Write-Hint 0 0 'V   Challenge Alder' 37
+        Write-Hint 0 0 "V   Challenge $Mage" 37
         # 2..9 field faces, 10..12 hand faces
         $suits = 0,0,0,1,1,2,2,2,0,1,2
         $values = 0,8,12,7,11,1,3,13,12,11,13
+        if ($second) {
+            $suits = 0,0,1,1,1,2,2,2,0,1,2
+            $values = 0,8,15,7,9,4,7,12,12,15,13
+        }
         foreach ($index in 0..10) {
             $suit = $suits[$index]
             $value = $values[$index]
@@ -112,7 +119,34 @@ function Write-Hexus {
         # 35..41 guided steps, 42..48 play and result states
         $keys = 'ScoreTotals','LossDisplay','RowTotals','BinCards','DecCards','HexCards','HandCards','Play','Bin','Dec','Hex','WinningRound','Victory','Defeat'
         $labels = 'Total score','Lives','Row scores','Binary','Decimal','Hexadecimal','Your hand','Play a card','Binary  1100','Decimal  11','Hex  D','Claim victory','Victory','Defeat'
+        if ($second) {
+            $labels[0] = 'Your lead'
+            $labels[1] = 'Save cards'
+            $labels[2] = 'Last stand'
+            $labels[7] = 'Defend'
+            $labels[9] = 'Decimal  15'
+        }
+        function Write-Panel {
+            Write-Piece 218 516 {
+                Draw-Box 0 0 218 516 '#15111e' 236
+                Draw-Rim 1 1 215 513 '#93724d'
+                Draw-TextBox $tag 6 18 206 26 13 $gold
+                Draw-TextBox $heading 6 49 206 38 22 $paper
+                Draw-Box 50 98 118 1 '#95724b'
+                Draw-TextBox $line 14 110 190 217 16 $paper 'Regular'
+                Draw-TextBox $tip 6 352 206 36 14 '#d3c6ba'
+                Draw-Box 14 403 190 54 '#694523'
+                Draw-Rim 14 403 190 54 $gold
+                Draw-TextBox $button 14 403 190 54 16 $paper
+                Draw-TextBox "$($Mage.ToUpperInvariant())    /    ENDIAN FOREST" 6 471 206 31 11 '#bba486'
+            }
+        }
         foreach ($n in 0..13) {
+            # Reserve the shared page indices without rasterizing unreachable panels.
+            if ($second -and $n -in 3,4,5,6,8,10,13) {
+                Write-Piece 1 1 {}
+                continue
+            }
             $key = $keys[$n]
             $line = switch ($n) {
                 7 { 'Choose a card in your hand, then play it on the matching row.' }
@@ -131,19 +165,23 @@ function Write-Hexus {
             }
             $tag = if ($n -lt 7) { "LESSON    $($n+1) / 7" } elseif ($n -ge 12) { 'MATCH OVER' } else { 'FINAL ROUND' }
             $tip = if ($n -lt 7) { 'S    Skip tutorial' } elseif ($n -in 8,9,10) { 'Esc    Deselect' } elseif ($n -eq 7) { '1 / 2 / 3    Select' } elseif ($n -eq 11) { 'Alder has passed.' } else { 'Esc    Return' }
-            Write-Piece 218 516 {
-                Draw-Box 0 0 218 516 '#15111e' 236
-                Draw-Rim 1 1 215 513 '#93724d'
-                Draw-TextBox $tag 6 18 206 26 13 $gold
-                Draw-TextBox $labels[$n] 6 49 206 38 22 $paper
-                Draw-Box 50 98 118 1 '#95724b'
-                Draw-TextBox $line 14 110 190 217 16 $paper 'Regular'
-                Draw-TextBox $tip 6 352 206 36 14 '#d3c6ba'
-                Draw-Box 14 403 190 54 '#694523'
-                Draw-Rim 14 403 190 54 $gold
-                Draw-TextBox $button 14 403 190 54 16 $paper
-                Draw-TextBox 'ALDER    /    ENDIAN FOREST' 6 471 206 31 11 '#bba486'
+            $heading = $labels[$n]
+            if ($second) {
+                if ($n -lt 3) {
+                    $tag = "LESSON    $($n+1) / 3"
+                    $step = @('ScoreLead','SaveCards','UseLastStand')[$n]
+                    $line = (Get-Content "$tutorial/../B/$step.json" -Raw -Encoding UTF8 | ConvertFrom-Json).en
+                }
+                if ($n -eq 7) {
+                    $tag = 'ROUND   2'
+                    $line = 'End your turn and let Aster play the last card in hand. Any card you keep stays in your hand for the final round.'
+                    $button = 'P    Last stand'
+                    $tip = '2    Select card'
+                }
+                if ($n -eq 9) { $tag = 'PLAY CARD'; $line = 'Add 15 to your decimal row. Once played, this card is gone for the rest of the match.' }
+                if ($n -eq 11) { $tip = 'Aster has passed.' }
             }
+            Write-Panel
         }
         # 49..51 focus borders, 52..53 life counters.
         Write-Piece 194 48 { Draw-Rim 2 2 190 44 $gold 2 }
@@ -156,6 +194,33 @@ function Write-Hexus {
         }
         foreach ($label in 'YOUR TURN','VICTORY','DEFEAT') {
             Write-Piece 108 22 { Draw-TextBox $label 0 0 108 22 12 $green }
+        }
+        if ($second) {
+            Write-Piece 70 24 { Draw-TextBox '2  /  2' 0 0 70 24 16 $paper }
+            foreach ($label in 'ROUND WON','DRAW') { Write-Piece 108 22 { Draw-TextBox $label 0 0 108 22 12 $gold } }
+            $tag = 'ROUND   2'
+            $heading = 'Round won'
+            $line = 'Aster played Hex 7, but your lead held. Each of you has one life left. Only Binary 0 stays on the field.'
+            $tip = 'Keep unplayed cards'
+            $button = 'Enter    Next round'
+            Write-Panel
+            $tag = 'FINAL ROUND'
+            $heading = 'Your move'
+            $line = 'Aster has no cards left. Play the 15 you saved to take the lead.'
+            $tip = 'P    Pass for a draw'
+            $button = '2    Select card'
+            Write-Panel
+            $heading = 'Empty hands'
+            $line = 'Neither player has a card left. Passing on a tie costs both players a life.'
+            $tip = 'Aster has passed.'
+            $button = 'P    Pass'
+            Write-Panel
+            $tag = 'MATCH OVER'
+            $heading = 'Draw'
+            $line = 'You both lost your last life. Keep Decimal 15 until the final round to break the tie.'
+            $tip = 'Esc    Return'
+            $button = 'Enter    Retry'
+            Write-Panel
         }
     } finally { $format.Dispose() }
 }

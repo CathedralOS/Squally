@@ -71,7 +71,7 @@ Start-Process ./squally/build/omega-program.exe -WorkingDirectory ./squally/buil
 
 The app reads `title.rgba`, `save-select.rgba`, `squally.sqa`, `dummy.sqa`, `orc.sqa`,
 `zone-1-0.sqm`, `zone-1-1.sqm`, `zone-1-2.sqm`, `zone-1-3.sqm`, `mages-guild.sqm`,
-`gauntlet-entrance.sqm`, `gauntlet-1.sqm` and `gauntlet-2.sqm` from
+`gauntlet-entrance.sqm`, `gauntlet-1.sqm`, `gauntlet-2.sqm` and `gauntlet-3.sqm` from
 its working directory. The packers use Windows System.Drawing to resize
 the PNG layers and bake English labels into menu buttons. The generated
 files stay in the ignored build directory. No game artwork is included.
@@ -107,10 +107,10 @@ Jump and AttackOverworldPunch keyframes with one texture per part. Rebuild
 the SQM3 maps and SQA2/SQA3 motion packs with `Prepare-Forest.ps1`. The packer
 also reads English quest text from `Data/Strings` beside `Resources`.
 
-Regenerate all eight maps together after updating the packer. SQM3 assigns
+Regenerate all nine maps together after updating the packer. SQM3 assigns
 a texture ID on first use in zone order. Later layers reference that ID
 and retain their own transform. The loader checks dimensions and an
-eight-byte fingerprint before reusing a sprite handle. Keep the eight
+eight-byte fingerprint before reusing a sprite handle. Keep the nine
 maps from the same build together. Profile saves are independent.
 
 The tutorial totem displays a hint on approach. Face the cage just to
@@ -220,16 +220,24 @@ card and its highlighted row. Escape cancels a selection or leaves
 the match. Press P to pass. After a loss, Enter resets the deal.
 
 Winning autosaves and opens the right portal to Aster's room. Press V
-to cross. Outside a match, R returns from either room to Sarude.
-The moon door leads back to the guild stairs. Only Alder's fixed
-deciding round is playable. Aster's match, later rooms, pickpocketing
-and town access are pending.
+to cross, then V near Aster to start the second lesson. You lead
+28 to 12 with one life left. Press P for Last Stand. Aster replies
+with Hex 7. Press Enter to clear the field and start the final round.
+Binary 0 stays on the field. Unplayed cards stay in your hand.
+Press 2 and Enter to play Decimal 15, then P to claim victory.
+Spending 15 early leaves both hands empty. Pass to draw and press
+Enter to try again.
+
+Aster's victory portal leads to Necron and Luna. Outside a match,
+R returns from any challenge room to Sarude. The moon door leads
+back to the guild stairs. The two lessons use fixed deals. Necron's
+match, the fourth room, pickpocketing and town access are pending.
 
 After the orc fight, saves use SQP3. They preserve the dummy and orc
 victories, the checkpoint in each forest zone and the current map,
 including the guild and gauntlet rooms. Beating Alder upgrades the slot
-to SQP4, which records the victory and distinguishes the two challenge
-rooms. The loader accepts all four save formats.
+to SQP4, which records both Hexus victories and distinguishes the three
+challenge rooms. The loader accepts all four save formats.
 Combat takes place at the encounter point. Enemy patrols and loot are pending.
 
 Omega interpolates part positions, scales and shortest-arc rotations
@@ -241,8 +249,8 @@ The guild and gauntlet maps embed SQAI rigs for stationary residents
 and SQAW rigs for pacing characters. Idle and Walk share part textures.
 Draw order within a clip stays fixed. Nonlinear curves are pending.
 
-Omega preloads eight map node arenas. Menus, rigs and maps share a
-176 MiB sprite pool. Loading reuses a 32 MiB staging buffer. Movement,
+Omega preloads nine map node arenas. Menus, rigs and maps share a
+192 MiB sprite pool. Loading reuses a 32 MiB staging buffer. Movement,
 floor contact and the camera use logical map coordinates.
 Collision supports one continuous floor and sloped ceiling segments.
 The ridge uses a vertical collision edge at the lip of the cliff while
@@ -267,5 +275,5 @@ guild autosave and recall after relaunch, entering and leaving the hall,
 key repeat suppression, out-of-range interaction, interrupting Marcel's
 welcome, quest autosave, Sarude's introduction, the locked and open
 portal, cancelling a Hexus play, defeat and retry, winning with mouse
-and keyboard, reopening the route to Aster after relaunch and returning
-from each challenge room.
+and keyboard, drawing and retrying Aster's match, reopening both
+victory portals after relaunch and returning from each challenge room.
