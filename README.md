@@ -95,8 +95,8 @@ The app reads `title.rgba`, `save-select.rgba`, `squally.sqa`, `dummy.sqa`, `orc
 `gauntlet-4.sqm`, `mages-prison.sqm`, `elbridge.sqm`, `gramps.sqm`,
 `elbridge-rear.sqm`, `liana-entrance.sqm`, `liana.sqm`, `elbridge-upper.sqm`,
 `elbridge-east.sqm`, `zone-2-0.sqm`, `zone-2-0-chest.sqm`, `zone-2-0-trail.sqm`,
-`zone-2-1.sqm`, `zone-2-1-temple.sqm`, `zone-2-2.sqm` and `zone-2-3.sqm`
-from its working directory. Game exit codes 30 through 53 identify a
+`zone-2-1.sqm`, `zone-2-1-temple.sqm`, `zone-2-2.sqm`, `zone-2-3.sqm` and `zone-2-8.sqm`
+from its working directory. Game exit codes 30 through 55 identify a
 map decoding failure in the order listed above. Codes 60 through 65
 identify animation decoding failures for Squally, the dummy, Orc Grunt,
 Troll, Guano and Ogre respectively.
@@ -591,7 +591,10 @@ During the spell, press Tab, type DEC and press Enter. Each remaining
 pulse drains one HP from the caster and heals Squally. Each cast has
 seven pulses, half a second apart. After casting, the riders counter
 with slashes for 3–5 damage. The pair awards 40 XP at level 3 or 50
-at level 2, plus materials and IOUs. The upper doors are still pending.
+at level 2, plus materials and IOUs. Press V at the west end of the upper
+stairs to visit the sky dock. Walk left to return to the stairs.
+The distant ship is visible before travel unlocks. Boarding, Dudly,
+the skull gate quest and the eastern addition puzzle are still pending.
 
 Walking into the potion totem unlocks Quick Potion for this profile.
 Click the flask in the upper left or press P outside combat. The game
@@ -704,7 +707,8 @@ record. Bit 0 of byte 48 marks the rescued cow, bit 1 selects the upper
 platform in room 9, bit 2 preserves the Water Spellbook and bit 3 selects
 the upper shelf in room 7 or the stairs in room 8. Bit 4 records two Copper and bit 5 records
 two Copper plus one Quartz. Both bits clear means unopened, including
-in older saves. Both set is invalid. Byte 49 holds the complement. The platform
+in older saves. Both set is invalid. Bit 6 selects the sky dock in room 8
+and cannot be combined with either upper platform flag. Byte 49 holds the complement. The platform
 flags clear when Squally leaves the ledge. Without them, the same
 horizontal position loads on the lower route. Room 5 covers the island
 and the eastern ridge in Zone 2-0.
@@ -791,7 +795,7 @@ audio, inventory and other menu destinations are pending.
 
 The Omega tests cover profile selection, map decoding, slopes, jump and
 landing, camera bounds, respawn, save validation, clip changes, looping,
-rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 258 scenarios.
+rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 261 scenarios.
 A nonzero exit identifies the failed trip. Codes 1000–1005 indicate a setup,
 startup probe or cleanup failure. Each run uses
 isolated packs and saves. It exercises menu paths, slot isolation, restoration across launches,
@@ -883,6 +887,7 @@ Trips 255–256 open the temple chest and verify its saved contents and
 unchanged save timestamp after a second interaction on reload.
 Trips 257–258 reverse both Siphon Life casts, defeat the riders and
 cross the cleared floor after a restart with the same drop roll.
+Trips 259–261 enter the sky dock, resume on its floor and walk back to the upper stairs.
 Temple road trips test dialogue movement locks, stone activation, autosave
 and local recall after a restart. The rear passage trips check both
 bridge endpoints, the IOU autosave, reloading and recall across layers.
