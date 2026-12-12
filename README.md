@@ -569,7 +569,14 @@ cards and a different target on either side. Both players lose their
 last life on a draw. Press Enter to retry. You can replay either shrine
 after a win, but each awards its own prize only once.
 
-The upper crossing and upper temple are pending.
+The Water Spellbook also opens a route above the flooded tunnel.
+Return to the second IOU ledge east of the horse in Zone 2-0. Stand
+near its right edge, press B, 1 and Enter, then hold W for a second.
+Steer right onto the rising ridge and keep going into Zone 2-1.
+Walk left to return or drop off the eastern end toward the lower road.
+Both crossings preserve HP and MP and save at the destination spawn.
+
+The metal chest on the upper shelf and the upper temple are pending.
 
 Walking into the potion totem unlocks Quick Potion for this profile.
 Click the flask in the upper left or press P outside combat. The game
@@ -678,9 +685,11 @@ swim time and cooldown reset on profile load.
 
 Saving on the high ledge or rescuing the cow writes a 50-byte SQPT
 record. Bit 0 of byte 48 marks the rescued cow, bit 1 selects the upper
-platform in room 9, and bit 2 preserves the Water Spellbook. Byte 49
-holds the complement. The platform flag clears when Squally leaves the
-ledge. Without it, the same horizontal position loads on the lower bank.
+platform in room 9, bit 2 preserves the Water Spellbook and bit 3 selects
+the upper shelf in room 7. Byte 49 holds the complement. The platform
+flags clear when Squally leaves the ledge. Without them, the same
+horizontal position loads on the lower route. Room 5 covers the island
+and the eastern ridge in Zone 2-0.
 
 Solving the waterfall shrine writes SQPU. Byte 50 holds the second
 Hexus reward and byte 51 its complement. Byte 42 still holds the temple
@@ -751,7 +760,7 @@ audio, inventory and other menu destinations are pending.
 
 The Omega tests cover profile selection, map decoding, slopes, jump and
 landing, camera bounds, respawn, save validation, clip changes, looping,
-rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 245 scenarios.
+rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 249 scenarios.
 A nonzero exit identifies the failed trip. Codes 1000–1005 indicate a setup,
 startup probe or cleanup failure. Each run uses
 isolated packs and saves. It exercises menu paths, slot isolation, restoration across launches,
@@ -833,6 +842,8 @@ using the mouse and check both shrine prizes after recall. Trips 242–243
 check Chiron’s dialogue and click target, the pocket autosave and the
 one-time reward across launches. Trips 244–245 play two matches across
 restarts and check the loss counter without taking his pocket loot.
+Trips 246–249 use the swim hack to reach the high crossing, reload on
+both sides and drop from the shelf onto the lower route.
 Temple road trips test dialogue movement locks, stone activation, autosave
 and local recall after a restart. The rear passage trips check both
 bridge endpoints, the IOU autosave, reloading and recall across layers.
