@@ -270,11 +270,15 @@ completion after a win or two losses or draws.
 After completing Sarude's quest, hold I to view the prison key and MOV
 card. Return to the guild hall and walk right past the stairs. Press V
 to present the key at the prison door. This autosaves the unlock in SQP6.
-Press V again to enter. Use the door at the left end of the prison to
-return to the same doorway in the hall. SQP1 through SQP5 remain readable.
-Completed SQP5 saves receive both rewards when loaded.
+Press V again to enter. On the first visit, Merlin approaches and warns
+Squally about the troll. Movement resumes a second into the warning.
+Wait for Merlin to leave, then use the door at the left end of the prison
+to return to the hall. SQP6 autosaves when Merlin speaks. Restarting
+before the warning replays the sequence. Restarting after it leaves the
+exit open. SQP1 through SQP5 remain readable. Completed SQP5 saves
+receive both rewards when loaded.
 
-The prison corridor includes Merlin, the troll and Guano. The rescue
+The prison corridor includes the troll and Guano. The rest of the rescue
 quest, troll battle, foreground cells with depth fading, deck editing,
 general inventory, pickpocketing and town access are pending.
 Combat takes place at the encounter point. Enemy patrols and loot are pending.
@@ -319,4 +323,5 @@ surrendering a round, playing MOV with both input methods, reopening
 all four victory portals after relaunch, returning from each room and
 finishing Sarude's quest across launches with and without the lessons.
 The prison trips check key requirements, unlock autosave, held-key repeat
-suppression, entry, return and re-entry across launches.
+suppression, entry, Merlin's warning, interrupted visits, return and
+re-entry across launches.

@@ -677,7 +677,7 @@ function Write-Mage($Object, $X, $Y, $Z) {
     }
     foreach ($field in $kind,0,0,$scale,($X+32768),($Y+$offset+32768),($Z+32768)) { $writer.Write([uint16]$field) }
     $pace = 'pacing' -in (($Object.properties.property | Where-Object name -eq components).value -split ',')
-    Write-Motion $Object.name $true $inverted $pace
+    Write-Motion $Object.name $true $inverted ($pace -or ($Zone -eq 10 -and $Object.name -eq 'merlin'))
     $end = $stream.Position
     $stream.Position = $start+2
     $writer.Write([uint32]($end-$start-14))
@@ -915,6 +915,17 @@ function Write-Zone([int]$Zone) {
                 }
                 elseif ($obj.name -in 'portal','mage-portal') { Write-Door $obj $x $y }
                 elseif ($Zone -ge 4 -and $obj.type -eq 'entity' -and $obj.name -ne 'squally') {
+                    if ($Zone -eq 10 -and $obj.name -eq 'merlin') {
+                        if ($obj.properties.property.value -notcontains 'troll-in-the-dungeon') { throw 'Missing Merlin quest' }
+                        $markers = foreach ($tag in 'dialogue-pause','exit') {
+                            $point = $map.objectgroup.object | Where-Object { $_.name -eq 'cinematic-marker' -and $_.properties.property.value -contains $tag }
+                            if (!$point) { throw "Missing prison marker $tag" }
+                            [double]$point.x+[double]$point.width/2
+                        }
+                        foreach ($field in 49,$markers[0],$markers[1],0,0,0,0) { $writer.Write([uint16]$field) }
+                        $warning = Read-GuildString 'Quests/EndianForest/RescueGuano/Alder/A_TrollInTheDungeon'
+                        Write-Dialogue 'Merlin' $warning 'Npcs/Mages/Merlin' '' 50
+                    }
                     if ($Zone -ne 10 -or $obj.name -in 'merlin','guano','troll') { Write-Mage $obj $x $y $z }
                 }
                 elseif ($obj.name -eq 'water') { Write-Water $obj $x $y $z }

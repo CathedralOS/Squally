@@ -1,3 +1,4 @@
+use src/prison.omg;
 use src/inventory.omg;
 use src/hexus.omg;
 use src/sarude.omg;
@@ -41,6 +42,7 @@ public data Resident {
 }
 
 public data Level {
+    warning: |prison|::Warning;
     greeting: |welcome|::State;
     frost: |nodes|::NodeHandle;
     frames: [|sprites|::SpriteHandle; 16];
@@ -117,7 +119,7 @@ public data Catalog {
 }
 
 machine image_kind(kind: u16) -> bool {
-    (kind >= 1 && kind <= 13 && kind != 11) || kind == 16 || kind == 20 || kind == 22 || kind == 24 || kind == 27 || kind == 29 || kind == 31 || kind == 34 || kind == 35 || kind == 36 || kind == 37 || kind == 42 || kind == 43 || kind == 44 || kind == 45 || kind == 47 || kind == 48
+    (kind >= 1 && kind <= 13 && kind != 11) || kind == 16 || kind == 20 || kind == 22 || kind == 24 || kind == 27 || kind == 29 || kind == 31 || kind == 34 || kind == 35 || kind == 36 || kind == 37 || kind == 42 || kind == 43 || kind == 44 || kind == 45 || kind == 47 || kind == 48 || kind == 50
 }
 
 machine define(catalog: @mutable Catalog, arena: @mutable |sprites|::SpriteArena, pool: @mutable [u32],
@@ -223,7 +225,8 @@ public machine load(level: @mutable Level, catalog: @mutable Catalog, arena: @mu
                 let style: u16 = word(bytes, at + 6);
                 let i: u64 = level.resident_count;
                 transition end >= at + 14 && end <= bytes.length && (style & 32767) > 0
-                    && |animation|::load(@mutable level.residents[i].rig, arena, pool, @bytes[at + 14..end]) {
+                    && |animation|::load(@mutable level.residents[i].rig, arena, pool, @bytes[at + 14..end])
+                    && (level.warning.actor != i + 1 || (kind == 32 && level.residents[i].rig.clip_count == 2 && x > level.warning.pause_x)) {
                     true -> {
                         mutable root: |nodes|::Node;
                         root.position = |nodes|::Vec3 { x: x * 0.5, y: y * 0.5, z: z * 0.5 };
@@ -251,6 +254,12 @@ public machine load(level: @mutable Level, catalog: @mutable Catalog, arena: @mu
                     true -> record(level, catalog, arena, pool, bytes, at + 14),
                     false -> false
                 }
+            },
+            kind == 49 && level.warning.actor == 0 && level.resident_count < 8 && w > h && h > 0 && |floats|::F32::from_u16(w) < level.width -> {
+                level.warning.actor = level.resident_count + 1;
+                level.warning.pause_x = |floats|::F32::from_u16(w);
+                level.warning.exit_x = |floats|::F32::from_u16(h);
+                transition { _ -> record(level, catalog, arena, pool, bytes, at + 14) }
             },
             kind == 46 && level.prison_return == 0 && w >= 64 && |floats|::F32::from_u16(w) <= level.width - 64.0 -> {
                 level.prison_return = w;
@@ -396,6 +405,10 @@ machine spawn(level: @mutable Level, node: |nodes|::Node, kind: u16, width: f32)
         kind >= 12 && level.objects.pending != 0 -> false,
         kind == 42 && level.next_objective.index == 0 -> {
             level.next_objective = node.sprite;
+            transition { _ -> true }
+        },
+        kind == 50 && level.warning.actor != 0 && level.warning.speech.index == 0 -> {
+            level.warning.speech = node.sprite;
             transition { _ -> true }
         },
         kind == 47 || kind == 48 -> {
@@ -545,6 +558,7 @@ public machine load_profile(level: @mutable Level, profile: u64, saved_x: u16, j
     level.challenge.active = false;
     level.table.active = false;
     |welcome|::reset(@mutable level.greeting);
+    |prison|::reset(@mutable level.warning);
     patrols(level, 0, 0.0, true);
     update_portal(level, 0.0);
     level.profile = profile;
@@ -582,6 +596,13 @@ public machine tick(level: @mutable Level, dt: f32) terminates? {
     update_portal(level, dt);
     patrols(level, 0, dt, false);
     transition {
+        |prison|::hijacked(@level.warning) -> {
+            level.left = false;
+            level.right = false;
+            level.jump = false;
+            level.punch = false;
+            level.requested = 0;
+        },
         level.greeting.page != 0 -> {},
         level.battle.active -> {
             |training|::tick(@mutable level.battle, dt);
@@ -661,6 +682,7 @@ requires i < 8 {
             |welcome|::reset_patrol(@mutable level.residents[i].patrol, i, left);
             |welcome|::pace(@mutable level.residents[i].patrol, @mutable level.scene, 0.0);
         },
+        level.warning.actor == i + 1 -> |prison|::tick(@mutable level.warning, @mutable level.residents[i].patrol, @mutable level.scene, dt),
         level.residents[i].rig.clip_count == 2 && (level.greeting.page == 0 || level.greeting.resident != i) ->
             |welcome|::pace(@mutable level.residents[i].patrol, @mutable level.scene, dt),
         _ -> {}
@@ -673,6 +695,8 @@ public machine animate_residents(level: @mutable Level, ms: f32, i: u64) termina
             let flipped: bool = level.residents[i].patrol.left;
             let clip: u64 = match level.residents[i].patrol.walking { true -> 1, false -> 0 };
             |animation|::play(@level.residents[i].rig, @mutable level.scene, @mutable level.residents[i].playback, clip, ms, flipped);
+            let alpha: u8 = match level.warning.actor == i + 1 { true -> |prison|::opacity(@level.warning), false -> 255 };
+            |prison|::fade(@mutable level.scene, level.residents[i].playback.span.first.index, level.residents[i].playback.span.length, alpha);
             transition { _ -> animate_residents(level, ms, i + 1) }
         },
         false -> {}
@@ -760,7 +784,7 @@ machine doors_ready(level: @Level) -> bool {
 // A shared query keeps the prompt and V interaction on the same trigger.
 machine nearby(level: @Level, i: u64) -> u64 terminates? {
     transition {
-        level.encounter.active || level.battle.active || level.life.health == 0 -> 8,
+        level.encounter.active || level.battle.active || level.life.health == 0 || |prison|::locked(@level.warning) -> 8,
         i < level.door_count && i < 8 -> {
             let p: Point = level.position;
             transition !level.doors[i].locked && (level.doors[i].destination != 6 || (level.greeting.completed && !level.table.trained && level.table.result < 2))
@@ -940,6 +964,7 @@ public machine render(level: @Level, pixels: @mutable [u32], arena: @|sprites|::
     let page: u64 = |scrappy|::page(@level.encounter);
     let door: u64 = nearby(level, 0);
     transition {
+        level.warning.phase == 3 -> |hacking|::draw(pixels, arena, pool, level.warning.speech, 88, 18),
         level.greeting.page > 0 && level.greeting.page <= 9 -> |hacking|::draw(pixels, arena, pool, level.greeting.images[level.greeting.page], 88, 18),
         near_sarude(level) -> |hacking|::draw(pixels, arena, pool, level.table.images[1], 376, 36),
         near_challenger(level) -> |hacking|::draw(pixels, arena, pool, level.challenge.images[1], 376, 36),
