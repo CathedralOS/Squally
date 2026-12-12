@@ -85,7 +85,7 @@ try {
 $stream = [IO.MemoryStream]::new()
 $writer = [IO.BinaryWriter]::new($stream)
 try {
-    $writer.Write([Text.Encoding]::ASCII.GetBytes('SQS2'))
+    $writer.Write([Text.Encoding]::ASCII.GetBytes('SQS3'))
     Write-MenuSprite Backgrounds/DarkBackground.png 960 540
     Write-MenuSprite Backgrounds/LightTrees.png 960 220
     Write-MenuSprite Backgrounds/MidgroundTrees2.png 960 540
@@ -108,5 +108,20 @@ try {
     Write-MenuSprite SaveSelectMenu/Row.png 960 540 'Continue - Endian Forest' -FontSize 16
     Write-MenuSprite SaveSelectMenu/RowSelected.png 960 540 'Continue - Endian Forest' -FontSize 16
     Write-MenuSprite SaveSelectMenu/Row.png 960 540 'Save unavailable' -FontSize 16
+    foreach ($y in 732,540,348) {
+        Write-MenuSprite Buttons/TrashV2Button.png 1472 $y
+        Write-MenuSprite Buttons/TrashV2ButtonHover.png 1472 $y
+    }
+    # One black texel scaled to cover the window behind the modal.
+    foreach ($field in 1,1,960,540) { $writer.Write([uint16]$field) }
+    $writer.Write([byte[]](0,0,0,196))
+    Write-MenuSprite ConfirmMenu/ConfirmMenu.png 960 540 'Delete save 1?' -LabelY 158 -FontSize 19
+    Write-MenuSprite Buttons/WoodButton.png 800 348 'Cancel'
+    Write-MenuSprite Buttons/WoodButtonSelected.png 800 348 'Cancel'
+    Write-MenuSprite Buttons/WoodButton.png 1120 348 'Accept'
+    Write-MenuSprite Buttons/WoodButtonSelected.png 1120 348 'Accept'
+    Write-MenuSprite ConfirmMenu/ConfirmMenu.png 960 540 'Delete save 2?' -LabelY 158 -FontSize 19
+    Write-MenuSprite ConfirmMenu/ConfirmMenu.png 960 540 'Delete save 3?' -LabelY 158 -FontSize 19
+    Write-MenuSprite ConfirmMenu/ConfirmMenu.png 960 540 'Delete failed. Retry?' -LabelY 158 -FontSize 19
     [IO.File]::WriteAllBytes((Join-Path $dest 'save-select.rgba'), $stream.ToArray())
 } finally { $writer.Dispose(); $stream.Dispose() }

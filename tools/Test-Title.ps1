@@ -29,6 +29,11 @@ function Send-TitleMessage([IntPtr]$Window, [uint32]$Kind, [int]$X, [int]$Y) {
     }
 }
 
+function Send-TitleClick([IntPtr]$Window, [int]$X, [int]$Y) {
+    Send-TitleMessage $Window 513 $X $Y
+    Send-TitleMessage $Window 514 $X $Y
+}
+
 # Exercise startup failures in an isolated working directory without
 # touching the user's prepared title pack.
 $fixture = Join-Path $directory ([guid]::NewGuid().ToString())
@@ -58,7 +63,7 @@ try {
         Copy-Item -LiteralPath (Join-Path $directory $pack) -Destination $fixture
     }
     $first = Join-Path $fixture 'omega-1.sqp'
-    foreach ($trip in 1,2,3,4,5) {
+    foreach ($trip in 1,2,3,4,5,6) {
         if ($trip -eq 5) {
             $badSlot = Join-Path $fixture 'omega-2.sqp'
             [IO.File]::WriteAllBytes($badSlot, [byte[]](83,81,80,49,128,0,1,2))
@@ -96,6 +101,39 @@ try {
             Send-TitleMessage $window 514 160 414
             Start-Sleep -Milliseconds 450
             if ($game.HasExited) { throw "Title controls active behind selector on trip $trip" }
+            if ($trip -eq 6) {
+                $third = Join-Path $fixture 'omega-3.sqp'
+                $original = [IO.File]::ReadAllBytes($third) -join ','
+                Send-TitleClick $window 736 366
+                Send-TitleClick $window 480 174 # Row behind the dialog
+                Send-TitleClick $window 400 366 # Cancel
+                Send-TitleClick $window 736 366
+                if (![TitleTest]::PostMessage($window, 256, 27, 0)) { throw 'Dialog Escape failed' }
+                Send-TitleClick $window 560 366 # Outside the dialog this enters slot three
+                Start-Sleep -Milliseconds 300
+                if (([IO.File]::ReadAllBytes($third) -join ',') -ne $original) { throw 'Cancel lost the slot' }
+                if (![TitleTest]::PostMessage($window, 256, 27, 0)) { throw 'Return failed' }
+                Start-Sleep -Milliseconds 300
+                $lock = [IO.File]::OpenRead($third)
+                try {
+                    Send-TitleClick $window 736 366
+                    Send-TitleClick $window 560 366
+                    Start-Sleep -Milliseconds 350
+                    if (!(Test-Path -LiteralPath $third)) { throw 'Locked slot disappeared' }
+                } finally { $lock.Dispose() }
+                Send-TitleClick $window 560 366 # Retry after releasing the lock
+                Start-Sleep -Milliseconds 400
+                if (Test-Path -LiteralPath $third) { throw 'Confirmed deletion failed' }
+                if (!(Test-Path -LiteralPath $first) -or !(Test-Path -LiteralPath $badSlot)) { throw 'Another slot disappeared' }
+                Send-TitleClick $window 480 366 # The emptied slot must immediately be reusable
+                Start-Sleep -Milliseconds 250
+                if (![TitleTest]::PostMessage($window, 16, 0, 0)) { throw 'Close failed' }
+                if (!$game.WaitForExit(10000) -or $game.ExitCode -ne 0 -or !(Test-Path -LiteralPath $third)) {
+                    throw 'Could not reuse deleted slot'
+                }
+                Write-Output 'Modal cancellation, locked delete, retry and reuse passed'
+                continue
+            }
             # Each slot enters the level. Escape must return to the selector,
             # where the title Exit button must still be inactive.
             $y = 174 + 96 * (($trip - 1) % 3)
