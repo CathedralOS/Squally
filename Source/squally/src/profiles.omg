@@ -56,6 +56,7 @@ public data Slot [copy] {
     water_spell: bool;
     cow: bool;
     high_ledge: bool;
+    hall_ious: u8;
     hall_stone: u8;
     hall_switch: bool;
     hall_gallery: bool;
@@ -99,6 +100,7 @@ machine extended_size(
     progress: Slot
 ) -> u64 {
     match {
+        progress.hall_ious != 0 -> 80,
         progress.hall_stone != 0 || progress.hall_switch || progress.hall_gallery || progress.zone == 26 -> 78,
         progress.riders != 0 -> 76,
         progress.temple_chest != 0 -> 72,
@@ -671,10 +673,29 @@ machine temple_record(
                             bytes[76] = stone | location | pressed;
                             bytes[77] = 255 - bytes[76];
                             transition {
-                                _ -> x
+                                progress.hall_ious == 0 -> x,
+                                bytes.length >= 80 && progress.hall_ious <= 7 -> {
+                                    write_tag(bytes, "SQH1");
+                                    bytes[78] = progress.hall_ious;
+                                    bytes[79] = 255 - bytes[78];
+                                    transition {
+                                        _ -> x
+                                    }
+                                },
+                                _ -> {
+                                    write_tag(bytes, "----");
+                                    transition {
+                                        _ -> 0
+                                    }
+                                }
                             }
                         },
-                        _ -> 0
+                        _ -> {
+                            write_tag(bytes, "----");
+                            transition {
+                                _ -> 0
+                            }
+                        }
                     }
                 },
                 _ -> {
@@ -738,6 +759,7 @@ public machine record_size(
         tag == "SQPX" -> 72,
         tag == "SQPY" -> 76,
         tag == "SQPZ" -> 78,
+        tag == "SQH1" -> 80,
         _ -> 0
     }
 }
@@ -793,7 +815,7 @@ public machine decode(
                 true -> bytes[16],
                 false -> 0
             };
-            let hall: u8 = match bytes.length == 78 {
+            let hall: u8 = match bytes.length >= 78 {
                 true -> bytes[76],
                 false -> 0
             };
@@ -864,6 +886,10 @@ public machine decode(
                             16 -> 2,
                             32 -> 3,
                             _ -> 0
+                        },
+                        hall_ious: match bytes.length == 80 {
+                            true -> bytes[78],
+                            false -> 0
                         },
                         hall_stone: match (hall & 8) != 0 {
                             true -> 2,
@@ -984,6 +1010,7 @@ public machine decode(
                         high_ledge: false,
                         falls_puzzle: 0,
                         chiron: 0,
+                        hall_ious: 0,
                         hall_stone: 0,
                         hall_switch: false,
                         hall_gallery: false,
@@ -1047,6 +1074,7 @@ public machine decode(
                 high_ledge: false,
                 falls_puzzle: 0,
                 chiron: 0,
+                hall_ious: 0,
                 hall_stone: 0,
                 hall_switch: false,
                 hall_gallery: false,
@@ -1081,8 +1109,8 @@ machine valid_progress(
         || @bytes[0..4] == "SQPD" || @bytes[0..4] == "SQPE" || @bytes[0..4] == "SQPF" || @bytes[0..4] == "SQPG" || @bytes[0..4] == "SQPH" || @bytes[0..4] == "SQPI"
         || @bytes[0..4] == "SQPJ" || @bytes[0..4] == "SQPK" || @bytes[0..4] == "SQPL" || @bytes[0..4] == "SQPM" || @bytes[0..4] == "SQPN" || @bytes[0..4] == "SQPO"
         || @bytes[0..4] == "SQPP" || @bytes[0..4] == "SQPQ" || @bytes[0..4] == "SQPR" || @bytes[0..4] == "SQPS" || @bytes[0..4] == "SQPT" || @bytes[0..4] == "SQPU"
-        || @bytes[0..4] == "SQPV" || @bytes[0..4] == "SQPW" || @bytes[0..4] == "SQPX" || @bytes[0..4] == "SQPY" || @bytes[0..4] == "SQPZ") && (rooms == 0
-        || valid_challenges(rooms, (bytes[10] & 64) != 0))
+        || @bytes[0..4] == "SQPV" || @bytes[0..4] == "SQPW" || @bytes[0..4] == "SQPX" || @bytes[0..4] == "SQPY" || @bytes[0..4] == "SQPZ" || @bytes[0..4] == "SQH1")
+        && (rooms == 0 || valid_challenges(rooms, (bytes[10] & 64) != 0))
 }
 
 machine valid_header(
@@ -1173,24 +1201,42 @@ machine valid_hall(
     flags > 0 && flags < 64 && (flags & 9) != 9 && (floor == 0 || ((floor == 2 || floor == 6 || floor == 22) && (room & 15) == 10 && (location & 74) == 0))
 }
 
+machine hall_record_valid(
+    bytes: @[u8]
+) -> bool
+    requires bytes.length >= 78
+{
+    let flags: u8 = bytes[76];
+    let location: bool = valid_hall(flags, bytes[18], bytes[48]);
+    // A profile can retain collected IOUs after exiting without a checkpoint.
+    let payload: bool = match {
+        bytes.length == 78 -> @bytes[0..4] == "SQPZ" && location,
+        bytes.length == 80 -> @bytes[0..4] == "SQH1" && (flags == 0 || location) && bytes[78] > 0 && bytes[78] <= 7 && bytes[79] == 255 - bytes[78],
+        _ -> false
+    };
+    payload && bytes[77] == 255 - flags && (bytes[48] & 128) != 0
+}
+
 machine valid_temple(
     bytes: @[u8]
 ) -> bool {
-    transition bytes.length >= 72 && bytes[70] == 255 - bytes[68] && bytes[71] == 255 - bytes[69] && |chiron_duel|::intact(@bytes[54..68]) {
-        true ->
-            match {
-                bytes.length == 72 -> @bytes[0..4] == "SQPX" && |chest_pool|::valid(temple_mask(bytes)),
-                bytes.length == 76 || bytes.length == 78 ->
-                    ((bytes.length == 76 && @bytes[0..4] == "SQPY" && |drops|::valid(rider_mask(bytes))) || (bytes.length == 78 && @bytes[0..4] == "SQPZ"
-                        && bytes[77] == 255 - bytes[76] && (bytes[48] & 128) != 0 && valid_hall(bytes[76], bytes[18], bytes[48]) && (rider_mask(bytes) == 0
-                        || |drops|::valid(rider_mask(bytes))))) && (temple_mask(bytes) == 0 || |chest_pool|::valid(temple_mask(bytes))) && bytes[74] == 255 - bytes[72]
-                        && bytes[75] == 255 - bytes[73],
+    transition {
+        bytes.length < 72 -> false,
+        bytes[70] != 255 - bytes[68] || bytes[71] != 255 - bytes[69] || !|chiron_duel|::intact(@bytes[54..68]) -> false,
+        bytes.length == 72 -> (@bytes[0..4] == "SQPX" && |chest_pool|::valid(temple_mask(bytes))),
+        bytes.length >= 76 -> {
+            let chest: u16 = temple_mask(bytes);
+            let riders: u16 = rider_mask(bytes);
+            let loot: bool = (chest == 0 || |chest_pool|::valid(chest)) && bytes[74] == 255 - bytes[72] && bytes[75] == 255 - bytes[73];
+            transition {
+                bytes.length == 76 -> (loot && @bytes[0..4] == "SQPY" && |drops|::valid(riders)),
+                bytes.length >= 78 -> (loot && hall_record_valid(bytes) && (riders == 0 || |drops|::valid(riders))),
                 _ -> false
-            },
-        false -> false
+            }
+        },
+        _ -> false
     }
 }
-
 machine valid_bank(
     bytes: @[u8]
 ) -> bool

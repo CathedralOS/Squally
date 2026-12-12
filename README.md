@@ -609,6 +609,9 @@ press V in the opening to enter the wind hall (Zone_2_4).
 Walk right past the lower life stone and cross the first vent without
 stopping. Step on the stone button on the lower floor to slide the
 trapdoor open. The button stays down after you leave or reload.
+There are three loose IOUs in the hall. Look just east of the switch,
+on the eastern ledge and at the west end of the upper gallery. Walking
+back toward the switch after landing picks up the first one.
 
 The first vent passes between three pairs of spiked logs. Press Tab near
 the shaft and use Left or Right to select one log. Press 0–9 to set its
@@ -779,6 +782,11 @@ remembers the stone button. Byte 77 holds the complement.
 The hall uses room 10 with bit 1 set. Room 10 without that bit still
 loads the spellbook chamber. The rider roll may be zero in SQPZ.
 
+Collecting a wind hall IOU extends this record to SQH1 (80 bytes).
+Byte 78 uses bits 0, 1 and 2 for the floor, ledge and gallery IOUs.
+Byte 79 holds its complement. Earlier saves start with no hall IOUs.
+Reloading reconstructs the wallet from claimed pickups and rewards.
+
 The lower wind tunnel, drops from the upper street, the docks,
 the rest of Sullen Forest, the rest of Elriel’s quest,
 the palace’s other exits, wind editing, foreground cells with
@@ -834,7 +842,7 @@ audio, inventory and other menu destinations are pending.
 
 The Omega tests cover profile selection, map decoding, slopes, jump and
 landing, camera bounds, respawn, save validation, clip changes, looping,
-rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 276 scenarios.
+rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 281 scenarios.
 A nonzero exit identifies the failed trip. Codes 1000–1005 indicate a setup,
 startup probe or cleanup failure. Each run uses
 isolated packs and saves. It exercises menu paths, slot isolation, restoration across launches,
@@ -934,6 +942,8 @@ to the stairs, ride the first vent and resume on the middle landing.
 Trips 271–275 load an earlier SQPZ record, depress the button, ascend all
 three vents through the hatch and recall to the upper stone after restart.
 Trip 276 edits the lower right log and rides the shaft to the middle landing.
+Trips 277–281 collect all three loose IOUs and revisit the pickups after
+restart. The ledge fixtures carry forward the previous pickup history.
 Temple road trips test dialogue movement locks, stone activation, autosave
 and local recall after a restart. The rear passage trips check both
 bridge endpoints, the IOU autosave, reloading and recall across layers.
