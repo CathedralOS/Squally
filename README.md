@@ -133,7 +133,7 @@ The forest packer reads `Zone_1_0.tmx` through `Zone_1_3.tmx`, seven
 guild maps, the three streets and eastern slope of `Town_Main.tmx`,
 `Home_Gramps.tmx`, `Town_Liana_Entrance.tmx`, `Town_Liana.tmx` and the main path through the
 horse and IOU ledges, the rear chest route and the high trail in `Zone_2_0.tmx`.
-The lower exit connects to the western shore of `Zone_2_1.tmx`. The packer extracts the
+The lower exit connects to the temple road in `Zone_2_1.tmx`. The packer extracts the
 floor and ceiling edges and prepares terrain and decor sprites. It reads
 Spriter `Animations.scml` files for all seven
 standalone characters and the residents embedded in the maps. It resolves
@@ -496,8 +496,12 @@ at the step between the ledges, or press R to recall to the last stone.
 Past the IOU, drop into the water and hold S and D to dive under the
 rock and cross into Zone 2-1. Continue right to climb the first ridge.
 Hold S and A to swim back, then W and A to surface at the IOU ledge.
-R also recalls the party from Zone 2-1. The upper crossing and the
-rest of Zone 2-1 are pending.
+Follow the road past the Hexus card totem. Press V beside Chiron to
+hear what happened to Elriel and Space or Enter to close the dialogue.
+The life stone east of Chiron becomes the local R recall point. Before
+activating it, R recalls the party to the last active Zone 2-0 stone.
+The upper crossing, rear temple, Chiron’s card match and pickpocket
+interaction, and the exit to Zone 2-2 are pending.
 
 Walking into the potion totem unlocks Quick Potion for this profile.
 Click the flask in the upper left or press P outside combat. The game
@@ -526,7 +530,7 @@ SQPC extends the town record to 20 bytes in the palace, on the upper
 street, on the hill or after receiving directions or finishing the audience.
 Byte 18 stores the room in the low four bits (1 for the upper street,
 2 for the slope, 3 for Sullen Forest, 4 for its rear path, 5 for the island,
-6 for the high trail, 11–15 for town and zero elsewhere). Bit 5 records directions until the
+6 for the high trail, 7 for the temple road, 11–15 for town and zero elsewhere). Bit 5 records directions until the
 audience replaces it with bit 4. Bits 6–7 store the forest checkpoint
 (0 for none, 1 for the first stone, 2 for the island). Byte 19 is the complement.
 
@@ -576,6 +580,10 @@ Bit 3 of byte 24 records this pickup separately from the cavern IOU.
 The bank payout can be zero if Squally reached the ledge without a fight.
 Earlier profiles retain their rewards and can collect the new IOU once.
 
+The temple stone writes SQPN. Bit 4 of byte 24 records its activation
+independently of both Zone 2-0 checkpoints. SQPN retains the 42-byte
+layout and allows an uncollected ledge IOU.
+
 The lower wind tunnel, drops from the upper street, the docks,
 the rest of Sullen Forest, the rest of Elriel’s quest,
 the palace’s other exits, wind editing, foreground cells with
@@ -598,7 +606,7 @@ The high trail lever uses an SQAL rig with Idle, PullBack and Reset clips.
 Draw order within a clip stays fixed. Nonlinear curves are pending.
 
 Omega preloads 22 map node arenas. Menus, rigs and maps share a
-352 MiB sprite pool. Loading reuses a 32 MiB staging buffer. Movement,
+368 MiB sprite pool. Loading reuses a 32 MiB staging buffer. Movement,
 floor contact and the camera use logical map coordinates.
 Collision supports a continuous floor, sloped ceilings and a second
 walkable surface over the tunnel. The eastern lip extends 43 logical
@@ -612,7 +620,7 @@ audio, inventory and other menu destinations are pending.
 
 The Omega tests cover profile selection, map decoding, slopes, jump and
 landing, camera bounds, respawn, save validation, clip changes, looping,
-rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 212 scenarios.
+rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 215 scenarios.
 A nonzero exit identifies the failed trip. Codes 1000–1005 indicate a setup,
 startup probe or cleanup failure. Each run uses
 isolated packs and saves. It exercises menu paths, slot isolation, restoration across launches,
@@ -682,3 +690,5 @@ island with both payouts intact. Ledge trips test the rock face, the jump
 past the horse, the second IOU autosave, the return jump and recall with
 a ten-IOU wallet. Channel trips cover diving east, reloading underwater,
 climbing the ridge, swimming back and recalling across the map boundary.
+Temple road trips test dialogue movement locks, stone activation, autosave
+and local recall after a restart.
