@@ -1,0 +1,493 @@
+// Sarude's full Hexus game. A handle is an index in cards, zero means absent.
+// The shuffled draw piles and the display lists refer to the same slots.
+public data Card [copy] {
+    // 0 binary, 1 decimal, 2 hexadecimal, 3 MOV, 4 ADD
+    suit: u64;
+    base: u64;
+    value: u64;
+    side: u64;
+    // 1 draw pile, 2 hand, 3 field, 4 graveyard
+    zone: u64;
+}
+
+public data Pile {
+    ids: [u64; 32];
+    count: u64;
+    total: u64;
+}
+
+public data Side {
+    deck: Pile;
+    hand: Pile;
+    lives: u64;
+    draws: u64;
+    passed: bool;
+}
+
+public data Game {
+    cards: [Card; 64];
+    sides: [Side; 2];
+    rows: [Pile; 6];
+    seed: u64;
+    // 1 replacement, 2 play, 3 round over, 4 win, 5 loss, 6 draw.
+    phase: u64;
+    round: u64;
+    turn: u64;
+    moves: u64;
+    swaps: u64;
+}
+
+// With Sarude's 0.07 strength, the clamped size is 20, the best attack
+// is 9*15 + 9*14 + 2*13 = 287 and ceil(287 * 0.163) = 47.
+// Match the source's exclusion-first subset search and memoization.
+// It accepts the final card at size >= 20, including a 21st card.
+data Choice [copy] {
+    index: u64;
+    remaining: u64;
+    depth: u64;
+    value: u64;
+}
+
+data Search {
+    visited: [bool; 1296];
+    values: [u64; 21];
+    count: u64;
+    pending: [Choice; 27];
+}
+
+// Keep the inclusion branch on a fixed stack while exploring exclusion.
+machine subset(work: @mutable Search, index: u64, remaining: u64, depth: u64, stack: u64) terminates? {
+    let slot: u64 = (index % 27) * 48 + remaining % 48;
+    transition {
+        index >= 27 || remaining == 0 || remaining > 47 || depth > 20 || (depth != 0 && work.visited[slot]) -> {
+            transition stack > 0 && stack <= 27 {
+                true -> {
+                    let choice: Choice = work.pending[stack - 1];
+                    work.values[choice.depth % 21] = choice.value;
+                    transition { _ -> subset(work, choice.index, choice.remaining, choice.depth % 21 + 1, stack - 1) }
+                },
+                false -> {}
+            }
+        },
+        _ -> {
+            let value: u64 = 3 - index / 9;
+            work.visited[slot] = true;
+            transition {
+                value == remaining && depth >= 19 -> {
+                    work.values[depth] = value;
+                    work.count = depth + 1;
+                },
+                value < remaining && stack < 27 && depth < 20 -> {
+                    work.pending[stack] = Choice { index: index + 1, remaining: remaining - value, depth: depth, value: value };
+                    transition { _ -> subset(work, index + 1, remaining, depth, stack + 1) }
+                },
+                _ -> subset(work, index + 1, remaining, depth, stack)
+            }
+        }
+    }
+}
+machine push(pile: @mutable Pile, id: u64) {
+    transition pile.count < 32 {
+        true -> {
+            pile.ids[pile.count] = id;
+            pile.count = pile.count + 1;
+        },
+        false -> {}
+    }
+}
+
+machine random(game: @mutable Game) -> u64 {
+    game.seed = ((game.seed % 65536) * 25173 + 13849) % 65536;
+    transition { _ -> game.seed }
+}
+
+machine shuffle(game: @mutable Game, side: u64, n: u64) terminates?
+requires side < 2 {
+    transition n > 1 && n <= 32 {
+        true -> {
+            let j: u64 = ((random(game) % 65536) * n) / 65536;
+            let last: u64 = game.sides[side].deck.ids[n - 1];
+            game.sides[side].deck.ids[n - 1] = game.sides[side].deck.ids[j % 32];
+            game.sides[side].deck.ids[j % 32] = last;
+            transition { _ -> shuffle(game, side, n - 1) }
+        },
+        false -> {}
+    }
+}
+
+// Packed as five attack values per suit, followed by the two operations.
+machine starter(game: @mutable Game, i: u64) terminates? {
+    let keys: [u64; 28] = [0,1,2,2,3,3,4, 5,5,6,7,7,8,8,9, 10,10,11,11,11,12,13,13,14, 15,15,16,16];
+    transition i < 28 {
+        true -> {
+            let key: u64 = keys[i];
+            let suit: u64 = match key == 16 { true -> 4, false -> key / 5 };
+            let value: u64 = match key < 15 { true -> key % 5, false -> 0 };
+            game.cards[i+1] = Card { suit: suit, base: value, value: value, side: 0, zone: 1 };
+            push(@mutable game.sides[0].deck, i + 1);
+            transition { _ -> starter(game, i + 1) }
+        },
+        false -> {}
+    }
+}
+
+machine opponent(game: @mutable Game, work: @Search, i: u64, repeat: u64) terminates? {
+    transition i < work.count && i < 21 && repeat <= 21 {
+        true -> {
+            let value: u64 = work.values[i];
+            let suit: u64 = match {
+                value == 1 -> match repeat / 3 { 0 -> 2, 1 -> 1, _ -> 0 },
+                repeat % 3 == 0 -> 0,
+                repeat % 3 == 1 -> 2,
+                _ -> 1
+            };
+            game.cards[i+29] = Card { suit: suit, base: value, value: value, side: 1, zone: 1 };
+            push(@mutable game.sides[1].deck, i + 29);
+            let next: u64 = match i < 20 && work.values[i+1] == value { true -> repeat + 1, false -> 0 };
+            transition { _ -> opponent(game, work, i + 1, next) }
+        },
+        false -> {}
+    }
+}
+
+machine draw(game: @mutable Game, side: u64, amount: u64) terminates?
+requires side < 2 {
+    let count: u64 = game.sides[side].deck.count;
+    transition amount > 0 && count > 0 && count <= 32 {
+        true -> {
+            let id: u64 = game.sides[side].deck.ids[count - 1];
+            game.sides[side].deck.count = count - 1;
+            transition id > 0 && id < 64 && game.cards[id].zone == 1 {
+                true -> {
+                    game.cards[id].zone = 2;
+                    transition { _ -> draw(game, side, amount - 1) }
+                },
+                false -> draw(game, side, amount)
+            }
+        },
+        false -> {}
+    }
+}
+
+// Rebuild lists in stable handle order after transfers. A zone is the
+// single source of ownership, including when Hex 1 pulls in its copies.
+machine index_cards(game: @mutable Game, id: u64) terminates? {
+    transition id < 64 {
+        true -> {
+            let card: Card = game.cards[id];
+            let row: u64 = (card.side % 2) * 3 + card.suit % 3;
+            transition {
+                card.zone == 2 && card.side < 2 -> {
+                    push(@mutable game.sides[card.side].hand, id);
+                    transition { _ -> index_cards(game, id + 1) }
+                },
+                card.zone == 3 && row < 6 && game.rows[row].total <= 480 && card.value < 16 -> {
+                    game.rows[row].total = game.rows[row].total + card.value;
+                    push(@mutable game.rows[row], id);
+                    transition { _ -> index_cards(game, id + 1) }
+                },
+                _ -> index_cards(game, id + 1)
+            }
+        },
+        false -> {}
+    }
+}
+
+machine refresh(game: @mutable Game, i: u64) terminates? {
+    transition i < 6 {
+        true -> {
+            game.rows[i].count = 0;
+            game.rows[i].total = 0;
+            transition { _ -> refresh(game, i + 1) }
+        },
+        false -> {
+            game.sides[0].hand.count = 0;
+            game.sides[1].hand.count = 0;
+            transition { _ -> index_cards(game, 1) }
+        }
+    }
+}
+
+public machine begin(game: @mutable Game, seed: u64) terminates? {
+    mutable work: Search;
+    subset(@mutable work, 0, 47, 0, 0);
+    game.seed = seed;
+    game.sides[0].deck.count = 0;
+    game.sides[1].deck.count = 0;
+    starter(game, 0);
+    opponent(game, @work, 0, 0);
+    let size: u64 = game.sides[1].deck.count;
+    shuffle(game, 0, 28);
+    shuffle(game, 1, size);
+    game.sides[0].lives = 2;
+    game.sides[1].lives = 2;
+    game.sides[0].passed = false;
+    game.sides[1].passed = false;
+    game.sides[0].draws = 0;
+    game.sides[1].draws = 0;
+    game.phase = 1;
+    game.round = 1;
+    game.turn = random(game) / 32768;
+    game.moves = 0;
+    game.swaps = 3;
+    draw(game, 0, 8);
+    draw(game, 1, 8);
+    transition { _ -> refresh(game, 0) }
+}
+
+public machine score(game: @Game, side: u64) -> u64
+ensures result < 1536 {
+    let start: u64 = (side % 2) * 3;
+    (game.rows[start].total % 512 + game.rows[start+1].total % 512 + game.rows[start+2].total % 512)
+}
+
+// Remove the selected copy and put all matching draw cards at the
+// bottom. Replacement never redraws the same type if another is available.
+machine bury(game: @mutable Game, id: u64, n: u64, top: u64) terminates?
+requires id < 64 {
+    transition n > 0 && n <= top && top <= 32 {
+        true -> {
+            let other: u64 = game.sides[0].deck.ids[n-1];
+            transition other < 64 && game.cards[id].base == game.cards[other].base && game.cards[id].suit == game.cards[other].suit {
+                true -> bury(game, id, n - 1, top),
+                false -> {
+                    game.sides[0].deck.ids[n-1] = game.sides[0].deck.ids[top-1];
+                    game.sides[0].deck.ids[top-1] = other;
+                    transition { _ -> bury(game, id, n - 1, top - 1) }
+                }
+            }
+        },
+        false -> {}
+    }
+}
+machine start_turn(game: @mutable Game) {
+    let side: u64 = game.turn % 2;
+    game.moves = 2;
+    game.phase = 2;
+    transition game.sides[side].draws < 32 {
+        true -> { game.sides[side].draws = game.sides[side].draws + 1; },
+        false -> {}
+    }
+}
+
+public machine ready(game: @mutable Game) terminates? {
+    transition game.phase == 1 {
+        true -> {
+            game.swaps = 0;
+            let size: u64 = game.sides[0].deck.count;
+            shuffle(game, 0, size);
+            transition { _ -> start_turn(game) }
+        },
+        false -> {}
+    }
+}
+
+public machine replace_card(game: @mutable Game, id: u64) terminates? {
+    transition game.phase == 1 && game.swaps > 0 && id > 0 && id < 64
+        && game.cards[id].side == 0 && game.cards[id].zone == 2
+        && game.sides[0].deck.count > 0 && game.sides[0].deck.count < 32 {
+        true -> {
+            game.cards[id].zone = 1;
+            push(@mutable game.sides[0].deck, id);
+            let count: u64 = game.sides[0].deck.count;
+            bury(game, id, count, count);
+            draw(game, 0, 1);
+            refresh(game, 0);
+            game.swaps = game.swaps - 1;
+            transition game.swaps == 0 { true -> ready(game), false -> {} }
+        },
+        false -> {}
+    }
+}
+
+machine reset_field(game: @mutable Game, id: u64) terminates? {
+    transition {
+        id >= 64 -> {},
+        game.cards[id].zone != 3 -> reset_field(game, id + 1),
+        game.cards[id].suit == 0 && game.cards[id].base == 0 -> reset_field(game, id + 1),
+        _ -> {
+            game.cards[id].zone = match game.cards[id].suit == 1 && game.cards[id].base == 1 { true -> 2, false -> 4 };
+            game.cards[id].value = game.cards[id].base;
+            transition { _ -> reset_field(game, id + 1) }
+        }
+    }
+}
+
+public machine next_round(game: @mutable Game) terminates? {
+    transition game.phase == 3 && game.round < 3 {
+        true -> {
+            reset_field(game, 1);
+            let player: u64 = game.sides[0].draws;
+            let enemy: u64 = game.sides[1].draws;
+            draw(game, 0, player);
+            draw(game, 1, enemy);
+            game.sides[0].draws = 0;
+            game.sides[1].draws = 0;
+            game.sides[0].passed = false;
+            game.sides[1].passed = false;
+            game.turn = 1 - game.turn % 2;
+            game.round = game.round + 1;
+            game.phase = 1;
+            game.swaps = match game.sides[0].deck.count > 0 { true -> 1, false -> 0 };
+            refresh(game, 0);
+            transition game.swaps == 0 { true -> ready(game), false -> {} }
+        },
+        false -> {}
+    }
+}
+
+machine finish(game: @mutable Game) {
+    let player: u64 = score(game, 0);
+    let enemy: u64 = score(game, 1);
+    game.sides[0].lives = match player <= enemy && game.sides[0].lives > 0 { true -> game.sides[0].lives - 1, false -> game.sides[0].lives };
+    game.sides[1].lives = match enemy <= player && game.sides[1].lives > 0 { true -> game.sides[1].lives - 1, false -> game.sides[1].lives };
+    game.phase = match {
+        game.sides[0].lives == 0 && game.sides[1].lives == 0 -> 6,
+        game.sides[0].lives == 0 -> 5,
+        game.sides[1].lives == 0 -> 4,
+        _ -> 3
+    };
+}
+
+machine grow(game: @mutable Game, id: u64) terminates? {
+    transition {
+        id >= 64 -> {},
+        game.cards[id].zone == 3 && game.cards[id].suit == 2 && game.cards[id].base == 0 -> {
+            game.cards[id].value = (game.cards[id].value % 16 + 1) % 16;
+            transition { _ -> grow(game, id + 1) }
+        },
+        _ -> grow(game, id + 1)
+    }
+}
+
+machine end_turn(game: @mutable Game) terminates? {
+    transition game.sides[0].passed && game.sides[1].passed {
+        true -> finish(game),
+        false -> {
+            grow(game, 1);
+            refresh(game, 0);
+            game.turn = match { game.sides[0].passed -> 1, game.sides[1].passed -> 0, _ -> 1 - game.turn % 2 };
+            transition { _ -> start_turn(game) }
+        }
+    }
+}
+
+public machine pass(game: @mutable Game) terminates? {
+    transition game.phase == 2 && game.turn < 2 {
+        true -> {
+            game.sides[game.turn].passed = true;
+            transition { _ -> end_turn(game) }
+        },
+        false -> {}
+    }
+}
+
+machine horde(game: @mutable Game, side: u64, id: u64) terminates? {
+    transition {
+        id >= 64 -> {},
+        game.cards[id].side == side && game.cards[id].suit == 2 && game.cards[id].base == 1
+            && (game.cards[id].zone == 1 || game.cards[id].zone == 2) -> {
+            game.cards[id].zone = 3;
+            transition { _ -> horde(game, side, id + 1) }
+        },
+        _ -> horde(game, side, id + 1)
+    }
+}
+
+// Filter pulled Hex 1 handles without disturbing the remaining draw order.
+machine compact(game: @mutable Game, side: u64, i: u64, kept: u64) terminates?
+requires side < 2 {
+    transition i < game.sides[side].deck.count && i < 32 && kept <= i {
+        true -> {
+            let id: u64 = game.sides[side].deck.ids[i];
+            transition id < 64 && game.cards[id].zone == 1 {
+                true -> {
+                    game.sides[side].deck.ids[kept] = id;
+                    transition { _ -> compact(game, side, i + 1, kept + 1) }
+                },
+                false -> compact(game, side, i + 1, kept)
+            }
+        },
+        false -> { game.sides[side].deck.count = kept; }
+    }
+}
+
+machine played(game: @mutable Game) terminates? {
+    refresh(game, 0);
+    let side: u64 = game.turn % 2;
+    game.moves = match game.moves > 0 { true -> game.moves - 1, false -> 0 };
+    transition {
+        game.sides[side].hand.count == 0 -> pass(game),
+        game.sides[1 - side].passed -> {},
+        game.moves == 0 -> end_turn(game),
+        _ -> {}
+    }
+}
+
+// A number goes to its matching row. Operations consume the hand card,
+// require a friendly field source, and can target either player's field.
+public machine play(game: @mutable Game, id: u64, source: u64, target: u64) terminates? {
+    let side: u64 = game.turn;
+    transition {
+        game.phase != 2 || side >= 2 || id == 0 || id >= 64 || game.cards[id].zone != 2 || game.cards[id].side != side -> {},
+        game.cards[id].suit == 2 && game.cards[id].base == 1 -> {
+            horde(game, side, 1);
+            compact(game, side, 0, 0);
+            transition { _ -> played(game) }
+        },
+        game.cards[id].suit == 1 && game.cards[id].base == 0 -> {
+            game.cards[id].zone = 3;
+            draw(game, side, 1);
+            transition { _ -> played(game) }
+        },
+        game.cards[id].suit <= 2 -> {
+            game.cards[id].zone = 3;
+            transition { _ -> played(game) }
+        },
+        source > 0 && source < 64 && target > 0 && target < 64 && source != target
+            && game.cards[source].zone == 3 && game.cards[source].side == side && game.cards[target].zone == 3 -> {
+            let value: u64 = game.cards[source].value % 16;
+            game.cards[target].value = match game.cards[id].suit == 3 {
+                true -> value, false -> (game.cards[target].value % 16 + value) % 16
+            };
+            game.cards[id].zone = 4;
+            transition { _ -> played(game) }
+        },
+        _ -> {}
+    }
+}
+
+machine priority(game: @Game, i: u64, fallback: u64) -> u64 terminates? {
+    transition i < game.sides[1].hand.count && i < 32 && !game.sides[0].passed {
+        true -> {
+            let id: u64 = game.sides[1].hand.ids[i];
+            transition id < 64 && game.cards[id].suit == 1 && game.cards[id].base == 1 {
+                true -> id,
+                false -> priority(game, i + 1, fallback)
+            }
+        },
+        false -> fallback
+    }
+}
+
+// Advance at most one opponent action per call so the client can show
+// each reply. Sarude's strongest card is 3, so floor(2.5 * 3) = 7.
+public machine reply(game: @mutable Game) terminates? {
+    let player: u64 = score(game, 0);
+    let enemy: u64 = score(game, 1);
+    let count: u64 = game.sides[1].hand.count;
+    transition {
+        game.phase != 2 || game.turn != 1 -> {},
+        count == 0 || (game.sides[0].passed && enemy > player) -> pass(game),
+        game.sides[1].lives == 2 && (player >= enemy + 7 || enemy >= player + 7) -> pass(game),
+        count > 0 && count <= 32 -> {
+            let i: u64 = (random(game) % 65536) * count / 65536;
+            // Decimal 1 returns to its owner next round. It has priority
+            // until Squally passes, when all of Sarude's numbers tie.
+            let first: u64 = game.sides[1].hand.ids[i % 32];
+            let id: u64 = priority(game, 0, first);
+            transition { _ -> play(game, id, 0, 0) }
+        },
+        _ -> {}
+    }
+}
