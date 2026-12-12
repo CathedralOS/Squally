@@ -133,7 +133,7 @@ function Write-Motion([string]$Actor, $Mage = $false, $Inverted = $false) {
     $names = if ($Enemy) { 'Idle','Walk','AttackCast','Death' } else { 'Idle','Walk','Jump','AttackOverworldPunch' }
     if ($Mage) {
         $dir = "$art/Entities/Npcs/Mages/$Actor"
-        $names = @('Idle')
+        $names = if ($Actor -eq 'marcel') { 'Idle','Walk' } else { 'Idle' }
     }
     if ($Actor -eq 'orc') {
         $dir = "$art/Entities/Enemies/EndianForest/OrcGrunt"
@@ -144,7 +144,7 @@ function Write-Motion([string]$Actor, $Mage = $false, $Inverted = $false) {
         $rig.spriter_data.entity.animation | Where-Object name -eq $name
     })
     $parts = @(Get-Parts $clips[0] $clips[0].mainline.key[0])
-    $format = if ($Mage) { 'SQAI' } elseif ($Actor -eq 'orc') { 'SQA3' } else { 'SQA2' }
+    $format = if ($Mage -and $clips.Count -eq 2) { 'SQAW' } elseif ($Mage) { 'SQAI' } elseif ($Actor -eq 'orc') { 'SQA3' } else { 'SQA2' }
     $writer.Write([Text.Encoding]::ASCII.GetBytes($format))
     $writer.Write([uint16]$parts.Count)
     foreach ($part in $parts) {
@@ -557,18 +557,62 @@ function Write-Marble($Object, $X, $Y, $Z) {
     } finally { $g.Dispose(); $image.Dispose() }
 }
 
+function Write-Welcome {
+    $base = "$Resources/../Data/Strings/Platformer"
+    function Read-GuildString($Key) {
+        $line = (Get-Content "$base/$Key.json" -Raw -Encoding UTF8 | ConvertFrom-Json).en
+        if (!$line) { throw "Missing English text for $Key" }
+        return $line
+    }
+    $speaker = Read-GuildString 'Entities/Names/Npcs/EndianForest/Marcel'
+    $scrappy = Read-GuildString 'Entities/Names/Helpers/EndianForest/Scrappy'
+    $sarude = Read-GuildString 'Entities/Names/Npcs/DataMines/Sarude'
+    Write-Hint 0 0 "V   Talk to $speaker" 34
+    $folder = 'Quests/EndianForest/HexusGauntlet/Marcel'
+    $lines = @(
+        (Read-GuildString "$folder/A_WelcomeToMagesGuild")
+        (Read-GuildString "$folder/B_BroadcastedAndSent").Replace('%s1',$scrappy)
+        (Read-GuildString "$folder/C_SpeakToSarude").Replace('%s1',$sarude)
+    )
+    for ($i=0; $i -lt $lines.Count; $i++) {
+        Write-Dialogue $speaker $lines[$i] 'Npcs/Mages/Marcel' "$($i+1) / 3     Space or Enter to continue" 34
+    }
+    $objective = (Read-GuildString 'Objectives/EndianForest/EF_TalkToSarude').Replace('%s1',$sarude)
+    $image = [Drawing.Bitmap]::new(340,58)
+    $g = [Drawing.Graphics]::FromImage($image)
+    $font = [Drawing.Font]::new('Segoe UI',15,[Drawing.FontStyle]::Regular,[Drawing.GraphicsUnit]::Pixel)
+    $label = [Drawing.Font]::new('Segoe UI',13,[Drawing.FontStyle]::Bold,[Drawing.GraphicsUnit]::Pixel)
+    try {
+        $g.Clear([Drawing.Color]::FromArgb(226,24,19,40))
+        $g.TextRenderingHint = 'AntiAliasGridFit'
+        $g.FillRectangle([Drawing.Brushes]::Goldenrod,0,0,3,58)
+        $g.DrawString('OBJECTIVE',$label,[Drawing.Brushes]::Gold,14,7)
+        $g.DrawString($objective,$font,[Drawing.Brushes]::White,13,26)
+        $g.Flush()
+        Write-Layer $image 34 0 0 0
+    } finally { $label.Dispose(); $font.Dispose(); $g.Dispose(); $image.Dispose() }
+}
+
 function Write-Mage($Object, $X, $Y, $Z) {
     $inverted = ($Object.properties.property | Where-Object name -eq 'flip-y').value -eq 'true'
     $scale = if ($Object.name -eq 'igneus') { 538 } else { 512 }
     if (($Object.properties.property | Where-Object name -eq 'flip-x').value -eq 'true') { $scale += 32768 }
     $offset = if ($inverted) { 64 } else { -64 }
     $start = $stream.Position
-    foreach ($field in 32,0,0,$scale,($X+32768),($Y+$offset+32768),($Z+32768)) { $writer.Write([uint16]$field) }
+    $kind = 32
+    if ($Object.name -eq 'marcel') {
+        $props = $Object.properties.property
+        if ('mages-guild' -notin (($props | Where-Object name -eq quest).value -split ',') -or
+            'pacing' -notin (($props | Where-Object name -eq components).value -split ',')) { throw 'Missing Marcel quest or pacing' }
+        $kind = 33
+    }
+    foreach ($field in $kind,0,0,$scale,($X+32768),($Y+$offset+32768),($Z+32768)) { $writer.Write([uint16]$field) }
     Write-Motion $Object.name $true $inverted
     $end = $stream.Position
     $stream.Position = $start+2
     $writer.Write([uint32]($end-$start-14))
     $stream.Position = $end
+    if ($kind -eq 33) { Write-Welcome }
 }
 
 function Write-Door($Object, $X, $Y) {

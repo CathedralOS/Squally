@@ -63,7 +63,11 @@ try {
         Copy-Item -LiteralPath (Join-Path $directory $pack) -Destination $fixture
     }
     $first = Join-Path $fixture 'omega-1.sqp'
-    foreach ($trip in 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33) {
+    foreach ($trip in 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37) {
+        if ($trip -eq 34) {
+            # X 1300, just left of Marcel with all earlier quest and stone flags.
+            [IO.File]::WriteAllBytes($first, [byte[]](83,81,80,51,20,5,235,250,251,4,15,240))
+        }
         if ($trip -eq 30) {
             # Outside the guild with all three forest checkpoints.
             [IO.File]::WriteAllBytes($first, [byte[]](83,81,80,51,41,11,214,244,251,4,7,248))
@@ -155,6 +159,48 @@ try {
             Send-TitleMessage $window 514 160 414
             Start-Sleep -Milliseconds 450
             if ($game.HasExited) { throw "Title controls active behind selector on trip $trip" }
+            if ($trip -ge 34) {
+                Send-TitleClick $window 480 174
+                Start-Sleep -Milliseconds 400
+                if (![TitleTest]::PostMessage($window, 256, 86, 0)) { throw 'Interact failed' }
+                Start-Sleep -Milliseconds 150
+                if ($trip -in 34,35) {
+                    # A held Enter must not finish the third page.
+                    foreach ($key in 13,32) {
+                        if (![TitleTest]::PostMessage($window, 256, $key, 0)) { throw 'Advance failed' }
+                        Start-Sleep -Milliseconds 80
+                    }
+                    if (![TitleTest]::PostMessage($window, 256, 13, 1073741824)) { throw 'Repeat failed' }
+                    if (![TitleTest]::PostMessage($window, 256, 68, 0)) { throw 'Dialogue walk failed' }
+                    Start-Sleep -Milliseconds 400
+                    if (![TitleTest]::PostMessage($window, 257, 68, 0)) { throw 'Release failed' }
+                    if ($trip -eq 35) {
+                        if (![TitleTest]::PostMessage($window, 256, 13, 0)) { throw 'Finish failed' }
+                        Start-Sleep -Milliseconds 500
+                        $auto = [IO.File]::ReadAllBytes($first)
+                        if ($auto[10] -ne 31 -or [BitConverter]::ToUInt16($auto,4) -ne 1300) { throw 'Missing quest autosave' }
+                    }
+                } elseif ($trip -eq 36) {
+                    # V should no longer open the conversation. Return to the moon door.
+                    if (![TitleTest]::PostMessage($window, 256, 65, 0)) { throw 'Return walk failed' }
+                    Start-Sleep -Milliseconds 1350
+                    if (![TitleTest]::PostMessage($window, 257, 65, 0)) { throw 'Release failed' }
+                }
+                Start-Sleep -Milliseconds 200
+                if (![TitleTest]::PostMessage($window, 16, 0, 0)) { throw 'Close failed' }
+                if (!$game.WaitForExit(10000) -or $game.ExitCode -ne 0) { throw 'Welcome exit failed' }
+                $saved = [IO.File]::ReadAllBytes($first)
+                $at = [BitConverter]::ToUInt16($saved,4)
+                $events = switch ($trip) { 34 { 15 } 37 { 23 } default { 31 } }
+                if ($saved.Length -ne 12 -or $saved[8] -ne 251 -or $saved[10] -ne $events -or $saved[11] -ne 255-$events) {
+                    throw "Quest progress incorrect on trip $trip at X=$at with events $($saved[10])"
+                }
+                if ($trip -in 34,35 -and $at -ne 1300) { throw "Moved during dialogue at X=$at" }
+                if ($trip -eq 36 -and ($at -lt 372 -or $at -gt 608)) { throw "Could not walk away at X=$at" }
+                if ($trip -eq 37 -and $at -ne 2857) { throw "Return to forest failed at X=$at" }
+                Write-Output "Marcel trip $trip passed at X=$at"
+                continue
+            }
             if ($trip -ge 30) {
                 Send-TitleClick $window 480 174
                 Start-Sleep -Milliseconds 400

@@ -195,23 +195,30 @@ steps are scenery.
 
 Stand in front of the guild doors and press V when the prompt appears.
 Press V again at the moon door to return to the forest. Holding the key
-will only cross once. Inside the guild, walk past Marcel on the marble
-floor. The staircases and distant doors move in perspective. All seven
-mages play their Idle clips. Conversations, pacing, the other guild
-rooms, pickpocketing and town access are pending.
+will only cross once. Inside the guild, the staircases and distant
+doors move in perspective. Marcel paces along the marble floor. He
+selects targets within 512 logical pixels of his spawn using a repeatable
+sequence. His walking speed is provisional.
+
+Press V near Marcel to talk. Space or Enter advances one page at a
+time. Leaving early restarts the conversation on your next interaction.
+Finishing all three pages autosaves the objective to speak with Sarude.
+The objective persists in the forest and the guild. Sarude's room,
+the other guild conversations, pickpocketing and town access are pending.
 
 After the orc fight, saves use SQP3. They preserve the dummy and orc
 victories, the checkpoint in each forest zone and the current map,
 including the guild interior. The loader still accepts SQP1 and SQP2 saves.
-Combat takes place at the encounter point. Patrols and loot are pending.
+Combat takes place at the encounter point. Enemy patrols and loot are pending.
 
 Omega interpolates part positions, scales and shortest-arc rotations
 into a contiguous span of nodes. The title uses a mirrored, half-speed
 Idle with a wooden wand. In the forest, Jump plays while rising. Idle or
 Walk resumes on descent. SQA2 clips share one part order. The orc uses
 SQA3 to change draw order between clips while reusing part textures.
-The guild map embeds one SQAI rig per mage. Each contains a single
-clip with its own part textures. Draw order within a clip stays fixed. Nonlinear curves are pending.
+The guild map embeds six SQAI rigs with Idle and one SQAW rig for
+Marcel with Idle and Walk. Both clips reuse the same part textures.
+Draw order within a clip stays fixed. Nonlinear curves are pending.
 
 Omega preloads five map node arenas. Menus, rigs and maps share a
 144 MiB sprite pool. Loading reuses a 32 MiB staging buffer. Movement,
@@ -236,4 +243,5 @@ both directions of the Zone 1-2 crossing, recall from the lower path,
 angle editing, crossing the swings, respawning after contact, reversing
 the flask, losing the orc fight, crossing the lantern gate in both directions,
 guild autosave and recall after relaunch, entering and leaving the hall,
-key repeat suppression and out-of-range interaction.
+key repeat suppression, out-of-range interaction, interrupting Marcel's
+welcome, quest autosave and returning to the forest with the objective.
