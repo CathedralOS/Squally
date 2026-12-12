@@ -1,3 +1,4 @@
+use src/profiles.omg;
 use {squally_engine}/src/animation.omg;
 use {omega}/language/core/float/float_operations.omg as floats;
 use src/forest.omg;
@@ -37,6 +38,8 @@ data Game {
     idle: |animation|::Playback;
     actor: |animation|::Playback;
     forest: |forest|::Level;
+    slots: [|profiles|::Slot; 3];
+    save_failed: bool;
     playing: bool;
     last_ms: u64;
     title: Screen;
@@ -155,7 +158,7 @@ blocks? terminates? {
                 transition count > 0 && count < 33554432 && closed == 0 {
                     true -> {
                         let loaded: bool = |animation|::load(@mutable game.rig, @mutable game.sprites, @mutable game.pool[..], @game.rgba[0..count as u64]);
-                        transition loaded && bind_actors(game) { true -> open_window(game), false -> 12 }
+                        transition loaded && bind_actors(game) { true -> blocks? open_window(game), false -> 12 }
                     },
                     false -> 11
                 }
@@ -164,7 +167,74 @@ blocks? terminates? {
         }
     }
 
-    machine open_window(game: @mutable Game) -> i32 terminates? {
+    machine load_slot(game: @mutable Game, id: u64, path: @[u8] in |paths|::Path) blocks?
+    requires id < 3 {
+        let file: u64 = blocks? |files|::WindowsFilesystemHost::create_file(path, 2147483648, 1, 3, 128);
+        transition {
+            file != 0 -> {
+                mutable bytes: [u8; 9];
+                let count: i64 = blocks? |files|::WindowsFilesystemHost::read_file(file, @mutable bytes[..], 9);
+                let closed: i32 = blocks? |files|::WindowsFilesystemHost::close_handle(file);
+                let slot: |profiles|::Slot = match count == 8 && closed == 0 {
+                    true -> |profiles|::decode(@bytes[0..8], game.forest.width),
+                    false -> |profiles|::Slot { x: 0, unavailable: true }
+                };
+                game.slots[id] = slot;
+                |menus|::occupied(@mutable game.selector.menu, @mutable game.selector.scene, id, slot.unavailable);
+            },
+            |files|::WindowsFilesystemHost::last_error() == 2 -> {},
+            _ -> {
+                game.slots[id].unavailable = true;
+                |menus|::occupied(@mutable game.selector.menu, @mutable game.selector.scene, id, true);
+            }
+        }
+    }
+
+    machine save(game: @mutable Game) -> bool blocks? {
+        transition game.forest.profile {
+            0 -> blocks? commit(game, 0, "omega-1.sqp" as + |paths|::Path, "omega-1.sqp.tmp" as + |paths|::Path),
+            1 -> blocks? commit(game, 1, "omega-2.sqp" as + |paths|::Path, "omega-2.sqp.tmp" as + |paths|::Path),
+            2 -> blocks? commit(game, 2, "omega-3.sqp" as + |paths|::Path, "omega-3.sqp.tmp" as + |paths|::Path),
+            _ -> false
+        }
+    }
+
+    machine commit(game: @mutable Game, id: u64, path: @[u8] in |paths|::Path, temp: @[u8] in |paths|::Path) -> bool blocks?
+    requires id < 3 {
+        mutable bytes: [u8; 8];
+        let x: u16 = |profiles|::encode(game.forest.position.x, @mutable bytes);
+        let file: u64 = blocks? |files|::WindowsFilesystemHost::create_file(temp, 1073741824, 0, 2, 128);
+        transition file != 0 {
+            true -> {
+                let written: i64 = blocks? |files|::WindowsFilesystemHost::write_file(file, @bytes[..]);
+                let flushed: i32 = blocks? |files|::WindowsFilesystemHost::flush_file_buffers(file);
+                let closed: i32 = blocks? |files|::WindowsFilesystemHost::close_handle(file);
+                transition written == 8 && flushed == 0 && closed == 0 {
+                    true -> blocks? publish(game, id, path, temp, x),
+                    false -> false
+                }
+            },
+            false -> false
+        }
+    }
+
+    machine publish(game: @mutable Game, id: u64, path: @[u8] in |paths|::Path, temp: @[u8] in |paths|::Path, x: u16) -> bool blocks?
+    requires id < 3 {
+        let moved: i32 = blocks? |files|::WindowsFilesystemHost::move_file(temp, path, 9);
+        transition moved == 0 {
+            true -> {
+                game.slots[id].x = x;
+                |menus|::occupied(@mutable game.selector.menu, @mutable game.selector.scene, id, false);
+                transition { _ -> true }
+            },
+            false -> false
+        }
+    }
+
+    machine open_window(game: @mutable Game) -> i32 blocks? terminates? {
+        blocks? load_slot(game, 0, "omega-1.sqp" as + |paths|::Path);
+        blocks? load_slot(game, 1, "omega-2.sqp" as + |paths|::Path);
+        blocks? load_slot(game, 2, "omega-3.sqp" as + |paths|::Path);
         game.info[0] = 40;
         game.info[1] = 960;
         game.info[2] = -540;
@@ -172,141 +242,166 @@ blocks? terminates? {
         game.last_ms = Clock::milliseconds();
         game.window = create_window();
         transition game.window != 0 {
-            true -> redraw(game),
+            true -> blocks? redraw(game),
             false -> 4
         }
     }
 
-    machine redraw(game: @mutable Game) -> i32 terminates? {
+    machine redraw(game: @mutable Game) -> i32 blocks? terminates? {
         render_screen(game);
-        transition { _ -> copy_pixels(game, 0) }
+        transition { _ -> blocks? copy_pixels(game, 0) }
     }
 
-    machine copy_pixels(game: @mutable Game, i: u64) -> i32 terminates? {
+    machine copy_pixels(game: @mutable Game, i: u64) -> i32 blocks? terminates? {
         transition i < 518400 {
             true -> {
                 game.dib[i] = (game.pixels[i] & 0xFFFFFF) as i32;
-                transition { _ -> copy_pixels(game, i + 1) }
+                transition { _ -> blocks? copy_pixels(game, i + 1) }
             },
-            false -> present(game)
+            false -> blocks? present(game)
         }
     }
 
     // The top-down DIB stays live through the synchronous Windows call.
-    machine present(game: @mutable Game) -> i32 terminates? {
+    machine present(game: @mutable Game) -> i32 blocks? terminates? {
         let dc: u64 = |gui|::WindowsGuiHost::get_dc(game.window);
         let copied: i32 = |gui|::WindowsGuiHost::stretch_dibits(dc, 0, 0, 960, 540, 0, 0, 960, 540, @game.dib[0], @game.info[0], 0, 0x00CC0020);
         let released: i32 = |gui|::WindowsGuiHost::release_dc(game.window, dc);
         transition copied > 0 && released != 0 {
-            true -> pump(game),
-            false -> finish(game, 5)
+            true -> blocks? pump(game),
+            false -> blocks? finish(game, 5)
         }
     }
 
-    machine pump(game: @mutable Game) -> i32 terminates? {
+    machine pump(game: @mutable Game) -> i32 blocks? terminates? {
         let event: bool = |gui|::WindowsGuiHost::pump_message(@mutable game.message);
         let kind: u64 = |gui|::windows_message_kind(@game.message);
         let key: u64 = |gui|::windows_message_word_parameter(@game.message);
         transition {
             !|gui|::WindowsGuiHost::is_window(game.window) -> 0,
-            event && kind == 18 -> finish(game, 0),
-            event && |gui|::windows_message_window(@game.message) != game.window -> pump(game),
-            event && kind == 16 -> finish(game, 0),
-            event && kind == 256 && key == 27 && (game.message.words[3] & 1073741824) != 0 -> pump(game),
-            event && ((kind == 256 && key == 27) || (kind == 273 && key == 2)) -> back(game),
+            event && kind == 18 -> blocks? finish(game, 0),
+            event && |gui|::windows_message_window(@game.message) != game.window -> blocks? pump(game),
+            event && kind == 16 -> blocks? finish(game, 0),
+            event && kind == 256 && key == 27 && (game.message.words[3] & 1073741824) != 0 -> blocks? pump(game),
+            event && ((kind == 256 && key == 27) || (kind == 273 && key == 2)) -> blocks? back(game),
             event && game.playing && (kind == 256 || kind == 257) -> {
                 keyboard(@mutable game.forest, key, kind == 256, (game.message.words[3] & 1073741824) != 0);
-                transition { _ -> pump(game) }
+                transition { _ -> blocks? pump(game) }
             },
-            event && !game.playing && kind >= 512 && kind <= 514 -> pointer(game, kind),
-            event && kind == 256 && (key == 13 || key == 32) && !game.selecting -> navigate(game, true),
+            event && !game.playing && kind >= 512 && kind <= 514 -> blocks? pointer(game, kind),
+            event && kind == 256 && (key == 13 || key == 32) && !game.selecting -> blocks? navigate(game, true),
             event && kind == 8 -> {
                 game.forest.left = false;
                 game.forest.right = false;
                 game.forest.jump = false;
                 game.title.menu.pressed = 0;
                 game.selector.menu.pressed = 0;
-                transition { _ -> pump(game) }
+                transition { _ -> blocks? pump(game) }
             },
-            event -> pump(game),
-            _ -> wait_frame(game)
+            event -> blocks? pump(game),
+            _ -> blocks? wait_frame(game)
         }
     }
 
-    machine pointer(game: @mutable Game, kind: u64) -> i32 terminates? {
+    machine pointer(game: @mutable Game, kind: u64) -> i32 blocks? terminates? {
         // Win64 MSG.lParam packs signed client coordinates. Negative
         // coordinates become large unsigned values and miss the controls.
         let packed: u64 = game.message.words[3];
         let old: u64 = hovered(game);
         let requested: |menus|::Action = pointer_event(game, packed, kind);
         transition {
-            requested in |menus|::Action::Exit -> finish(game, 0),
-            requested in |menus|::Action::SaveSelect -> navigate(game, true),
-            requested in |menus|::Action::Title -> navigate(game, false),
-            requested in |menus|::Action::Slot -> start_profile(game, requested),
+            requested in |menus|::Action::Exit -> blocks? finish(game, 0),
+            requested in |menus|::Action::SaveSelect -> blocks? navigate(game, true),
+            requested in |menus|::Action::Title -> blocks? navigate(game, false),
+            requested in |menus|::Action::Slot -> blocks? start_profile(game, requested),
             !(requested in |menus|::Action::None) -> {
                 game.requested = requested;
-                transition { _ -> redraw(game) }
+                transition { _ -> blocks? redraw(game) }
             },
-            old != hovered(game) -> redraw(game),
-            _ -> pump(game)
+            old != hovered(game) -> blocks? redraw(game),
+            _ -> blocks? pump(game)
         }
     }
 
-    machine start_profile(game: @mutable Game, action: |menus|::Action) -> i32 terminates? {
+    machine start_profile(game: @mutable Game, action: |menus|::Action) -> i32 blocks? terminates? {
         transition action {
-            |menus|::Action::Slot { profile } -> {
-                |forest|::begin(@mutable game.forest, profile);
-                game.playing = true;
-                game.actor.clip = 0;
-                game.actor.elapsed = 0.0;
-                update_actor(game, 0.0);
-                game.last_ms = Clock::milliseconds();
-                transition { _ -> redraw(game) }
-            },
-            _ -> pump(game)
+            |menus|::Action::Slot { profile } -> blocks? check_slot(game, profile),
+            _ -> blocks? pump(game)
         }
     }
 
-    machine back(game: @mutable Game) -> i32 terminates? {
+    machine check_slot(game: @mutable Game, profile: u64) -> i32 blocks? terminates? {
+        transition profile < 3 && !game.slots[profile].unavailable {
+            true -> blocks? enter(game, profile),
+            false -> blocks? pump(game)
+        }
+    }
+
+    machine enter(game: @mutable Game, profile: u64) -> i32 blocks? terminates?
+    requires profile < 3 {
+        |forest|::resume(@mutable game.forest, profile, game.slots[profile].x);
+        game.playing = true;
+        game.actor.clip = 0;
+        game.actor.elapsed = 0.0;
+        update_actor(game, 0.0);
+        game.last_ms = Clock::milliseconds();
+        transition { _ -> blocks? redraw(game) }
+    }
+
+    machine back(game: @mutable Game) -> i32 blocks? terminates? {
         transition {
-            game.playing -> navigate(game, true),
-            game.selecting -> navigate(game, false),
-            _ -> finish(game, 0)
+            game.playing -> {
+                let saved: bool = blocks? save(game);
+                game.save_failed = !saved;
+                transition saved { true -> blocks? navigate(game, true), false -> blocks? redraw(game) }
+            },
+            game.selecting -> blocks? navigate(game, false),
+            _ -> blocks? finish(game, 0)
         }
     }
 
-    machine navigate(game: @mutable Game, selecting: bool) -> i32 terminates? {
+    machine navigate(game: @mutable Game, selecting: bool) -> i32 blocks? terminates? {
         |menus|::reset(@mutable game.title.menu, @mutable game.title.scene);
         |menus|::reset(@mutable game.selector.menu, @mutable game.selector.scene);
         game.requested = |menus|::Action::None;
+        game.save_failed = false;
         game.playing = false;
         game.selecting = selecting;
         game.last_ms = Clock::milliseconds();
-        transition { _ -> redraw(game) }
+        transition { _ -> blocks? redraw(game) }
     }
 
-    machine wait_frame(game: @mutable Game) -> i32 terminates? {
+    machine wait_frame(game: @mutable Game) -> i32 blocks? terminates? {
         let now: u64 = Clock::milliseconds();
         transition {
             !game.playing && game.selecting -> {
                 Clock::sleep(16);
-                transition { _ -> present(game) }
+                transition { _ -> blocks? present(game) }
             },
             now > game.last_ms && now - game.last_ms >= 16 -> {
                 let elapsed: u64 = now - game.last_ms;
                 game.last_ms = now;
                 animate(game, elapsed);
-                transition { _ -> redraw(game) }
+                transition { _ -> blocks? redraw(game) }
             },
             _ -> {
                 Clock::sleep(1);
-                transition { _ -> pump(game) }
+                transition { _ -> blocks? pump(game) }
             }
         }
     }
 
-    machine finish(game: @mutable Game, status: i32) -> i32 {
+    machine finish(game: @mutable Game, status: i32) -> i32 blocks? {
+        transition game.playing && status == 0 {
+            true -> {
+                let saved: bool = blocks? save(game);
+                transition saved { true -> close(game, 0), false -> close(game, 13) }
+            },
+            false -> close(game, status)
+        }
+    }
+
+    machine close(game: @mutable Game, status: i32) -> i32 {
         let closed: bool = |gui|::WindowsGuiHost::window_destroy(game.window);
         transition closed { true -> status, false -> 6 }
     }
@@ -339,7 +434,20 @@ machine render_screen(game: @mutable Game) terminates? {
     let lens: |camera|::Camera = |camera|::orthographic(origin, 1.0);
     let size: |renderer|::Size = |renderer|::Size { width: 960, height: 540 };
     transition {
-        game.playing -> { |forest|::render(@game.forest, @mutable game.pixels[..], @game.sprites, @game.pool[..]); },
+        game.playing -> {
+            |forest|::render(@game.forest, @mutable game.pixels[..], @game.sprites, @game.pool[..]);
+            transition game.save_failed {
+                true -> {
+                    mutable warning: |renderer|::Draw;
+                    warning.sprite = game.selector.menu.rows[2];
+                    warning.opacity = 255;
+                    warning.x = 252;
+                    warning.y = 10;
+                    |renderer|::blit(@mutable game.pixels[..], size, @game.sprites, @game.pool[..], warning);
+                },
+                false -> {}
+            }
+        },
         game.selecting -> { |renderer|::render(@mutable game.pixels[..], size, @game.selector.scene, @game.sprites, @game.pool[..], lens); },
         _ -> { |renderer|::render(@mutable game.pixels[..], size, @game.title.scene, @game.sprites, @game.pool[..], lens); }
     }

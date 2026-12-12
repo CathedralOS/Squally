@@ -85,7 +85,7 @@ try {
 $stream = [IO.MemoryStream]::new()
 $writer = [IO.BinaryWriter]::new($stream)
 try {
-    $writer.Write([Text.Encoding]::ASCII.GetBytes('SQS1'))
+    $writer.Write([Text.Encoding]::ASCII.GetBytes('SQS2'))
     Write-MenuSprite Backgrounds/DarkBackground.png 960 540
     Write-MenuSprite Backgrounds/LightTrees.png 960 220
     Write-MenuSprite Backgrounds/MidgroundTrees2.png 960 540
@@ -105,5 +105,8 @@ try {
     Write-MenuSprite Buttons/WoodButtonSelected.png 960 120 'Return'
     Write-MenuSprite PauseMenu/CloseButton.png 1540 908
     Write-MenuSprite PauseMenu/CloseButtonSelected.png 1540 908
+    Write-MenuSprite SaveSelectMenu/Row.png 960 540 'Continue - Endian Forest' -FontSize 16
+    Write-MenuSprite SaveSelectMenu/RowSelected.png 960 540 'Continue - Endian Forest' -FontSize 16
+    Write-MenuSprite SaveSelectMenu/Row.png 960 540 'Save unavailable' -FontSize 16
     [IO.File]::WriteAllBytes((Join-Path $dest 'save-select.rgba'), $stream.ToArray())
 } finally { $writer.Dispose(); $stream.Dispose() }

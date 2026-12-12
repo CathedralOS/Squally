@@ -77,8 +77,21 @@ files stay in the ignored build directory. No game artwork is included.
 Click Story Mode or press Enter or Space. Choose any New Game slot to
 enter Endian Forest. Move with A/D or the left/right arrows. Jump with
 Space, W or the up arrow. Escape takes you back one screen and closes the
-game from the title. Each entry starts at the TMX spawn. The profile ID
-is held in memory and existing save files are untouched.
+game from the title. Rebuild the selector pack with `Prepare-Title.ps1`
+after upgrading from SQS1.
+
+New games start at the TMX spawn. Leaving the forest with Escape or
+closing its window saves the active slot. Continue restores Squally on
+the ground at the saved horizontal position, rounded to a logical pixel.
+The three Omega files (`omega-1.sqp` through `omega-3.sqp`) live in the
+working directory. Back them up before cleaning `squally/build` if you
+launch as shown above. The C++ and Rust saves are independent.
+
+Unreadable or malformed slots display Save unavailable and cannot be
+opened. Writes flush a temporary file before replacing the slot. If
+Escape shows Save unavailable, check directory permissions and try
+Escape again. Closing the window retries once and exits with code 13
+if the write fails. Forced exits can lose progress since the last save.
 
 The forest packer reads `Zone_1_0.tmx`, extracts the upper chain of its
 blue-grass polygon, and prepares textured terrain and individual decor
@@ -98,8 +111,10 @@ The current collision model handles one continuous floor. It does not
 implement arbitrary polygons, obstacles, triggers or portals yet.
 
 This is an exploration build. The ship intro, NPCs, combat,
-audio, save persistence and other menu destinations are pending.
+audio, inventory, profile deletion and other menu destinations are pending.
 
 The Omega tests cover profile selection, map decoding, slopes, jump and
-landing, camera bounds, respawn, clip changes, looping and rotated pixels. The Windows smoke test launches the
-game three times and exercises each menu path, slot and return route.
+landing, camera bounds, respawn, save validation, clip changes, looping
+and rotated pixels. The Windows smoke test runs with isolated packs and
+saves. It exercises menu paths, slot isolation, restoration across launches,
+write failure and retry, and preservation of a damaged slot.
