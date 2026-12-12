@@ -61,11 +61,15 @@ try {
 # Run real saves only against copies of the packs in a disposable directory.
 New-Item -ItemType Directory -Path $fixture | Out-Null
 try {
-    foreach ($pack in 'title.rgba','save-select.rgba','squally.sqa','dummy.sqa','orc.sqa','troll.sqa','zone-1-0.sqm','zone-1-1.sqm','zone-1-2.sqm','zone-1-3.sqm','mages-guild.sqm','gauntlet-entrance.sqm','gauntlet-1.sqm','gauntlet-2.sqm','gauntlet-3.sqm','gauntlet-4.sqm','mages-prison.sqm') {
+    foreach ($pack in 'title.rgba','save-select.rgba','squally.sqa','dummy.sqa','orc.sqa','troll.sqa','guano.sqa','zone-1-0.sqm','zone-1-1.sqm','zone-1-2.sqm','zone-1-3.sqm','mages-guild.sqm','gauntlet-entrance.sqm','gauntlet-1.sqm','gauntlet-2.sqm','gauntlet-3.sqm','gauntlet-4.sqm','mages-prison.sqm') {
         Copy-Item -LiteralPath (Join-Path $directory $pack) -Destination $fixture
     }
     $first = Join-Path $fixture 'omega-1.sqp'
-    foreach ($trip in 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71,72,73,74,75) {
+    foreach ($trip in 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81) {
+        if ($trip -eq 76) {
+            # X 7740 in the explain-door trigger after defeating the troll.
+            [IO.File]::WriteAllBytes($first, [byte[]](83,81,80,54,60,30,195,225,251,4,159,96,0,255,62,193))
+        }
         if ($trip -in 73,74) {
             # X 2650, key presented, Merlin has left, troll alive.
             [IO.File]::WriteAllBytes($first, [byte[]](83,81,80,54,90,10,165,245,251,4,159,96,0,255,30,225))
@@ -210,6 +214,54 @@ try {
             Send-TitleMessage $window 514 160 414
             Start-Sleep -Milliseconds 450
             if ($game.HasExited) { throw "Title controls active behind selector on trip $trip" }
+            if ($trip -ge 76) {
+                Send-TitleClick $window 480 174
+                Start-Sleep -Milliseconds 400
+                if ($trip -eq 80) {
+                    # Walk from the rescued cell to the west boundary, then
+                    # step into the exit. A replayed fight would stop the walk.
+                    if (![TitleTest]::PostMessage($window,256,65,0)) { throw 'Walk to prison exit failed' }
+                    Start-Sleep -Milliseconds 13900
+                    if (![TitleTest]::PostMessage($window,257,65,0)) { throw 'Stop at prison wall failed' }
+                    if (![TitleTest]::PostMessage($window,256,68,0)) { throw 'Approach exit failed' }
+                    Start-Sleep -Milliseconds 330
+                    if (![TitleTest]::PostMessage($window,257,68,0)) { throw 'Stop at exit failed' }
+                    Start-Sleep -Milliseconds 160
+                }
+                $keys = switch ($trip) {
+                    76 { 13,13 }
+                    77 { 13,32,13,32,13 }
+                    78 { 9,50,27,9,51,13 }
+                    79 { 9,50,13 }
+                    default { 86 }
+                }
+                foreach ($key in $keys) {
+                    if (![TitleTest]::PostMessage($window,256,$key,0)) { throw 'Guano input failed' }
+                    Start-Sleep -Milliseconds 85
+                }
+                if ($trip -eq 78) { Start-Sleep -Milliseconds 6500 }
+                if ($trip -eq 79) {
+                    # Four checks at 1.5 s each, then five seconds to raise the gate.
+                    Start-Sleep -Milliseconds 11700
+                    foreach ($key in 13,32,13,32) {
+                        if (![TitleTest]::PostMessage($window,256,$key,0)) { throw 'Recruit Guano failed' }
+                        Start-Sleep -Milliseconds 100
+                    }
+                }
+                Start-Sleep -Milliseconds 400
+                $expected = switch ($trip) { 76 { 62 } 77 { 126 } 78 { 126 } 80 { 246 } default { 254 } }
+                if ($trip -in 77,79 -and ([IO.File]::ReadAllBytes($first))[14] -ne $expected) { throw "Guano autosave failed on $trip" }
+                if (![TitleTest]::PostMessage($window,16,0,0)) { throw 'Close rescue failed' }
+                if (!$game.WaitForExit(10000) -or $game.ExitCode -ne 0) { throw 'Rescue exit failed' }
+                $saved = [IO.File]::ReadAllBytes($first)
+                $at = [BitConverter]::ToUInt16($saved,4)
+                $position = switch ($trip) { 80 { 3762 } 81 { 275 } default { 7740 } }
+                if ($saved.Length -ne 16 -or $saved[14] -ne $expected -or $saved[15] -ne 255-$expected -or $at -ne $position) {
+                    throw "Rescue trip $trip failed at X=$at with flags $($saved[14])"
+                }
+                Write-Output "Rescue trip $trip passed at X=$at"
+                continue
+            }
             if ($trip -ge 73) {
                 Send-TitleClick $window 480 174
                 Start-Sleep -Milliseconds 450
@@ -901,7 +953,7 @@ try {
         }
     }
 } finally {
-    foreach ($name in 'title.rgba','save-select.rgba','squally.sqa','dummy.sqa','orc.sqa','troll.sqa','zone-1-0.sqm','zone-1-1.sqm','zone-1-2.sqm','zone-1-3.sqm','mages-guild.sqm','gauntlet-entrance.sqm','gauntlet-1.sqm','gauntlet-2.sqm','gauntlet-3.sqm','gauntlet-4.sqm','mages-prison.sqm','omega-1.sqp','omega-2.sqp','omega-3.sqp') {
+    foreach ($name in 'title.rgba','save-select.rgba','squally.sqa','dummy.sqa','orc.sqa','troll.sqa','guano.sqa','zone-1-0.sqm','zone-1-1.sqm','zone-1-2.sqm','zone-1-3.sqm','mages-guild.sqm','gauntlet-entrance.sqm','gauntlet-1.sqm','gauntlet-2.sqm','gauntlet-3.sqm','gauntlet-4.sqm','mages-prison.sqm','omega-1.sqp','omega-2.sqp','omega-3.sqp') {
         $path = Join-Path $fixture $name
         if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path }
         if (Test-Path -LiteralPath "$path.tmp") { Remove-Item -LiteralPath "$path.tmp" }
