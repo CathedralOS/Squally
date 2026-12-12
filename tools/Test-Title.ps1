@@ -59,11 +59,15 @@ try {
 # Run real saves only against copies of the packs in a disposable directory.
 New-Item -ItemType Directory -Path $fixture | Out-Null
 try {
-    foreach ($pack in 'title.rgba','save-select.rgba','squally.sqa','zone-1-0.sqm') {
+    foreach ($pack in 'title.rgba','save-select.rgba','squally.sqa','zone-1-0.sqm','zone-1-1.sqm') {
         Copy-Item -LiteralPath (Join-Path $directory $pack) -Destination $fixture
     }
     $first = Join-Path $fixture 'omega-1.sqp'
-    foreach ($trip in 1,2,3,4,5,6,7,8) {
+    foreach ($trip in 1,2,3,4,5,6,7,8,9,10) {
+        if ($trip -eq 9) {
+            # Recruited Scrappy, X 7920, immediately before the east edge.
+            [IO.File]::WriteAllBytes($first, [byte[]](83,81,80,50,240,30,15,225,1,254))
+        }
         if ($trip -eq 7) {
             # SQP1 at logical X 4340, inside the TMX meet-scrappy trigger.
             [IO.File]::WriteAllBytes($first, [byte[]](83,81,80,49,244,16,11,239))
@@ -122,6 +126,16 @@ try {
                 if (![TitleTest]::PostMessage($window, 16, 0, 0)) { throw 'Close failed' }
                 if (!$game.WaitForExit(10000) -or $game.ExitCode -ne 0) { throw 'Encounter exit failed' }
                 $party = [IO.File]::ReadAllBytes($first)
+                if ($trip -ge 9) {
+                    $arrival = [BitConverter]::ToUInt16($party,4)
+                    if ($party.Length -ne 10 -or $party[8] -ne 3 -or $party[9] -ne 252 -or $arrival -lt 204 -or $arrival -gt 1400) {
+                        throw "Portal or party transfer failed at X=$arrival"
+                    }
+                    if ($trip -eq 9) { $previous = $arrival }
+                    elseif ($arrival -le $previous) { throw 'Destination save did not resume' }
+                    Write-Output "Zone 1-1 trip $trip passed at X=$arrival"
+                    continue
+                }
                 if ($party.Length -ne 10 -or $party[3] -ne 50 -or $party[8] -ne 1 -or $party[9] -ne 254) {
                     throw 'Scrappy recruitment was lost'
                 }
@@ -239,7 +253,7 @@ try {
         }
     }
 } finally {
-    foreach ($name in 'title.rgba','save-select.rgba','squally.sqa','zone-1-0.sqm','omega-1.sqp','omega-2.sqp','omega-3.sqp') {
+    foreach ($name in 'title.rgba','save-select.rgba','squally.sqa','zone-1-0.sqm','zone-1-1.sqm','omega-1.sqp','omega-2.sqp','omega-3.sqp') {
         $path = Join-Path $fixture $name
         if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path }
         if (Test-Path -LiteralPath "$path.tmp") { Remove-Item -LiteralPath "$path.tmp" }

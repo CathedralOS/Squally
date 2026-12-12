@@ -2,10 +2,6 @@ param([string]$Resources = "$PSScriptRoot/../../Squally/Resources")
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
 $art = (Resolve-Path "$Resources/Private/Platformer").Path
-[xml]$tmx = Get-Content "$Resources/Public/Platformer/Maps/EndianForest/Zone_1_0.tmx" -Raw
-$map = $tmx.map
-$width = [int]$map.width * [int]$map.tilewidth
-$height = [int]$map.height * [int]$map.tileheight
 $dest = Join-Path $PSScriptRoot '../squally/build'
 New-Item -ItemType Directory -Force -Path $dest | Out-Null
 
@@ -146,20 +142,6 @@ function Write-Motion {
         }
     }
 }
-# Extract the left-to-right walkable chain from the first zone's polygon.
-$terrain = ($map.objectgroup | Where-Object name -eq terrain).object
-$points = foreach ($pair in $terrain.polygon.points.Split(' ')) {
-    $a,$b = $pair.Split(',')
-    [Drawing.PointF]::new(([double]$terrain.x+[double]$a),($height-[double]$terrain.y-[double]$b))
-}
-$floor = @()
-for ($i=1; $i -lt $points.Count; $i++) {
-    if ($points[$i].X -lt 0 -and $points[$i+1].X -gt 0) { $floor += $points[$i] }
-    elseif ($floor.Count) { $floor += $points[$i] }
-    if ($points[$i].X -ge $width) { break }
-}
-if ($floor.Count -lt 2 -or $floor.Count -gt 64) { throw 'Unsupported ground contour' }
-
 function Write-Hint($X, $Y) {
     $image = [Drawing.Bitmap]::new(208,48)
     $g = [Drawing.Graphics]::FromImage($image)
@@ -258,56 +240,149 @@ function Write-Terrain {
     } finally { $brush.Dispose(); $edge.Dispose(); $texture.Dispose(); $g.Dispose(); $image.Dispose() }
 }
 
-$stream = [IO.MemoryStream]::new()
-$writer = [IO.BinaryWriter]::new($stream)
-try {
-    $writer.Write([Text.Encoding]::ASCII.GetBytes('SQM2'))
-    $meta = ($map.objectgroup | Where-Object name -eq meta).properties.property
-    $gravity = [double]($meta | Where-Object name -eq gravity).value
-    foreach ($field in $width,$height,(-$gravity),$floor.Count) { $writer.Write([uint16]$field) }
-    foreach ($point in $floor) {
-        $writer.Write([uint16]($point.X+32768))
-        $writer.Write([uint16]$point.Y)
+# The lower boundary of each overhead polygon is a chain of right-to-left
+# edges. Clip the raster to the highest reachable camera view.
+function Write-Overhang($Object) {
+    $vertices = foreach ($pair in $Object.polygon.points.Split(' ')) {
+        $a,$b = $pair.Split(',')
+        [Drawing.PointF]::new(([double]$Object.x+[double]$a),($height-[double]$Object.y-[double]$b))
     }
-    $sky = ($meta | Where-Object name -eq background).value
-    Write-Decor "Backgrounds/$sky" 1 0 0 0
-    Write-Encounter
-    # Shared effect frames occupy sprite handles only, never scene nodes.
-    $frames = @(Get-ChildItem "$art/FX/ExplosionNormal/Explosion_*.png" | Sort-Object Name)
-    if ($frames.Count -ne 16) { throw 'Expected 16 cage explosion frames' }
-    foreach ($frame in $frames) { Write-Decor "FX/ExplosionNormal/$($frame.BaseName)" 10 0 0 0 }
-    foreach ($layer in $map.objectgroup) {
-        $z = [double]($layer.properties.property | Where-Object name -eq depth).value
-        foreach ($obj in $layer.object) {
-            $x = [double]$obj.x + [double]$obj.width/2
-            $y = $height - [double]$obj.y - [double]$obj.height/2
-            if ($obj.type -eq 'decor') {
-                $repeat = ($obj.properties.property | Where-Object name -eq 'repeat-x').value
-                $kind = if ($repeat -eq 'true') { 4 } else { 2 }
-                Write-Decor "Decor/$($obj.name)" $kind $x $y $z ([double]$obj.rotation) ([double]$obj.width) ([double]$obj.height)
-            } elseif ($obj.type -eq 'terrain') { Write-Terrain }
-            elseif ($obj.name -eq 'help-totem-attacking') {
-                Write-Decor 'Objects/Interactive/Help/HelpTotem' 5 $x $y 0
-                Write-Hint $x ($y+208)
+    $left = [Math]::Floor(($vertices.X | Measure-Object -Minimum).Minimum) - 32
+    $right = [Math]::Min($width+64,($vertices.X | Measure-Object -Maximum).Maximum + 32)
+    $bottom = [Math]::Floor(($vertices.Y | Measure-Object -Minimum).Minimum) - 48
+    $top = ($floor.Y | Measure-Object -Maximum).Maximum + 1360
+    $w = [int][Math]::Ceiling(($right-$left)/2)
+    $h = [int][Math]::Ceiling(($top-$bottom)/2)
+    $image = [Drawing.Bitmap]::new($w,$h)
+    $g = [Drawing.Graphics]::FromImage($image)
+    $texture = [Drawing.Image]::FromFile("$art/Textures/BlueGrassTexture.png")
+    $brush = [Drawing.TextureBrush]::new($texture)
+    $edge = [Drawing.Image]::FromFile("$art/Terrain/BlueGrass/Bottom.png")
+    try {
+        $g.ScaleTransform(0.5,0.5)
+        [Drawing.PointF[]]$points = foreach ($p in $vertices) { [Drawing.PointF]::new(($p.X-$left),($bottom+2*$h-$p.Y)) }
+        $g.FillPolygon($brush,$points)
+        for ($i=0; $i -lt $vertices.Count; $i++) {
+            $a = $vertices[$i]
+            $b = $vertices[($i+1)%$vertices.Count]
+            if ($b.X -ge $a.X -or $b.X -gt $width -or ($b.Y -gt $top -and $a.Y -gt $top)) { continue }
+            $dx = $a.X-$b.X
+            $dy = $b.Y-$a.Y
+            if ($dx -lt 10) { continue }
+            foreach ($field in 15,$b.X,$b.Y,$a.X,$a.Y,0,0) { $writer.Write([uint16]$field) }
+            $state = $g.Save()
+            $g.TranslateTransform(($b.X-$left),($bottom+2*$h-$b.Y))
+            $g.RotateTransform(([Math]::Atan2($dy,$dx)*180/[Math]::PI))
+            $length = [Math]::Sqrt($dx*$dx+$dy*$dy)
+            $n = [Math]::Ceiling($length/$edge.Width)
+            $span = $length/$n
+            for ($j=0; $j -lt $n; $j++) {
+                $g.DrawImage($edge,[Drawing.RectangleF]::new(($j*$span-2),(-$edge.Height/2),($span+4),$edge.Height))
             }
-            elseif ($obj.name -eq 'breakable-cage') {
-                Write-Decor 'Objects/Breakables/CageBottom' 7 $x ($y-48) 0
-                Write-Decor 'Objects/Breakables/CageSide' 8 $x $y 0
-                Write-Decor 'Objects/Breakables/CageTop' 9 ($x-4) ($y+58) 0
-            }
-            elseif ($obj.name -eq 'scrappy') {
-                Write-Decor 'Entities/Helpers/EndianForest/Scrappy/Flybot' 12 $x $y 0
-            }
-            elseif ($obj.name -eq 'squally') {
-                # The invisible spawn root owns the animated part span.
-                $root = [Drawing.Bitmap]::new(1,1)
-                try { Write-Layer $root 3 $x $y 0 } finally { $root.Dispose() }
+            $g.Restore($state)
+        }
+        $g.Flush()
+        Write-Layer $image 2 ($left+$w) ($bottom+$h) 0
+    } finally { $edge.Dispose(); $brush.Dispose(); $texture.Dispose(); $g.Dispose(); $image.Dispose() }
+}
+
+function Write-Zone([int]$Zone) {
+    [xml]$tmx = Get-Content "$Resources/Public/Platformer/Maps/EndianForest/Zone_1_${Zone}.tmx" -Raw
+    $map = $tmx.map
+    $width = [int]$map.width * [int]$map.tilewidth
+    $height = [int]$map.height * [int]$map.tileheight
+    # Extract the left-to-right walkable chain from the ground's polygon.
+    $terrain = @(($map.objectgroup | Where-Object name -eq terrain).object)[0]
+    $points = foreach ($pair in $terrain.polygon.points.Split(' ')) {
+        $a,$b = $pair.Split(',')
+        [Drawing.PointF]::new(([double]$terrain.x+[double]$a),($height-[double]$terrain.y-[double]$b))
+    }
+    $floor = @()
+    for ($i=0; $i -lt $points.Count-1; $i++) {
+        if ($points[$i].X -lt 0 -and $points[$i+1].X -gt 0) { $floor += $points[$i] }
+        elseif ($floor.Count) { $floor += $points[$i] }
+        if ($points[$i].X -ge $width) { break }
+    }
+    if ($floor.Count -lt 2 -or $floor.Count -gt 64) { throw 'Unsupported ground contour' }
+
+    $stream = [IO.MemoryStream]::new()
+    $writer = [IO.BinaryWriter]::new($stream)
+    try {
+        $writer.Write([Text.Encoding]::ASCII.GetBytes('SQM2'))
+        $meta = ($map.objectgroup | Where-Object name -eq meta).properties.property
+        $gravity = [double]($meta | Where-Object name -eq gravity).value
+        foreach ($field in $width,$height,(-$gravity),$floor.Count) { $writer.Write([uint16]$field) }
+        foreach ($point in $floor) {
+            $writer.Write([uint16]($point.X+32768))
+            $writer.Write([uint16]$point.Y)
+        }
+        $sky = ($meta | Where-Object name -eq background).value
+        Write-Decor "Backgrounds/$sky" 1 0 0 0
+        $portal = $map.objectgroup.object | Where-Object name -eq 'edge-portal'
+        $props = $portal.properties.property
+        $target = ($props | Where-Object name -eq 'map').value
+        $entry = ($props | Where-Object name -eq 'transition').value
+        $locked = [bool]($props | Where-Object name -eq 'listen-event')
+        if ($target -ne "EndianForest/Zone_1_$($Zone+1)" -or ($Zone -eq 0 -and $entry -ne 'main')) { throw 'Unknown forest route' }
+        $top = $height - [double]$portal.y
+        foreach ($field in 14,$portal.x,($top-[double]$portal.height),([double]$portal.x+[double]$portal.width),$top,($Zone+1),$locked) {
+            $writer.Write([uint16][double]$field)
+        }
+        if ($Zone -eq 0) {
+            Write-Encounter
+            # Shared effect frames occupy sprite handles only, never scene nodes.
+            $frames = @(Get-ChildItem "$art/FX/ExplosionNormal/Explosion_*.png" | Sort-Object Name)
+            if ($frames.Count -ne 16) { throw 'Expected 16 cage explosion frames' }
+            foreach ($frame in $frames) { Write-Decor "FX/ExplosionNormal/$($frame.BaseName)" 10 0 0 0 }
+        }
+        foreach ($layer in $map.objectgroup) {
+            $z = [double]($layer.properties.property | Where-Object name -eq depth).value
+            foreach ($obj in $layer.object) {
+                $x = [double]$obj.x + [double]$obj.width/2
+                $y = $height - [double]$obj.y - [double]$obj.height/2
+                if ($obj.type -eq 'decor') {
+                    $repeat = ($obj.properties.property | Where-Object name -eq 'repeat-x').value
+                    $kind = if ($repeat -eq 'true') { 4 } else { 2 }
+                    Write-Decor "Decor/$($obj.name)" $kind $x $y $z ([double]$obj.rotation) ([double]$obj.width) ([double]$obj.height)
+                } elseif ($obj.type -eq 'terrain') {
+                    if ($obj.id -eq $terrain.id) { Write-Terrain } else { Write-Overhang $obj }
+                }
+                elseif ($obj.name -eq 'life-stone') {
+                    Write-Decor 'Objects/Interactive/LifeStone' 2 $x $y 0
+                }
+                elseif ($obj.name -eq 'help-totem-attacking') {
+                    Write-Decor 'Objects/Interactive/Help/HelpTotem' 5 $x $y 0
+                    Write-Hint $x ($y+208)
+                }
+                elseif ($obj.name -eq 'breakable-cage') {
+                    Write-Decor 'Objects/Breakables/CageBottom' 7 $x ($y-48) 0
+                    Write-Decor 'Objects/Breakables/CageSide' 8 $x $y 0
+                    Write-Decor 'Objects/Breakables/CageTop' 9 ($x-4) ($y+58) 0
+                }
+                elseif ($obj.name -eq 'scrappy') {
+                    Write-Decor 'Entities/Helpers/EndianForest/Scrappy/Flybot' 12 $x $y 0
+                }
+                elseif ($obj.name -eq 'squally') {
+                    if ($Zone -eq 1) {
+                        $spawn = $layer.object | Where-Object { $_.name -eq 'spawn' -and $_.properties.property.value -contains 'main' }
+                        if (!$spawn) { throw 'Missing main spawn' }
+                        $x = [double]$spawn.x + [double]$spawn.width/2
+                        $y = $height - [double]$spawn.y - [double]$spawn.height/2
+                        Write-Decor 'Entities/Helpers/EndianForest/Scrappy/Flybot' 12 $x $y 0
+                    }
+                    # The invisible spawn root owns the animated part span.
+                    $root = [Drawing.Bitmap]::new(1,1)
+                    try { Write-Layer $root 3 $x $y 0 } finally { $root.Dispose() }
+                }
             }
         }
-    }
-    if ($stream.Length -ge 33554432) { throw 'Zone exceeds the map staging buffer' }
-    [IO.File]::WriteAllBytes((Join-Path $dest 'zone-1-0.sqm'),$stream.ToArray())
-} finally { $writer.Dispose(); $stream.Dispose() }
+        if ($stream.Length -ge 33554432) { throw 'Zone exceeds the map staging buffer' }
+        [IO.File]::WriteAllBytes((Join-Path $dest "zone-1-$Zone.sqm"),$stream.ToArray())
+    } finally { $writer.Dispose(); $stream.Dispose() }
+}
+
+Write-Zone 0
+Write-Zone 1
 
 $stream = [IO.MemoryStream]::new()
 $writer = [IO.BinaryWriter]::new($stream)

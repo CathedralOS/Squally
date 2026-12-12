@@ -69,7 +69,7 @@ omega squally/build.omg
 Start-Process ./squally/build/omega-program.exe -WorkingDirectory ./squally/build
 ```
 
-The app reads `title.rgba`, `save-select.rgba`, `squally.sqa` and `zone-1-0.sqm` from
+The app reads `title.rgba`, `save-select.rgba`, `squally.sqa`, `zone-1-0.sqm` and `zone-1-1.sqm` from
 its working directory. The packers use Windows System.Drawing to resize
 the PNG layers and bake English labels into menu buttons. The generated
 files stay in the ignored build directory. No game artwork is included.
@@ -82,7 +82,7 @@ after upgrading from SQS1 or SQS2.
 
 New games start at the TMX spawn. Leaving the forest with Escape or
 closing its window saves the active slot. Continue restores Squally on
-the ground at the saved horizontal position, rounded to a logical pixel.
+the ground in the saved zone at the saved horizontal position, rounded to a logical pixel.
 The three Omega files (`omega-1.sqp` through `omega-3.sqp`) live in the
 working directory. Back them up before cleaning `squally/build` if you
 launch as shown above. The C++ and Rust saves are independent.
@@ -98,11 +98,11 @@ Escape shows Save unavailable, check directory permissions and try
 Escape again. Closing the window retries once and exits with code 13
 if the write fails. Forced exits can lose progress since the last save.
 
-The forest packer reads `Zone_1_0.tmx`, extracts the upper chain of its
-blue-grass polygon, and prepares textured terrain and individual decor
+The forest packer reads `Zone_1_0.tmx` and `Zone_1_1.tmx`, extracts the
+floor and ceiling edges, and prepares textured terrain and individual decor
 sprites. It also reads Squally's Spriter rig and packs the Idle, Walk,
 Jump and AttackOverworldPunch keyframes with one texture per part. Rebuild
-the SQM2 map and SQA2 motion packs with `Prepare-Forest.ps1`. The packer
+the SQM2 maps and SQA2 motion packs with `Prepare-Forest.ps1`. The packer
 also reads English quest text from `Data/Strings` beside `Resources`.
 
 The tutorial totem displays a hint on approach. Face the cage just to
@@ -115,11 +115,17 @@ resets on map entry.
 Continue right to meet Scrappy. Movement pauses during the encounter.
 Lines advance automatically, or press Enter or Space to advance a line.
 After joining, Scrappy follows Squally and the party notice points toward
-town. The town route is still pending. Leaving during the scene restarts
-it on return. Recruitment is saved on leaving the map or closing the game.
+town. Leaving during the scene restarts
+it on return. Escape and window close save recruitment and zone progress.
 Existing SQP1 saves load without Scrappy and upgrade to SQP2 on the first
-save after recruitment. If an older save starts beyond the trigger, walk
+save after recruitment or crossing into Zone 1-1. If an older save starts beyond the trigger, walk
 back toward the center of the map to meet Scrappy.
+
+Walk right through the east edge of Zone 1-0 to reach the main spawn
+of Zone 1-1. This is a one-way transition. The second zone includes the
+terrain, waterfall layers, foreground trees and life stone artwork.
+Life stone interactions, the hacking tutorial and training battle are
+pending. The exit to Zone 1-2 remains locked.
 
 Omega interpolates part positions, scales and shortest-arc rotations
 into a contiguous span of nodes. The title uses a mirrored, half-speed
@@ -127,10 +133,10 @@ Idle with a wooden wand. In the forest, Jump plays while rising. Idle or
 Walk resumes on descent. These clips share one part order. The packer
 does not support arbitrary timeline swaps or nonlinear curves yet.
 
-Omega loads the scene into a node arena, tiles the waterfall layers and
+Omega preloads both node arenas with a shared sprite pool and
 updates movement, floor contact and the camera in logical map coordinates.
-The current collision model handles one continuous floor. It does not
-implement arbitrary polygons, obstacles, general triggers or portals yet.
+Collision supports one continuous floor and sloped ceiling segments.
+Vertical wall collision and general polygon collision are pending.
 
 This is an exploration build. The ship intro, other NPCs, combat,
 audio, inventory and other menu destinations are pending.
@@ -139,4 +145,5 @@ The Omega tests cover profile selection, map decoding, slopes, jump and
 landing, camera bounds, respawn, save validation, clip changes, looping,
 rotated pixels and tutorial interactions. The Windows smoke test runs with
 isolated packs and saves. It exercises menu paths, slot isolation, restoration across launches,
-write failure and retry, damaged saves, deletion, slot reuse and recruitment across launches.
+write failure and retry, damaged saves, deletion, slot reuse, recruitment
+and zone transitions.
