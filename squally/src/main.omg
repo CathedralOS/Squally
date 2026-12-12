@@ -188,7 +188,7 @@ blocks? terminates? {
                 let slot: |profiles|::Slot = match {
                     count == 8 && closed == 0 -> |profiles|::decode(@bytes[0..8], game.zones[0].width, game.zones[1].width),
                     count == 10 && closed == 0 -> |profiles|::decode(@bytes[0..10], game.zones[0].width, game.zones[1].width),
-                    _ -> |profiles|::Slot { x: 0, unavailable: true, joined: false, zone: 0 }
+                    _ -> |profiles|::Slot { x: 0, unavailable: true, joined: false, zone: 0, checkpoint: 0 }
                 };
                 game.slots[id] = slot;
                 |menus|::occupied(@mutable game.selector.menu, @mutable game.selector.scene, id, slot.unavailable);
@@ -214,7 +214,12 @@ blocks? terminates? {
     requires id < 3 {
         mutable bytes: [u8; 10];
         let zone: u64 = zone_index(game.zone);
-        let x: u16 = |profiles|::encode(game.zones[zone].position.x, game.zones[zone].encounter.joined, game.zone, @mutable bytes);
+        let checkpoint: u64 = game.zones[zone].life.checkpoint;
+        let position: f32 = match game.zones[zone].life.pending && checkpoint > 0 && checkpoint < 3 {
+            true -> game.zones[zone].life.stones[checkpoint].spawn_x,
+            false -> game.zones[zone].position.x
+        };
+        let x: u16 = |profiles|::encode(position, game.zones[zone].encounter.joined, game.zone, checkpoint, @mutable bytes);
         let joined: bool = game.zones[zone].encounter.joined;
         let extended: bool = joined || game.zone == 1;
         let length: u64 = match extended { true -> 10, false -> 8 };
@@ -240,6 +245,7 @@ blocks? terminates? {
             true -> {
                 game.slots[id].x = x;
                 game.slots[id].zone = game.zone;
+                game.slots[id].checkpoint = game.zones[zone_index(game.zone)].life.checkpoint;
                 game.slots[id].joined = game.zones[zone_index(game.zone)].encounter.joined;
                 |menus|::occupied(@mutable game.selector.menu, @mutable game.selector.scene, id, false);
                 transition { _ -> true }
@@ -382,6 +388,7 @@ blocks? terminates? {
                         game.slots[profile].x = 0;
                         game.slots[profile].joined = false;
                         game.slots[profile].zone = 0;
+                        game.slots[profile].checkpoint = 0;
                         |menus|::deleted(@mutable game.selector.menu, @mutable game.selector.scene, profile);
                         transition { _ -> blocks? redraw(game) }
                     },
@@ -413,7 +420,7 @@ blocks? terminates? {
     requires profile < 3 {
         game.zone = game.slots[profile].zone;
         let zone: u64 = zone_index(game.zone);
-        |forest|::restore(@mutable game.zones[zone], profile, game.slots[profile].x, game.slots[profile].joined);
+        |forest|::load_profile(@mutable game.zones[zone], profile, game.slots[profile].x, game.slots[profile].joined, game.slots[profile].checkpoint);
         game.playing = true;
         game.actors[zone].clip = 0;
         game.actors[zone].elapsed = 0.0;
@@ -457,7 +464,15 @@ blocks? terminates? {
                 let elapsed: u64 = now - game.last_ms;
                 game.last_ms = now;
                 animate(game, elapsed);
-                transition { _ -> blocks? redraw(game) }
+                transition game.playing && game.zones[zone_index(game.zone)].life.pending {
+                    true -> {
+                        let saved: bool = blocks? save(game);
+                        game.zones[zone_index(game.zone)].life.pending = false;
+                        game.save_failed = !saved;
+                        transition { _ -> blocks? redraw(game) }
+                    },
+                    false -> blocks? redraw(game)
+                }
             },
             _ -> {
                 Clock::sleep(1);
@@ -547,6 +562,7 @@ machine keyboard(level: @mutable |forest|::Level, key: u64, down: bool, repeated
         key == 68 || key == 39 -> { level.right = down; },
         level.encounter.active && down && !repeated && (key == 32 || key == 13) -> { |scrappy|::advance(@mutable level.encounter); },
         level.encounter.active -> {},
+        down && !repeated && key == 82 && level.life.checkpoint != 0 -> { level.recall = true; },
         down && !repeated && key == 32 -> { level.punch = true; },
         down && !repeated && (key == 87 || key == 38) -> { level.jump = true; },
         _ -> {}
