@@ -179,6 +179,51 @@ function Write-Hint($X, $Y) {
     } finally { $format.Dispose(); $brush.Dispose(); $font.Dispose(); $g.Dispose(); $image.Dispose() }
 }
 
+# Overlay pages use a fixed screen-space rectangle. Text comes from the
+# same localized quest strings as the C++ intro.
+function Write-Dialogue([string]$Speaker, [string]$Line, [string]$Portrait, [string]$Foot) {
+    $image = [Drawing.Bitmap]::new(784,108)
+    $g = [Drawing.Graphics]::FromImage($image)
+    $face = [Drawing.Image]::FromFile("$art/Entities/$Portrait/Emblem.png")
+    $font = [Drawing.Font]::new('Segoe UI',18,[Drawing.FontStyle]::Regular,[Drawing.GraphicsUnit]::Pixel)
+    $nameFont = [Drawing.Font]::new('Segoe UI',16,[Drawing.FontStyle]::Bold,[Drawing.GraphicsUnit]::Pixel)
+    $small = [Drawing.Font]::new('Segoe UI',13,[Drawing.FontStyle]::Regular,[Drawing.GraphicsUnit]::Pixel)
+    try {
+        $g.Clear([Drawing.Color]::FromArgb(236,24,19,40))
+        $g.InterpolationMode = 'HighQualityBicubic'
+        $g.TextRenderingHint = 'AntiAliasGridFit'
+        $g.FillRectangle([Drawing.Brushes]::Goldenrod,0,0,784,2)
+        $g.DrawImage($face,14,14,80,80)
+        $g.DrawString($Speaker,$nameFont,[Drawing.Brushes]::Gold,108,12)
+        $g.DrawString($Line,$font,[Drawing.Brushes]::White,108,38)
+        $g.DrawString($Foot,$small,[Drawing.Brushes]::LightSteelBlue,108,75)
+        $g.Flush()
+        Write-Layer $image 13 0 0 0
+    } finally { $small.Dispose(); $nameFont.Dispose(); $font.Dispose(); $face.Dispose(); $g.Dispose(); $image.Dispose() }
+}
+
+function Write-Encounter {
+    $objects = ($map.objectgroup | Where-Object name -eq objects).object
+    $zone = $objects | Where-Object { $_.name -eq 'trigger' -and $_.properties.property.value -contains 'meet-scrappy' }
+    $stop = $objects | Where-Object { $_.name -eq 'cinematic-marker' -and $_.properties.property.value -contains 'scrappy-stop' }
+    if (!$zone -or !$stop) { throw 'Missing meet-scrappy trigger or marker' }
+    $top = $height - [double]$zone.y
+    foreach ($field in 11, $zone.x, ($top-[double]$zone.height), ([double]$zone.x+[double]$zone.width), $top,
+        ([double]$stop.x+[double]$stop.width/2), ($height-[double]$stop.y-[double]$stop.height/2)) {
+        $writer.Write([uint16][double]$field)
+    }
+    $strings = "$Resources/../Data/Strings/Platformer/Quests/EndianForest/Intro"
+    foreach ($key in 'A_YoureAlive','B_DistressBeacon','C_WhoYouAre','Ellipsis','D_GetYouPatched') {
+        if ($key -eq 'Ellipsis') {
+            Write-Dialogue 'Squally' '...' 'Squally' 'Space or Enter to continue'
+        } else {
+            $text = (Get-Content "$strings/$key.json" -Raw -Encoding UTF8 | ConvertFrom-Json).en
+            Write-Dialogue 'Scrappy' $text 'Helpers/EndianForest/Scrappy' 'Space or Enter to continue'
+        }
+    }
+    Write-Dialogue 'Party' 'Scrappy joined the party!' 'Helpers/EndianForest/Scrappy' 'New objective   /   Head to town'
+}
+
 function Write-Terrain {
     $top = 2 * [Math]::Ceiling((($floor.Y | Measure-Object -Maximum).Maximum + 64) / 2)
     $bottom = 2 * [Math]::Floor((($floor.Y | Measure-Object -Minimum).Minimum - 560) / 2)
@@ -226,6 +271,7 @@ try {
     }
     $sky = ($meta | Where-Object name -eq background).value
     Write-Decor "Backgrounds/$sky" 1 0 0 0
+    Write-Encounter
     # Shared effect frames occupy sprite handles only, never scene nodes.
     $frames = @(Get-ChildItem "$art/FX/ExplosionNormal/Explosion_*.png" | Sort-Object Name)
     if ($frames.Count -ne 16) { throw 'Expected 16 cage explosion frames' }
@@ -248,6 +294,9 @@ try {
                 Write-Decor 'Objects/Breakables/CageBottom' 7 $x ($y-48) 0
                 Write-Decor 'Objects/Breakables/CageSide' 8 $x $y 0
                 Write-Decor 'Objects/Breakables/CageTop' 9 ($x-4) ($y+58) 0
+            }
+            elseif ($obj.name -eq 'scrappy') {
+                Write-Decor 'Entities/Helpers/EndianForest/Scrappy/Flybot' 12 $x $y 0
             }
             elseif ($obj.name -eq 'squally') {
                 # The invisible spawn root owns the animated part span.

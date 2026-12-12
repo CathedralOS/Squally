@@ -1,3 +1,4 @@
+use src/scrappy.omg;
 use src/interactions.omg;
 use {squally_engine}/src/nodes/node_arena.omg as nodes;
 use {squally_engine}/src/rendering/sprites.omg;
@@ -28,6 +29,7 @@ public data Level {
     jump: bool;
     profile: u64;
     objects: |interactions|::Arena;
+    encounter: |scrappy|::Encounter;
     punch: bool;
     attacking: bool;
     attack_time: f32;
@@ -42,7 +44,7 @@ machine signed(value: u16) -> f32 {
     |floats|::F32::from_u16(value) - 32768.0
 }
 
-// SQM1 stores logical world coordinates, with signed values biased by 32768.
+// SQM2 stores logical world coordinates, with signed values biased by 32768.
 // The surface is a monotone chain extracted from the TMX terrain polygon.
 public machine load(level: @mutable Level, arena: @mutable |sprites|::SpriteArena, pool: @mutable [u32], bytes: @[u8]) -> bool terminates? {
     transition bytes.length >= 12 && bytes[0] == 83 && bytes[1] == 81 && bytes[2] == 77 && bytes[3] == 50 {
@@ -78,7 +80,7 @@ public machine load(level: @mutable Level, arena: @mutable |sprites|::SpriteAren
 
     machine record(level: @mutable Level, arena: @mutable |sprites|::SpriteArena, pool: @mutable [u32], bytes: @[u8], at: u64) -> bool terminates? {
         transition {
-            at == bytes.length && level.player.index > 0 && level.objects.pending == 0 -> {
+            at == bytes.length && level.player.index > 0 && level.objects.pending == 0 && complete(@level.encounter) -> {
                 mutable eye: |nodes|::Node;
                 let handle: |nodes|::NodeHandle = |nodes|::insert(@mutable level.scene, eye);
                 level.eye = handle;
@@ -87,6 +89,11 @@ public machine load(level: @mutable Level, arena: @mutable |sprites|::SpriteAren
             bytes.length >= 14 && at <= bytes.length - 14 && at < 33554432 -> layer(level, arena, pool, bytes, at),
             _ -> false
         }
+    }
+
+    machine complete(event: @|scrappy|::Encounter) -> bool {
+        (event.actor.index == 0 && event.count == 0 && event.right == 0.0)
+            || (event.actor.index > 0 && event.count == 6 && event.right > event.left && event.top > event.bottom)
     }
 
     machine layer(level: @mutable Level, arena: @mutable |sprites|::SpriteArena, pool: @mutable [u32], bytes: @[u8], at: u64) -> bool terminates?
@@ -99,8 +106,17 @@ public machine load(level: @mutable Level, arena: @mutable |sprites|::SpriteAren
         let y: f32 = signed(word(bytes, at + 10));
         let z: f32 = signed(word(bytes, at + 12));
         let end: u64 = at + 14 + (w as u64) * (h as u64) * 4;
-        transition scale > 0.0 && end <= bytes.length && end > at + 14 && kind >= 1 && kind <= 10 && ((kind == 1) == (level.scene.count == 0)) {
-            true -> {
+        transition {
+            kind == 11 && level.encounter.right == 0.0 && level.objects.pending == 0 -> {
+                level.encounter.left = |floats|::F32::from_u16(w);
+                level.encounter.bottom = |floats|::F32::from_u16(h);
+                level.encounter.right = |floats|::F32::from_u16(word(bytes, at + 6));
+                level.encounter.top = |floats|::F32::from_u16(word(bytes, at + 8));
+                level.encounter.marker_x = |floats|::F32::from_u16(word(bytes, at + 10));
+                level.encounter.marker_y = |floats|::F32::from_u16(word(bytes, at + 12));
+                transition { _ -> record(level, arena, pool, bytes, at + 14) }
+            },
+            scale > 0.0 && end <= bytes.length && end > at + 14 && kind >= 1 && kind <= 13 && kind != 11 && ((kind == 1) == (level.scene.count == 0)) -> {
                 let sprite: |sprites|::SpriteHandle = |sprites|::upload(arena, pool, w, h, @bytes[at + 14..end]);
                 mutable node: |nodes|::Node;
                 node.sprite = sprite;
@@ -113,15 +129,24 @@ public machine load(level: @mutable Level, arena: @mutable |sprites|::SpriteAren
                     false -> false
                 }
             },
-            false -> false
+            _ -> false
         }
     }
 }
 
 machine spawn(level: @mutable Level, node: |nodes|::Node, kind: u16, width: f32) -> bool terminates? {
-    transition kind == 10 {
-        true -> |interactions|::frame(@mutable level.objects, node.sprite),
-        false -> place(level, node, kind, width)
+    transition {
+        kind >= 12 && level.objects.pending != 0 -> false,
+        kind == 13 -> |scrappy|::add_page(@mutable level.encounter, node.sprite),
+        kind == 12 && level.encounter.actor.index == 0 -> {
+            level.encounter.actor = |nodes|::insert(@mutable level.scene, node);
+            level.encounter.start_x = node.position.x * 2.0;
+            level.encounter.start_y = node.position.y * 2.0;
+            transition { _ -> (level.encounter.actor.index != 0) }
+        },
+        kind == 12 -> false,
+        kind == 10 -> |interactions|::frame(@mutable level.objects, node.sprite),
+        _ -> place(level, node, kind, width)
     }
 }
 
@@ -183,6 +208,10 @@ public machine begin(level: @mutable Level, profile: u64) terminates? {
 }
 
 public machine resume(level: @mutable Level, profile: u64, saved_x: u16) terminates? {
+    restore(level, profile, saved_x, false);
+}
+
+public machine restore(level: @mutable Level, profile: u64, saved_x: u16, joined: bool) terminates? {
     level.profile = profile;
     level.punch = false;
     level.attacking = false;
@@ -198,6 +227,8 @@ public machine resume(level: @mutable Level, profile: u64, saved_x: u16) termina
     level.jump = false;
     level.velocity_y = 0.0;
     level.grounded = false;
+    let floor: f32 = ground(level, level.position.x) + 176.0;
+    |scrappy|::reset(@mutable level.encounter, joined, level.position.x, floor);
     tick(level, 0.0);
     let player: u64 = level.player.index;
     transition player > 0 && player < 4096 {
@@ -208,13 +239,13 @@ public machine resume(level: @mutable Level, profile: u64, saved_x: u16) termina
 
 // Physics uses full logical pixels. The scene uses half-resolution artwork.
 public machine tick(level: @mutable Level, dt: f32) terminates? {
-    let dx: f32 = match level.left == level.right {
+    let dx: f32 = match level.encounter.active || level.left == level.right {
         true -> 0.0,
         false -> match level.left { true -> -600.0, false -> 600.0 }
     };
     let x: f32 = clamp(level.position.x + dx * dt, 64.0, level.width - 64.0);
     let floor: f32 = ground(level, x) + 112.0 + 64.0;
-    let launch: bool = level.jump && level.grounded;
+    let launch: bool = level.jump && level.grounded && !level.encounter.active;
     let vy: f32 = match launch {
         true -> 720.0,
         false -> clamp(level.velocity_y - level.gravity * dt, -840.0, 720.0)
@@ -232,7 +263,7 @@ public machine tick(level: @mutable Level, dt: f32) terminates? {
 
 machine interact(level: @mutable Level, dt: f32) terminates? {
     let elapsed: f32 = level.attack_time + dt;
-    let start: bool = level.punch && !level.attacking;
+    let start: bool = level.punch && !level.attacking && !level.encounter.active;
     level.attacking = start || (level.attacking && elapsed < 0.45);
     level.attack_time = match start || !level.attacking { true -> 0.0, false -> elapsed };
     level.punch = false;
@@ -245,6 +276,7 @@ machine interact(level: @mutable Level, dt: f32) terminates? {
                 striking: level.attacking && level.attack_time >= 0.2 && level.attack_time < 0.35
             };
             |interactions|::update(@mutable level.objects, @mutable level.scene, actor, dt, false);
+            |scrappy|::tick(@mutable level.encounter, @mutable level.scene, actor.x, actor.y, actor.facing_left, dt);
         },
         false -> {}
     }
@@ -270,12 +302,25 @@ public machine render(level: @Level, pixels: @mutable [u32], arena: @|sprites|::
     let size: |renderer|::Size = |renderer|::Size { width: 960, height: 540 };
     let lens: |camera|::Camera = |camera|::perspective(level.eye);
     |renderer|::render(pixels, size, @level.scene, arena, pool, lens);
+    let page: u64 = |scrappy|::page(@level.encounter);
+    transition page > 0 && page <= 6 {
+        true -> {
+            mutable panel: |renderer|::Draw;
+            panel.sprite = level.encounter.pages[page - 1];
+            panel.x = 88;
+            panel.y = 414;
+            panel.opacity = 255;
+            |renderer|::blit(pixels, size, arena, pool, panel);
+        },
+        false -> {}
+    }
 }
 
 // Clip order in the SQA pack is Idle, Walk, Jump, AttackOverworldPunch. As in the Rust
 // platformer system, the descending arc resumes locomotion immediately.
 public machine motion_clip(level: @Level) -> u64 {
     transition {
+        level.encounter.active -> 0,
         level.attacking -> 3,
         !level.grounded && level.velocity_y > 0.01 -> 2,
         level.left != level.right -> 1,

@@ -102,7 +102,8 @@ The forest packer reads `Zone_1_0.tmx`, extracts the upper chain of its
 blue-grass polygon, and prepares textured terrain and individual decor
 sprites. It also reads Squally's Spriter rig and packs the Idle, Walk,
 Jump and AttackOverworldPunch keyframes with one texture per part. Rebuild
-the SQM2 map and SQA2 motion packs with `Prepare-Forest.ps1`.
+the SQM2 map and SQA2 motion packs with `Prepare-Forest.ps1`. The packer
+also reads English quest text from `Data/Strings` beside `Resources`.
 
 The tutorial totem displays a hint on approach. Face the cage just to
 its right and press Space at close range. The punch lasts 450 ms and
@@ -110,6 +111,15 @@ can break the cage between 200 and 350 ms. Each cage reuses its three
 part nodes and a shared 16-frame effect. Pieces follow short arcs and
 disappear after one second. They have no collision bodies yet. The cage
 resets on map entry.
+
+Continue right to meet Scrappy. Movement pauses during the encounter.
+Lines advance automatically, or press Enter or Space to advance a line.
+After joining, Scrappy follows Squally and the party notice points toward
+town. The town route is still pending. Leaving during the scene restarts
+it on return. Recruitment is saved on leaving the map or closing the game.
+Existing SQP1 saves load without Scrappy and upgrade to SQP2 on the first
+save after recruitment. If an older save starts beyond the trigger, walk
+back toward the center of the map to meet Scrappy.
 
 Omega interpolates part positions, scales and shortest-arc rotations
 into a contiguous span of nodes. The title uses a mirrored, half-speed
@@ -120,13 +130,13 @@ does not support arbitrary timeline swaps or nonlinear curves yet.
 Omega loads the scene into a node arena, tiles the waterfall layers and
 updates movement, floor contact and the camera in logical map coordinates.
 The current collision model handles one continuous floor. It does not
-implement arbitrary polygons, obstacles, triggers or portals yet.
+implement arbitrary polygons, obstacles, general triggers or portals yet.
 
-This is an exploration build. The ship intro, NPCs, combat,
+This is an exploration build. The ship intro, other NPCs, combat,
 audio, inventory and other menu destinations are pending.
 
 The Omega tests cover profile selection, map decoding, slopes, jump and
 landing, camera bounds, respawn, save validation, clip changes, looping,
 rotated pixels and tutorial interactions. The Windows smoke test runs with
 isolated packs and saves. It exercises menu paths, slot isolation, restoration across launches,
-write failure and retry, damaged saves, deletion and slot reuse.
+write failure and retry, damaged saves, deletion, slot reuse and recruitment across launches.

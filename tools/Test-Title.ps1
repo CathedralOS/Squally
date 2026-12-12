@@ -63,7 +63,11 @@ try {
         Copy-Item -LiteralPath (Join-Path $directory $pack) -Destination $fixture
     }
     $first = Join-Path $fixture 'omega-1.sqp'
-    foreach ($trip in 1,2,3,4,5,6) {
+    foreach ($trip in 1,2,3,4,5,6,7,8) {
+        if ($trip -eq 7) {
+            # SQP1 at logical X 4340, inside the TMX meet-scrappy trigger.
+            [IO.File]::WriteAllBytes($first, [byte[]](83,81,80,49,244,16,11,239))
+        }
         if ($trip -eq 5) {
             $badSlot = Join-Path $fixture 'omega-2.sqp'
             [IO.File]::WriteAllBytes($badSlot, [byte[]](83,81,80,49,128,0,1,2))
@@ -101,6 +105,32 @@ try {
             Send-TitleMessage $window 514 160 414
             Start-Sleep -Milliseconds 450
             if ($game.HasExited) { throw "Title controls active behind selector on trip $trip" }
+            if ($trip -ge 7) {
+                Send-TitleClick $window 480 174
+                Start-Sleep -Milliseconds 350
+                if (![TitleTest]::PostMessage($window, 256, 68, 0)) { throw 'Move failed' }
+                Start-Sleep -Milliseconds 350
+                if (![TitleTest]::PostMessage($window, 257, 68, 0)) { throw 'Stop failed' }
+                if ($trip -eq 7) {
+                    Start-Sleep -Milliseconds 1900
+                    foreach ($key in 32,13,32,13,32) {
+                        if (![TitleTest]::PostMessage($window, 256, $key, 0)) { throw 'Dialogue input failed' }
+                        Start-Sleep -Milliseconds 140
+                    }
+                    Start-Sleep -Milliseconds 3500
+                }
+                if (![TitleTest]::PostMessage($window, 16, 0, 0)) { throw 'Close failed' }
+                if (!$game.WaitForExit(10000) -or $game.ExitCode -ne 0) { throw 'Encounter exit failed' }
+                $party = [IO.File]::ReadAllBytes($first)
+                if ($party.Length -ne 10 -or $party[3] -ne 50 -or $party[8] -ne 1 -or $party[9] -ne 254) {
+                    throw 'Scrappy recruitment was lost'
+                }
+                $position = [BitConverter]::ToUInt16($party,4)
+                if ($trip -eq 7 -and $position -ne 4340) { throw 'Moved during dialogue' }
+                if ($trip -eq 8 -and $position -le 4340) { throw 'Encounter replayed on resume' }
+                Write-Output "Scrappy party check $trip passed at X=$position"
+                continue
+            }
             if ($trip -eq 6) {
                 $third = Join-Path $fixture 'omega-3.sqp'
                 $original = [IO.File]::ReadAllBytes($third) -join ','
