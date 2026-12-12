@@ -2,7 +2,6 @@ param([string]$Resources = $env:SQUALLY_RESOURCES)
 if (!$Resources) { $Resources = "$PSScriptRoot/../../Squally/Resources" }
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
-. "$PSScriptRoot/Hexus.ps1"
 function Write-GuanoGate($Object, $X, $Y) {
     $trigger = $map.objectgroup.object | Where-Object { $_.name -eq 'trigger' -and $_.properties.property.value -contains 'explain-door' }
     $helper = $map.objectgroup.object | Where-Object name -eq 'guano'
@@ -1104,12 +1103,7 @@ function Write-Zone([int]$Zone) {
             $elriel = Read-GuildString 'Entities/Names/Npcs/EndianForest/Elriel'
             Write-Objective (Read-GuildString 'Objectives/EndianForest/EF_FindElriel').Replace('%s1',$elriel) 42
         }
-        if ($Zone -eq 5) { Write-Hexus 'Sarude' }
-        if ($Zone -eq 6) { Write-Hexus 'Alder' }
-        if ($Zone -eq 7) { Write-Hexus 'Aster' }
-        if ($Zone -eq 8) { Write-Hexus 'Necron' }
         if ($Zone -eq 9) {
-            Write-Hexus 'Igneus'
             $sarude = Read-GuildString 'Entities/Names/Npcs/DataMines/Sarude'
             $hexus = Read-GuildString '../Hexus/Hexus'
             Write-Objective (Read-GuildString 'Objectives/EndianForest/EF_BeatSarude').Replace('%s1',$sarude).Replace('%s2',$hexus) 42

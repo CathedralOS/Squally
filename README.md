@@ -126,9 +126,10 @@ eight-byte fingerprint before reusing a sprite handle. Keep the twelve
 maps from the same build together. Profile saves are independent.
 
 The forest drawing step stages BGRA layers in `tools/forest/build`.
-The Omega packer renders Lycan's loot, Guano's puzzle and their dialogue from
-source assets, publishes SQM3 files and removes the staged layers
-on success. Exit codes 10 through 21 identify the failed map in load order.
+The Omega packer renders the five Hexus boards, cards, lessons and
+rewards, along with Lycan's loot, Guano's puzzle and their dialogue.
+It shares identical overlay textures across rooms, publishes SQM3
+files and removes the staged layers on success. Exit codes 10 through 21 identify the failed map in load order.
 Rerun the drawing step before retrying a failed batch. Run the encoder
 before checking the whole workspace because the raw layers can exceed
 the compiler's source size limit.
