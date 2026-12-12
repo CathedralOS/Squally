@@ -1,0 +1,84 @@
+use {omega}/language/core/float/float_operations.omg as floats;
+
+// Views into the UTF-8 export. The caller bounds a search to a parent
+// element. Spriter and Tiled write double-quoted attributes.
+public data Span [copy] {
+    start: u64;
+    end: u64;
+}
+
+public machine find(src: @[u8], start: u64, end: u64, needle: @[u8]) -> u64 terminates? {
+    transition {
+        start >= end || end > src.length || needle.length == 0 -> end,
+        start < end && end <= src.length && needle.length > 0 && needle.length <= end - start && src[start] == needle[0]
+            && @src[start..start + needle.length] == needle -> start,
+        _ -> find(src,start + 1,end,needle)
+    }
+}
+
+public machine tag(src: @[u8], start: u64, end: u64, name: @[u8]) -> Span terminates? {
+    let pos: u64 = find(src,start,end,name);
+    let last: u64 = find(src,pos,end,">");
+    transition {
+        pos < last && last < end -> Span { start: pos, end: last + 1 },
+        _ -> Span { start: end, end: end }
+    }
+}
+
+public machine attr(src: @[u8], node: Span, name: @[u8]) -> Span terminates? {
+    let p: u64 = find(src,node.start,node.end,name);
+    transition {
+        p < node.end && name.length <= node.end - p -> {
+            let first: u64 = p + name.length;
+            let last: u64 = find(src,first,node.end,"\"");
+            transition {
+                last < node.end -> Span { start: first, end: last },
+                _ -> Span { start: 0, end: 0 }
+            }
+        },
+        _ -> Span { start: 0, end: 0 }
+    }
+}
+
+public machine equals(src: @[u8], s: Span, text: @[u8]) -> bool {
+    s.start < s.end && s.end <= src.length && @src[s.start..s.end] == text
+}
+
+public machine integer(src: @[u8], node: Span, key: @[u8], fallback: u64) -> u64 terminates? {
+    let s: Span = attr(src,node,key);
+    transition {
+        s.start < s.end -> digits(src,s.start,s.end,0),
+        _ -> fallback
+    }
+}
+
+machine digits(src: @[u8], i: u64, end: u64, value: u64) -> u64 terminates? {
+    transition {
+        i == end -> value,
+        i < end && end <= src.length && src[i] >= 48 && src[i] <= 57 && value <= 99999999 ->
+            digits(src,i + 1,end,value * 10 + (src[i] as u64) - 48),
+        _ -> 1000000000
+    }
+}
+
+public machine number(src: @[u8], node: Span, key: @[u8], fallback: f64) -> f64 terminates? {
+    let s: Span = attr(src,node,key);
+    transition {
+        s.start < s.end && s.end <= src.length && src[s.start] == 45 -> (0.0 - decimal(src,s.start + 1,s.end,0.0,0.0)),
+        s.start < s.end -> decimal(src,s.start,s.end,0.0,0.0),
+        _ -> fallback
+    }
+}
+
+// Accumulate the fixed-point digits before dividing so subpixel pivots
+// are rounded only once.
+machine decimal(src: @[u8], i: u64, end: u64, value: f64, scale: f64) -> f64 terminates? {
+    transition {
+        i == end && scale == 0.0 -> value,
+        i == end -> (value / scale),
+        i < end && end <= src.length && src[i] == 46 && scale == 0.0 -> decimal(src,i + 1,end,value,1.0),
+        i < end && end <= src.length && src[i] >= 48 && src[i] <= 57 ->
+            decimal(src,i + 1,end,value * 10.0 + (|floats|::F64::from_u8(src[i]) - 48.0),scale * 10.0),
+        _ -> 1000000000.0
+    }
+}
