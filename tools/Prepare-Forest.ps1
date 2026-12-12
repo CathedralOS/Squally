@@ -3,7 +3,17 @@ if (!$Resources) { $Resources = "$PSScriptRoot/../../Squally/Resources" }
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
 . "$PSScriptRoot/Hexus.ps1"
-. "$PSScriptRoot/Guano.ps1"
+function Write-GuanoGate($Object, $X, $Y) {
+    $trigger = $map.objectgroup.object | Where-Object { $_.name -eq 'trigger' -and $_.properties.property.value -contains 'explain-door' }
+    $helper = $map.objectgroup.object | Where-Object name -eq 'guano'
+    if (!$trigger -or !$helper -or $Object.properties.property.value -notcontains 'mul-door-unlocked') { throw 'Missing Guano rescue route' }
+    foreach ($field in 52,$trigger.x,([double]$trigger.x+[double]$trigger.width),$X,$Y,([double]$helper.x+[double]$helper.width/2),$floor[0].Y) {
+        $writer.Write([uint16][double]$field)
+    }
+    $base = 'Objects/Doors/PuzzleDoor'
+    Write-Decor "$base/Gate/Gate" 53 $X ($Y-128) 0
+    Write-Decor "$base/Gate/Front" 2 $X ($Y-24) 0
+}
 $art = (Resolve-Path "$Resources/Private/Platformer").Path
 $dest = Join-Path $PSScriptRoot '../squally/build'
 $staging = Join-Path $PSScriptRoot "forest/build"

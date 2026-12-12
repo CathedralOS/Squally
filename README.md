@@ -126,7 +126,7 @@ eight-byte fingerprint before reusing a sprite handle. Keep the twelve
 maps from the same build together. Profile saves are independent.
 
 The forest drawing step stages BGRA layers in `tools/forest/build`.
-The Omega packer renders Lycan's dialogue, hints and loot directly from
+The Omega packer renders Lycan's loot, Guano's puzzle and their dialogue from
 source assets, publishes SQM3 files and removes the staged layers
 on success. Exit codes 10 through 21 identify the failed map in load order.
 Rerun the drawing step before retrying a failed batch. Run the encoder
