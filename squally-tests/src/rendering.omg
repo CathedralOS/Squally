@@ -1,0 +1,95 @@
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {squally_engine}/src/rendering/renderer.omg;
+use {squally_engine}/src/rendering/sprites.omg;
+
+machine expect(ok: bool) crashes? Trap {
+    transition ok {
+        true -> {},
+        false -> { crash Trap; }
+    }
+}
+
+public machine check() terminates? crashes? Trap {
+    mutable arena: |sprites|::SpriteArena;
+    mutable pool: [u32; 5];
+    // Same RGBA fixture as the Rust sprite scan-line test.
+    let bytes: [u8; 16] = [100,50,25,255, 100,50,25,128, 100,50,25,0, 200,100,50,64];
+    let h: |sprites|::SpriteHandle = |sprites|::upload(@mutable arena, @mutable pool[..], 2, 2, @bytes[..]);
+    expect(h.index == 1 && !arena.sprites[1].opaque);
+    expect(pool[0] == 0xFF643219 && pool[1] == 0x8032190D);
+    expect(pool[2] == 0 && pool[3] == 0x4032190D);
+
+    let short: |sprites|::SpriteHandle = |sprites|::upload(@mutable arena, @mutable pool[..], 1, 1, @bytes[0..3]);
+    let full: |sprites|::SpriteHandle = |sprites|::upload(@mutable arena, @mutable pool[..], 2, 2, @bytes[..]);
+    expect(short.index == 0 && full.index == 0 && arena.used == 4 && arena.count == 1 && pool[4] == 0);
+    let blue: [u8; 4] = [0,0,255,255];
+    let bg: |sprites|::SpriteHandle = |sprites|::upload(@mutable arena, @mutable pool[..], 1, 1, @blue[..]);
+    expect(bg.index == 2 && arena.sprites[2].opaque && arena.sprites[2].offset == 4);
+    expect(|renderer|::blend(0xFFFF0000, 0x0000FF, 128) == 0x80007F);
+    expect(|renderer|::blend(0x8032190D, 0x0000FF, 128) == 0x190DC6);
+
+    clipping(@arena, @pool[..], h);
+    layers(@arena, @pool[..], bg, h);
+}
+
+machine clipping(arena: @|sprites|::SpriteArena, pool: @[u32], h: |sprites|::SpriteHandle) terminates? crashes? Trap
+requires pool.length >= 3 {
+    mutable frame: [u32; 5];
+    frame[2] = 0x123456;
+    frame[4] = 0xDEAD;
+    let size: |renderer|::Size = |renderer|::Size { width: 2, height: 2 };
+    mutable draw: |renderer|::Draw;
+    draw.sprite = h;
+    draw.opacity = 255;
+    |renderer|::blit(@mutable frame[..], size, arena, pool, draw);
+    expect(frame[0] == 0x643219 && frame[1] == 0x32190D);
+    expect(frame[2] == 0x123456 && frame[3] == 0x32190D);
+    draw.x = -1;
+    draw.y = -1;
+    draw.flip_x = true;
+    draw.flip_y = true;
+    frame[0] = 0;
+    |renderer|::blit(@mutable frame[..], size, arena, pool, draw);
+    expect(frame[0] == 0x643219 && frame[1] == 0x32190D && frame[2] == 0x123456);
+    draw.flip_x = false;
+    draw.flip_y = false;
+    draw.x = 1;
+    draw.y = 1;
+    |renderer|::blit(@mutable frame[..], size, arena, pool, draw);
+    expect(frame[3] == 0x643219 && frame[4] == 0xDEAD);
+    draw.x = 0;
+    draw.y = 0;
+    frame[0] = 42;
+    |renderer|::blit(@mutable frame[0..3], size, arena, pool, draw);
+    |renderer|::blit(@mutable frame[..], size, arena, @pool[0..3], draw);
+    draw.x = 2147483647;
+    |renderer|::blit(@mutable frame[..], size, arena, pool, draw);
+    expect(frame[0] == 42 && frame[4] == 0xDEAD);
+}
+
+machine layers(arena: @|sprites|::SpriteArena, pool: @[u32], bg: |sprites|::SpriteHandle, h: |sprites|::SpriteHandle) terminates? crashes? Trap {
+    mutable scene: |nodes|::NodeArena;
+    mutable frame: [u32; 6];
+    let size: |renderer|::Size = |renderer|::Size { width: 3, height: 2 };
+    mutable root: |nodes|::Node;
+    root.position.x = 0.3;
+    let parent: |nodes|::NodeHandle = |nodes|::insert(@mutable scene, root);
+    mutable backdrop: |nodes|::Node;
+    backdrop.position.x = 2.0;
+    backdrop.sprite = bg;
+    backdrop.opacity = 255;
+    let layer: |nodes|::NodeHandle = |nodes|::insert(@mutable scene, backdrop);
+    mutable actor: |nodes|::Node;
+    actor.parent = parent;
+    actor.position.x = 0.3;
+    actor.sprite = h;
+    actor.opacity = 255;
+    let player: |nodes|::NodeHandle = |nodes|::insert(@mutable scene, actor);
+    |renderer|::render(@mutable frame[..], size, @scene, arena, pool);
+    expect(frame[0] == 0 && frame[1] == 0x643219 && frame[2] == 0x32198C);
+    expect(frame[3] == 0 && frame[4] == 0 && frame[5] == 0x32190D);
+    let span: |nodes|::HandleSpan = |nodes|::HandleSpan { first: player, length: 1 };
+    |nodes|::move_span(@mutable scene, span, layer, false);
+    |renderer|::render(@mutable frame[..], size, @scene, arena, pool);
+    expect(frame[2] == 0x0000FF);
+}
