@@ -131,13 +131,14 @@ if the write fails. Forced exits can lose progress since the last save.
 
 The forest packer reads `Zone_1_0.tmx` through `Zone_1_3.tmx`, seven
 guild maps, the three streets and eastern slope of `Town_Main.tmx`,
-`Home_Gramps.tmx`, `Town_Liana_Entrance.tmx`, `Town_Liana.tmx` and the first
-path and rear chest route in `Zone_2_0.tmx`. It extracts the
+`Home_Gramps.tmx`, `Town_Liana_Entrance.tmx`, `Town_Liana.tmx` and the main path through the
+east bank, the rear chest route and the high trail in `Zone_2_0.tmx`. It extracts the
 floor and ceiling edges and prepares terrain and decor sprites. It reads
-Spriter `Animations.scml` files for all five
+Spriter `Animations.scml` files for all seven
 standalone characters and the residents embedded in the maps. It resolves
 bone transforms and pivots one pose at a time, sharing part textures across
-clips. Squally uses Idle, Walk, Jump, AttackOverworldPunch, Swim and SwimVertical.
+clips. Squally uses Idle, Walk, Jump, AttackOverworldPunch, Swim, SwimVertical,
+AttackPunch and ThrowItem.
 The importer
 expects the current Spriter export format with contiguous timeline IDs,
 ordered object references and fixed-point decimal attributes. Rebuild the
@@ -454,7 +455,7 @@ The editor pauses the timer. Surviving enemies take turns responding
 to punches. Victory autosaves. Quitting mid-fight restarts the encounter
 on Continue.
 
-On your turn in the high trail fight, press P or click the flask below
+On your turn in either Sullen Forest fight, press P or click the flask below
 the MP bar to throw a potion to Squally. You can do this before reaching
 the Quick Potion totem. The fight pauses while you choose. Confirming
 spends one potion and one turn. Squally winds up for 0.2 seconds, then
@@ -473,6 +474,19 @@ the lever by the far wall. Once the three sections rise, walk left to
 Bridge C and press V to cross to the eastern bank. Press V there to
 return, walk off the bank to the left to drop into the shaft, or press R
 to recall to the last forest stone. The lever and crossings autosave.
+
+Walk right from Bridge C to face the Orc Warrior (23 HP) and Troll
+(38 HP). The Troll starts selected. Press Left to target the Warrior
+when approaching from the bridge. Each enemy uses a separate healing
+flask. Edit each with DEC. The Warrior can throw once before running
+out of mana for another throw. Use ADD to reverse the Troll’s Fortitude
+for the rest of its 16-second duration. The Troll can renew it.
+
+Bring health potions from the rear and island chests. Save Pound for
+the Troll while Fortitude is reversed. Winning grants 44 XP, 2–4 IOUs
+and an independent roll from the same material pools as the Ogre.
+The path continues down the slope to the next terrain point.
+
 Walking into the potion totem unlocks Quick Potion for this profile.
 Click the flask in the upper left or press P outside combat. The game
 pauses while you choose. Click a row or use Up/Down and Enter to drink.
@@ -540,6 +554,11 @@ fight or after a legacy victory. Older profiles unlock the menu on
 contact with the totem. Life stones, respawning and changing maps
 restore both stats. Continuing an interrupted battle resets both stats.
 
+The first east bank victory upgrades the profile to 42-byte SQPL.
+It preserves the SQPK fields and adds the Warrior’s payout in bytes
+38–39 and their complements in bytes 40–41. A valid payout marks the
+encounter cleared. Hold I to see both encounters’ rewards.
+
 The lower wind tunnel, drops from the upper street, the docks,
 the rest of Sullen Forest, the rest of Elriel’s quest,
 the palace’s other exits, wind editing, foreground cells with
@@ -554,6 +573,7 @@ Walk resumes on descent. SQAS adds Swim and SwimVertical to the four
 SQA2 clips and shares their part order. SQAC adds AttackPunch for combat.
 SQAT extends that rig with ThrowItem. The orc, troll and ogre use
 SQA3 to change draw order between clips while reusing part textures.
+The Warrior uses SQAB to keep AttackThrow and ThrowItem separate.
 The guild, prison and gauntlet maps embed SQAI rigs for stationary residents
 and SQAW rigs for pacing characters. Idle and Walk share part textures.
 The high trail lever uses an SQAL rig with Idle, PullBack and Reset clips.
@@ -574,7 +594,7 @@ audio, inventory and other menu destinations are pending.
 
 The Omega tests cover profile selection, map decoding, slopes, jump and
 landing, camera bounds, respawn, save validation, clip changes, looping,
-rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 200 scenarios.
+rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 203 scenarios.
 A nonzero exit identifies the failed trip. Codes 1000–1005 indicate a setup,
 startup probe or cleanup failure. Each run uses
 isolated packs and saves. It exercises menu paths, slot isolation, restoration across launches,
@@ -629,7 +649,7 @@ High trail trips check both directions of Bridge B, the tunnel below,
 the trail boundaries, recall with either or neither stone active and a
 round trip that preserves both chest rewards and the IOU. Bridge C trips
 check both locked entrances, lever autosave, crossing both ways after
-reload, the eastern bank boundary and recall to the island. The group
+reload, the eastern bank approach and recall to the island. The group
 fight trips check defeat, mid-fight reload, both hacks, victory autosave,
 walking past the cleared encounter and raising the bridge afterward.
 They compare the payout across reloads and check both a legacy victory
@@ -638,3 +658,6 @@ trips check totem unlock, paused movement and recall, both input paths,
 potion consumption across reloads and refusal at full HP or MP.
 The combat potion trips start with 5 HP and 4 MP, throw both potions,
 use Pound, win the fight and check inventory and the locked totem on reload.
+East bank trips continue from an old save at the previous boundary, defeat
+the Warrior and Troll, walk past them after reloading and recall to the
+island with both payouts intact.

@@ -17,7 +17,14 @@ public data Ally {
 }
 
 public data Battle {
-    ogre: bool;
+    party: bool;
+    warrior: bool;
+    leader_flask: bool;
+    ally_flask: bool;
+    axe: bool;
+    player_x: f32;
+    player_y: f32;
+    spent: bool;
     loot: u16;
     ally: Ally;
     left: f32;
@@ -26,7 +33,7 @@ public data Battle {
     top: f32;
     x: f32;
     y: f32;
-    textures: [|sprites|::SpriteHandle; 32];
+    textures: [|sprites|::SpriteHandle; 33];
     troll: bool;
     shield: |nodes|::NodeHandle;
     buff_time: f32;
@@ -63,7 +70,7 @@ public data Battle {
 
 public machine texture(b: @mutable Battle, sprite: |sprites|::SpriteHandle) -> bool {
     let i: u64 = b.loaded;
-    transition i < 32 {
+    transition i < 33 {
         true -> {
             b.textures[i] = sprite;
             b.loaded = i + 1;
@@ -75,7 +82,8 @@ public machine texture(b: @mutable Battle, sprite: |sprites|::SpriteHandle) -> b
 
 public machine complete(b: @Battle) -> bool {
     let ready: bool = match {
-        b.ogre -> !b.troll && !b.orc && b.loaded == 32,
+        b.warrior -> b.party && !b.troll && !b.orc && b.loaded == 33,
+        b.party -> !b.troll && !b.orc && b.loaded == 32,
         b.troll -> !b.orc && b.loaded == 27,
         b.orc -> b.loaded == 15 && b.lanterns == 2,
         _ -> b.loaded == 14
@@ -94,7 +102,7 @@ public machine bind(b: @mutable Battle, scene: @mutable |nodes|::NodeArena, rig:
     b.effect = |nodes|::insert(scene, root);
     transition {
         b.root.index == 0 || !ok || b.effect.index == 0 -> false,
-        b.troll || b.ogre -> {
+        b.troll || b.party -> {
             root.position.y = b.y * 0.5 + 34.0;
             root.sprite = b.textures[23];
             root.sprite_scale = 0.75;
@@ -119,7 +127,7 @@ machine ally_x(b: @Battle) -> f32 {
 }
 
 public machine target(b: @Battle) -> f32 {
-    match b.ogre && b.ally.selected { true -> ally_x(b), false -> b.x }
+    match b.party && b.ally.selected { true -> ally_x(b), false -> b.x }
 }
 
 // Defeated members stay in their final pose until the whole party falls.
@@ -141,7 +149,7 @@ public machine animate_ally(b: @mutable Battle, scene: @mutable |nodes|::NodeAre
             scene.nodes[id].position.x = match !b.active || b.won {
                 true -> -2048.0, false -> ally_x(b) * 0.5 + match b.ally.attacking { true -> reach * phase, false -> 0.0 }
             };
-            let clip: u64 = match { b.ally.hp == 0 -> 3, b.cast && b.pulses == 0 -> 1, b.ally.attacking -> 2, _ -> 0 };
+            let clip: u64 = match { b.ally.hp == 0 -> 3, b.ally.selected && b.cast && b.pulses == 0 -> 1, b.ally.attacking -> 2, _ -> 0 };
             let step: f32 = frame_step(rig,@b.ally.actor,clip,ms);
             transition b.active && !b.open {
                 true -> |animation|::play(rig,scene,@mutable b.ally.actor,clip,step,b.facing_left),
@@ -160,13 +168,13 @@ public machine animate(b: @mutable Battle, scene: @mutable |nodes|::NodeArena, r
     let fx: u64 = b.effect.index;
     transition id > 0 && id < 4096 && fx > 0 && fx < 4096 {
         true -> {
-            let remaining: f32 = match { b.ally.attacking -> 0.0, b.ogre -> b.counter * 1.25, b.troll -> b.counter * 1.15, _ -> b.counter };
+            let remaining: f32 = match { b.ally.attacking || b.axe -> 0.0, b.warrior -> b.counter * 1.15, b.party -> b.counter * 1.25, b.troll -> b.counter * 1.15, _ -> b.counter };
             let phase: f32 = match remaining > 0.4 { true -> 0.8 - remaining, false -> remaining };
             let lunge: f32 = match b.facing_left { true -> -170.0 * phase, false -> 170.0 * phase };
             scene.nodes[id].position.x = match b.won { true -> -2048.0, false -> b.x * 0.5 + lunge };
             let raw: u16 in |numeric|::Saturating = |floats|::U16::from_f32((0.5 - b.timer) * 46.0);
             let frame: u16 = raw as - |numeric|::Saturating;
-            let throwing: bool = (b.orc || b.troll || b.ogre) && b.cast && b.pulses == 0;
+            let throwing: bool = (b.orc || b.troll || b.party) && b.cast && b.pulses == 0;
             let t: f32 = match throwing { true -> (0.95 - b.timer) / 0.95, false -> 0.0 };
             let side: f32 = match b.facing_left { true -> -1.0, false -> 1.0 };
             scene.nodes[fx].position.x = target(b) * 0.5 + match throwing { true -> side * 50.0 * (1.0 - t), false -> 0.0 };
@@ -175,14 +183,17 @@ public machine animate(b: @mutable Battle, scene: @mutable |nodes|::NodeArena, r
             scene.nodes[fx].sprite = match throwing { true -> b.textures[14], false -> frames[(frame as u64) % 23] };
             scene.nodes[fx].opacity = match throwing || (b.cast && b.pulses > 0) { true -> 255, false -> 0 };
             scene.nodes[fx].flip_y = b.reversed;
+            projectile(b,scene,fx);
             let clip: u64 = match {
                 b.hp == 0 -> 3,
+                b.axe -> 1,
+                b.warrior && !b.ally.selected && throwing && b.timer > 0.15 -> 4,
                 (b.orc || b.troll) && b.cast && b.pulses == 0 && b.timer > 0.15 -> 1,
-                remaining > 0.0 || (!b.ogre && !b.orc && !b.troll && b.cast) -> 2,
-                b.ogre && b.active && b.buff_time > 10.9 -> 1,
+                remaining > 0.0 || (!b.party && !b.orc && !b.troll && b.cast) -> 2,
+                b.party && !b.warrior && b.active && b.buff_time > 10.9 -> 1,
                 _ -> 0
             };
-            let speed: f32 = match b.ogre && remaining > 0.0 { true -> 1.25, false -> 1.0 };
+            let speed: f32 = match { b.axe -> 1.5, b.warrior && remaining > 0.0 -> 1.15, b.party && remaining > 0.0 -> 1.25, _ -> 1.0 };
             let step: f32 = frame_step(rig,@b.actor,clip,ms * speed);
             transition !b.won && !b.open {
                 true -> |animation|::play(rig, scene, @mutable b.actor, clip, step, b.facing_left),
@@ -190,6 +201,23 @@ public machine animate(b: @mutable Battle, scene: @mutable |nodes|::NodeArena, r
             }
         },
         false -> {}
+    }
+}
+
+machine projectile(b: @Battle, scene: @mutable |nodes|::NodeArena, fx: u64)
+requires fx < 4096 {
+    transition b.axe && b.counter <= 0.25 {
+        true -> {
+            let t: f32 = 1.0 - b.counter * 4.0;
+            scene.nodes[fx].sprite = b.textures[32];
+            scene.nodes[fx].opacity = 255;
+            scene.nodes[fx].sprite_scale = 0.5;
+            scene.nodes[fx].position.x = (b.x + (b.player_x - b.x) * t) * 0.5;
+            scene.nodes[fx].position.y = (b.y + (b.player_y - b.y) * t) * 0.5 + 64.0 + 160.0 * t * (1.0 - t);
+            scene.nodes[fx].rotation_deg = 720.0 * t;
+            scene.nodes[fx].flip_y = false;
+        },
+        false -> { scene.nodes[fx].sprite_scale = 1.0; }
     }
 }
 
@@ -205,13 +233,15 @@ machine update_shield(b: @Battle, scene: @mutable |nodes|::NodeArena) {
             };
             let alpha: u16 in |numeric|::Saturating = |floats|::U16::from_f32(fade);
             let opacity: u16 = alpha as - |numeric|::Saturating;
+            let bearer: u16 = match b.warrior { true -> b.ally.hp, false -> b.hp };
+            scene.nodes[id].position.x = match b.warrior { true -> ally_x(b) * 0.5, false -> b.x * 0.5 };
             scene.nodes[id].opacity = match {
-                !b.active || b.hp == 0 || b.buff_time <= 0.0 -> 0,
-                b.ogre && opacity <= 255 -> opacity as u8,
+                !b.active || bearer == 0 || b.buff_time <= 0.0 -> 0,
+                b.party && !b.warrior && opacity <= 255 -> opacity as u8,
                 b.weakened -> 70,
                 _ -> 155
             };
-            scene.nodes[id].flip_y = !b.ogre && b.weakened;
+            scene.nodes[id].flip_y = (!b.party || b.warrior) && b.weakened;
         },
         false -> {}
     }
@@ -231,8 +261,12 @@ public machine reset(b: @mutable Battle, won: bool) {
     b.notice = 0.0;
     b.active = false;
     b.hp = maximum(b);
-    b.ally.hp = match b.ogre { true -> 11, false -> 0 };
-    b.ally.selected = b.ogre;
+    b.ally.hp = match { b.warrior -> 38, b.party -> 11, _ -> 0 };
+    b.leader_flask = false;
+    b.ally_flask = false;
+    b.axe = false;
+    b.spent = false;
+    b.ally.selected = b.party;
     b.ally.attacking = false;
     b.ally.next_turn = false;
     b.buff_time = 0.0;
@@ -258,7 +292,7 @@ public machine reset(b: @mutable Battle, won: bool) {
 
 machine maximum(b: @Battle) -> u16
 ensures result > 0 {
-    match { b.ogre -> 20, b.troll -> 38, b.orc -> 11, _ -> 1000 }
+    match { b.warrior -> 23, b.party -> 20, b.troll -> 38, b.orc -> 11, _ -> 1000 }
 }
 
 public machine approach(b: @mutable Battle, x: f32, y: f32, dt: f32, joined: bool, grounded: bool) {
@@ -267,7 +301,9 @@ public machine approach(b: @mutable Battle, x: f32, y: f32, dt: f32, joined: boo
     transition {
         b.won || b.x == 0.0 -> {},
         grounded && x >= b.x - 320.0 && x <= b.x + 320.0 && y >= b.y - 256.0 && y <= b.y + 512.0 -> {
-            b.buff_time = match { b.ogre -> 12.0, b.troll -> 16.0, _ -> 0.0 };
+            b.player_x = x;
+            b.player_y = y;
+            b.buff_time = match { b.warrior -> 16.0, b.party -> 12.0, b.troll -> 16.0, _ -> 0.0 };
             b.active = true;
             b.notice = 0.0;
         },
@@ -280,14 +316,14 @@ public machine approach(b: @mutable Battle, x: f32, y: f32, dt: f32, joined: boo
 }
 
 public machine can_throw(b: @Battle) -> bool {
-    b.active && b.ogre && !b.open && !b.cast && b.counter == 0.0 && b.punch == 0.0
+    b.active && b.party && !b.open && !b.cast && b.counter == 0.0 && b.punch == 0.0
         && b.item.remaining == 0.0 && (b.hp > 0 || b.ally.hp > 0)
 }
 
 public machine action(b: @mutable Battle, key: u64, eq: u16, mana: u16, seed: u64) -> u16 {
     transition {
         b.item.remaining > 0.0 -> mana,
-        b.ogre && eq >= 2 && (key == 32 || key == 70) && !b.open -> {
+        b.party && eq >= 2 && (key == 32 || key == 70) && !b.open -> {
             let pound: bool = key == 70;
             transition {
                 !b.active || (b.hp == 0 && b.ally.hp == 0) || b.counter > 0.0 || b.cast || b.punch > 0.0 -> mana,
@@ -307,19 +343,23 @@ public machine action(b: @mutable Battle, key: u64, eq: u16, mana: u16, seed: u6
     }
 }
 
+machine buff_alive(b: @Battle) -> bool {
+    match b.warrior { true -> b.ally.hp > 0, false -> b.hp > 0 }
+}
+
 public machine input(b: @mutable Battle, key: u64) {
     transition {
         !b.active || b.item.remaining > 0.0 || (b.hp == 0 && b.ally.hp == 0) || b.counter > 0.0 || (b.cast && b.reversed) -> {},
-        (b.troll || b.ogre) && b.hp > 0 && !b.cast && b.punch == 0.0 && b.buff_time > 0.0 && !b.weakened && (key == 9 || key == 27) -> {
+        (b.troll || b.party) && buff_alive(b) && !b.cast && b.punch == 0.0 && b.buff_time > 0.0 && !b.weakened && (key == 9 || key == 27) -> {
             b.open = !b.open && key == 9;
             b.typed = 0;
         },
-        b.open && (b.ogre || b.troll) && !b.cast && key == 13 && b.typed == 3 -> {
+        b.open && (b.party || b.troll) && !b.cast && key == 13 && b.typed == 3 -> {
             b.weakened = true;
             b.open = false;
         },
-        b.open && b.ogre && !b.cast -> { b.typed = |hacking|::edit(b.typed,key,83,85,66); },
-        b.open && b.troll && !b.cast -> { b.typed = |hacking|::edit(b.typed, key, 65, 68, 68); },
+        b.open && b.party && !b.warrior && !b.cast -> { b.typed = |hacking|::edit(b.typed,key,83,85,66); },
+        b.open && (b.troll || b.warrior) && !b.cast -> { b.typed = |hacking|::edit(b.typed, key, 65, 68, 68); },
         b.taught && b.cast && (key == 9 || key == 27) -> {
             b.open = !b.open && key == 9;
             b.typed = 0;
@@ -328,9 +368,9 @@ public machine input(b: @mutable Battle, key: u64) {
             b.reversed = true;
             b.open = false;
         },
-        b.open && (b.orc || b.troll || b.ogre) -> { b.typed = |hacking|::edit(b.typed, key, 68, 69, 67); },
+        b.open && (b.orc || b.troll || b.party) -> { b.typed = |hacking|::edit(b.typed, key, 68, 69, 67); },
         b.open -> { b.typed = |hacking|::edit(b.typed, key, 83, 85, 66); },
-        b.ogre && !b.cast && b.punch == 0.0 && b.hp > 0 && b.ally.hp > 0 && (key == 37 || key == 39) -> {
+        b.party && !b.cast && b.punch == 0.0 && b.hp > 0 && b.ally.hp > 0 && (key == 37 || key == 39) -> {
             b.ally.selected = (key == 39) == b.facing_left;
         },
         !b.cast && b.punch == 0.0 && key == 32 -> { b.punch = 0.45; },
@@ -352,7 +392,7 @@ public machine tick(b: @mutable Battle, dt: f32) {
         b.hp == 0 && b.ally.hp == 0 && b.timer <= dt -> {
             b.active = false;
             b.won = true;
-            b.pending = b.troll || b.ogre;
+            b.pending = b.troll || b.party;
             b.notice = 3.0;
         },
         b.hp == 0 && b.ally.hp == 0 -> { b.timer = b.timer - dt; },
@@ -361,7 +401,7 @@ public machine tick(b: @mutable Battle, dt: f32) {
             transition b.item.remaining == 0.0 { true -> respond(b), false -> {} }
         },
         b.punch > dt -> { b.punch = b.punch - dt; },
-        b.ogre -> party_turn(b,dt),
+        b.party -> party_turn(b,dt),
         b.orc || b.troll -> enemy_turn(b, dt),
         b.punch > 0.0 -> {
             b.punch = 0.0;
@@ -399,6 +439,7 @@ machine flask(hp: u16, limit: u16, reversed: bool) -> u16 {
 machine respond(b: @mutable Battle) {
     transition {
         b.hp == 0 && b.ally.hp == 0 -> { b.timer = 0.6; },
+        b.warrior -> bank_response(b),
         b.ally.hp > 0 && b.ally.hp < 11 && !b.taught -> {
             b.taught = true;
             b.cast = true;
@@ -422,13 +463,53 @@ machine respond(b: @mutable Battle) {
     }
 }
 
+// The warrior spends four of five MP on its opening throw. The troll
+// owns Fortitude. Each enemy can use one flask after taking damage.
+machine bank_response(b: @mutable Battle) {
+    transition {
+        b.ally.hp > 0 && b.buff_time <= 0.0 -> {
+            b.buff_time = 16.0;
+            b.weakened = false;
+        },
+        (b.hp > 0 && b.hp < 23 && !b.leader_flask) || (b.ally.hp > 0 && b.ally.hp < 38 && !b.ally_flask) -> {
+            let ally: bool = b.hp == 0 || b.hp == 23 || b.leader_flask;
+            b.ally.selected = ally;
+            b.leader_flask = b.leader_flask || !ally;
+            b.ally_flask = b.ally_flask || ally;
+            b.cast = true;
+            b.taught = true;
+            b.typed = 0;
+            b.pulses = 0;
+            b.reversed = false;
+            b.timer = 0.95;
+        },
+        _ -> {
+            b.ally.attacking = b.ally.hp > 0 && (b.hp == 0 || b.ally.next_turn);
+            b.ally.next_turn = !b.ally.attacking;
+            b.axe = !b.ally.attacking && !b.spent;
+            b.spent = b.spent || b.axe;
+            b.counter = match b.ally.attacking || b.axe { true -> 0.8, false -> 0.8 / 1.15 };
+        }
+    }
+}
+
+machine ally_hit(b: @Battle) -> u16 {
+    match {
+        !b.warrior || b.buff_time <= 0.0 -> b.hit,
+        b.weakened && b.hit <= 65532 -> b.hit + 3,
+        b.hit > 3 -> b.hit - 3,
+        _ -> 0
+    }
+}
+
 // Each surviving enemy takes a turn in rotation. The grunt spends its
 // first turn after being hit on its one flask. Strength belongs to the ogre.
 machine party_turn(b: @mutable Battle, dt: f32) {
     transition {
         b.punch > 0.0 -> {
             b.punch = 0.0;
-            b.ally.hp = match { !b.ally.selected -> b.ally.hp, b.ally.hp > b.hit -> b.ally.hp - b.hit, _ -> 0 };
+            let hit: u16 = ally_hit(b);
+            b.ally.hp = match { !b.ally.selected -> b.ally.hp, b.ally.hp > hit -> b.ally.hp - hit, _ -> 0 };
             b.hp = match { b.ally.selected -> b.hp, b.hp > b.hit -> b.hp - b.hit, _ -> 0 };
             b.ally.selected = b.ally.hp > 0 && (b.ally.selected || b.hp == 0);
             respond(b);
@@ -436,9 +517,12 @@ machine party_turn(b: @mutable Battle, dt: f32) {
         b.cast && b.timer > dt -> { b.timer = b.timer - dt; },
         b.cast && b.pulses < 8 -> {
             b.pulses = b.pulses + 1;
-            b.ally.hp = flask(b.ally.hp,11,b.reversed);
-            b.cast = b.ally.hp > 0 && b.pulses < 8;
-            b.ally.selected = b.ally.hp > 0;
+            let limit: u16 = match b.warrior { true -> 38, false -> 11 };
+            b.ally.hp = match b.ally.selected { true -> flask(b.ally.hp,limit,b.reversed), false -> b.ally.hp };
+            b.hp = match b.ally.selected { true -> b.hp, false -> flask(b.hp,23,b.reversed) };
+            let alive: bool = match b.ally.selected { true -> b.ally.hp > 0, false -> b.hp > 0 };
+            b.cast = alive && b.pulses < 8;
+            b.ally.selected = b.ally.hp > 0 && (b.ally.selected || b.hp == 0);
             b.timer = match b.hp == 0 && b.ally.hp == 0 { true -> 0.6, false -> b.timer + 0.5 - dt };
         },
         b.counter > dt -> { b.counter = b.counter - dt; },
@@ -446,10 +530,12 @@ machine party_turn(b: @mutable Battle, dt: f32) {
             b.counter = 0.0;
             let slash: u16 = match b.turns { 0 -> 4, 1 -> 3, _ -> 5 };
             b.damage = match {
-                b.ally.attacking || b.buff_time <= 0.0 -> slash,
+                b.axe -> slash + 2,
+                b.warrior || b.ally.attacking || b.buff_time <= 0.0 -> slash,
                 b.weakened && slash >= 3 -> slash - 3,
                 _ -> slash + 3
             };
+            b.axe = false;
             b.ally.attacking = false;
             b.turns = match b.turns < 2 { true -> b.turns + 1, false -> 0 };
         },
@@ -509,7 +595,7 @@ public machine overlay(b: @Battle, health: u16, mana: u16, pixels: @mutable [u32
             status(b, health, pixels, arena, pool);
             skill(b,mana,pixels,arena,pool);
             transition {
-                b.open && (b.troll || b.ogre) && !b.cast && b.typed < 5 -> {
+                b.open && (b.troll || b.party) && !b.cast && b.typed < 5 -> {
                     |hacking|::draw(pixels, arena, pool, b.textures[20], 220, 161);
                     |hacking|::draw(pixels, arena, pool, b.textures[15 + b.typed], 284, 254);
                 },
@@ -521,7 +607,7 @@ public machine overlay(b: @Battle, health: u16, mana: u16, pixels: @mutable [u32
                 b.cast && b.reversed -> |hacking|::draw(pixels, arena, pool, b.textures[9], 330, 458),
                 b.cast && b.taught -> |hacking|::draw(pixels, arena, pool, b.textures[1], 88, 414),
                 b.cast -> |hacking|::draw(pixels, arena, pool, b.textures[8], 330, 458),
-                b.ogre && b.punch == 0.0 && (b.hp > 0 || b.ally.hp > 0) -> {
+                b.party && b.punch == 0.0 && (b.hp > 0 || b.ally.hp > 0) -> {
                     let index: u64 = match b.ally.selected { true -> 29, false -> 28 };
                     |hacking|::draw(pixels,arena,pool,b.textures[index],330,458);
                 },
@@ -529,14 +615,14 @@ public machine overlay(b: @Battle, health: u16, mana: u16, pixels: @mutable [u32
                 _ -> {}
             }
         },
-        (b.ogre || b.troll) && health == 0 -> |hacking|::draw(pixels, arena, pool, b.textures[25], 330, 458),
+        (b.party || b.troll) && health == 0 -> |hacking|::draw(pixels, arena, pool, b.textures[25], 330, 458),
         b.notice > 0.0 && b.won -> |hacking|::draw(pixels, arena, pool, b.textures[10], 330, 458),
         b.notice > 0.0 -> |hacking|::draw(pixels, arena, pool, b.textures[0], 88, 414),
         _ -> {}
     }
 
     machine skill(b: @Battle, mana: u16, pixels: @mutable [u32], arena: @|sprites|::SpriteArena, pool: @[u32]) terminates? {
-        transition b.ogre && !b.open {
+        transition b.party && !b.open {
             true -> {
                 |hacking|::draw(pixels,arena,pool,b.textures[31],18,63);
                 pips(b.textures[26],pixels,arena,pool,mana as u32,0,32,101);
@@ -546,10 +632,11 @@ public machine overlay(b: @Battle, health: u16, mana: u16, pixels: @mutable [u32
     }
 
     machine ally_status(b: @Battle, pixels: @mutable [u32], arena: @|sprites|::SpriteArena, pool: @[u32]) terminates? {
-        transition b.ogre {
+        transition b.party {
             true -> {
                 |hacking|::draw(pixels,arena,pool,b.textures[27],642,110);
-                let count: u32 = ((b.ally.hp as u32) * 16 + 10) / 11;
+                let limit: u32 = match b.warrior { true -> 38, false -> 11 };
+                let count: u32 = ((b.ally.hp as u32) * 16 + limit - 1) / limit;
                 pips(b.textures[12],pixels,arena,pool,count,0,656,141);
             },
             false -> {}
@@ -558,11 +645,11 @@ public machine overlay(b: @Battle, health: u16, mana: u16, pixels: @mutable [u32
 
     machine status(b: @Battle, health: u16, pixels: @mutable [u32], arena: @|sprites|::SpriteArena, pool: @[u32]) terminates? {
         ally_status(b,pixels,arena,pool);
-        transition b.troll || b.ogre {
+        transition b.troll || b.party {
             true -> {
                 |hacking|::draw(pixels, arena, pool, b.textures[24], 18, 16);
                 pips(b.textures[12], pixels, arena, pool, health as u32, 0, 32, 47);
-                transition b.buff_time > 0.0 && !b.cast && b.hp > 0 {
+                transition b.buff_time > 0.0 && !b.cast && buff_alive(b) {
                     true -> {
                         let label: u64 = match b.weakened { true -> 22, false -> 21 };
                         |hacking|::draw(pixels, arena, pool, b.textures[label], 642, 63);
