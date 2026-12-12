@@ -89,7 +89,7 @@ Start-Process ./Source/squally/build/omega-program.exe -WorkingDirectory ./Sourc
 ```
 
 The app reads `title.rgba`, `save-select.rgba`, `squally.sqa`, `dummy.sqa`, `orc.sqa`,
-`troll.sqa`, `guano.sqa`, `ogre.sqa`,
+`troll.sqa`, `guano.sqa`, `ogre.sqa`, `warrior.sqa`, `goblin.sqa`,
 `zone-1-0.sqm`, `zone-1-1.sqm`, `zone-1-2.sqm`, `zone-1-3.sqm`, `mages-guild.sqm`,
 `gauntlet-entrance.sqm`, `gauntlet-1.sqm`, `gauntlet-2.sqm`, `gauntlet-3.sqm`,
 `gauntlet-4.sqm`, `mages-prison.sqm`, `elbridge.sqm`, `gramps.sqm`,
@@ -136,7 +136,7 @@ guild maps, the three streets and eastern slope of `Town_Main.tmx`,
 horse and IOU ledges, the rear chest route and the high trail in `Zone_2_0.tmx`.
 The lower exit connects to the road and both levels of the temple in `Zone_2_1.tmx`. The packer extracts the
 floor and ceiling edges and prepares terrain and decor sprites. It reads
-Spriter `Animations.scml` files for all seven
+Spriter `Animations.scml` files for all eight
 standalone characters and the residents embedded in the maps. It resolves
 bone transforms and pivots one pose at a time, sharing part textures across
 clips. Squally uses Idle, Walk, Jump, AttackOverworldPunch, Swim, SwimVertical,
@@ -537,7 +537,7 @@ The troll carries one healing flask. During the cast, press Tab and
 enter DEC to drain up to 8 HP.
 
 The pair awards 47 XP, including the level 3 map’s catch-up bonus.
-Clearing all three forest parties brings the total to 182 XP. At 160
+Clearing the trail, east bank and waterfall brings the total to 182 XP. At 160
 XP Squally reaches level 3, refills to 20 HP and 10 MP, and gains a
 second point of bonus damage on punches and Pound.
 
@@ -583,8 +583,15 @@ Inside the temple, head left from the wooden bridge to the low end of
 the stairs. Cast the swim hack and hold W to rise through the stone.
 Jump right with W and D and press V beside the chest on the second
 step. Hold I to see its remaining materials and potions. Walk off the
-left edge to drop back into the passage. The goblin encounter and
-upper doors are still pending.
+left edge to drop back into the passage.
+
+Two mounted goblins guard the top step. Choose a target with Left or
+Right. Each rider has 17 HP and enough mana to cast Siphon Life once.
+During the spell, press Tab, type DEC and press Enter. Each remaining
+pulse drains one HP from the caster and heals Squally. Each cast has
+seven pulses, half a second apart. After casting, the riders counter
+with slashes for 3–5 damage. The pair awards 40 XP at level 3 or 50
+at level 2, plus materials and IOUs. The upper doors are still pending.
 
 Walking into the potion totem unlocks Quick Potion for this profile.
 Click the flask in the upper left or press P outside combat. The game
@@ -683,8 +690,8 @@ The completed shrine allows replays without another award.
 
 Winning the waterfall battle writes a 48-byte SQPR record. Bytes
 44–45 hold the little-endian drop roll and bytes 46–47 its complement.
-Byte 42 can be zero if the shrine is still unsolved. The three forest
-victories determine level 3 independently of the order of completion.
+Byte 42 can be zero if the shrine is still unsolved. Any three of the four forest
+party victories give Squally enough XP for level 3.
 Loading an earlier record leaves the waterfall encounter available.
 
 Room 10 identifies Merlin’s sanctum. The permanent Water Spellbook
@@ -724,6 +731,11 @@ Bytes 68–69 store the remaining chest items and the opened flag in
 the same format as the island chest. Bytes 70–71 hold their complements.
 Older profiles start with the temple chest closed.
 
+Defeating the goblin riders writes SQPY (76 bytes). The chest mask can
+be zero if the chest was skipped. Bytes 72–73 store the forest drop
+roll, and bytes 74–75 hold its complement. Reloading restores the
+reward and keeps the upper floor clear.
+
 The lower wind tunnel, drops from the upper street, the docks,
 the rest of Sullen Forest, the rest of Elriel’s quest,
 the palace’s other exits, wind editing, foreground cells with
@@ -736,8 +748,10 @@ into a contiguous span of nodes. The title uses a mirrored, half-speed
 Idle with a wooden wand. In the forest, Jump plays while rising. Idle or
 Walk resumes on descent. SQAS adds Swim and SwimVertical to the four
 SQA2 clips and shares their part order. SQAC adds AttackPunch for combat.
-SQAT extends that rig with ThrowItem. The orc, troll and ogre use
-SQA3 to change draw order between clips while reusing part textures.
+SQAT extends that rig with ThrowItem. The orc, troll, ogre and mounted
+goblin use SQA3 to change draw order between clips while reusing part
+textures. The importer resolves each SCML file ID within its folder
+before assigning a shared texture index to the rider and mount.
 The Warrior uses SQAB to keep AttackThrow and ThrowItem separate.
 The guild, prison and gauntlet maps embed SQAI rigs for stationary residents
 and SQAW rigs for pacing characters. Idle and Walk share part textures.
@@ -777,7 +791,7 @@ audio, inventory and other menu destinations are pending.
 
 The Omega tests cover profile selection, map decoding, slopes, jump and
 landing, camera bounds, respawn, save validation, clip changes, looping,
-rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 256 scenarios.
+rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 258 scenarios.
 A nonzero exit identifies the failed trip. Codes 1000–1005 indicate a setup,
 startup probe or cleanup failure. Each run uses
 isolated packs and saves. It exercises menu paths, slot isolation, restoration across launches,
@@ -867,6 +881,8 @@ Trips 252–254 swim onto the temple stairs, reload and jump up a step,
 then reload again and drop back to the lower passage.
 Trips 255–256 open the temple chest and verify its saved contents and
 unchanged save timestamp after a second interaction on reload.
+Trips 257–258 reverse both Siphon Life casts, defeat the riders and
+cross the cleared floor after a restart with the same drop roll.
 Temple road trips test dialogue movement locks, stone activation, autosave
 and local recall after a restart. The rear passage trips check both
 bridge endpoints, the IOU autosave, reloading and recall across layers.

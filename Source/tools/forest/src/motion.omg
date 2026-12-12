@@ -27,10 +27,16 @@ data Part [copy] {
 
 // All references are indices or spans into this import's SCML buffer.
 // Keep one pose live and write its quantized values before the next key.
+public data Catalog {
+    files: [|xml|::Span; 128];
+    ends: [u64; 128];
+    folders: u64;
+    count: u64;
+}
+
 public data Scratch {
     source: [u8; 1048576];
-    files: [|xml|::Span; 128];
-    file_count: u64;
+    catalog: Catalog;
     tracks: [Track; 128];
     track_count: u64;
     bones: [Transform; 64];
@@ -169,26 +175,96 @@ machine degrees(
     }
 }
 
-machine files(
-    s: @mutable Scratch,
-    start: u64,
-    end: u64,
-    i: u64
+// Spriter restarts file IDs in each folder. Flatten them before computing
+// draw permutations so a mount and its rider can both reference file zero.
+public machine index_files(
+    c: @mutable Catalog,
+    src: @[u8],
+    end: u64
 ) -> bool
     terminates?
 {
-    let node: |xml|::Span = |xml|::tag(@s.source[..], start, end, "<file ");
+    c.count = 0;
+    c.folders = 0;
+    transition end <= src.length {
+        true -> folders(c, src, 0, end),
+        false -> false
+    }
+}
+
+machine folders(
+    c: @mutable Catalog,
+    src: @[u8],
+    start: u64,
+    end: u64
+) -> bool
+    terminates?
+{
+    let node: |xml|::Span = |xml|::tag(src, start, end, "<folder ");
+    let id: u64 = c.folders;
     transition {
-        node.start == end && i > 0 -> {
-            s.file_count = i;
+        node.start == end -> (c.count > 0),
+        id < 128 && |xml|::integer(src, node, " id=\"", 128) == id -> {
+            let stop: u64 = |xml|::find(src, node.end, end, "</folder>");
+            let base: u64 = c.count;
+            transition stop < end && files(c, src, node.end, stop, base, base) {
+                true -> {
+                    c.ends[id] = c.count;
+                    c.folders = id + 1;
+                    transition {
+                        _ -> folders(c, src, stop, end)
+                    }
+                },
+                false -> false
+            }
+        },
+        _ -> false
+    }
+}
+
+public machine file_index(
+    c: @Catalog,
+    folder: u64,
+    id: u64
+) -> u64 {
+    transition folder < c.folders && folder < 128 && id < 128 {
+        true -> {
+            let base: u64 = match folder > 0 {
+                true -> c.ends[folder - 1],
+                false -> 0
+            };
+            transition base <= 128 && base + id < c.ends[folder] {
+                true -> (base + id),
+                false -> 128
+            }
+        },
+        false -> 128
+    }
+}
+
+machine files(
+    s: @mutable Catalog,
+    src: @[u8],
+    start: u64,
+    end: u64,
+    base: u64,
+    i: u64
+) -> bool
+    terminates?
+    requires i >= base
+{
+    let node: |xml|::Span = |xml|::tag(src, start, end, "<file ");
+    transition {
+        node.start == end -> {
+            s.count = i;
             transition {
                 _ -> true
             }
         },
-        i < 128 && node.start < end && |xml|::integer(@s.source[..], node, " id=\"", 128) == i -> {
+        i < 128 && node.start < end && |xml|::integer(src, node, " id=\"", 128) == i - base -> {
             s.files[i] = node;
             transition {
-                _ -> files(s, node.end, end, i + 1)
+                _ -> files(s, src, node.end, end, base, i + 1)
             }
         },
         _ -> false
@@ -296,12 +372,13 @@ machine add_part(
     reaches |d|::Native + |presentation|::SurfacePresentation
     terminates?
 {
-    let index: u64 = |xml|::integer(@s.source[..], key, " file=\"", 128);
+    let folder: u64 = |xml|::integer(@s.source[..], key, " folder=\"", 0);
+    let index: u64 = file_index(@s.catalog, folder, |xml|::integer(@s.source[..], key, " file=\"", 128));
     let hand: |xml|::Span = |xml|::attr(@s.source[..], timeline, " name=\"");
     let wand: bool = s.hero && |xml|::equals(@s.source[..], hand, "mainhand");
-    transition index < 128 && index < s.file_count {
+    transition index < 128 && index < s.catalog.count {
         true -> {
-            let file: |xml|::Span = s.files[index];
+            let file: |xml|::Span = s.catalog.files[index];
             let name: |xml|::Span = |xml|::attr(@s.source[..], file, " name=\"");
             let n: u64 = s.count;
             transition {
@@ -509,7 +586,7 @@ machine images(
         i < 32 && s.parts[i].file < 128 -> {
             let part: Part = s.parts[i];
             let file: u64 = s.parts[i].file;
-            let name: |xml|::Span = |xml|::attr(@s.source[..], s.files[file], " name=\"");
+            let name: |xml|::Span = |xml|::attr(@s.source[..], s.catalog.files[file], " name=\"");
             let ready: bool = match {
                 part.wand -> |d|::append(@mutable c.root, dir, "../../Items/Equipment/Weapons/Wands/WoodenWand.png", 0),
                 name.start < name.end && name.end <= 1048576 -> |d|::append(@mutable c.root, dir, @s.source[name.start..name.end], 0),
@@ -685,16 +762,16 @@ public machine build(
         true -> {
             let dir: u64 = base + path.length;
             let n: u64 = read(s, c, dir);
-            let end: u64 = |xml|::find(@s.source[..], 0, n, "</folder>");
+            let end: u64 = |xml|::find(@s.source[..], 0, n, "<entity ");
             s.flipped = flipped;
             transition {
-                n == 0 || end >= n || !files(s, 0, end, 0) || !clip(s, out, c, dir, n, "Idle") -> 0,
+                n == 0 || end >= n || !index_files(@mutable s.catalog, @s.source[..], end) || !clip(s, out, c, dir, n, "Idle") -> 0,
                 format == "SQAI" -> s.used,
                 format == "SQAL" && clip(s, out, c, dir, n, "PullBack") && clip(s, out, c, dir, n, "Reset") -> s.used,
                 format == "SQAL" -> 0,
                 format == "SQAP" && clip(s, out, c, dir, n, "Walk") -> s.used,
                 format == "SQAP" -> 0,
-                s.permute && clip(s, out, c, dir, n, match { path == "Entities/Enemies/EndianForest/Ogre/" -> "AttackCast", format == "SQAB" -> "AttackThrow", _ -> "ThrowItem" }) && clip(s, out, c, dir, n, "Attack") && clip(s, out, c, dir, n, "Death") && (format != "SQAB" || clip(s, out, c, dir, n, "ThrowItem")) ->
+                s.permute && clip(s, out, c, dir, n, match { path == "Entities/Enemies/EndianForest/Ogre/" || path == "Entities/Enemies/EndianForest/GoblinWarriorPig/" -> "AttackCast", format == "SQAB" -> "AttackThrow", _ -> "ThrowItem" }) && clip(s, out, c, dir, n, "Attack") && clip(s, out, c, dir, n, "Death") && (format != "SQAB" || clip(s, out, c, dir, n, "ThrowItem")) ->
                     s.used,
                 s.permute || !clip(s, out, c, dir, n, "Walk") -> 0,
                 format == "SQAW" -> s.used,
