@@ -188,16 +188,6 @@ public data Catalog {
     stamps: [u64; 4096];
 }
 
-machine image_kind(
-    kind: u16
-) -> bool {
-    (kind >= 1 && kind <= 13 && kind != 11) || kind == 16 || kind == 20 || kind == 22 || kind == 24 || kind == 27 || kind == 29 || kind == 31
-        || kind == 34 || kind == 35 || kind == 36 || kind == 37 || kind == 42 || kind == 43 || kind == 44 || kind == 45 || kind == 47 || kind == 48
-        || kind == 50 || kind == 53 || kind == 54 || kind == 56 || kind == 60 || kind == 61 || (kind >= 64 && kind <= 67) || kind == 69 || (kind >= 71
-        && kind <= 75) || kind == 77 || kind == 79 || (kind >= 81 && kind <= 92) || (kind >= 95 && kind <= 100) || kind == 103 || kind == 105
-        || kind == 106 || kind == 109 || kind == 110
-}
-
 machine define(
     catalog: @mutable Catalog,
     arena: @mutable |sprites|::SpriteArena,
@@ -254,7 +244,7 @@ machine lookup(
     }
 }
 
-// SQM3 stores logical world coordinates, with signed values biased by 32768.
+// SQM4 stores logical world coordinates, with signed values biased by 32768.
 // The surface is a monotone chain extracted from the TMX terrain polygon.
 public machine load(
     level: @mutable Level,
@@ -265,7 +255,7 @@ public machine load(
 ) -> bool
     terminates?
 {
-    transition bytes.length >= 12 && @bytes[0..4] == "SQM3" {
+    transition bytes.length >= 12 && @bytes[0..4] == "SQM4" {
         true -> {
             level.width = |floats|::F32::from_u16(word(bytes, 4));
             level.height = |floats|::F32::from_u16(word(bytes, 6));
@@ -349,17 +339,51 @@ public machine load(
     {
         let tag: u16 = word(bytes, at);
         let kind: u16 = tag & 16383;
-        let packed: bool = (tag & 16384) != 0;
+        // The payload type is independent of the object receiving it.
+        let payload: u16 = tag / 16384;
+        let packed: bool = payload == 3;
         let w: u16 = word(bytes, at + 2);
         let h: u16 = word(bytes, at + 4);
         let scale: f32 = |floats|::F32::from_u16(word(bytes, at + 6)) / 1024.0;
         let x: f32 = signed(word(bytes, at + 8));
         let y: f32 = signed(word(bytes, at + 10));
         let z: f32 = signed(word(bytes, at + 12));
-        let reference: bool = tag >= 32768;
+        let reference: bool = payload == 2;
         transition {
-            (reference || packed) && !image_kind(kind) -> false,
-            packed && (reference || bytes.length < 28 || at > bytes.length - 28) -> false,
+            packed && (bytes.length < 28 || at > bytes.length - 28) -> false,
+            payload != 0 && scale > 0.0 && w > 0 && h > 0 && ((kind == 1) == (level.scene.count == 0)) && bytes.length >= 24 && at <= bytes.length - 24 -> {
+                let id: u64 = word(bytes, at + 14) as u64;
+                let stamp: u64 = (word(bytes, at + 16) as u64) | ((word(bytes, at + 18) as u64) * 65536) | ((word(bytes, at + 20) as u64) * 4294967296) | ((word(
+                    bytes,
+                    at + 22
+                ) as u64) * 281474976710656);
+                let start: u64 = match packed {
+                    true -> at + 28,
+                    false -> at + 24
+                };
+                let size: u64 = match {
+                    reference -> 0,
+                    packed && bytes.length >= 28 && at <= bytes.length - 28 -> (word(bytes, at + 24) as u64) + (word(bytes, at + 26) as u64) * 65536,
+                    _ -> (w as u64) * (h as u64) * 4
+                };
+                let end: u64 = start + size;
+                let sprite: |sprites|::SpriteHandle = match {
+                    reference -> lookup(catalog, arena, id, stamp, w, h),
+                    end <= bytes.length -> define(catalog, arena, pool, id, stamp, w, h, packed, @bytes[start..end]),
+                    _ -> |sprites|::SpriteHandle { index: 0 }
+                };
+                mutable node: |nodes|::Node;
+                node.sprite = sprite;
+                node.sprite_scale = scale;
+                node.opacity = 255;
+                node.render_at_camera = kind == 1;
+                node.position = |nodes|::Vec3 { x: x * 0.5, y: y * 0.5, z: z * 0.5 };
+                transition sprite.index > 0 && spawn(level, node, kind, |floats|::F32::from_u16(w) * scale) {
+                    true -> record(level, catalog, arena, pool, bytes, end),
+                    false -> false
+                }
+            },
+            payload != 0 -> false,
             (kind == 32 || kind == 55 || kind == 33 || kind >= 38 && kind <= 41) && level.scene.count > 0 && level.objects.pending == 0 && level.resident_count < 8 -> {
                 let end: u64 = at + 14 + (w as u64) + (h as u64) * 65536;
                 let style: u16 = word(bytes, at + 6);
@@ -673,38 +697,6 @@ public machine load(
                     _ -> record(level, catalog, arena, pool, bytes, at + 14)
                 }
             },
-            image_kind(kind) && scale > 0.0 && w > 0 && h > 0 && ((kind == 1) == (level.scene.count == 0)) && bytes.length >= 24 && at <= bytes.length - 24 -> {
-                let id: u64 = word(bytes, at + 14) as u64;
-                let stamp: u64 = (word(bytes, at + 16) as u64) | ((word(bytes, at + 18) as u64) * 65536) | ((word(bytes, at + 20) as u64) * 4294967296) | ((word(
-                    bytes,
-                    at + 22
-                ) as u64) * 281474976710656);
-                let start: u64 = match packed {
-                    true -> at + 28,
-                    false -> at + 24
-                };
-                let size: u64 = match {
-                    reference -> 0,
-                    packed && bytes.length >= 28 && at <= bytes.length - 28 -> (word(bytes, at + 24) as u64) + (word(bytes, at + 26) as u64) * 65536,
-                    _ -> (w as u64) * (h as u64) * 4
-                };
-                let end: u64 = start + size;
-                let sprite: |sprites|::SpriteHandle = match {
-                    reference -> lookup(catalog, arena, id, stamp, w, h),
-                    end <= bytes.length -> define(catalog, arena, pool, id, stamp, w, h, packed, @bytes[start..end]),
-                    _ -> |sprites|::SpriteHandle { index: 0 }
-                };
-                mutable node: |nodes|::Node;
-                node.sprite = sprite;
-                node.sprite_scale = scale;
-                node.opacity = 255;
-                node.render_at_camera = kind == 1;
-                node.position = |nodes|::Vec3 { x: x * 0.5, y: y * 0.5, z: z * 0.5 };
-                transition sprite.index > 0 && spawn(level, node, kind, |floats|::F32::from_u16(w) * scale) {
-                    true -> record(level, catalog, arena, pool, bytes, end),
-                    false -> false
-                }
-            },
             _ -> false
         }
     }
@@ -980,7 +972,8 @@ machine spawn(
         },
         kind == 12 -> false,
         kind == 10 -> |interactions|::frame(@mutable level.objects, node.sprite),
-        _ -> place(level, node, kind, width)
+        kind >= 1 && kind <= 9 -> place(level, node, kind, width),
+        _ -> false
     }
 }
 
