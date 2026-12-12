@@ -27,7 +27,8 @@ omega squally-tests/build.omg
 
 The initial arena holds 4,095 live nodes. It uses fixed inline storage until
 the engine has a page allocator. World positions sum local translations for
-up to 256 ancestors including the node itself. Sprite scale is uniform and does not affect children. Node rotation is pending.
+up to 256 ancestors including the node itself. Sprite rotation and independent X/Y
+scales apply to the node's own image. Children inherit translation.
 
 ## Software rendering
 
@@ -68,7 +69,7 @@ omega squally/build.omg
 Start-Process ./squally/build/omega-program.exe -WorkingDirectory ./squally/build
 ```
 
-The app reads `title.rgba`, `save-select.rgba` and `zone-1-0.sqm` from
+The app reads `title.rgba`, `save-select.rgba`, `squally.sqa` and `zone-1-0.sqm` from
 its working directory. The packers use Windows System.Drawing to resize
 the PNG layers and bake English labels into menu buttons. The generated
 files stay in the ignored build directory. No game artwork is included.
@@ -81,15 +82,24 @@ is held in memory and existing save files are untouched.
 
 The forest packer reads `Zone_1_0.tmx`, extracts the upper chain of its
 blue-grass polygon, and prepares textured terrain and individual decor
-sprites. It resolves the first Idle pose from the Squally Spriter rig.
+sprites. It also reads Squally's Spriter rig and packs the Idle, Walk
+and Jump keyframes with one texture per part. Run it again after updating
+the source art or changing the pack format.
+
+Omega interpolates part positions, scales and shortest-arc rotations
+into a contiguous span of nodes. The title uses a mirrored, half-speed
+Idle with a wooden wand. In the forest, Jump plays while rising. Idle or
+Walk resumes on descent. These clips share one part order. The packer
+does not support arbitrary timeline swaps or nonlinear curves yet.
+
 Omega loads the scene into a node arena, tiles the waterfall layers and
 updates movement, floor contact and the camera in logical map coordinates.
 The current collision model handles one continuous floor. It does not
 implement arbitrary polygons, obstacles, triggers or portals yet.
 
-This is an exploration build. The ship intro, NPCs, combat, animation,
+This is an exploration build. The ship intro, NPCs, combat,
 audio, save persistence and other menu destinations are pending.
 
 The Omega tests cover profile selection, map decoding, slopes, jump and
-landing, camera bounds and respawn. The Windows smoke test launches the
+landing, camera bounds, respawn, clip changes, looping and rotated pixels. The Windows smoke test launches the
 game three times and exercises each menu path, slot and return route.
