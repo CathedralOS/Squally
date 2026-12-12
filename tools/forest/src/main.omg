@@ -2,6 +2,7 @@ use src/packets.omg;
 use src/motion.omg;
 use src/drawing.omg;
 use src/overlays.omg;
+use src/prompts.omg;
 use src/hexus.omg;
 use {omega}/language/core/authority/presentation_authority.omg as presentation;
 use {omega}/language/core/authority/filesystem_authority.omg as fs;
@@ -162,7 +163,7 @@ machine map(w: @mutable Workspace, length: u64) -> bool
 reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead terminates? {
     let header: u64 = 12 + 4 * (word(@w.source[..], 10) & 65535);
     let tag: @[u8] = "SQM3";
-    transition @w.source[0..4] == "SQB2" && header <= length && length <= 33554432 && tag.length == 4 {
+    transition @w.source[0..4] == "SQB3" && header <= length && length <= 33554432 && tag.length == 4 {
         true -> {
             w.bytes[0] = tag[0];
             w.bytes[1] = tag[1];
@@ -216,6 +217,8 @@ reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::Filesyst
             };
             transition {
                 count > end - at -> false,
+                kind >= 16384 && kind < 32768 && prompts(w,at,(kind - 16384) as u16,width,0) -> layers(w,at + 14,end),
+                kind >= 16384 && kind < 32768 -> false,
                 resident && height < 4 && count > 14 && count <= end - at && at + count <= 33554432 && embed(w,at,count,height) -> layers(w,at + count,end),
                 resident -> false,
                 sprite && count >= 28 && count <= end - at && count <= 33554432 && at <= 33554404 && at + count <= 33554432 && image(w, at, count) && remap(w, start, false) -> layers(w, at + count, end),
@@ -269,23 +272,31 @@ requires count >= 28 && count <= 33554432 && at <= 33554404 && at + count <= 335
     let start: u64 = w.used;
     transition start <= 33554404 && start + count <= 33554432 && copy(w, at, 24) {
         true -> {
-            let size: u64 = |packets|::encode(@mutable w.encoder, @w.source[at + 24..at + count], @mutable w.bytes[start + 28..]);
-            transition {
-                size == 0 -> {
-                    w.used = start + count;
-                    transition { _ -> |packets|::rgba(@w.source[..], @mutable w.bytes[..], at + 24, start + 24, (count - 24) / 4) }
-                },
-                size < 33554432 && size + 28 <= count -> {
-                    w.bytes[start + 1] = w.bytes[start + 1] | 64;
-                    |packets|::put(@mutable w.bytes[..], start + 24, (size % 65536) as u16);
-                    |packets|::put(@mutable w.bytes[..], start + 26, (size / 65536) as u16);
-                    w.used = start + 28 + size;
-                    transition { _ -> true }
-                },
-                _ -> false
-            }
+            let next: u64 = encode(@mutable w.encoder,@mutable w.bytes[..],start,@w.source[at + 24..at + count]);
+            w.used = next;
+            transition { _ -> (next != 0) }
         },
         false -> false
+    }
+}
+
+// Both rendered and staged sprites write directly to the output arena.
+machine encode(table: @mutable |packets|::Encoder, dst: @mutable [u8], start: u64, pixels: @[u8]) -> u64 terminates? {
+    transition start <= 33554404 && pixels.length <= 33554408 && start + 24 + pixels.length <= dst.length && dst.length >= 28 && start <= dst.length - 28 {
+        true -> {
+            let size: u64 = |packets|::encode(table,pixels,@mutable dst[start + 28..]);
+            transition {
+                size == 0 && |packets|::rgba(pixels,dst,0,start + 24,pixels.length / 4) -> (start + 24 + pixels.length),
+                size > 0 && size <= 33554404 && size + 4 <= pixels.length -> {
+                    dst[start + 1] = dst[start + 1] | 64;
+                    |packets|::put(dst,start + 24,(size % 65536) as u16);
+                    |packets|::put(dst,start + 26,(size / 65536) as u16);
+                    transition { _ -> (start + 28 + size) }
+                },
+                _ -> 0
+            }
+        },
+        false -> 0
     }
 }
 
@@ -340,7 +351,30 @@ reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::Filesyst
     }
 }
 
-// Once the last staged layer has been consumed the input arena is scratch.
+machine prompts(w: @mutable Workspace, at: u64, kind: u16, variant: u64, i: u64) -> bool
+reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead terminates? {
+    let count: u64 = |prompts|::count(kind,variant);
+    transition {
+        i == count && count > 0 -> true,
+        i < count && i < 32 && at <= 33554418 -> {
+            let start: u64 = w.used;
+            let x: u64 = word(@w.source[..],at + 8);
+            let y: u64 = word(@w.source[..],at + 10);
+            let painted: bool = |prompts|::paint(@mutable w.canvas,kind,variant,i);
+            let closed: bool = |drawing|::finish(@mutable w.canvas);
+            transition start <= 33554408 && x <= 65535 && y <= 65535 && painted && closed && emit(w,kind) {
+                true -> {
+                    |packets|::put(@mutable w.bytes[..],start + 8,x as u16);
+                    |packets|::put(@mutable w.bytes[..],start + 10,y as u16);
+                    transition { _ -> prompts(w,at,kind,variant,i + 1) }
+                },
+                false -> false
+            }
+        },
+        _ -> false
+    }
+}
+
 machine emit(w: @mutable Workspace, kind: u16) -> bool terminates? {
     let width: u64 = w.canvas.width as u64;
     let height: u64 = w.canvas.height as u64;
@@ -348,30 +382,34 @@ machine emit(w: @mutable Workspace, kind: u16) -> bool terminates? {
 }
 
 machine sized(w: @mutable Workspace, kind: u16, width: u64, height: u64) -> bool terminates? {
-    transition width > 0 && height > 0 && width <= 2048 && height <= 2048 && w.textures < 4095 {
+    let start: u64 = w.used;
+    transition start <= 33554408 && width > 0 && height > 0 && width <= 2048 && height <= 2048 && w.textures < 4095 {
         true -> {
             let size: u64 = 4 * width * height;
             let found: u16 = lookup(w,width,height,0);
             let id: u16 = match found { 0 -> w.textures + 1, _ -> found };
             let tag: u16 = match found { 0 -> kind, _ -> kind | 32768 };
-            |packets|::put(@mutable w.source[..], 0, tag);
-            |packets|::put(@mutable w.source[..], 2, width as u16);
-            |packets|::put(@mutable w.source[..], 4, height as u16);
-            |packets|::put(@mutable w.source[..], 6, 1024);
-            |packets|::put(@mutable w.source[..], 8, 32768);
-            |packets|::put(@mutable w.source[..], 10, 32768);
-            |packets|::put(@mutable w.source[..], 12, 32768);
-            |packets|::put(@mutable w.source[..], 14, id);
+            |packets|::put(@mutable w.bytes[..], start + 0, tag);
+            |packets|::put(@mutable w.bytes[..], start + 2, width as u16);
+            |packets|::put(@mutable w.bytes[..], start + 4, height as u16);
+            |packets|::put(@mutable w.bytes[..], start + 6, 1024);
+            |packets|::put(@mutable w.bytes[..], start + 8, 32768);
+            |packets|::put(@mutable w.bytes[..], start + 10, 32768);
+            |packets|::put(@mutable w.bytes[..], start + 12, 32768);
+            |packets|::put(@mutable w.bytes[..], start + 14, id);
+            let stamped: bool = transfer(@mutable w.bytes[start + 16..start + 24], @w.canvas.digest[0..8], 0);
+            w.used = start + 24;
             let slot: u64 = w.entries;
             transition {
-                found != 0 -> (transfer(@mutable w.source[16..24], @w.canvas.digest[0..8], 0) && copy(w,0,24)),
+                !stamped -> false,
+                found != 0 -> true,
                 slot < 512 -> {
                     w.textures = id;
                     w.atlas[slot].width = width;
                     w.atlas[slot].height = height;
                     w.atlas[slot].id = id;
                     w.entries = slot + 1;
-                    transition { _ -> (transfer(@mutable w.atlas[slot].digest[..], @w.canvas.digest[..], 0) && payload(w,size)) }
+                    transition { _ -> (transfer(@mutable w.atlas[slot].digest[..], @w.canvas.digest[..], 0) && payload(w,start,size)) }
                 },
                 _ -> false
             }
@@ -389,12 +427,14 @@ machine lookup(w: @Workspace, width: u64, height: u64, i: u64) -> u16 terminates
     }
 }
 
-machine payload(w: @mutable Workspace, size: u64) -> bool terminates? {
-    transition {
-        size >= 4 && size <= 16777216 -> (transfer(@mutable w.source[16..24], @w.canvas.digest[0..8], 0)
-            && transfer(@mutable w.source[24..24 + size], @w.canvas.pixels[0..size], 0)
-            && image(w, 0, 24 + size)),
-        _ -> false
+machine payload(w: @mutable Workspace, start: u64, size: u64) -> bool terminates? {
+    transition size >= 4 && size <= 16777216 {
+        true -> {
+            let next: u64 = encode(@mutable w.encoder,@mutable w.bytes[..],start,@w.canvas.pixels[0..size]);
+            w.used = next;
+            transition { _ -> (next != 0) }
+        },
+        false -> false
     }
 }
 
