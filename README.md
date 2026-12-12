@@ -70,7 +70,9 @@ omega run --tests squally/build.omg
 omega squally/build.omg
 omega tools/menus/build.omg
 ./tools/menus/build/omega-program.exe
+omega tools/forest/build.omg
 ./tools/Prepare-Forest.ps1
+./tools/forest/build/omega-program.exe
 omega tools/smoke/build.omg
 ./tools/smoke/build/omega-program.exe
 Start-Process ./squally/build/omega-program.exe -WorkingDirectory ./squally/build
@@ -115,7 +117,7 @@ The forest packer reads `Zone_1_0.tmx` through `Zone_1_3.tmx`, seven
 guild maps and the western landing of `Town_Main.tmx`. It extracts the floor and ceiling edges and prepares terrain and decor
 sprites. It also reads Squally's Spriter rig and packs the Idle, Walk,
 Jump and AttackOverworldPunch keyframes with one texture per part. Rebuild
-the SQM3 maps and SQA2/SQA3 motion packs with `Prepare-Forest.ps1`. The packer
+the maps and motion packs with the forest commands above. The packer
 also reads English quest text from `Data/Strings` beside `Resources`.
 
 Regenerate all twelve maps together after updating the packer. SQM3 assigns
@@ -124,7 +126,12 @@ and retain their own transform. The loader checks dimensions and an
 eight-byte fingerprint before reusing a sprite handle. Keep the twelve
 maps from the same build together. Profile saves are independent.
 
-The packer uses `tools/SpritePackets.cs` for new sprite definitions.
+The forest drawing step stages BGRA layers in `tools/forest/build`.
+The Omega encoder publishes SQM3 files and removes the staged layers
+on success. Exit codes 10 through 21 identify the failed map in load order.
+Rerun the drawing step before retrying a failed batch. Run the encoder
+before checking the whole workspace because the raw layers can exceed
+the compiler's source size limit.
 Bit 14 of the SQM3 record tag marks compressed sprites. The payload starts
 with a 32-bit byte length followed by little-endian 16-bit packet headers.
 The lower 15 bits count pixels. A clear high bit introduces literal RGBA
@@ -157,7 +164,7 @@ back toward the center of the map to meet Scrappy.
 Walk right through the east edge of Zone 1-0 to reach the main spawn
 of Zone 1-1. This is a one-way transition. The second zone includes the
 terrain, waterfall layers, foreground trees, two life stones and the
-cursed training dummy. Rebuild the forest packs with `Prepare-Forest.ps1`
+cursed training dummy. Rebuild the forest packs with the commands above
 to include the return spawn and the third zone.
 
 Walking into a life stone restores party health, loops the healing effect

@@ -1,32 +1,26 @@
 param([string]$Resources = "$PSScriptRoot/../../Squally/Resources")
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
-if (-not ('SpritePackets' -as [type])) { Add-Type -Path "$PSScriptRoot/SpritePackets.cs" }
 . "$PSScriptRoot/Hexus.ps1"
 . "$PSScriptRoot/Guano.ps1"
 . "$PSScriptRoot/Pocket.ps1"
 $art = (Resolve-Path "$Resources/Private/Platformer").Path
 $dest = Join-Path $PSScriptRoot '../squally/build'
-New-Item -ItemType Directory -Force -Path $dest | Out-Null
+$staging = Join-Path $PSScriptRoot "forest/build"
+New-Item -ItemType Directory -Force -Path $dest,$staging | Out-Null
 
-# SQM3 records have a kind, pixel size, Q10 scale and logical world center in Y-up
-# coordinates. Signed fields are biased by 32768. Image records append a
-# one-based ID and an eight-byte stamp. Bit 15 of the kind marks a reference,
-# which omits the straight RGBA payload. Bit 14 selects a length-prefixed
-# packet stream. Hash BGRA before the channel swap.
+# Stage the map records and unique BGRA images for the Omega encoder.
+# References retain their one-based texture ID and eight-byte stamp.
 function Write-Layer([Drawing.Bitmap]$Image, $Kind, $X, $Y, $Z, $Scale = 1) {
     $bytes = Get-Pixels $Image
     $digest = $hash.ComputeHash($bytes)
     $key = "$($Image.Width)x$($Image.Height):" + [Convert]::ToBase64String($digest)
     $reference = $textures.ContainsKey($key)
-    $packed = $null
     if ($reference) {
         $Kind += 32768
     } else {
         if ($textures.Count -ge 4095) { throw 'Too many forest sprites' }
         $textures[$key] = $textures.Count + 1
-        $packed = [SpritePackets]::Encode($bytes)
-        if ($null -ne $packed) { $Kind += 16384 }
     }
     foreach ($field in $Kind,$Image.Width,$Image.Height,($Scale*1024),($X+32768),($Y+32768),($Z+32768),$textures[$key]) {
         $writer.Write([uint16]$field)
@@ -34,10 +28,7 @@ function Write-Layer([Drawing.Bitmap]$Image, $Kind, $X, $Y, $Z, $Scale = 1) {
     # Keep the first eight digest bytes so a stale reference cannot silently
     # resolve to another texture of the same size from a different build.
     $writer.Write($digest,0,8)
-    if ($null -ne $packed) {
-        $writer.Write([uint32]$packed.Length)
-        $writer.Write([byte[]]$packed)
-    } elseif (!$reference) { Write-Rgba $bytes }
+    if (!$reference) { $writer.Write($bytes) }
 }
 
 function Get-Pixels([Drawing.Bitmap]$Image) {
@@ -897,7 +888,7 @@ function Write-Zone([int]$Zone) {
     $stream = [IO.MemoryStream]::new()
     $writer = [IO.BinaryWriter]::new($stream)
     try {
-        $writer.Write([Text.Encoding]::ASCII.GetBytes('SQM3'))
+        $writer.Write([Text.Encoding]::ASCII.GetBytes('SQB1'))
         $meta = ($map.objectgroup | Where-Object name -eq meta).properties.property
         $gravity = [double]($meta | Where-Object name -eq gravity).value
         foreach ($field in $width,$height,(-$gravity),$floor.Count) { $writer.Write([uint16]$field) }
@@ -1127,7 +1118,7 @@ function Write-Zone([int]$Zone) {
             11 { 'elbridge.sqm' }
             default { "zone-1-$Zone.sqm" }
         }
-        [IO.File]::WriteAllBytes((Join-Path $dest $fileName),$stream.ToArray())
+        [IO.File]::WriteAllBytes((Join-Path $staging "$fileName.bgra"),$stream.ToArray())
     } finally { $writer.Dispose(); $stream.Dispose() }
 }
 
