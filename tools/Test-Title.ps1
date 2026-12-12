@@ -65,7 +65,15 @@ try {
         Copy-Item -LiteralPath (Join-Path $directory $pack) -Destination $fixture
     }
     $first = Join-Path $fixture 'omega-1.sqp'
-    foreach ($trip in 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57) {
+    foreach ($trip in 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61) {
+        if ($trip -eq 58) {
+            # X 1870 inside the locked exit of the last room.
+            [IO.File]::WriteAllBytes($first, [byte[]](83,81,80,52,78,7,177,248,251,4,223,32,53,202))
+        }
+        if ($trip -eq 59) {
+            # X 1250 beside Igneus.
+            [IO.File]::WriteAllBytes($first, [byte[]](83,81,80,52,226,4,29,251,251,4,223,32,53,202))
+        }
         if ($trip -eq 54) {
             # X 1250 beside Necron. The first two lessons are complete.
             [IO.File]::WriteAllBytes($first, [byte[]](83,81,80,52,226,4,29,251,251,4,223,32,13,242))
@@ -188,7 +196,7 @@ try {
             if ($trip -ge 45) {
                 Send-TitleClick $window 480 174
                 Start-Sleep -Milliseconds 400
-                if ($trip -in 45,46,47,50,51,54,55) {
+                if ($trip -in 45,46,47,50,51,54,55,58,59,60) {
                     if (![TitleTest]::PostMessage($window,256,86,0)) { throw 'Challenge failed' }
                     Start-Sleep -Milliseconds 200
                 }
@@ -261,9 +269,27 @@ try {
                     $auto = [IO.File]::ReadAllBytes($first)
                     if ($auto.Length -ne 14 -or $auto[12] -ne 29) { throw 'No Necron victory autosave' }
                 }
-                if ($trip -in 48,52,56) {
+                if ($trip -in 59,60) {
+                    # Copy 2 onto 15 and lose 2 to 3.
+                    foreach ($key in 13,50,50,52,80) {
+                        if (![TitleTest]::PostMessage($window,256,$key,0)) { throw 'MOV input failed' }
+                        Start-Sleep -Milliseconds 65
+                    }
+                }
+                if ($trip -eq 60) {
+                    # Retry and copy 0 onto 15 with the mouse.
+                    Send-TitleClick $window 810 440
+                    Send-TitleClick $window 480 480
+                    Send-TitleClick $window 470 310
+                    Send-TitleClick $window 516 106
+                    Send-TitleClick $window 810 440
+                    Start-Sleep -Milliseconds 450
+                    $auto = [IO.File]::ReadAllBytes($first)
+                    if ($auto.Length -ne 14 -or $auto[12] -ne 117) { throw 'No Igneus victory autosave' }
+                }
+                if ($trip -in 48,52,56,61) {
                     if (![TitleTest]::PostMessage($window,256,68,0)) { throw 'Portal walk failed' }
-                    Start-Sleep -Milliseconds $(if ($trip -in 52,56) { 1120 } else { 1160 })
+                    Start-Sleep -Milliseconds $(if ($trip -eq 61) { 1040 } elseif ($trip -in 52,56) { 1120 } else { 1160 })
                     if (![TitleTest]::PostMessage($window,257,68,0)) { throw 'Release failed' }
                     if (![TitleTest]::PostMessage($window,256,86,0)) { throw 'Portal input failed' }
                 }
@@ -273,9 +299,9 @@ try {
                 if (!$game.WaitForExit(10000) -or $game.ExitCode -ne 0) { throw 'Hexus exit failed' }
                 $saved = [IO.File]::ReadAllBytes($first)
                 $at = [BitConverter]::ToUInt16($saved,4)
-                $spawn = @(1340,1340,1340,449,1431,1250,1250,573,1431,1250,1250,449,1431)[$trip-45]
-                $events = if ($trip -in 49,53,57) { 191 } else { 223 }
-                $challenge = @(0,0,1,3,1,3,7,13,5,13,29,53,21)[$trip-45]
+                $spawn = @(1340,1340,1340,449,1431,1250,1250,573,1431,1250,1250,449,1431,1870,1250,1250,1431)[$trip-45]
+                $events = if ($trip -in 49,53,57,61) { 191 } else { 223 }
+                $challenge = @(0,0,1,3,1,3,7,13,5,13,29,53,21,53,53,117,85)[$trip-45]
                 if ($saved[8] -ne 251 -or $at -ne $spawn -or $saved[10] -ne $events) { throw "Hexus trip $trip at X=$at, events $($saved[10])" }
                 if ($trip -lt 47) {
                     if ($saved.Length -ne 12 -or $saved[3] -ne 51) { throw 'Unwon challenge recorded' }
