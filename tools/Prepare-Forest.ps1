@@ -1,9 +1,9 @@
-param([string]$Resources = "$PSScriptRoot/../../Squally/Resources")
+param([string]$Resources = $env:SQUALLY_RESOURCES)
+if (!$Resources) { $Resources = "$PSScriptRoot/../../Squally/Resources" }
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
 . "$PSScriptRoot/Hexus.ps1"
 . "$PSScriptRoot/Guano.ps1"
-. "$PSScriptRoot/Pocket.ps1"
 $art = (Resolve-Path "$Resources/Private/Platformer").Path
 $dest = Join-Path $PSScriptRoot '../squally/build'
 $staging = Join-Path $PSScriptRoot "forest/build"
@@ -999,7 +999,6 @@ function Write-Zone([int]$Zone) {
                 elseif ($Zone -eq 3 -and $obj.name -eq 'lycan') {
                     if ($obj.properties.property.value -notcontains 'town-guard') { throw 'Missing town guard pool' }
                     Write-Mage $obj $x $y $z
-                    Write-Pocket
                 }
                 elseif ($Zone -eq 10 -and $obj.name -eq 'mul-door') { Write-GuanoGate $obj $x $y }
                 elseif ($obj.name -in 'portal','mage-portal') { Write-Door $obj $x $y }
