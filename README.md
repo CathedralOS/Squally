@@ -5,6 +5,9 @@ The engine follows the Rust port's arena and handle design.
 
 ## Workspace
 
+`Source/` contains the Omega workspace. Keeping the asset trees outside
+that directory keeps them out of Omega’s source identity scan.
+
 - `squally-engine` stores nodes by stable handle. Slot zero is null.
   Insertion accepts an existing parent or null and returns null on failure.
   Move spans in draw order to change layers without moving nodes.
@@ -19,10 +22,10 @@ x86-64 with a local development compiler from checkout `8926c0b1bb671`.
 The installed alpha.3 release predates this build syntax.
 
 ```powershell
-omega --check build.omg
-omega run squally-tests/build.omg
-omega squally-tests/build.omg
-./squally-tests/build/omega-program.exe
+omega --check Source/build.omg
+omega run Source/squally-tests/build.omg
+omega Source/squally-tests/build.omg
+./Source/squally-tests/build/omega-program.exe
 ```
 
 The initial arena holds 4,095 live nodes. It uses fixed inline storage until
@@ -61,19 +64,28 @@ occupy the low 24 bits. The fourth byte is ignored.
 ## Play Endian Forest on Windows
 
 Run these commands from the repository root with a development compiler.
-Both packers default to the sibling C++ checkout. To use another copy,
-set `SQUALLY_RESOURCES` to its `Resources` directory before running either packer.
+The packers use `Resources/Public` and `Data/Strings` from this repository.
+Place the private assets from your copy of Squally in `Resources/Private`.
+That directory is ignored by Git and can be a separate checkout. The
+packers expect `Resources/Private/Platformer` and `Resources/Private/UI`.
+Keep private assets and generated packs out of the public repository.
+
+To use a separate complete asset tree, set `SQUALLY_RESOURCES` to its
+`Resources` directory. The forest packer looks for `Data/Strings` next
+to that directory. If upgrading from the previous workspace layout,
+copy your `omega-*.sqp` saves from `squally/build` into
+`Source/squally/build` after compiling the game.
 
 ```powershell
-omega run --tests squally/build.omg
-omega squally/build.omg
-omega tools/menus/build.omg
-./tools/menus/build/omega-program.exe
-omega tools/forest/build.omg
-./tools/forest/build/omega-program.exe
-omega tools/smoke/build.omg
-./tools/smoke/build/omega-program.exe
-Start-Process ./squally/build/omega-program.exe -WorkingDirectory ./squally/build
+omega run --tests Source/squally/build.omg
+omega Source/squally/build.omg
+omega Source/tools/menus/build.omg
+./Source/tools/menus/build/omega-program.exe
+omega Source/tools/forest/build.omg
+./Source/tools/forest/build/omega-program.exe
+omega Source/tools/smoke/build.omg
+./Source/tools/smoke/build/omega-program.exe
+Start-Process ./Source/squally/build/omega-program.exe -WorkingDirectory ./Source/squally/build
 ```
 
 The app reads `title.rgba`, `save-select.rgba`, `squally.sqa`, `dummy.sqa`, `orc.sqa`,
@@ -97,7 +109,7 @@ New games start at the TMX spawn. Leaving the forest with Escape or
 closing its window saves the active slot. Continue restores Squally on
 the ground in the saved zone at the saved horizontal position, rounded to a logical pixel.
 The three Omega files (`omega-1.sqp` through `omega-3.sqp`) live in the
-working directory. Back them up before cleaning `squally/build` if you
+working directory. Back them up before cleaning `Source/squally/build` if you
 launch as shown above. The C++ and Rust saves are independent.
 
 Unreadable or malformed slots display Save unavailable and cannot be
@@ -297,7 +309,7 @@ side. MOV copies the value. ADD wraps at 16. Escape cancels a selection
 or leaves the match. Press P to pass for the rest of the round and
 Space to advance between rounds. Win two rounds to win the match.
 
-Run `omega run --tests squally/build.omg` to exercise the deck engine
+Run `omega run --tests Source/squally/build.omg` to exercise the deck engine
 in `squally/src/duel.omg`, board controls and quest progression.
 
 After the orc fight, saves use SQP3. They preserve the dummy and orc
