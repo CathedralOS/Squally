@@ -1,0 +1,159 @@
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {squally_engine}/src/rendering/sprites.omg;
+use {omega}/language/core/math/math.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+
+public data Encounter {
+    actor: |nodes|::NodeHandle;
+    pages: [|sprites|::SpriteHandle; 6];
+    count: u64;
+    left: f32;
+    bottom: f32;
+    right: f32;
+    top: f32;
+    marker_x: f32;
+    marker_y: f32;
+    start_x: f32;
+    start_y: f32;
+    x: f32;
+    y: f32;
+    active: bool;
+    joined: bool;
+    elapsed: f32;
+    notice: f32;
+}
+
+public machine add_page(event: @mutable Encounter, sprite: |sprites|::SpriteHandle) -> bool {
+    let i: u64 = event.count;
+    transition i < 6 {
+        true -> {
+            event.pages[i] = sprite;
+            event.count = i + 1;
+            transition { _ -> true }
+        },
+        false -> false
+    }
+}
+
+public machine reset(event: @mutable Encounter, joined: bool, x: f32, y: f32) {
+    event.active = false;
+    event.joined = joined;
+    event.elapsed = 0.0;
+    event.notice = 0.0;
+    event.x = match joined { true -> x - 128.0, false -> event.start_x };
+    event.y = match joined { true -> y + 221.7, false -> event.start_y };
+}
+
+// Match the Rust cutscene runner's five dialogue sustains. Zero hides
+// the panel. Advancing skips only the visible line, never the approach.
+public machine page(event: @Encounter) -> u64 {
+    let t: f32 = event.elapsed;
+    transition {
+        event.notice > 0.0 -> 6,
+        !event.active || t < 2.0 -> 0,
+        t < 4.0 -> 1,
+        t < 7.0 -> 2,
+        t < 10.0 -> 3,
+        t < 11.5 -> 4,
+        t < 14.5 -> 5,
+        _ -> 0
+    }
+}
+
+public machine advance(event: @mutable Encounter) {
+    let current: u64 = page(event);
+    event.elapsed = match current {
+        1 -> 4.0,
+        2 -> 7.0,
+        3 -> 10.0,
+        4 -> 11.5,
+        5 -> 14.5,
+        _ -> event.elapsed
+    };
+}
+
+machine ease(t: f32) -> f32 {
+    0.5 - 0.5 * |floats|::F32::from_f64(|math|::cos(|floats|::F64::from_f32(t) * 3.141592653589793f64))
+}
+
+public machine tick(event: @mutable Encounter, scene: @mutable |nodes|::NodeArena, x: f32, y: f32, left: bool, dt: f32) {
+    let id: u64 = event.actor.index;
+    transition id > 0 && id <= scene.count && id < 4096 {
+        true -> {
+            update(event, @mutable scene.nodes[id], x, y, left, dt);
+            let bob: f32 = match event.joined {
+                true -> 24.0 * |floats|::F32::from_f64(|math|::sin(|floats|::F64::from_f32(event.elapsed) * 2.25f64)),
+                false -> 0.0
+            };
+            scene.nodes[id].position.x = event.x * 0.5;
+            scene.nodes[id].position.y = (event.y + bob) * 0.5;
+        },
+        false -> {}
+    }
+}
+
+machine update(event: @mutable Encounter, node: @mutable |nodes|::Node, x: f32, y: f32, left: bool, dt: f32) {
+    transition {
+        event.joined -> follow(event, node, x, y, left, dt),
+        event.active -> cinematic(event, x, y, dt),
+        x >= event.left && x <= event.right && y >= event.bottom && y <= event.top -> {
+            event.active = true;
+            node.flip_x = true;
+        },
+        _ -> { node.flip_x = true; }
+    }
+}
+
+machine cinematic(event: @mutable Encounter, x: f32, y: f32, dt: f32) {
+    event.elapsed = event.elapsed + dt;
+    let t: f32 = event.elapsed;
+    transition {
+        t < 2.0 -> {
+            let factor: f32 = ease(t * 0.5);
+            event.x = event.start_x + (event.marker_x - event.start_x) * factor;
+            event.y = event.start_y + (event.marker_y - event.start_y) * factor;
+        },
+        t < 15.5 -> {
+            event.x = event.marker_x;
+            event.y = event.marker_y;
+        },
+        t < 16.5 -> {
+            let factor: f32 = ease(t - 15.5);
+            event.x = event.marker_x + (x - event.marker_x) * factor;
+            event.y = event.marker_y + (y - event.marker_y) * factor;
+        },
+        t < 17.5 -> {
+            event.x = x;
+            event.y = y;
+        },
+        _ -> {
+            event.joined = true;
+            event.active = false;
+            event.notice = 3.0;
+            event.elapsed = 0.0;
+        }
+    }
+}
+
+// Follow the 256-pixel offset at 60 degrees, accelerating when left behind.
+machine follow(event: @mutable Encounter, node: @mutable |nodes|::Node, x: f32, y: f32, left: bool, dt: f32) {
+    event.elapsed = event.elapsed + dt;
+    event.notice = match event.notice > dt { true -> event.notice - dt, false -> 0.0 };
+    let px: f32 = x - event.x;
+    let py: f32 = y - event.y;
+    let dx: f32 = px + match left { true -> 128.0, false -> -128.0 };
+    let dy: f32 = py + 221.7;
+    let near_x: bool = dx >= -8.0 && dx <= 8.0;
+    node.flip_x = match near_x { true -> left, false -> dx < 0.0 };
+    transition near_x && dy >= -8.0 && dy <= 8.0 {
+        true -> {},
+        false -> {
+            let distance: f32 = |math|::sqrt_f32(px * px + py * py);
+            let speed: f32 = match { distance < 256.0 -> 256.0, distance > 1280.0 -> 1280.0, _ -> distance };
+            let ratio: f32 = speed * dt / |math|::sqrt_f32(dx * dx + dy * dy);
+            let progress: f32 = match ratio > 1.0 { true -> 1.0, false -> ratio };
+            event.x = event.x + dx * progress;
+            event.y = event.y + dy * progress;
+        }
+    }
+}
