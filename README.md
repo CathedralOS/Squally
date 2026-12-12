@@ -92,7 +92,8 @@ The app reads `title.rgba`, `save-select.rgba`, `squally.sqa`, `dummy.sqa`, `orc
 `troll.sqa`, `guano.sqa`,
 `zone-1-0.sqm`, `zone-1-1.sqm`, `zone-1-2.sqm`, `zone-1-3.sqm`, `mages-guild.sqm`,
 `gauntlet-entrance.sqm`, `gauntlet-1.sqm`, `gauntlet-2.sqm`, `gauntlet-3.sqm`,
-`gauntlet-4.sqm`, `mages-prison.sqm`, `elbridge.sqm` and `gramps.sqm` from its working directory.
+`gauntlet-4.sqm`, `mages-prison.sqm`, `elbridge.sqm`, `gramps.sqm`
+and `elbridge-rear.sqm` from its working directory.
 The Omega menu packer uses Windows GDI+ to resize PNG layers and draw
 English labels. It publishes each pack from a temporary file. Exit codes
 4 and 6 indicate a rendering or input error for the title and selector
@@ -124,7 +125,7 @@ Escape again. Closing the window retries once and exits with code 13
 if the write fails. Forced exits can lose progress since the last save.
 
 The forest packer reads `Zone_1_0.tmx` through `Zone_1_3.tmx`, seven
-guild maps, the western approach and lower road of `Town_Main.tmx`,
+guild maps, the front and rear streets of `Town_Main.tmx`,
 and `Home_Gramps.tmx`. It extracts the
 floor and ceiling edges and prepares terrain and decor sprites. It reads
 Spriter `Animations.scml` files for all five
@@ -136,10 +137,10 @@ ordered object references and fixed-point decimal attributes. Rebuild the
 maps and motion packs together with the forest commands above. The packer
 also reads English quest text from `Data/Strings` beside `Resources`.
 
-Regenerate all thirteen maps together after updating the packer. SQM3 assigns
+Regenerate all fourteen maps together after updating the packer. SQM3 assigns
 a texture ID on first use in zone order. Later layers reference that ID
 and retain their own transform. The loader checks dimensions and an
-eight-byte fingerprint before reusing a sprite handle. Keep the thirteen
+eight-byte fingerprint before reusing a sprite handle. Keep the fourteen
 maps from the same build together. Profile saves are independent.
 
 The Omega packer reads Tiled object groups directly from the source TMX
@@ -151,7 +152,7 @@ and the Hexus boards, cards and lessons.
 
 Each pack is published from a temporary file. Exit codes 4 through 8
 identify failures for Squally, the dummy, the orc, the troll and Guano
-in that order. Codes 10 through 22 identify the failed map in load order.
+in that order. Codes 10 through 23 identify the failed map in load order.
 After correcting the source assets, rerun the forest packer to regenerate the full set.
 
 Bit 14 of the SQM3 record tag marks compressed sprites. The payload starts
@@ -376,10 +377,18 @@ Both crossings autosave. SQP9 uses the same 18 bytes as SQP8 and
 identifies saves inside the house. Leaving restores the SQP8 town
 location and preserves the life stone.
 
-The road ends at the first rise. Press R outside to return to the upper
-ledge after activating the stone. The rest of Elriel’s quest is pending.
+Press V between the western lanterns to cross to the rear street near
+Mara. The lower crossing is between the downdraft and Gramps’s shack.
+Cross there and let the updraft carry you above the ledge, then steer
+left or right. Press R on either street to recall the party to the
+activated stone. The front road ends at the first rise.
 
-Wind editing, depth changes between town streets, foreground cells with
+Each street has its own scene and collision data. The packer matches
+the bridge endpoints by their Tiled names. SQPA stores the rear street
+position in local coordinates with the same event fields as SQP8.
+Crossing back restores the front street’s coordinates and SQP8 format.
+
+The eastern bridge, the rest of Elriel’s quest, wind editing, foreground cells with
 depth fading, deck editing, general inventory and other pickpocket
 targets are pending.
 Combat takes place at the encounter point. Enemy patrols and loot are pending.
@@ -393,8 +402,8 @@ The guild, prison and gauntlet maps embed SQAI rigs for stationary residents
 and SQAW rigs for pacing characters. Idle and Walk share part textures.
 Draw order within a clip stays fixed. Nonlinear curves are pending.
 
-Omega preloads thirteen map node arenas. Menus, rigs and maps share a
-256 MiB sprite pool. Loading reuses a 32 MiB staging buffer. Movement,
+Omega preloads fourteen map node arenas. Menus, rigs and maps share a
+288 MiB sprite pool. Loading reuses a 32 MiB staging buffer. Movement,
 floor contact and the camera use logical map coordinates.
 Collision supports one continuous floor and sloped ceiling segments.
 The ridge uses a vertical collision edge at the lip of the cliff while
@@ -406,7 +415,7 @@ audio, inventory and other menu destinations are pending.
 
 The Omega tests cover profile selection, map decoding, slopes, jump and
 landing, camera bounds, respawn, save validation, clip changes, looping,
-rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 101 scenarios.
+rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 107 scenarios.
 A nonzero exit identifies the failed trip. Codes 1000–1005 indicate a setup,
 startup probe or cleanup failure. Each run uses
 isolated packs and saves. It exercises menu paths, slot isolation, restoration across launches,
@@ -438,4 +447,6 @@ through the gate, Scrappy’s one-time dialogue and autosave, the lower
 road, the cliff blocking the climb back up,
 and recall to the town stone before and after relaunch. The house tests
 cover both doorways, resuming inside, repeating Gramps’s warning and
-blocking movement until the player dismisses it.
+blocking movement until the player dismisses it. Bridge trips check
+both western crossings, reloading at the lower updraft, landing on the
+east ledge, walking back over the shaft and recalling to the front street.
