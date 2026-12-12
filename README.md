@@ -550,9 +550,13 @@ to the waterfall. Esc cancels the edit. The spell works outside combat
 across the forest. Each cast grants one second of swimming in air,
 followed by a two-second cooldown. Use A and D to steer and S to dive.
 
-The upper crossing, upper temple, Chiron’s card match and pickpocket
-interaction are pending. Zone 2-2 still needs the cow and second Hexus
-shrine on the high ledge.
+Back on the west side of Zone 2-2, stand below the high grassy ledge.
+Run the swim hack and hold W immediately to rise through the platform.
+Face the caged cow and press Space to break the cage. The rescue saves
+automatically. On later visits you can still break the empty cage.
+
+The upper crossing, upper temple, Chiron’s card match, pickpocket
+interaction and the second Hexus shrine on the high ledge are pending.
 
 Walking into the potion totem unlocks Quick Potion for this profile.
 Click the flask in the upper left or press P outside combat. The game
@@ -659,6 +663,12 @@ unlock changes the 48-byte record tag to SQPS. Its waterfall loot
 field can be zero if the party skipped the fight. The editor, active
 swim time and cooldown reset on profile load.
 
+Saving on the high ledge or rescuing the cow writes a 50-byte SQPT
+record. Bit 0 of byte 48 marks the rescued cow, bit 1 selects the upper
+platform in room 9, and bit 2 preserves the Water Spellbook. Byte 49
+holds the complement. The platform flag clears when Squally leaves the
+ledge. Without it, the same horizontal position loads on the lower bank.
+
 The lower wind tunnel, drops from the upper street, the docks,
 the rest of Sullen Forest, the rest of Elriel’s quest,
 the palace’s other exits, wind editing, foreground cells with
@@ -695,7 +705,7 @@ audio, inventory and other menu destinations are pending.
 
 The Omega tests cover profile selection, map decoding, slopes, jump and
 landing, camera bounds, respawn, save validation, clip changes, looping,
-rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 235 scenarios.
+rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 238 scenarios.
 A nonzero exit identifies the failed trip. Codes 1000–1005 indicate a setup,
 startup probe or cleanup failure. Each run uses
 isolated packs and saves. It exercises menu paths, slot isolation, restoration across launches,
@@ -769,7 +779,9 @@ Waterfall trips verify the crossing in both directions, both enemy buffs,
 flask reversal, the level 3 refill and the exact saved reward after a
 return to the shaft and recall to the temple stone. Trips 233–235 dive into
 the sanctum, save the spellbook, reload, revisit Merlin, cancel an edit
-and activate the swim hack to return through the arch.
+and activate the swim hack to return through the arch. Trips 236–238
+swim to the high ledge, reload there, verify the rescue autosave, check
+that the empty cage awards nothing and recall to the temple stone.
 Temple road trips test dialogue movement locks, stone activation, autosave
 and local recall after a restart. The rear passage trips check both
 bridge endpoints, the IOU autosave, reloading and recall across layers.
