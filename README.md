@@ -114,9 +114,13 @@ if the write fails. Forced exits can lose progress since the last save.
 
 The forest packer reads `Zone_1_0.tmx` through `Zone_1_3.tmx`, seven
 guild maps and the western landing of `Town_Main.tmx`. It extracts the floor and ceiling edges and prepares terrain and decor
-sprites. It also reads Squally's Spriter rig and packs the Idle, Walk,
-Jump and AttackOverworldPunch keyframes with one texture per part. Rebuild
-the maps and motion packs with the forest commands above. The packer
+sprites. The Omega packer reads Spriter `Animations.scml` files for all five
+standalone characters and the residents embedded in the maps. It resolves
+bone transforms and pivots one pose at a time, sharing part textures across
+clips. Squally uses Idle, Walk, Jump and AttackOverworldPunch. The importer
+expects the current Spriter export format with contiguous timeline IDs,
+ordered object references and fixed-point decimal attributes. Rebuild the
+maps and motion packs together with the forest commands above. The packer
 also reads English quest text from `Data/Strings` beside `Resources`.
 
 Regenerate all twelve maps together after updating the packer. SQM3 assigns
@@ -129,7 +133,9 @@ The forest drawing step stages BGRA layers in `tools/forest/build`.
 The Omega packer renders the five Hexus boards, cards, lessons and
 rewards, along with Lycan's loot, Guano's puzzle and their dialogue.
 It shares identical overlay textures across rooms, publishes SQM3
-files and removes the staged layers on success. Exit codes 10 through 21 identify the failed map in load order.
+files and removes the staged layers on success. Exit codes 4 through 8
+identify failures for Squally, the dummy, the orc, the troll and Guano
+in that order. Codes 10 through 21 identify the failed map in load order.
 Rerun the drawing step before retrying a failed batch. Run the encoder
 before checking the whole workspace because the raw layers can exceed
 the compiler's source size limit.

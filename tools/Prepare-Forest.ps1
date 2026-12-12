@@ -50,15 +50,6 @@ function Get-Pixels([Drawing.Bitmap]$Image) {
     return ,$bytes
 }
 
-function Write-Rgba([byte[]]$bytes) {
-    for ($i=0; $i -lt $bytes.Length; $i+=4) {
-        $blue = $bytes[$i]
-        $bytes[$i] = $bytes[$i+2]
-        $bytes[$i+2] = $blue
-    }
-    $writer.Write($bytes)
-}
-
 function Write-Decor($PathName, $Kind, $X, $Y, $Z, $Rotation = 0, $MapWidth = 0, $MapHeight = 0, $FlipY = $false) {
     $source = [Drawing.Image]::FromFile("$art/$PathName.png")
     $w = [int][Math]::Ceiling($source.Width / 2)
@@ -89,122 +80,6 @@ function Write-Decor($PathName, $Kind, $X, $Y, $Z, $Rotation = 0, $MapWidth = 0,
     } finally { $g.Dispose(); $image.Dispose(); $source.Dispose() }
 }
 
-# Spriter composes each child's translation in the parent's rotated,
-# scaled basis while rotation and scale accumulate independently.
-function Get-Transform($Key, $Parent) {
-    $r = $Parent.Angle * [Math]::PI / 180
-    $x = [double]$Key.x * $Parent.SX
-    $y = [double]$Key.y * $Parent.SY
-    $sx = if ($Key.HasAttribute('scale_x')) { [double]$Key.scale_x } else { 1 }
-    $sy = if ($Key.HasAttribute('scale_y')) { [double]$Key.scale_y } else { 1 }
-    @{
-        X = $Parent.X + $x * [Math]::Cos($r) - $y * [Math]::Sin($r)
-        Y = $Parent.Y + $x * [Math]::Sin($r) + $y * [Math]::Cos($r)
-        Angle = $Parent.Angle + [double]$Key.angle
-        SX = $Parent.SX * $sx
-        SY = $Parent.SY * $sy
-    }
-}
-
-# Resolve the SCML bone tree at each mainline key. The renderer expects
-# centers, not Spriter pivots. The clips share the same Z-ordered timelines.
-function Get-Parts($Clip, $Pose) {
-    $bones = @{}
-    foreach ($ref in $Pose.bone_ref) {
-        $parent = if ($ref.HasAttribute('parent')) { $bones[$ref.parent] } else { @{X=0;Y=0;Angle=0;SX=1;SY=1} }
-        $key = @($Clip.timeline[[int]$ref.timeline].key)[[int]$ref.key]
-        $bones[$ref.id] = Get-Transform $key.bone $parent
-    }
-    foreach ($ref in $Pose.object_ref | Sort-Object { [int]$_.z_index }) {
-        $timeline = $Clip.timeline[[int]$ref.timeline]
-        $obj = @($timeline.key)[[int]$ref.key].object
-        $file = $rig.spriter_data.folder.file[[int]$obj.file]
-        $wand = !$Enemy -and $timeline.name -eq 'mainhand'
-        if (!$wand -and $file.name -like '*PLACEHOLDER*') { continue }
-        $parent = if ($ref.HasAttribute('parent')) { $bones[$ref.parent] } else { @{X=0;Y=0;Angle=0;SX=1;SY=1} }
-        $part = Get-Transform $obj $parent
-        $px = if ($obj.HasAttribute('pivot_x')) { [double]$obj.pivot_x } else { [double]$file.pivot_x }
-        $py = if ($obj.HasAttribute('pivot_y')) { [double]$obj.pivot_y } else { [double]$file.pivot_y }
-        $dx = (0.5-$px)*[double]$file.width*$part.SX
-        $dy = (0.5-$py)*[double]$file.height*$part.SY
-        $part.Path = "$dir/$($file.name)"
-        if ($wand) {
-            $part.Path = "$art/Items/Equipment/Weapons/Wands/WoodenWand.png"
-            $dy -= 16
-        }
-        $angle = $part.Angle * [Math]::PI / 180
-        $part.X += $dx*[Math]::Cos($angle) - $dy*[Math]::Sin($angle)
-        $part.Y += $dx*[Math]::Sin($angle) + $dy*[Math]::Cos($angle)
-        $part.Wand = $wand
-        $part
-    }
-}
-
-function Write-Motion([string]$Actor, $Mage = $false, $Inverted = $false, $Pacing = $false) {
-    $Enemy = $Actor -ne 'squally'
-    $dir = if ($Enemy) { "$art/Entities/Misc/EndianForest/TrainingDummy" } else { "$art/Entities/Squally" }
-    $names = if ($Enemy) { 'Idle','Walk','AttackCast','Death' } else { 'Idle','Walk','Jump','AttackOverworldPunch' }
-    if ($Mage) {
-        $group = if ($Actor -eq 'luna') { 'BallmerPeaks' } elseif ($Actor -eq 'lycan') { 'EndianForest' } else { 'Mages' }
-        $dir = "$art/Entities/Npcs/$group/$Actor"
-        if ($Actor -eq 'guano') { $dir = "$art/Entities/Helpers/EndianForest/Guano" }
-        $names = if ($Pacing) { 'Idle','Walk' } else { 'Idle' }
-    }
-    if ($Actor -eq 'troll') {
-        $dir = "$art/Entities/Enemies/EndianForest/Troll"
-        $names = 'Idle','ThrowItem','Attack','Death'
-    }
-    if ($Actor -eq 'orc') {
-        $dir = "$art/Entities/Enemies/EndianForest/OrcGrunt"
-        $names = 'Idle','ThrowItem','Attack','Death'
-    }
-    [xml]$rig = Get-Content "$dir/Animations.scml" -Raw
-    $clips = @(foreach ($name in $names) {
-        $rig.spriter_data.entity.animation | Where-Object name -eq $name
-    })
-    $parts = @(Get-Parts $clips[0] $clips[0].mainline.key[0])
-    $format = if ($Mage -and $clips.Count -eq 2) { 'SQAW' } elseif ($Mage) { 'SQAI' } elseif ($Actor -in 'orc','troll') { 'SQA3' } else { 'SQA2' }
-    $writer.Write([Text.Encoding]::ASCII.GetBytes($format))
-    $writer.Write([uint16]$parts.Count)
-    foreach ($part in $parts) {
-        $image = [Drawing.Bitmap]::new($part.Path)
-        try {
-            if ($Inverted) { $image.RotateFlip([Drawing.RotateFlipType]::RotateNoneFlipY) }
-            foreach ($field in $image.Width,$image.Height,$part.Wand) { $writer.Write([uint16]$field) }
-            Write-Rgba (Get-Pixels $image)
-        } finally { $image.Dispose() }
-    }
-    foreach ($clip in $clips) {
-        # Spriter permits a terminal pose exactly at the end of a non-looping
-        # clip. SQA2 uses an exclusive upper bound for all key times.
-        $duration = [Math]::Max([int]$clip.length, 1 + [int]$clip.mainline.key[-1].time)
-        $writer.Write([uint16]$duration)
-        $writer.Write([uint16]$clip.mainline.key.Count)
-        $order = $parts
-        if ($format -eq 'SQA3') {
-            $order = @(Get-Parts $clip $clip.mainline.key[0])
-            $indices = @($order | ForEach-Object { [Array]::IndexOf($parts.Path,$_.Path) })
-            if ($indices.Count -ne $parts.Count -or ($indices | Sort-Object -Unique).Count -ne $parts.Count -or $indices -contains -1) {
-                throw "Invalid sprite order for $Actor $($clip.name)"
-            }
-            foreach ($index in $indices) { $writer.Write([byte]$index) }
-        }
-        foreach ($key in $clip.mainline.key) {
-            $writer.Write([uint16]$key.time)
-            $pose = @(Get-Parts $clip $key)
-            if ($pose.Count -ne $parts.Count) { throw 'Part count changed' }
-            for ($i=0; $i -lt $parts.Count; $i++) {
-                $p = $pose[$i]
-                if ($order[$i].Path -ne $p.Path) { throw 'Part order changed' }
-                if ($Inverted) { $p.Angle = -$p.Angle; $p.Y = -$p.Y }
-                $degrees = (($p.Angle % 360) + 360) % 360
-                foreach ($field in ($p.X*64+32768),($p.Y*64+32768),($p.SX*4096),($p.SY*4096),($degrees*100)) {
-                    $writer.Write([uint16]$field)
-                }
-            }
-        }
-    }
-}
 function Write-Hint($X, $Y, $Label = 'Press Space to attack.', $Kind = 6) {
     $image = [Drawing.Bitmap]::new(208,48)
     $g = [Drawing.Graphics]::FromImage($image)
@@ -717,7 +592,7 @@ function Write-Mage($Object, $X, $Y, $Z) {
     $scale = if ($Object.name -in 'igneus','sarude') { 538 } else { 512 }
     if (($Object.properties.property | Where-Object name -eq 'flip-x').value -eq 'true') { $scale += 32768 }
     $offset = if ($inverted) { 64 } else { -64 }
-    $start = $stream.Position
+
     $kind = if ($Object.name -eq 'lycan') { 55 } else { 32 }
     if ($Zone -eq 6 -and $Object.name -eq 'alder' -and $Object.properties.property.value -contains 'beat-tutorial-A') { $kind = 38 }
     if ($Zone -eq 7 -and $Object.name -eq 'aster' -and $Object.properties.property.value -contains 'beat-tutorial-B') { $kind = 39 }
@@ -730,13 +605,14 @@ function Write-Mage($Object, $X, $Y, $Z) {
             'pacing' -notin (($props | Where-Object name -eq components).value -split ',')) { throw "Missing $quest quest or pacing" }
         $kind = 33
     }
-    foreach ($field in $kind,0,0,$scale,($X+32768),($Y+$offset+32768),($Z+32768)) { $writer.Write([uint16]$field) }
+    # SQB2 stores a resident's source name and flags. The Omega packer
+    # resolves its clips and writes the length-prefixed rig inline.
+    $actor = [Text.Encoding]::ASCII.GetBytes($Object.name)
     $pace = 'pacing' -in (($Object.properties.property | Where-Object name -eq components).value -split ',')
-    Write-Motion $Object.name $true $inverted ($pace -or ($Zone -eq 10 -and $Object.name -eq 'merlin'))
-    $end = $stream.Position
-    $stream.Position = $start+2
-    $writer.Write([uint32]($end-$start-14))
-    $stream.Position = $end
+    $flags = [int]$inverted
+    if ($pace -or ($Zone -eq 10 -and $Object.name -eq 'merlin')) { $flags += 2 }
+    foreach ($field in $kind,$actor.Length,$flags,$scale,($X+32768),($Y+$offset+32768),($Z+32768)) { $writer.Write([uint16]$field) }
+    $writer.Write($actor)
     if ($kind -eq 33) { Write-Welcome $Object.name }
 }
 
@@ -897,7 +773,7 @@ function Write-Zone([int]$Zone) {
     $stream = [IO.MemoryStream]::new()
     $writer = [IO.BinaryWriter]::new($stream)
     try {
-        $writer.Write([Text.Encoding]::ASCII.GetBytes('SQB1'))
+        $writer.Write([Text.Encoding]::ASCII.GetBytes('SQB2'))
         $meta = ($map.objectgroup | Where-Object name -eq meta).properties.property
         $gravity = [double]($meta | Where-Object name -eq gravity).value
         foreach ($field in $width,$height,(-$gravity),$floor.Count) { $writer.Write([uint16]$field) }
@@ -1152,12 +1028,3 @@ try {
         foreach ($image in $marble.Values) { $image.Dispose() }
     }
 } finally { $hash.Dispose() }
-
-foreach ($name in 'squally','dummy','orc','troll','guano') {
-    $stream = [IO.MemoryStream]::new()
-    $writer = [IO.BinaryWriter]::new($stream)
-    try {
-        Write-Motion $name ($name -eq 'guano') $false ($name -eq 'guano')
-        [IO.File]::WriteAllBytes((Join-Path $dest "$name.sqa"),$stream.ToArray())
-    } finally { $writer.Dispose(); $stream.Dispose() }
-}
