@@ -454,6 +454,14 @@ The editor pauses the timer. Surviving enemies take turns responding
 to punches. Victory autosaves. Quitting mid-fight restarts the encounter
 on Continue.
 
+On your turn in the high trail fight, press P or click the flask below
+the MP bar to throw a potion to Squally. You can do this before reaching
+the Quick Potion totem. The fight pauses while you choose. Confirming
+spends one potion and one turn. Squally winds up for 0.2 seconds, then
+the bottle arcs overhead and restores 10 HP or 3 MP on landing. Enemies
+respond when the 1.5-second recovery ends. The game saves the inventory
+change even if you quit before the fight ends.
+
 The Ogre awards 2–4 IOUs and draws once or twice from each of the
 tier-one alchemy and smithing pools. A draw can miss. Each pool removes
 successful picks, so this encounter can award up to four distinct
@@ -517,7 +525,8 @@ are optional. Older profiles start with the bridge lowered.
 
 Older SQPH profiles store victory in bit 2 of byte 24. They keep the
 encounter cleared and retain their original inventory. New victories
-write 34-byte SQPI records until Quick Potion unlocks. Bytes 30–31 store the ten material flags in
+write 34-byte SQPI records when Quick Potion is locked and MP is full.
+Bytes 30–31 store the ten material flags in
 bits 0–9 and the IOU award in bits 10–12. Bytes 32–33 store their
 complements. Both the bridge and victory flags survive either order of
 completion. Loading restores the exact payout without another roll.
@@ -542,7 +551,8 @@ Omega interpolates part positions, scales and shortest-arc rotations
 into a contiguous span of nodes. The title uses a mirrored, half-speed
 Idle with a wooden wand. In the forest, Jump plays while rising. Idle or
 Walk resumes on descent. SQAS adds Swim and SwimVertical to the four
-SQA2 clips and shares their part order. SQAC adds AttackPunch for combat. The orc, troll and ogre use
+SQA2 clips and shares their part order. SQAC adds AttackPunch for combat.
+SQAT extends that rig with ThrowItem. The orc, troll and ogre use
 SQA3 to change draw order between clips while reusing part textures.
 The guild, prison and gauntlet maps embed SQAI rigs for stationary residents
 and SQAW rigs for pacing characters. Idle and Walk share part textures.
@@ -564,7 +574,7 @@ audio, inventory and other menu destinations are pending.
 
 The Omega tests cover profile selection, map decoding, slopes, jump and
 landing, camera bounds, respawn, save validation, clip changes, looping,
-rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 198 scenarios.
+rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 200 scenarios.
 A nonzero exit identifies the failed trip. Codes 1000–1005 indicate a setup,
 startup probe or cleanup failure. Each run uses
 isolated packs and saves. It exercises menu paths, slot isolation, restoration across launches,
@@ -626,3 +636,5 @@ They compare the payout across reloads and check both a legacy victory
 and a new victory with two chests and the cavern IOU. Quick Potion
 trips check totem unlock, paused movement and recall, both input paths,
 potion consumption across reloads and refusal at full HP or MP.
+The combat potion trips start with 5 HP and 4 MP, throw both potions,
+use Pound, win the fight and check inventory and the locked totem on reload.

@@ -1,6 +1,7 @@
 use {omega}/language/core/float/float_operations.omg as floats;
 use {omega}/language/core/numeric/numeric_policy.omg as numeric;
 use src/Entities/Platformer/StatsTables/StatsTables.omg as stats;
+use src/Scenes/Platformer/Inventory/Items/Consumables/ThrowPotion.omg as potion;
 use src/hacker_mode.omg as hacking;
 use {squally_engine}/src/rendering/sprites.omg;
 use {squally_engine}/src/nodes/node_arena.omg as nodes;
@@ -48,6 +49,7 @@ public data Battle {
     won: bool;
     hp: u16;
     punch: f32;
+    item: |potion|::Cast;
     pound: bool;
     hit: u16;
     cast: bool;
@@ -109,7 +111,7 @@ public machine bind_ally(b: @mutable Battle, scene: @mutable |nodes|::NodeArena,
     node.position.y = b.y * 0.5;
     b.ally.root = |nodes|::insert(scene,node);
     b.ally.actor.appearance = b.actor.appearance;
-    transition { _ -> (b.ally.root.index > 0 && |animation|::bind_parts(rig,scene,@mutable b.ally.actor,b.ally.root,false)) }
+    transition { _ -> (b.ally.root.index > 0 && |potion|::bind(@mutable b.item,scene) && |animation|::bind_parts(rig,scene,@mutable b.ally.actor,b.ally.root,false)) }
 }
 
 machine ally_x(b: @Battle) -> f32 {
@@ -243,6 +245,8 @@ public machine reset(b: @mutable Battle, won: bool) {
     b.cast = false;
     b.taught = false;
     b.punch = 0.0;
+    b.item.remaining = 0.0;
+    b.item.impact = false;
     b.hit = 3;
     b.pound = false;
     b.pulses = 0;
@@ -275,8 +279,14 @@ public machine approach(b: @mutable Battle, x: f32, y: f32, dt: f32, joined: boo
     }
 }
 
+public machine can_throw(b: @Battle) -> bool {
+    b.active && b.ogre && !b.open && !b.cast && b.counter == 0.0 && b.punch == 0.0
+        && b.item.remaining == 0.0 && (b.hp > 0 || b.ally.hp > 0)
+}
+
 public machine action(b: @mutable Battle, key: u64, eq: u16, mana: u16, seed: u64) -> u16 {
     transition {
+        b.item.remaining > 0.0 -> mana,
         b.ogre && eq >= 2 && (key == 32 || key == 70) && !b.open -> {
             let pound: bool = key == 70;
             transition {
@@ -299,7 +309,7 @@ public machine action(b: @mutable Battle, key: u64, eq: u16, mana: u16, seed: u6
 
 public machine input(b: @mutable Battle, key: u64) {
     transition {
-        !b.active || (b.hp == 0 && b.ally.hp == 0) || b.counter > 0.0 || (b.cast && b.reversed) -> {},
+        !b.active || b.item.remaining > 0.0 || (b.hp == 0 && b.ally.hp == 0) || b.counter > 0.0 || (b.cast && b.reversed) -> {},
         (b.troll || b.ogre) && b.hp > 0 && !b.cast && b.punch == 0.0 && b.buff_time > 0.0 && !b.weakened && (key == 9 || key == 27) -> {
             b.open = !b.open && key == 9;
             b.typed = 0;
@@ -331,6 +341,7 @@ public machine input(b: @mutable Battle, key: u64) {
 // The dummy pauses for the second cast. The orc has one timed flask.
 public machine tick(b: @mutable Battle, dt: f32) {
     b.damage = 0;
+    b.item.impact = false;
     b.buff_time = match {
         !b.active || b.open -> b.buff_time,
         b.buff_time > dt -> b.buff_time - dt,
@@ -345,6 +356,10 @@ public machine tick(b: @mutable Battle, dt: f32) {
             b.notice = 3.0;
         },
         b.hp == 0 && b.ally.hp == 0 -> { b.timer = b.timer - dt; },
+        b.item.remaining > 0.0 -> {
+            |potion|::tick(@mutable b.item,dt);
+            transition b.item.remaining == 0.0 { true -> respond(b), false -> {} }
+        },
         b.punch > dt -> { b.punch = b.punch - dt; },
         b.ogre -> party_turn(b,dt),
         b.orc || b.troll -> enemy_turn(b, dt),
@@ -381,6 +396,32 @@ machine flask(hp: u16, limit: u16, reversed: bool) -> u16 {
     }
 }
 
+machine respond(b: @mutable Battle) {
+    transition {
+        b.hp == 0 && b.ally.hp == 0 -> { b.timer = 0.6; },
+        b.ally.hp > 0 && b.ally.hp < 11 && !b.taught -> {
+            b.taught = true;
+            b.cast = true;
+            b.timer = 0.95;
+            b.ally.next_turn = false;
+        },
+        b.ally.hp > 0 && (b.hp == 0 || b.ally.next_turn) -> {
+            b.ally.attacking = true;
+            b.ally.next_turn = false;
+            b.counter = 0.8;
+        },
+        b.buff_time <= 0.0 -> {
+            b.buff_time = 12.0;
+            b.weakened = false;
+            b.ally.next_turn = true;
+        },
+        _ -> {
+            b.counter = 0.8 / 1.25;
+            b.ally.next_turn = true;
+        }
+    }
+}
+
 // Each surviving enemy takes a turn in rotation. The grunt spends its
 // first turn after being hit on its one flask. Strength belongs to the ogre.
 machine party_turn(b: @mutable Battle, dt: f32) {
@@ -390,29 +431,7 @@ machine party_turn(b: @mutable Battle, dt: f32) {
             b.ally.hp = match { !b.ally.selected -> b.ally.hp, b.ally.hp > b.hit -> b.ally.hp - b.hit, _ -> 0 };
             b.hp = match { b.ally.selected -> b.hp, b.hp > b.hit -> b.hp - b.hit, _ -> 0 };
             b.ally.selected = b.ally.hp > 0 && (b.ally.selected || b.hp == 0);
-            transition {
-                b.hp == 0 && b.ally.hp == 0 -> { b.timer = 0.6; },
-                b.ally.hp > 0 && b.ally.hp < 11 && !b.taught -> {
-                    b.taught = true;
-                    b.cast = true;
-                    b.timer = 0.95;
-                    b.ally.next_turn = false;
-                },
-                b.ally.hp > 0 && (b.hp == 0 || b.ally.next_turn) -> {
-                    b.ally.attacking = true;
-                    b.ally.next_turn = false;
-                    b.counter = 0.8;
-                },
-                b.buff_time <= 0.0 -> {
-                    b.buff_time = 12.0;
-                    b.weakened = false;
-                    b.ally.next_turn = true;
-                },
-                _ -> {
-                    b.counter = 0.8 / 1.25;
-                    b.ally.next_turn = true;
-                }
-            }
+            respond(b);
         },
         b.cast && b.timer > dt -> { b.timer = b.timer - dt; },
         b.cast && b.pulses < 8 -> {
@@ -498,7 +517,7 @@ public machine overlay(b: @Battle, health: u16, mana: u16, pixels: @mutable [u32
                     |hacking|::draw(pixels, arena, pool, b.textures[13], 220, 161);
                     |hacking|::draw(pixels, arena, pool, b.textures[2 + b.typed], 284, 254);
                 },
-                b.counter > 0.0 -> {},
+                b.counter > 0.0 || b.item.remaining > 0.0 -> {},
                 b.cast && b.reversed -> |hacking|::draw(pixels, arena, pool, b.textures[9], 330, 458),
                 b.cast && b.taught -> |hacking|::draw(pixels, arena, pool, b.textures[1], 88, 414),
                 b.cast -> |hacking|::draw(pixels, arena, pool, b.textures[8], 330, 458),
