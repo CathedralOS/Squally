@@ -426,19 +426,22 @@ can only be collected once per profile.
 
 Swim straight up the eastern shaft until you clear the tunnel roof.
 Keep holding Up and steer left to land on the low end of the island.
-Climb the slope to activate the second life stone. R recalls the party
-to the last stone touched, including from the rear path. Walk off either
-end to drop back into the water.
+Climb the slope to activate the second life stone. Continue left to
+the island chest and press V beside it. R recalls the party to the last
+stone touched, including from the rear path. Walk off either end to
+drop back into the water.
 
 Saves retain horizontal position and distinguish the island from the
 tunnel below it. Reloading underwater places Squally on the cavern floor.
 
 Press V near the first ledge to cross to the rear path. Walk left up
-the slope and press V beside the chest. Hold I to review its contents.
-The chest draws three to five times from a combined tier-one pool of
+the slope and press V beside the rear path chest. Hold I to review the
+contents of both chests side by side. Each chest draws three to five
+times from a combined tier-one pool of
 alchemy materials, smithing materials and potions. Each draw tries items
 in shuffled order until one succeeds or all fail. The same chest cannot
-award an item twice. Return at the crossing or press R to recall the
+award an item twice. Both chests can grant the same material, and the
+bag keeps both copies. Return at the crossing or press R to recall the
 party to the activated forest stone.
 
 SQPC extends the town record to 20 bytes in the palace, on the upper
@@ -449,18 +452,23 @@ Byte 18 stores the room in the low four bits (1 for the upper street,
 audience replaces it with bit 4. Bits 6–7 store the forest checkpoint
 (0 for none, 1 for the first stone, 2 for the island). Byte 19 is the complement.
 
-Opening the chest before collecting the IOU saves a 24-byte SQPD record. Bytes 20–21 store
+Opening only the rear path chest saves a 24-byte SQPD record. Bytes 20–21 store
 the twelve item flags and an opened flag in bit 12. Bytes 22–23 store
 their complements. Loading restores the chest and its rewards without
 rerolling them.
 
-Collecting the cavern IOU upgrades the profile to 26-byte SQPE. The
+Collecting the cavern IOU before opening the island chest uses 26-byte SQPE. The
 chest mask can be zero until the chest opens. Byte 24 holds the pickup
 flag and byte 25 its complement. The balance comes from the collected
 drop, so loading a profile never grants it a second time.
 
+Opening the island chest autosaves a 30-byte SQPF record. Bytes 26–27
+store its item and opened flags. Bytes 28–29 store their complements.
+This format preserves both chest rolls independently and allows the
+earlier chest and IOU fields to be empty.
+
 The lower wind tunnel, drops from the upper street, the docks,
-the island chest and bridge, the rest of Sullen Forest, the rest of Elriel’s quest,
+the island bridge, the rest of Sullen Forest, the rest of Elriel’s quest,
 the palace’s other exits, wind editing, foreground cells with
 depth fading, deck editing, general inventory and other pickpocket
 targets are pending.
@@ -491,7 +499,7 @@ audio, inventory and other menu destinations are pending.
 
 The Omega tests cover profile selection, map decoding, slopes, jump and
 landing, camera bounds, respawn, save validation, clip changes, looping,
-rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 158 scenarios.
+rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 164 scenarios.
 A nonzero exit identifies the failed trip. Codes 1000–1005 indicate a setup,
 startup probe or cleanup failure. Each run uses
 isolated packs and saves. It exercises menu paths, slot isolation, restoration across launches,
@@ -540,3 +548,5 @@ the submerged cliff, swimming back onto the ledge and recalling from the far sha
 IOU trips verify punch collection, autosave, relaunch and recall.
 Island trips climb out of the eastern shaft, verify the second stone
 autosave, reload on top, drop off both sides and recall from the rear path.
+Island chest trips check range, opening with and without earlier rewards,
+keeping the exact roll on relaunch and recalling to the second stone.
