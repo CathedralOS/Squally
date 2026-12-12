@@ -520,6 +520,9 @@ Punch the tan vase by the east wall with Space. The forest pool shuffles
 a 50% mana orb roll and a 35% IOU roll and awards the first success.
 A miss increases the next attempt’s chances. Touch or punch the drop
 to collect it. Mana orbs restore 30% of maximum MP, rounded up.
+The broken vase follows its own arc while the reward stays near the
+break point. Its 113 × 92 collision box lands on terrain and platforms.
+It does not yet collide with the player or other moving bodies.
 The two PNGs in `Resources/Public/Particles/Objects` used for this
 effect are the embedded textures from ManaOrb.plist and VaseBreak.plist.
 Crossing the temple bridge preserves HP and MP.
