@@ -124,15 +124,26 @@ back toward the center of the map to meet Scrappy.
 Walk right through the east edge of Zone 1-0 to reach the main spawn
 of Zone 1-1. This is a one-way transition. The second zone includes the
 terrain, waterfall layers, foreground trees and two life stones. The
-hacking tutorial and training battle are pending. The exit to Zone 1-2
-remains locked.
+training battle is pending and the exit to Zone 1-2 remains locked.
 
 Walking into a life stone restores party health, loops the healing effect
 and saves its linked spawn immediately. The next stone replaces the
 checkpoint. Normal saves keep the checkpoint and update the position
 used by Continue. Press R to return to the last stone in this build.
-The automatic 1.5-second respawn delay is tested at zero health.
-The current playable zones do not yet inflict damage.
+At zero health, Squally returns to the checkpoint after 1.5 seconds,
+or to the zone spawn if no stone is active.
+
+In Zone 1-1 Scrappy warns about the corridor ahead. Press Tab to pause
+play and open the tutorial, type `nop`, then press Enter. Backspace
+edits the answer. Escape or Tab cancels. The green bar shows how much
+of the 12-second pause remains. Existing projectiles keep moving when
+gameplay resumes. The pause applies to all 24 timers in this first
+puzzle. The input accepts only the tutorial answer.
+
+A hit costs four of Squally's sixteen health points and grants 0.75
+seconds of protection. These are initial balance settings. Scrappy's
+warning is recorded per profile. Health and temporary timer changes
+reset on map entry.
 
 Omega interpolates part positions, scales and shortest-arc rotations
 into a contiguous span of nodes. The title uses a mirrored, half-speed
@@ -153,4 +164,5 @@ landing, camera bounds, respawn, save validation, clip changes, looping,
 rotated pixels and tutorial interactions. The Windows smoke test runs with
 isolated packs and saves. It exercises menu paths, slot isolation, restoration across launches,
 write failure and retry, damaged saves, deletion, slot reuse, recruitment
-zone transitions, automatic checkpoint saves and recall after relaunch.
+zone transitions, automatic checkpoint saves, recall after relaunch,
+editing the puzzle answer, crossing the corridor and defeat recovery.
