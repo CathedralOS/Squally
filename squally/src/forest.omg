@@ -1,3 +1,4 @@
+use src/training.omg;
 use src/hacker_mode.omg as hacking;
 use src/life_stones.omg;
 use src/scrappy.omg;
@@ -26,6 +27,7 @@ public data Exit {
 }
 
 public data Level {
+    battle: |training|::Battle;
     corridor: |hacking|::Corridor;
     portal: Exit;
     life: |life_stones|::State;
@@ -101,7 +103,7 @@ public machine load(level: @mutable Level, arena: @mutable |sprites|::SpriteAren
 
     machine record(level: @mutable Level, arena: @mutable |sprites|::SpriteArena, pool: @mutable [u32], bytes: @[u8], at: u64) -> bool terminates? {
         transition {
-            at == bytes.length && level.player.index > 0 && level.objects.pending == 0 && complete(@level.encounter) && |hacking|::complete(@level.corridor) && |life_stones|::bind(@mutable level.life, @mutable level.scene) -> {
+            at == bytes.length && level.player.index > 0 && level.objects.pending == 0 && complete(@level.encounter) && |training|::complete(@level.battle) && |hacking|::complete(@level.corridor) && |life_stones|::bind(@mutable level.life, @mutable level.scene) -> {
                 mutable eye: |nodes|::Node;
                 let handle: |nodes|::NodeHandle = |nodes|::insert(@mutable level.scene, eye);
                 level.eye = handle;
@@ -128,6 +130,18 @@ public machine load(level: @mutable Level, arena: @mutable |sprites|::SpriteAren
         let z: f32 = signed(word(bytes, at + 12));
         let end: u64 = at + 14 + (w as u64) * (h as u64) * 4;
         transition {
+            kind == 21 && level.battle.x == 0.0 && level.objects.pending == 0 && level.portal.locked -> {
+                level.battle.left = |floats|::F32::from_u16(w);
+                level.battle.right = |floats|::F32::from_u16(h);
+                level.battle.bottom = |floats|::F32::from_u16(word(bytes, at + 6));
+                level.battle.top = |floats|::F32::from_u16(word(bytes, at + 8));
+                level.battle.x = |floats|::F32::from_u16(word(bytes, at + 10));
+                level.battle.y = |floats|::F32::from_u16(word(bytes, at + 12));
+                transition level.battle.x > 0.0 && level.battle.x < level.width && level.battle.y < level.height {
+                    true -> record(level, arena, pool, bytes, at + 14),
+                    false -> false
+                }
+            },
             kind == 18 && level.corridor.right == 0.0 && level.objects.pending == 0 -> {
                 level.corridor.left = |floats|::F32::from_u16(w);
                 level.corridor.bottom = |floats|::F32::from_u16(h);
@@ -191,7 +205,7 @@ public machine load(level: @mutable Level, arena: @mutable |sprites|::SpriteAren
                 level.encounter.marker_y = |floats|::F32::from_u16(word(bytes, at + 12));
                 transition { _ -> record(level, arena, pool, bytes, at + 14) }
             },
-            scale > 0.0 && end <= bytes.length && end > at + 14 && ((kind >= 1 && kind <= 13 && kind != 11) || kind == 16 || kind == 20) && ((kind == 1) == (level.scene.count == 0)) -> {
+            scale > 0.0 && end <= bytes.length && end > at + 14 && ((kind >= 1 && kind <= 13 && kind != 11) || kind == 16 || kind == 20 || kind == 22) && ((kind == 1) == (level.scene.count == 0)) -> {
                 let sprite: |sprites|::SpriteHandle = |sprites|::upload(arena, pool, w, h, @bytes[at + 14..end]);
                 mutable node: |nodes|::Node;
                 node.sprite = sprite;
@@ -212,6 +226,7 @@ public machine load(level: @mutable Level, arena: @mutable |sprites|::SpriteAren
 machine spawn(level: @mutable Level, node: |nodes|::Node, kind: u16, width: f32) -> bool terminates? {
     transition {
         kind >= 12 && level.objects.pending != 0 -> false,
+        kind == 22 -> |training|::texture(@mutable level.battle, node.sprite),
         kind == 20 -> |hacking|::texture(@mutable level.corridor, node.sprite),
         kind == 16 -> |life_stones|::texture(@mutable level.life, node.sprite),
         kind == 13 -> |scrappy|::add_page(@mutable level.encounter, node.sprite),
@@ -289,10 +304,12 @@ public machine resume(level: @mutable Level, profile: u64, saved_x: u16) termina
 }
 
 public machine restore(level: @mutable Level, profile: u64, saved_x: u16, joined: bool) terminates? {
-    load_profile(level, profile, saved_x, joined, 0, false);
+    load_profile(level, profile, saved_x, joined, 0, false, false);
 }
 
-public machine load_profile(level: @mutable Level, profile: u64, saved_x: u16, joined: bool, checkpoint: u64, warned: bool) terminates? {
+public machine load_profile(level: @mutable Level, profile: u64, saved_x: u16, joined: bool, checkpoint: u64, warned: bool, won: bool) terminates? {
+    |training|::reset(@mutable level.battle, won);
+    level.portal.locked = match level.battle.x > 0.0 { true -> !won, false -> level.portal.locked };
     level.profile = profile;
     level.corridor.warned = warned;
     mutable start: |interactions|::Player;
@@ -312,6 +329,22 @@ public machine load_profile(level: @mutable Level, profile: u64, saved_x: u16, j
 // Physics uses full logical pixels. The scene uses half-resolution artwork.
 public machine tick(level: @mutable Level, dt: f32) terminates? {
     transition {
+        level.battle.active -> {
+            |training|::tick(@mutable level.battle, dt);
+            level.portal.locked = !level.battle.won;
+            let id: u64 = level.player.index;
+            transition id > 0 && id < 4096 {
+                true -> {
+                    let t: f32 = level.battle.punch;
+                    let reach: f32 = match t > 0.225 { true -> (0.45 - t) * 4.0, false -> t * 4.0 };
+                    let offset: f32 = level.battle.x - level.position.x;
+                    let gap: f32 = match offset < 0.0 { true -> -120.0, false -> 120.0 };
+                    level.scene.nodes[id].position.x = (level.position.x + (offset - gap) * reach) * 0.5;
+                    level.scene.nodes[id].flip_x = offset < 0.0;
+                },
+                false -> {}
+            }
+        },
         level.corridor.open -> {},
         level.life.health == 0 && level.defeated + dt < 1.5 -> { level.defeated = level.defeated + dt; },
         level.life.health == 0 || level.recall -> respawn(level),
@@ -372,6 +405,16 @@ machine move_player(level: @mutable Level, dt: f32) terminates? {
     interact(level, dt);
     level.life.health = |hacking|::tick(@mutable level.corridor, @mutable level.scene, x, level.position.y, dt, level.encounter.joined, level.life.health);
     |life_stones|::tick(@mutable level.life, @mutable level.scene, x, level.position.y, dt, level.encounter.joined);
+    |training|::approach(@mutable level.battle, x, level.position.y, dt, level.encounter.joined, landed);
+    transition level.battle.active {
+        true -> {
+            level.left = false;
+            level.right = false;
+            level.attacking = false;
+            level.corridor.paused = 0.0;
+        },
+        false -> {}
+    }
 }
 
 machine ceiling(level: @Level, x: f32, i: u64) -> f32 terminates? {
@@ -457,6 +500,7 @@ public machine render(level: @Level, pixels: @mutable [u32], arena: @|sprites|::
     let lens: |camera|::Camera = |camera|::perspective(level.eye);
     |renderer|::render(pixels, size, @level.scene, arena, pool, lens);
     |hacking|::overlay(@level.corridor, pixels, arena, pool, level.life.health);
+    |training|::overlay(@level.battle, pixels, arena, pool);
     let page: u64 = |scrappy|::page(@level.encounter);
     transition page > 0 && page <= 6 {
         true -> {
@@ -476,7 +520,7 @@ public machine render(level: @Level, pixels: @mutable [u32], arena: @|sprites|::
 public machine motion_clip(level: @Level) -> u64 {
     transition {
         level.encounter.active -> 0,
-        level.attacking -> 3,
+        level.attacking || level.battle.punch > 0.0 -> 3,
         !level.grounded && level.velocity_y > 0.01 -> 2,
         level.left != level.right -> 1,
         _ -> 0
