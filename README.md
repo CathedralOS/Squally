@@ -62,13 +62,14 @@ occupy the low 24 bits. The fourth byte is ignored.
 
 Run these commands from the repository root with a development compiler.
 Both packers default to the sibling C++ checkout. To use another copy,
-pass `-Resources` with its `Resources/Private` path to the title packer
-and its `Resources` path to the forest packer.
+set `SQUALLY_RESOURCES` to its `Resources` directory for the Omega menu
+packer and pass the same directory to the forest packer's `-Resources` option.
 
 ```powershell
 omega run --tests squally/build.omg
 omega squally/build.omg
-./tools/Prepare-Title.ps1
+omega tools/menus/build.omg
+./tools/menus/build/omega-program.exe
 ./tools/Prepare-Forest.ps1
 ./tools/Test-Title.ps1
 Start-Process ./squally/build/omega-program.exe -WorkingDirectory ./squally/build
@@ -79,14 +80,16 @@ The app reads `title.rgba`, `save-select.rgba`, `squally.sqa`, `dummy.sqa`, `orc
 `zone-1-0.sqm`, `zone-1-1.sqm`, `zone-1-2.sqm`, `zone-1-3.sqm`, `mages-guild.sqm`,
 `gauntlet-entrance.sqm`, `gauntlet-1.sqm`, `gauntlet-2.sqm`, `gauntlet-3.sqm`,
 `gauntlet-4.sqm`, `mages-prison.sqm` and `elbridge.sqm` from its working directory.
-The packers use Windows System.Drawing to resize the PNG layers and
-bake English labels into menu buttons. The generated
+The Omega menu packer uses Windows GDI+ to resize PNG layers and draw
+English labels. It publishes each pack from a temporary file. Exit codes
+4 and 6 indicate a rendering or input error for the title and selector
+respectively. Codes 5 and 7 indicate a write error. The generated
 files stay in the ignored build directory. No game artwork is included.
 
 Click Story Mode or press Enter or Space. Choose any New Game slot to
 enter Endian Forest. Move with A/D or the left/right arrows. Jump with
 W or Up. Press Space to punch. Escape goes back one screen and closes the
-game from the title. Rebuild the selector pack with `Prepare-Title.ps1`
+game from the title. Rerun the Omega menu packer
 after upgrading from SQS1 or SQS2.
 
 New games start at the TMX spawn. Leaving the forest with Escape or
