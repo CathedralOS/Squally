@@ -165,7 +165,19 @@ After defeating the dummy, walk right into Zone 1-2. Walk left through
 the west edge to return near the east exit of Zone 1-1. The save tracks
 each zone's life stone separately. Activate the stone at the top of the
 ridge before dropping to the lower path. Press R to get back up.
-The moving hazards, orc encounter and exit to Zone 1-3 are still pending.
+The orc encounter and exit to Zone 1-3 are still pending.
+
+At the swings, press Tab to pause. Use Left for the ceiling group or
+Right for the floor group. Enter an angle from 0 to 359 with the number
+row or keypad, then press Enter. Backspace edits and Escape cancels.
+Try 90 for the ceiling, then reopen the editor and enter 270 for the
+floor. Each group has its own 20-second timer. The swings finish their
+current arc before turning toward the new target, so wait for the path
+to clear. Changes reset on respawn or map entry.
+
+This build groups the five ceiling swings and four floor swings by type.
+Each swing keeps its own timing and a contiguous span of scene nodes.
+The animated endpoints drive circle and rotated rectangle collision tests.
 
 Omega interpolates part positions, scales and shortest-arc rotations
 into a contiguous span of nodes. The title uses a mirrored, half-speed
@@ -192,4 +204,5 @@ write failure and retry, damaged saves, deletion, slot reuse, recruitment,
 zone transitions, automatic checkpoint saves, recall after relaunch,
 editing the puzzle answer, crossing the corridor, defeat recovery,
 the training battle, walking past the defeated dummy after relaunch,
-both directions of the Zone 1-2 crossing and recall from the lower path.
+both directions of the Zone 1-2 crossing, recall from the lower path,
+angle editing, crossing the swings and respawning after contact.

@@ -63,7 +63,14 @@ try {
         Copy-Item -LiteralPath (Join-Path $directory $pack) -Destination $fixture
     }
     $first = Join-Path $fixture 'omega-1.sqp'
-    foreach ($trip in 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21) {
+    foreach ($trip in 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23) {
+        if ($trip -ge 22) {
+            # Start before the swings or under the longest ceiling swing.
+            $x = if ($trip -eq 22) { 1580 } else { 2820 }
+            $lo = $x % 256
+            $hi = $x -shr 8
+            [IO.File]::WriteAllBytes($first, [byte[]](83,81,80,50,$lo,$hi,(255-$lo),(255-$hi),123,132))
+        }
         if ($trip -eq 18) {
             # X 11520 with the east exit unlocked. Trip 19 returns from Zone 1-2.
             [IO.File]::WriteAllBytes($first, [byte[]](83,81,80,50,0,45,255,210,59,196))
@@ -136,6 +143,32 @@ try {
             Send-TitleMessage $window 514 160 414
             Start-Sleep -Milliseconds 450
             if ($game.HasExited) { throw "Title controls active behind selector on trip $trip" }
+            if ($trip -ge 22) {
+                Send-TitleClick $window 480 174
+                Start-Sleep -Milliseconds 400
+                if ($trip -eq 22) {
+                    # Reject 360, cancel, change groups, edit 91 to 90, then apply 270.
+                    foreach ($key in 9,51,54,48,13,27,9,39,37,57,49,8,48,13,9,50,55,48,13) {
+                        if (![TitleTest]::PostMessage($window, 256, $key, 0)) { throw 'Angle input failed' }
+                        Start-Sleep -Milliseconds 40
+                    }
+                    Start-Sleep -Milliseconds 3000
+                    if (![TitleTest]::PostMessage($window, 256, 68, 0)) { throw 'Crossing failed' }
+                    Start-Sleep -Milliseconds 5650
+                    if (![TitleTest]::PostMessage($window, 257, 68, 0)) { throw 'Release failed' }
+                } else {
+                    Start-Sleep -Milliseconds 9000
+                }
+                if (![TitleTest]::PostMessage($window, 16, 0, 0)) { throw 'Close failed' }
+                if (!$game.WaitForExit(10000) -or $game.ExitCode -ne 0) { throw 'Swing exit failed' }
+                $saved = [IO.File]::ReadAllBytes($first)
+                $at = [BitConverter]::ToUInt16($saved,4)
+                if ($saved[8] -ne 123) { throw 'Lost zone progress' }
+                if ($trip -eq 22 -and $at -lt 4600) { throw "Swing crossing failed at X=$at" }
+                if ($trip -eq 23 -and $at -ne 440) { throw "Swing defeat failed at X=$at" }
+                Write-Output "Swing trip $trip passed at X=$at"
+                continue
+            }
             if ($trip -ge 18) {
                 Send-TitleClick $window 480 174
                 Start-Sleep -Milliseconds 400

@@ -207,7 +207,7 @@ function Write-Dialogue([string]$Speaker, [string]$Line, [string]$Portrait, [str
     } finally { $small.Dispose(); $nameFont.Dispose(); $font.Dispose(); $face.Dispose(); $g.Dispose(); $image.Dispose() }
 }
 
-function Write-PuzzlePanel([string]$InputText, [string]$Hint, [int]$Kind = 20) {
+function Write-PuzzlePanel([string]$InputText, [string]$Hint, [int]$Kind = 20, [string]$Group = '') {
     $image = [Drawing.Bitmap]::new(520,218)
     $g = [Drawing.Graphics]::FromImage($image)
     $font = [Drawing.Font]::new('Segoe UI',16,[Drawing.FontStyle]::Regular,[Drawing.GraphicsUnit]::Pixel)
@@ -219,6 +219,10 @@ function Write-PuzzlePanel([string]$InputText, [string]$Hint, [int]$Kind = 20) {
         $g.FillRectangle([Drawing.Brushes]::SpringGreen,0,0,520,3)
         $title = if ($Kind -eq 22) { 'TRAINING HEAL' } else { 'FOREST TRAPS' }
         $task = if ($Kind -eq 22) { 'Change add to sub to reverse the healing effect.' } else { 'Pause the corridor timers for 12 seconds.' }
+        if ($Kind -eq 24) {
+            $title = "$Group SWINGS"
+            $task = 'Choose an angle for 20 seconds. Left / Right changes group.'
+        }
         $g.DrawString("HACKER MODE     /     $title",$small,[Drawing.Brushes]::SpringGreen,24,18)
         $g.DrawString($task,$font,[Drawing.Brushes]::White,24,48)
         $g.FillRectangle([Drawing.Brushes]::Black,26,84,468,46)
@@ -281,21 +285,49 @@ function Write-Corridor {
         Write-PuzzlePanel $text 'Type nop to make each timer do nothing.'
     }
     Write-PuzzlePanel '_' 'Try again. Type N, O, P in order, then press Enter.'
-    Write-Dialogue 'Squally' 'Returning to the last checkpoint...' 'Squally' 'Health depleted' 20
-    foreach ($mode in 'Health','Timers paused') {
+    Write-Status 20
+}
+
+function Write-Swings {
+    foreach ($part in 'PendulumBlade/Neck','PendulumBlade/Chain','PendulumBlade/Blade','MechanicalFlail/Joint','MechanicalFlail/Shaft','MechanicalFlail/STEEL-BALL') {
+        Write-Decor "Objects/Traps/$part" 24 0 0 0
+    }
+    Write-PuzzlePanel '' 'Try 90 degrees to point the ceiling swings up.' 24 'CEILING'
+    Write-PuzzlePanel '' 'Point the floor swings down. Try 270 degrees.' 24 'FLOOR'
+    foreach ($text in '0','1','2','3','4','5','6','7','8','9','Enter 0 to 359','Tab    Adjust swing angles') {
+        $digit = $text.Length -eq 1
+        $w = if ($digit) { 18 } else { 252 }
+        $size = if ($digit) { 23 } else { 16 }
+        $image = [Drawing.Bitmap]::new($w,36)
+        $g = [Drawing.Graphics]::FromImage($image)
+        $font = [Drawing.Font]::new('Consolas',$size,[Drawing.FontStyle]::Bold,[Drawing.GraphicsUnit]::Pixel)
+        try {
+            if (!$digit) { $g.Clear([Drawing.Color]::FromArgb(240,10,26,32)) }
+            $g.TextRenderingHint = 'AntiAliasGridFit'
+            $g.DrawString($text,$font,[Drawing.Brushes]::SpringGreen,0,4)
+            Write-Layer $image 24 0 0 0
+        } finally { $font.Dispose(); $g.Dispose(); $image.Dispose() }
+    }
+    Write-Status 24
+}
+
+function Write-Status([int]$Kind) {
+    Write-Dialogue 'Squally' 'Returning to the last checkpoint...' 'Squally' 'Health depleted' $Kind
+    $modes = if ($Kind -eq 24) { 'Health','Ceiling angle','Floor angle' } else { 'Health','Timers paused' }
+    foreach ($mode in $modes) {
         $image = [Drawing.Bitmap]::new(226,44)
         $g = [Drawing.Graphics]::FromImage($image)
         $font = [Drawing.Font]::new('Segoe UI',13,[Drawing.FontStyle]::Bold,[Drawing.GraphicsUnit]::Pixel)
         try {
             $g.Clear([Drawing.Color]::FromArgb(230,10,26,32))
             $g.DrawString($mode,$font,[Drawing.Brushes]::White,10,3)
-            Write-Layer $image 20 0 0 0
+            Write-Layer $image $Kind 0 0 0
         } finally { $font.Dispose(); $g.Dispose(); $image.Dispose() }
     }
     foreach ($color in [Drawing.Color]::Coral,[Drawing.Color]::SpringGreen) {
         $image = [Drawing.Bitmap]::new(11,10)
         $g = [Drawing.Graphics]::FromImage($image)
-        try { $g.Clear($color); Write-Layer $image 20 0 0 0 }
+        try { $g.Clear($color); Write-Layer $image $Kind 0 0 0 }
         finally { $g.Dispose(); $image.Dispose() }
     }
 }
@@ -477,6 +509,7 @@ function Write-Zone([int]$Zone) {
             if (!$return) { throw 'Missing return spawn' }
             foreach ($field in 23,([double]$return.x+[double]$return.width/2),0,0,0,0,0) { $writer.Write([uint16]$field) }
         }
+        if ($Zone -eq 2) { Write-Swings }
         if ($Zone -ge 1) {
             $heal = @(Get-ChildItem "$art/FX/Heal/Heal_*.png" | Sort-Object Name)
             if ($heal.Count -ne 23) { throw 'Expected 23 life stone frames' }
@@ -497,6 +530,12 @@ function Write-Zone([int]$Zone) {
                 elseif ($obj.name -eq 'help-totem-hacking') {
                     Write-Decor 'Objects/Interactive/Help/HelpTotem' 5 $x $y 0
                     Write-Hint $x ($y+208) 'Tab for hacker mode'
+                }
+                elseif ($obj.name -in 'pendulum-blade','mechanical-flail') {
+                    $up = $obj.name -eq 'mechanical-flail'
+                    $reach = [double]$obj.height
+                    $pivot = if ($up) { $y-$reach/2 } else { $y+$reach/2 }
+                    foreach ($field in 25,$x,$pivot,$reach,$up,0,0) { $writer.Write([uint16][double]$field) }
                 }
                 elseif ($obj.name -eq 'dart-launcher') {
                     $angle = [int]($obj.properties.property | Where-Object name -eq 'fixed').value
