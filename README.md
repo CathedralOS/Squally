@@ -626,6 +626,11 @@ Move left onto the upper gallery to activate its life stone. Press R
 to recall to the last stone activated in this hall. Jump across the
 gap to the west and up the stairs to reach the upper door.
 
+Face east just past the upper stone and press Space to smash two vases
+with one punch. The hall has eight breakable vases. Five more sit in
+the background. Vases reset on reentry, but each collected drop stays
+claimed for that profile.
+
 Just west of the upper stone, press V at the Orc Warrior shrine to start
 the third Endian Forest Hexus puzzle. Press 2 to select MOV, then 1 or 2
 for the source and 1–8 for the target. You can also click the cards.
@@ -798,6 +803,13 @@ Solving the Orc Warrior shrine writes SQH2 (82 bytes). Byte 80 uses the
 same Tier 1 card and IOU encoding as the earlier shrines. Byte 81 holds
 its complement. Byte 78 may be zero if no hall IOUs have been collected.
 
+Collecting a wind hall vase drop writes SQH3 (86 bytes). Byte 80 can
+be zero before the shrine is solved. Bytes 82 and 83 track collected
+mana and IOUs respectively, with their complements in bytes 84 and 85.
+Bits 0–7 correspond to map objects 982, 983, 986, 987, 988, 1016, 1017
+and 1022. A vase can appear in only one mask. Earlier saves start with
+both masks empty.
+
 The lower wind tunnel, drops from the upper street, the docks,
 the rest of Sullen Forest, the rest of Elriel’s quest,
 the palace’s other exits, wind editing, foreground cells with
@@ -853,7 +865,7 @@ audio, inventory and other menu destinations are pending.
 
 The Omega tests cover profile selection, map decoding, slopes, jump and
 landing, camera bounds, respawn, save validation, clip changes, looping,
-rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 284 scenarios.
+rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 288 scenarios.
 A nonzero exit identifies the failed trip. Codes 1000–1005 indicate a setup,
 startup probe or cleanup failure. Each run uses
 isolated packs and saves. It exercises menu paths, slot isolation, restoration across launches,
@@ -957,6 +969,8 @@ Trips 277–281 collect all three loose IOUs and revisit the pickups after
 restart. The ledge fixtures carry forward the previous pickup history.
 Trips 282–284 spend two moves against Absorb, retry with the keyboard,
 replay with the mouse and check that the prize survives recall.
+Trips 285–288 smash the upper pair, reload the profile and verify that
+mixed mana and IOU claims survive another punch and recall.
 Temple road trips test dialogue movement locks, stone activation, autosave
 and local recall after a restart. The rear passage trips check both
 bridge endpoints, the IOU autosave, reloading and recall across layers.

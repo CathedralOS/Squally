@@ -21,12 +21,11 @@ public data State {
     vx: f32;
     vy: f32;
     shattered: bool;
-    bonus: u16;
     rolled: u8;
     claimed: u8;
 }
 
-public machine attach(
+machine attach(
     v: @mutable State,
     scene: @mutable |nodes|::NodeArena,
     node: |nodes|::Node,
@@ -84,7 +83,7 @@ machine allocate(
 
 // Only a collected drop is persistent. An intact vase can still be smashed
 // on a later visit, but an already claimed pool cannot award a second item.
-public machine reset(
+machine reset(
     v: @mutable State,
     scene: @mutable |nodes|::NodeArena
 )
@@ -165,7 +164,8 @@ machine shard(
 machine smash(
     v: @mutable State,
     scene: @mutable |nodes|::NodeArena,
-    seed: u64
+    seed: u64,
+    bonus: u16
 ) {
     v.shattered = true;
     // CollisionObject clamps the C++ launch (3200, 9600) to these limits.
@@ -174,8 +174,7 @@ machine smash(
     let id: u64 = v.reward.root.index;
     transition id > 0 && id < 4096 && v.claimed == 0 {
         true -> {
-            v.rolled = |pool|::roll(seed, v.bonus);
-            v.bonus = |pool|::next_bonus(v.bonus, v.rolled);
+            v.rolled = |pool|::roll(seed, bonus);
             |pickup|::restore(@mutable v.reward, scene, v.rolled == 0);
             scene.nodes[id].opacity = match v.rolled == 2 {
                 true -> 255,
@@ -227,12 +226,13 @@ machine strike(
     v: @mutable State,
     scene: @mutable |nodes|::NodeArena,
     seed: u64,
+    bonus: u16,
     striking: bool,
     ahead: f32,
     dy: f32
 ) {
     transition !v.shattered && striking && ahead >= -72.5 && ahead <= 266.5 && dy >= -220.0 && dy <= 156.0 {
-        true -> smash(v, scene, seed),
+        true -> smash(v, scene, seed, bonus),
         false -> {}
     }
 }
@@ -259,13 +259,14 @@ machine animate(
     }
 }
 
-public machine tick(
+machine update(
     v: @mutable State,
     scene: @mutable |nodes|::NodeArena,
     life: @mutable |life|::State,
     frames: @[|sprites|::SpriteHandle; 16],
     player: |interactions|::Player,
     seed: u64,
+    bonus: u16,
     width: f32,
     gravity: f32,
     dt: f32
@@ -280,9 +281,9 @@ public machine tick(
                 false -> v.reward.x - player.x
             };
             let dy: f32 = v.reward.y - player.y;
-            strike(v, scene, seed, player.striking, ahead, dy);
+            strike(v, scene, seed, bonus, player.striking, ahead, dy);
             animate(v, scene, frames, width, gravity, dt);
-            transition v.rolled != 0 {
+            transition v.rolled != 0 && v.claimed == 0 {
                 true -> {
                     |pickup|::tick(@mutable v.reward, scene, player, dt);
                     |orb|::tick(@mutable v.mana, scene, v.rolled == 1 && !v.reward.collected, dt);
@@ -304,5 +305,191 @@ public machine tick(
             }
         },
         false -> {}
+    }
+}
+
+// A slot belongs to one Tiled vase. Only collected rewards survive a visit.
+// The two masks also let the wallet count coins without scanning scene nodes.
+public data Arena {
+    items: [State; 8];
+    present: u8;
+    building: u64;
+    mana: u8;
+    coins: u8;
+    bonus: u16;
+    pending: bool;
+    notice: f32;
+}
+
+machine bit(
+    i: u64
+) -> u8 {
+    let bits: [u8; 8] = [1, 2, 4, 8, 16, 32, 64, 128];
+    bits[i % 8]
+}
+
+// The intact sprite starts a group. Four subsequent shared textures finish it.
+// Kind 84 is the original temple pack's single vase.
+public machine insert(
+    arena: @mutable Arena,
+    scene: @mutable |nodes|::NodeArena,
+    node: |nodes|::Node,
+    kind: u16
+) -> bool
+    terminates?
+{
+    let slot: u64 = match {
+        kind == 84 -> 0,
+        kind >= 2064 && kind < 2072 -> (kind - 2064) as u64,
+        _ -> 8
+    };
+    let current: u64 = arena.building;
+    transition {
+        slot < 8 && current == 0 && (arena.present & bit(slot)) == 0 && attach(@mutable arena.items[slot], scene, node, 84) -> {
+            arena.building = slot + 1;
+            transition {
+                _ -> true
+            }
+        },
+        kind >= 85 && kind <= 88 && current > 0 && current <= 8 && attach(@mutable arena.items[current - 1], scene, node, kind) -> {
+            transition kind == 88 {
+                true -> {
+                    arena.present = arena.present | bit(current - 1);
+                    arena.building = 0;
+                    transition {
+                        _ -> true
+                    }
+                },
+                false -> true
+            }
+        },
+        _ -> false
+    }
+}
+
+public machine load(
+    arena: @mutable Arena,
+    mana: u8,
+    coins: u8
+) {
+    arena.mana = mana & arena.present;
+    arena.coins = coins & arena.present;
+    arena.pending = false;
+    arena.notice = 0.0;
+    arena.bonus = 0;
+}
+
+public machine restore(
+    arena: @mutable Arena,
+    scene: @mutable |nodes|::NodeArena
+)
+    terminates?
+{
+    arena.notice = 0.0;
+    transition {
+        _ -> visit(arena, scene, 0)
+    }
+    machine visit(
+        arena: @mutable Arena,
+        scene: @mutable |nodes|::NodeArena,
+        i: u64
+    )
+        terminates?
+    {
+        transition {
+            i >= 8 -> {},
+            (arena.present & bit(i)) == 0 -> visit(arena, scene, i + 1),
+            _ -> {
+                arena.items[i].claimed = match {
+                    (arena.mana & bit(i)) != 0 -> 1,
+                    (arena.coins & bit(i)) != 0 -> 2,
+                    _ -> 0
+                };
+                reset(@mutable arena.items[i], scene);
+                transition {
+                    _ -> visit(arena, scene, i + 1)
+                }
+            }
+        }
+    }
+}
+
+public machine tick(
+    arena: @mutable Arena,
+    scene: @mutable |nodes|::NodeArena,
+    life: @mutable |life|::State,
+    frames: @[|sprites|::SpriteHandle; 16],
+    player: |interactions|::Player,
+    seed: u64,
+    width: f32,
+    gravity: f32,
+    dt: f32
+)
+    terminates?
+{
+    arena.notice = match arena.notice > dt {
+        true -> arena.notice - dt,
+        false -> 0.0
+    };
+    transition {
+        arena.present != 0 -> visit(arena, scene, life, frames, player, seed, width, gravity, dt, 0),
+        _ -> {}
+    }
+    machine visit(
+        arena: @mutable Arena,
+        scene: @mutable |nodes|::NodeArena,
+        life: @mutable |life|::State,
+        frames: @[|sprites|::SpriteHandle; 16],
+        player: |interactions|::Player,
+        seed: u64,
+        width: f32,
+        gravity: f32,
+        dt: f32,
+        i: u64
+    )
+        terminates?
+    {
+        transition {
+            i >= 8 -> {},
+            (arena.present & bit(i)) == 0 || (!player.striking && !arena.items[i].shattered) ->
+                visit(arena, scene, life, frames, player, seed, width, gravity, dt, i + 1),
+            _ -> {
+                let intact: bool = !arena.items[i].shattered;
+                let unclaimed: bool = arena.items[i].claimed == 0;
+                let bonus: u16 = arena.bonus;
+                update(@mutable arena.items[i], scene, life, frames, player, seed, bonus, width, gravity, dt);
+                let rolled: bool = intact && unclaimed && arena.items[i].shattered;
+                let next: u64 = match rolled {
+                    true -> |pool|::advance(seed),
+                    false -> seed
+                };
+                arena.bonus = match rolled {
+                    true -> |pool|::next_bonus(bonus, arena.items[i].rolled),
+                    false -> bonus
+                };
+                let claimed: u8 = arena.items[i].claimed;
+                transition unclaimed && claimed != 0 {
+                    true -> {
+                        arena.pending = true;
+                        arena.mana = match claimed == 1 {
+                            true -> arena.mana | bit(i),
+                            false -> arena.mana
+                        };
+                        arena.coins = match claimed == 2 {
+                            true -> arena.coins | bit(i),
+                            false -> arena.coins
+                        };
+                        arena.notice = match claimed == 2 {
+                            true -> 2.0,
+                            false -> arena.notice
+                        };
+                        transition {
+                            _ -> visit(arena, scene, life, frames, player, next, width, gravity, dt, i + 1)
+                        }
+                    },
+                    false -> visit(arena, scene, life, frames, player, next, width, gravity, dt, i + 1)
+                }
+            }
+        }
     }
 }
