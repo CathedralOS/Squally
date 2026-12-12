@@ -5,6 +5,7 @@ use src/Scenes/Platformer/Quests/EndianForest/FindElriel/TownExitBlocked.omg as 
 use src/pocket.omg;
 use src/prison.omg;
 use src/inventory.omg;
+use src/Scenes/Platformer/Components/Objects/Bridges/BridgeBehavior.omg as bridges;
 use src/Objects/Platformer/Collectables/IOUDrop.omg as iou;
 use src/hexus.omg;
 use src/sarude.omg;
@@ -118,6 +119,8 @@ public data Level {
     right: bool;
     jump: bool;
     waterline: f32;
+    bank: f32;
+    bridge: |bridges|::State;
     rise: bool;
     dive: bool;
     profile: u64;
@@ -146,7 +149,7 @@ public data Catalog {
 }
 
 machine image_kind(kind: u16) -> bool {
-    (kind >= 1 && kind <= 13 && kind != 11) || kind == 16 || kind == 20 || kind == 22 || kind == 24 || kind == 27 || kind == 29 || kind == 31 || kind == 34 || kind == 35 || kind == 36 || kind == 37 || kind == 42 || kind == 43 || kind == 44 || kind == 45 || kind == 47 || kind == 48 || kind == 50 || kind == 53 || kind == 54 || kind == 56 || kind == 60 || kind == 61 || (kind >= 64 && kind <= 67) || kind == 69
+    (kind >= 1 && kind <= 13 && kind != 11) || kind == 16 || kind == 20 || kind == 22 || kind == 24 || kind == 27 || kind == 29 || kind == 31 || kind == 34 || kind == 35 || kind == 36 || kind == 37 || kind == 42 || kind == 43 || kind == 44 || kind == 45 || kind == 47 || kind == 48 || kind == 50 || kind == 53 || kind == 54 || kind == 56 || kind == 60 || kind == 61 || (kind >= 64 && kind <= 67) || kind == 69 || (kind >= 71 && kind <= 75)
 }
 
 machine define(catalog: @mutable Catalog, arena: @mutable |sprites|::SpriteArena, pool: @mutable [u32],
@@ -280,6 +283,7 @@ public machine load(level: @mutable Level, catalog: @mutable Catalog, arena: @mu
                 }
             },
             kind == 68 && level.waterline == 0.0 && w > 0 && |floats|::F32::from_u16(w) < level.height -> {
+                level.bank = |floats|::F32::from_u16(h);
                 level.waterline = |floats|::F32::from_u16(w);
                 transition { _ -> record(level, catalog, arena, pool, bytes, at + 14) }
             },
@@ -501,6 +505,21 @@ machine bind_challenger(game: @mutable |hexus|::Match, i: u64, kind: u16) -> boo
 machine spawn(level: @mutable Level, node: |nodes|::Node, kind: u16, width: f32) -> bool terminates? {
     transition {
         kind >= 12 && level.objects.pending != 0 -> false,
+        kind >= 71 && kind <= 73 -> |bridges|::piece(@mutable level.bridge,@mutable level.scene,node,(kind as u64) - 71),
+        kind == 74 && level.bridge.lever == 0 && level.resident_count > 0 && level.resident_count <= 8
+            && level.residents[level.resident_count - 1].rig.clip_count == 3 -> {
+            level.bridge.lever = level.resident_count;
+            level.bridge.x = node.position.x * 2.0;
+            level.bridge.y = node.position.y * 2.0;
+            level.bridge.prompt = node.sprite;
+            transition { _ -> true }
+        },
+        kind == 75 && level.bridge.door == 0 && level.door_count > 0 && doors_ready(level) -> {
+            level.bridge.door = level.door_count;
+            level.bridge.closed = node.sprite;
+            transition { _ -> true }
+        },
+        kind == 74 || kind == 75 -> false,
         kind == 69 -> |iou|::attach(@mutable level.iou,@mutable level.scene,node),
         kind == 65 && level.chest.root.index == 0 -> {
             level.chest.root = |nodes|::insert(@mutable level.scene,node);
@@ -850,7 +869,11 @@ public machine animate_residents(level: @mutable Level, ms: f32, i: u64) termina
                 true -> level.position.x < level.guard.x,
                 false -> level.residents[i].patrol.left
             };
-            let clip: u64 = match level.residents[i].patrol.walking { true -> 1, false -> 0 };
+            let clip: u64 = match {
+                level.bridge.lever == i + 1 -> |bridges|::clip(@level.bridge),
+                level.residents[i].patrol.walking -> 1,
+                _ -> 0
+            };
             |animation|::play(@level.residents[i].rig, @mutable level.scene, @mutable level.residents[i].playback, clip, ms, flipped);
             let alpha: u8 = match {
                 level.guard.actor == i + 1 && level.guard.cleared -> 0,
@@ -924,7 +947,13 @@ machine move_player(level: @mutable Level, dt: f32) terminates? {
     };
     // A sharp downward step begins free fall. Reject the reverse step when
     // the player is below the lip, including while jumping at the wall.
-    let wanted: f32 = clamp(level.position.x + dx * dt, 64.0, level.width - 64.0);
+    // Below the bank, keep the player clear of the nearly vertical shaft wall.
+    // The trail descends east of the wall, so test the local deck on that side.
+    let bank_x: f32 = match level.position.x > level.bank { true -> level.position.x, false -> level.bank };
+    let limit: f32 = match level.bank > 128.0 && level.position.y < platform(level,bank_x,0) {
+        true -> level.bank, false -> level.width
+    };
+    let wanted: f32 = clamp(level.position.x + dx * dt, 64.0, limit - 64.0);
     let next: f32 = |exit_guard|::contact(@mutable level.guard,level.position.x,wanted,level.position.y,dt);
     let deck: f32 = platform(level,next,0);
     // Allow a 48-unit step up from the feet, as on the main floor.
@@ -1055,6 +1084,7 @@ machine near_challenger(level: @Level) -> bool {
 public machine use_action(level: @mutable Level) terminates? {
     transition {
         level.greeting.page != 0 -> {},
+        |bridges|::near(@level.bridge,level.position.x,level.position.y) -> |bridges|::pull(@mutable level.bridge),
         |treasure|::near(@level.chest,level.position.x,level.position.y) -> |treasure|::open(@mutable level.chest,@mutable level.scene,level.seed),
         |pocket|::near(@level.pocket, level.position.x) && level.pocket.remaining <= 0.0 -> { level.pocket.page = 1; },
         near_sarude(level) -> {
@@ -1111,6 +1141,7 @@ public machine enter_door(level: @mutable Level) terminates? {
     let i: u64 = nearby(level, 0);
     let to: u16 = match i < 8 { true -> level.doors[i].destination, false -> 0 };
     transition {
+        i < 8 && level.bridge.door == i + 1 && !level.bridge.raised -> { level.requested = 0; level.requested_x = 0; },
         i < 8 && level.doors[i].needs_town_key && level.pocket.loot == 0 -> { level.requested = 0; },
         to == 10 && !level.prison_open -> {
             level.requested = 0;
@@ -1212,6 +1243,7 @@ public machine render(level: @Level, pixels: @mutable [u32], arena: @|sprites|::
     transition {
         |guano|::busy(@level.cell) || |guano|::available(@level.cell, level.position.x) -> |guano|::overlay(@level.cell, level.position.x, pixels, arena, pool),
         level.pocket.page != 0 || level.pocket.remaining > 0.0 || |pocket|::near(@level.pocket, level.position.x) -> |pocket|::overlay(@level.pocket, pixels, arena, pool),
+        |bridges|::near(@level.bridge,level.position.x,level.position.y) -> |hacking|::draw(pixels,arena,pool,level.bridge.prompt,376,36),
         |treasure|::near(@level.chest,level.position.x,level.position.y) -> |hacking|::draw(pixels,arena,pool,level.chest.images[0],376,36),
         level.guard.speaking -> |hacking|::draw(pixels, arena, pool, level.guard.speech, 88, 18),
         level.arrival.speaking -> |hacking|::draw(pixels, arena, pool, level.arrival.speech, 88, 18),
@@ -1223,6 +1255,7 @@ public machine render(level: @Level, pixels: @mutable [u32], arena: @|sprites|::
         door < 8 -> {
             mutable hint: |renderer|::Draw;
             hint.sprite = match {
+                level.bridge.door == door + 1 && !level.bridge.raised -> level.bridge.closed,
                 level.doors[door].needs_town_key && level.pocket.loot == 0 -> level.key_required,
                 level.doors[door].destination != 10 || level.prison_open -> level.prompts[door],
                 |inventory|::contains(@level.rewards, level.rewards.prison_key, 1) -> level.key_prompt,

@@ -433,10 +433,13 @@ stone touched, including from the rear path. Walk off either end to
 drop back into the water.
 
 Press V at the wooden bridge between the island chest and life stone to
-cross to the high trail. Walk east past the potion totem to the far wall.
-Return at the same bridge or press R to recall to the last forest stone.
-Crossing either way autosaves. The totem displays the original hint.
-The quick-potion menu, ogre encounter and lever for Bridge C are pending.
+cross to the high trail. Walk east past the potion totem and press V at
+the lever by the far wall. Once the three sections rise, walk left to
+Bridge C and press V to cross to the eastern bank. Press V there to
+return, walk off the bank to the left to drop into the shaft, or press R
+to recall to the last forest stone. The lever and crossings autosave.
+The totem displays the original hint. The quick-potion menu and ogre
+encounter are pending.
 
 Saves retain horizontal position and distinguish the island from the
 tunnel below it. Reloading underwater places Squally on the cavern floor.
@@ -474,6 +477,10 @@ store its item and opened flags. Bytes 28–29 store their complements.
 This format preserves both chest rolls independently and allows the
 earlier chest and IOU fields to be empty.
 
+Raising Bridge C switches to the 30-byte SQPG format. Bit 1 of byte 24
+keeps both ends open and bit 0 still records the IOU. Both chest fields
+are optional. Older profiles start with the bridge lowered.
+
 The lower wind tunnel, drops from the upper street, the docks,
 the rest of Sullen Forest, the rest of Elriel’s quest,
 the palace’s other exits, wind editing, foreground cells with
@@ -489,6 +496,7 @@ SQA2 clips and shares their part order. The orc and troll use
 SQA3 to change draw order between clips while reusing part textures.
 The guild, prison and gauntlet maps embed SQAI rigs for stationary residents
 and SQAW rigs for pacing characters. Idle and Walk share part textures.
+The high trail lever uses an SQAL rig with Idle, PullBack and Reset clips.
 Draw order within a clip stays fixed. Nonlinear curves are pending.
 
 Omega preloads 21 map node arenas. Menus, rigs and maps share a
@@ -506,7 +514,7 @@ audio, inventory and other menu destinations are pending.
 
 The Omega tests cover profile selection, map decoding, slopes, jump and
 landing, camera bounds, respawn, save validation, clip changes, looping,
-rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 175 scenarios.
+rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 183 scenarios.
 A nonzero exit identifies the failed trip. Codes 1000–1005 indicate a setup,
 startup probe or cleanup failure. Each run uses
 isolated packs and saves. It exercises menu paths, slot isolation, restoration across launches,
@@ -559,4 +567,6 @@ Island chest trips check range, opening with and without earlier rewards,
 keeping the exact roll on relaunch and recalling to the second stone.
 High trail trips check both directions of Bridge B, the tunnel below,
 the trail boundaries, recall with either or neither stone active and a
-round trip that preserves both chest rewards and the IOU.
+round trip that preserves both chest rewards and the IOU. Bridge C trips
+check both locked entrances, lever autosave, crossing both ways after
+reload, the eastern bank boundary and recall to the island.
