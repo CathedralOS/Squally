@@ -1,0 +1,271 @@
+use src/tmx.omg as t;
+use src/xml.omg as x;
+use src/records.omg as r;
+
+public data Point [copy] {
+    x: f64;
+    y: f64;
+}
+
+public data Shape {
+    p: [Point; 512];
+    count: u64;
+    left: f64;
+    right: f64;
+    bottom: f64;
+    top: f64;
+}
+
+public data Ground {
+    outline: Shape;
+    walk: Shape;
+    scratch: Shape;
+}
+
+machine push(s: @mutable Shape, x: f64, y: f64) -> bool {
+    let n: u64 = s.count;
+    let left: f64 = match n == 0 || x < s.left { true -> x, false -> s.left };
+    let right: f64 = match n == 0 || x > s.right { true -> x, false -> s.right };
+    let bottom: f64 = match n == 0 || y < s.bottom { true -> y, false -> s.bottom };
+    let top: f64 = match n == 0 || y > s.top { true -> y, false -> s.top };
+    transition n < 512 {
+        true -> {
+            s.p[n] = Point { x: x, y: y };
+            s.count = n + 1;
+            s.left = left;
+            s.right = right;
+            s.bottom = bottom;
+            s.top = top;
+            transition { _ -> true }
+        },
+        false -> false
+    }
+}
+
+machine polygon(s: @mutable Shape, m: @|t|::Map, o: |t|::Object, local: bool) -> bool terminates? {
+    let node: |x|::Span = |x|::tag(@m.bytes[..],o.node.end,o.end,"<polygon ");
+    let points: |x|::Span = |x|::attr(@m.bytes[..],node," points=\"");
+    s.count = 0;
+    transition {
+        node.start == o.end -> true,
+        points.start < points.end -> pairs(s,@m.bytes[..],points.start,points.end,o.x,m.height - o.y,local),
+        _ -> false
+    }
+}
+
+machine pairs(s: @mutable Shape, src: @[u8], at: u64, end: u64, x: f64, y: f64, local: bool) -> bool terminates? {
+    let comma: u64 = |x|::find(src,at,end,",");
+    let last: u64 = |x|::find(src,at,end," ");
+    transition at < comma && comma < last && last <= end {
+        true -> {
+            let dx: f64 = |x|::value(src,|x|::Span { start: at, end: comma },0.0);
+            let dy: f64 = |x|::value(src,|x|::Span { start: comma + 1, end: last },0.0);
+            let px: f64 = match local { true -> dx, false -> x + dx };
+            let py: f64 = match local { true -> dy, false -> y - dy };
+            transition {
+                !push(s,|r|::single(px),|r|::single(py)) -> false,
+                last == end -> (s.count >= 3),
+                _ -> pairs(s,src,last + 1,end,x,y,local)
+            }
+        },
+        false -> false
+    }
+}
+
+public machine prepare(g: @mutable Ground, m: @|t|::Map, s: @mutable |r|::Stream) -> bool terminates? {
+    let id: u64 = m.ground;
+    g.walk.count = 0;
+    g.outline.count = 0;
+    s.used = 0;
+    transition {
+        id > 0 && id < 1024 && basis(g,m,m.objects[id]) && g.outline.count >= 2
+            && walk(@g.outline,@mutable g.walk,0) && g.walk.count >= 2 && g.walk.count <= 64 ->
+            (|r|::text(s,"SQB6",0) && |r|::word(s,m.width) && |r|::word(s,m.height)
+                && |r|::word(s,0.0 - m.gravity) && |r|::word(s,|r|::num(g.walk.count)) && points(@g.walk,s,0)),
+        _ -> false
+    }
+}
+
+machine basis(g: @mutable Ground, m: @|t|::Map, o: |t|::Object) -> bool terminates? {
+    let wall: u64 = |t|::by_id(m,1076,1);
+    let right: f64 = match m.zone == 10 && wall < 1024 { true -> m.objects[wall].x, false -> m.width - 64.0 };
+    let y: f64 = |r|::single(m.height - o.y);
+    transition {
+        !polygon(@mutable g.scratch,m,o,false) -> false,
+        g.scratch.count > 0 -> chain(@g.scratch,@mutable g.outline,0,m.width),
+        m.zone == 10 && (wall == 0 || wall >= 1024 || right + m.objects[wall].width < m.width - 64.0) -> false,
+        o.x <= 64.0 && o.x + o.width >= right -> (push(@mutable g.outline,0.0,y) && push(@mutable g.outline,m.width,y)),
+        _ -> false
+    }
+}
+
+machine chain(src: @Shape, dst: @mutable Shape, i: u64, width: f64) -> bool terminates? {
+    transition {
+        i < 511 && i + 1 < src.count -> {
+            let p: Point = src.p[i];
+            let include: bool = dst.count > 0 || (p.x < 0.0 && src.p[i + 1].x > 0.0);
+            transition {
+                include && !push(dst,p.x,p.y) -> false,
+                p.x >= width -> true,
+                _ -> chain(src,dst,i + 1,width)
+            }
+        },
+        _ -> false
+    }
+}
+
+// A folded cliff remains visible but collision gets a one-unit drop.
+public machine walk(src: @Shape, dst: @mutable Shape, i: u64) -> bool terminates? {
+    let n: u64 = dst.count;
+    transition {
+        i == src.count -> true,
+        i < 512 && n > 0 && n <= 512 && src.p[i].x <= dst.p[n - 1].x -> {
+            let lip: Point = dst.p[n - 1];
+            let j: u64 = fold(src,i,lip.x);
+            transition {
+                j < 512 && src.p[j].y < lip.y && push(dst,|r|::single(lip.x + 1.0),src.p[j].y) -> walk(src,dst,j + 1),
+                _ -> false
+            }
+        },
+        i < 512 && push(dst,src.p[i].x,src.p[i].y) -> walk(src,dst,i + 1),
+        _ -> false
+    }
+}
+
+machine fold(src: @Shape, i: u64, x: f64) -> u64 terminates? {
+    transition {
+        i < 511 && i + 1 < src.count && src.p[i + 1].x <= x -> fold(src,i + 1,x),
+        _ -> i
+    }
+}
+
+machine points(src: @Shape, s: @mutable |r|::Stream, i: u64) -> bool terminates? {
+    transition {
+        i == src.count -> true,
+        i < 512 && |r|::word(s,src.p[i].x + 32768.0) && |r|::word(s,src.p[i].y) -> points(src,s,i + 1),
+        _ -> false
+    }
+}
+
+public machine terrain(g: @mutable Ground, m: @|t|::Map, o: |t|::Object, s: @mutable |r|::Stream) -> bool terminates? {
+    let x: f64 = |t|::center(o);
+    let y: f64 = |t|::anchor(m,o);
+    let z: f64 = o.z;
+    let id: u64 = m.ground;
+    transition {
+        m.zone == 10 && (|t|::typed(m,o,"texture") || !|t|::named(m,o,"marble")) -> prison(@mutable g.scratch,m,o,s),
+        |t|::typed(m,o,"texture") -> |r|::surface(s,6,o.width * 0.5,o.height * 0.5,x,y,z,1.0,0),
+        |t|::named(m,o,"marble") -> {
+            let scale: f64 = match { z <= -1024.0 -> 3.0, z <= -320.0 -> 2.0, _ -> 1.0 };
+            let style: u64 = match |t|::has(m,o,"flip-y","true") { true -> 15, false -> 5 };
+            transition { _ -> |r|::surface(s,style,|r|::ceil(o.width * 0.5 / scale),|r|::ceil(o.height * 0.5 / scale),x,y,z,scale,0) }
+        },
+        id < 1024 && o.id == m.objects[id].id -> ground(g,m,s),
+        m.zone == 3 || m.zone == 11 -> {
+            let castle: bool = |t|::named(m,o,"castle");
+            let style: u64 = match castle { true -> 4, false -> 3 };
+            let w: f64 = match castle { true -> |r|::ceil(o.width * 0.5), false -> |r|::ceil((m.width - o.x + 640.0) * 0.5) };
+            let h: f64 = match castle { true -> |r|::ceil(o.height * 0.5), false -> 180.0 };
+            transition { _ -> |r|::surface(s,style,w,h + 32.0,o.x + w,m.height - o.y - h + 32.0,z,1.0,0) }
+        },
+        _ -> overhang(@mutable g.scratch,m,o,s,g.walk.top + 1360.0)
+    }
+}
+
+machine prison(p: @mutable Shape, m: @|t|::Map, o: |t|::Object, s: @mutable |r|::Stream) -> bool terminates? {
+    let style: u64 = match {
+        |t|::named(m,o,"marble") -> 6,
+        |t|::named(m,o,"temple") -> 7,
+        |t|::named(m,o,"castle") -> 8,
+        |t|::named(m,o,"brick-interior") -> 9,
+        |t|::named(m,o,"lava") -> 10,
+        |t|::named(m,o,"ruins-thick") -> 11,
+        |t|::named(m,o,"wood") -> 12,
+        _ -> 0
+    };
+    transition style != 0 && polygon(p,m,o,true) {
+        true -> {
+            let scale: f64 = match o.z < 0.0 { true -> 2.0, false -> 1.0 };
+            let w: f64 = match p.count > 0 { true -> p.right, false -> o.width };
+            let h: f64 = match p.count > 0 { true -> p.top, false -> o.height };
+            let x: f64 = |t|::center(o) + match p.count > 0 { true -> w * 0.5, false -> 0.0 };
+            let y: f64 = |t|::anchor(m,o) - match p.count > 0 { true -> h * 0.5, false -> 0.0 };
+            transition { _ -> (|r|::surface(s,style,|r|::ceil(w * 0.5 / scale),|r|::ceil(h * 0.5 / scale),x,y,o.z,scale,p.count)
+                && local_vertices(p,s,0)) }
+        },
+        false -> false
+    }
+}
+
+machine local_vertices(p: @Shape, s: @mutable |r|::Stream, i: u64) -> bool terminates? {
+    transition {
+        i == p.count -> true,
+        i < 512 && |r|::vertex(s,p.p[i].x,p.p[i].y,false) -> local_vertices(p,s,i + 1),
+        _ -> false
+    }
+}
+
+machine ground(g: @Ground, m: @|t|::Map, s: @mutable |r|::Stream) -> bool terminates? {
+    // The camera sees 224 units below the player unless clamped at the
+    // map ceiling. Pad by another 16 to cover subpixel rounding.
+    let top: f64 = 2.0 * |r|::ceil((g.walk.top + 64.0) * 0.5);
+    let limit: f64 = match g.walk.bottom - 224.0 < m.height - 1080.0 {
+        true -> g.walk.bottom - 224.0, false -> m.height - 1080.0
+    };
+    let bottom: f64 = 2.0 * |r|::floor((limit - 16.0) * 0.5);
+    let h: f64 = top - bottom;
+    let w: f64 = m.width * 0.5;
+    g.outline.count <= 510 && |r|::surface(s,1,w,h * 0.5,w,(top + bottom) * 0.5,0.0,1.0,g.outline.count + 2)
+        && line(@g.outline,s,top,0)
+        && |r|::vertex(s,m.width,h,false) && |r|::vertex(s,0.0,h,false)
+}
+
+machine line(p: @Shape, s: @mutable |r|::Stream, top: f64, i: u64) -> bool terminates? {
+    transition {
+        i == p.count -> true,
+        i < 512 && |r|::vertex(s,p.p[i].x,top - p.p[i].y,i + 1 < p.count) -> line(p,s,top,i + 1),
+        _ -> false
+    }
+}
+
+machine overhang(p: @mutable Shape, m: @|t|::Map, o: |t|::Object, s: @mutable |r|::Stream, top: f64) -> bool terminates? {
+    transition polygon(p,m,o,false) && p.count >= 3 {
+        true -> {
+            let left: f64 = |r|::floor(p.left) - 32.0;
+            let right: f64 = match p.right + 32.0 < m.width + 64.0 { true -> p.right + 32.0, false -> m.width + 64.0 };
+            let bottom: f64 = |r|::floor(p.bottom) - 48.0;
+            let w: f64 = |r|::ceil((right - left) * 0.5);
+            let h: f64 = |r|::ceil((top - bottom) * 0.5);
+            transition { _ -> (edges(p,s,m.width,top,left,bottom + 2.0 * h,0,true)
+                && |r|::surface(s,2,w,h,left + w,bottom + h,0.0,1.0,p.count)
+                && edges(p,s,m.width,top,left,bottom + 2.0 * h,0,false)) }
+        },
+        false -> false
+    }
+}
+
+machine edges(p: @Shape, s: @mutable |r|::Stream, width: f64, top: f64, left: f64, origin: f64, i: u64, collision: bool) -> bool terminates? {
+    transition {
+        i == p.count -> true,
+        i < 512 && p.count <= 512 -> {
+            let next: u64 = match i + 1 < p.count { true -> i + 1, false -> 0 };
+            transition next < 512 {
+                true -> {
+                    let a: Point = p.p[i];
+                    let b: Point = p.p[next];
+                    let trim: bool = a.x - b.x >= 10.0 && b.x <= width && (b.y <= top || a.y <= top);
+                    let ok: bool = match collision {
+                        true -> !trim || |r|::record(s,15,b.x,b.y,a.x,a.y,0.0,0.0),
+                        false -> |r|::vertex(s,a.x - left,origin - a.y,trim)
+                    };
+                    transition {
+                        ok -> edges(p,s,width,top,left,origin,i + 1,collision),
+                        _ -> false
+                    }
+                },
+                false -> false
+            }
+        },
+        _ -> false
+    }
+}
