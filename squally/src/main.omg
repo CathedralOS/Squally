@@ -30,6 +30,15 @@ use {squally_engine}/src/rendering/sprites.omg;
 use {squally_engine}/src/rendering/renderer.omg;
 use {squally_engine}/src/rendering/camera.omg;
 
+// The standard Windows host takes signed pixels. Bind the same GDI
+// entry point with the renderer's fixed-size, unsigned BGRX buffer.
+public boundary trait Framebuffer {
+    machine stretch_dibits(device: u64, destination_x: i32, destination_y: i32,
+        destination_width: i32, destination_height: i32, source_x: i32, source_y: i32,
+        source_width: i32, source_height: i32, pixels: @[u32; 518400], info: @[i32; 11],
+        usage: u32, raster_operation: u32) -> i32 reaches |presentation|::SurfacePresentation;
+}
+
 public boundary trait Clock {
     machine milliseconds() -> u64 reaches |time|::ClockObservation;
     machine sleep(milliseconds: u32) reaches |time|::ClockObservation + |time|::ExecutionDelay;
@@ -62,7 +71,6 @@ data Game {
     pool: [u32; 60817408];
     rgba: [u8; 33554432];
     pixels: [u32; 518400];
-    dib: [i32; 518400];
     info: [i32; 11];
     message: |gui|::WindowsMessage;
     window: u64;
@@ -74,7 +82,7 @@ public machine entry_start() reaches
     |time|::ClockObservation + |time|::ExecutionDelay + |fs|::FilesystemContentRead + |fs|::FilesystemContentWrite +
     |fs|::FilesystemMetadataQuery + |fs|::FilesystemMetadataMutation + |fs|::DirectoryEnumeration +
     |fs|::FilesystemNamespaceMutation + |streams|::StandardInput + |streams|::StandardOutput +
-    |process|::ProcessExit + Clock + |vm|::OsPageMemory
+    |process|::ProcessExit + Framebuffer + Clock + |vm|::OsPageMemory
 blocks? terminates? crashes? Abort crashes? Trap {
     let size: u64 = |vm|::page_round_up_4k(size_of::<Game>());
     transition |vm|::VirtualMemoryHost::try_allocate(size) {
@@ -111,7 +119,7 @@ machine launch(game: @mutable Game) -> i32 reaches
     |time|::ClockObservation + |time|::ExecutionDelay + |fs|::FilesystemContentRead + |fs|::FilesystemContentWrite +
     |fs|::FilesystemMetadataQuery + |fs|::FilesystemMetadataMutation + |fs|::DirectoryEnumeration +
     |fs|::FilesystemNamespaceMutation + |streams|::StandardInput + |streams|::StandardOutput +
-    |process|::ProcessExit + Clock
+    |process|::ProcessExit + Framebuffer + Clock
 blocks? terminates? {
     let file: u64 = blocks? |files|::WindowsFilesystemHost::create_file("title.rgba" as + |paths|::Path, 2147483648, 1, 3, 128);
     transition file != 0 {
@@ -331,23 +339,13 @@ blocks? terminates? {
 
     machine redraw(game: @mutable Game) -> i32 blocks? terminates? {
         render_screen(game);
-        transition { _ -> blocks? copy_pixels(game, 0) }
-    }
-
-    machine copy_pixels(game: @mutable Game, i: u64) -> i32 blocks? terminates? {
-        transition i < 518400 {
-            true -> {
-                game.dib[i] = (game.pixels[i] & 0xFFFFFF) as i32;
-                transition { _ -> blocks? copy_pixels(game, i + 1) }
-            },
-            false -> blocks? present(game)
-        }
+        transition { _ -> blocks? present(game) }
     }
 
     // The top-down DIB stays live through the synchronous Windows call.
     machine present(game: @mutable Game) -> i32 blocks? terminates? {
         let dc: u64 = |gui|::WindowsGuiHost::get_dc(game.window);
-        let copied: i32 = |gui|::WindowsGuiHost::stretch_dibits(dc, 0, 0, 960, 540, 0, 0, 960, 540, @game.dib[0], @game.info[0], 0, 0x00CC0020);
+        let copied: i32 = Framebuffer::stretch_dibits(dc, 0, 0, 960, 540, 0, 0, 960, 540, @game.pixels, @game.info, 0, 0x00CC0020);
         let released: i32 = |gui|::WindowsGuiHost::release_dc(game.window, dc);
         transition copied > 0 && released != 0 {
             true -> blocks? pump(game),
