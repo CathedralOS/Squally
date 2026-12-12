@@ -3,6 +3,11 @@ use {omega}/language/core/authority/presentation_authority.omg as presentation;
 
 
 public boundary trait Native {
+    machine GdipMeasureString(context: u64, label: @[u16; 1024], length: i32, font: u64, rect: @[f32; 4], format: u64, bounds: @mutable [f32; 4], fitted: u64, lines: u64) -> i32 reaches |presentation|::SurfacePresentation;
+    machine GdipCreateImageAttributes(attributes: @mutable u64) -> i32 reaches |presentation|::SurfacePresentation;
+    machine GdipSetImageAttributesWrapMode(attributes: u64, wrap: i32, color: u32, clamp: i32) -> i32 reaches |presentation|::SurfacePresentation;
+    machine GdipDisposeImageAttributes(attributes: u64) -> i32 reaches |presentation|::SurfacePresentation;
+    machine GdipDrawImageRectRectI(context: u64, image: u64, x: i32, y: i32, w: i32, h: i32, sx: i32, sy: i32, sw: i32, sh: i32, unit: i32, attributes: u64, callback: u64, data_ptr: u64) -> i32 reaches |presentation|::SurfacePresentation;
     machine GdiplusStartup(token: @mutable u64, config: @[u64; 3], output: u64) -> i32 reaches |presentation|::SurfacePresentation;
     machine GdiplusShutdown(token: u64) reaches |presentation|::SurfacePresentation;
     machine GdipLoadImageFromFile(path: @[u16; 1024], image: @mutable u64) -> i32 reaches |fs|::FilesystemContentRead;
@@ -155,6 +160,8 @@ reaches Native + |presentation|::SurfacePresentation terminates? {
     mutable font: u64;
     mutable format: u64;
     mutable brush: u64;
+    let layout: [f32; 4] = [0.0,0.0,w,0.0];
+    mutable bounds: [f32; 4];
     let rect: [f32; 4] = [x,y,w,h];
     mutable buffer: [u8; 4096];
     let n: i32 = match value.length > 0 && value.length <= 4096 && buffer_text(@mutable buffer, value, 0) {
@@ -167,6 +174,7 @@ reaches Native + |presentation|::SurfacePresentation terminates? {
         && Native::GdipCreateStringFormat(0, 0, @mutable format) == 0
         && Native::GdipSetStringFormatAlign(format, align) == 0 && Native::GdipSetStringFormatLineAlign(format, align) == 0
         && Native::GdipCreateSolidFill(color, @mutable brush) == 0
+        && (h == 0.0 || (Native::GdipMeasureString(context, @label, n, font, @layout, format, @mutable bounds, 0, 0) == 0 && bounds[3] <= h))
         && Native::GdipDrawString(context, @label, n, font, @rect, format, brush) == 0;
     let a: bool = brush == 0 || Native::GdipDeleteBrush(brush) == 0;
     let b: bool = format == 0 || Native::GdipDeleteStringFormat(format) == 0;
@@ -249,5 +257,53 @@ machine decode(bytes: @mutable [u8], i: u64, n: u64) -> u64 terminates? {
             transition { _ -> decode(bytes, i + 1, n + 1) }
         },
         _ -> 0
+    }
+}
+
+// Mirror edge samples when reducing full-resolution art to game pixels.
+public machine decor(c: @mutable Canvas, path: @[u8]) -> bool reaches Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead terminates? {
+    let image: u64 = open(c, path);
+    mutable w: u32;
+    mutable h: u32;
+    mutable attributes: u64;
+    let ready: bool = image != 0 && Native::GdipGetImageWidth(image, @mutable w) == 0
+        && Native::GdipGetImageHeight(image, @mutable h) == 0
+        && Native::GdipCreateImageAttributes(@mutable attributes) == 0
+        && Native::GdipSetImageAttributesWrapMode(attributes, 3, 0, 0) == 0;
+    let ok: bool = ready && w <= 4096 && h <= 4096 && begin(c,(w + 1) / 2,(h + 1) / 2,0)
+        && Native::GdipSetInterpolationMode(c.context,7) == 0 && Native::GdipSetPixelOffsetMode(c.context,2) == 0
+        && reduce(c.context,image,w as i32,h as i32,attributes);
+    let a: bool = attributes == 0 || Native::GdipDisposeImageAttributes(attributes) == 0;
+    let b: bool = image == 0 || Native::GdipDisposeImage(image) == 0;
+    ok && a && b
+}
+
+machine reduce(context: u64, image: u64, w: i32, h: i32, attributes: u64) -> bool reaches Native + |presentation|::SurfacePresentation {
+    transition w > 0 && h > 0 && w <= 4096 && h <= 4096 {
+        true -> (Native::GdipDrawImageRectRectI(context,image,0,0,(w + 1) / 2,(h + 1) / 2,0,0,w,h,2,attributes,0,0) == 0),
+        false -> false
+    }
+}
+
+public machine substitute(dst: @mutable [u8], src: @[u8], arg: @[u8], i: u64, n: u64) -> u64 terminates? {
+    transition {
+        i == src.length -> n,
+        src.length >= 3 && i <= src.length - 3 && @src[i..i + 3] == "%s1" && n < dst.length && arg.length <= dst.length - n && arg.length <= 65536 && n <= 65536 && insert(dst,arg,n,0) -> substitute(dst,src,arg,i + 3,n + arg.length),
+        i < src.length && n < dst.length -> {
+            dst[n] = src[i];
+            transition { _ -> substitute(dst,src,arg,i + 1,n + 1) }
+        },
+        _ -> 0
+    }
+}
+
+public machine insert(dst: @mutable [u8], src: @[u8], n: u64, i: u64) -> bool terminates? {
+    transition {
+        i == src.length -> true,
+        i < src.length && n < dst.length -> {
+            dst[n] = src[i];
+            transition { _ -> insert(dst,src,n + 1,i + 1) }
+        },
+        _ -> false
     }
 }
