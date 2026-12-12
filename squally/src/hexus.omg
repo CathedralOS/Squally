@@ -1,0 +1,255 @@
+use src/hacker_mode.omg as ui;
+use {squally_engine}/src/rendering/sprites.omg;
+
+// Slot zero is empty. The hand and rows hold handles into one card arena.
+// Rows 0..2 belong to Alder, 3..5 to Squally, in binary/decimal/hex order.
+public data Card [copy] {
+    suit: u64;
+    value: u64;
+    face: u64;
+}
+
+public data Row {
+    cards: [u64; 8];
+    count: u64;
+    total: u64;
+}
+
+public data Match {
+    cards: [Card; 32];
+    rows: [Row; 6];
+    hand: [u64; 3];
+    images: [|sprites|::SpriteHandle; 57];
+    loaded: u64;
+    opponent: u64;
+    active: bool;
+    // 0..6 lesson, 7 play, 8..10 staged, 11 claim, 12 win, 13 loss.
+    page: u64;
+    won: bool;
+    pending: bool;
+}
+
+public machine texture(game: @mutable Match, sprite: |sprites|::SpriteHandle) -> bool {
+    transition game.loaded < 57 && sprite.index != 0 {
+        true -> {
+            game.images[game.loaded] = sprite;
+            game.loaded = game.loaded + 1;
+            transition { _ -> true }
+        },
+        false -> false
+    }
+}
+
+machine place(game: @mutable Match, id: u64, row: u64) -> bool {
+    transition id > 0 && id < 32 && row < 6 && game.cards[id].suit == row % 3
+        && game.rows[row].count < 8 && game.rows[row].total <= 120 && game.cards[id].value < 16 {
+        true -> {
+            let i: u64 = game.rows[row].count;
+            game.rows[row].cards[i] = id;
+            game.rows[row].count = i + 1;
+            game.rows[row].total = game.rows[row].total + game.cards[id].value;
+            transition { _ -> true }
+        },
+        false -> false
+    }
+}
+
+machine deal(game: @mutable Match, id: u64, row: u64, value: u64, face: u64)
+requires id > 0 && id < 32 {
+    game.cards[id] = Card { suit: row % 3, value: value, face: face };
+    transition {
+        row < 6 -> { let placed: bool = place(game, id, row); },
+        row < 9 -> { game.hand[row - 6] = id; },
+        _ -> {}
+    }
+}
+
+machine clear_rows(game: @mutable Match, i: u64) terminates? {
+    transition i < 6 {
+        true -> {
+            game.rows[i].count = 0;
+            game.rows[i].total = 0;
+            transition { _ -> clear_rows(game, i + 1) }
+        },
+        false -> {}
+    }
+}
+
+// Tutorial A starts in the deciding round. Alder has passed, both
+// players have lost one life and no more cards can be drawn.
+public machine begin(game: @mutable Match, lesson: bool) terminates? {
+    clear_rows(game, 0);
+    deal(game, 1, 0, 0, 2);
+    deal(game, 2, 0, 8, 3);
+    deal(game, 3, 1, 11, 6);
+    deal(game, 4, 2, 13, 9);
+    deal(game, 5, 2, 3, 8);
+    deal(game, 6, 2, 1, 7);
+    deal(game, 7, 2, 1, 7);
+    deal(game, 8, 2, 1, 7);
+    deal(game, 9, 4, 7, 5);
+    deal(game, 10, 6, 12, 4);
+    deal(game, 11, 7, 11, 6);
+    deal(game, 12, 8, 13, 9);
+    game.active = true;
+    game.page = match lesson { true -> 0, false -> 7 };
+}
+
+public machine score(game: @Match, player: bool) -> u64 {
+    let i: u64 = match player { true -> 3, false -> 0 };
+    transition i <= 3 {
+        true -> (game.rows[i].total % 256 + game.rows[i+1].total % 256 + game.rows[i+2].total % 256),
+        false -> 0
+    }
+}
+
+public machine play(game: @mutable Match, row: u64) {
+    transition game.page >= 8 && game.page <= 10 && row >= 3 && row < 6 {
+        true -> {
+            let i: u64 = game.page - 8;
+            let id: u64 = game.hand[i];
+            transition place(game, id, row) {
+                true -> {
+                    game.hand[i] = 0;
+                    game.page = match score(game, true) > score(game, false) { true -> 11, false -> 7 };
+                },
+                false -> {}
+            }
+        },
+        false -> {}
+    }
+}
+
+public machine input(game: @mutable Match, key: u64) terminates? {
+    let page: u64 = game.page;
+    let confirm: bool = key == 13 || key == 32;
+    transition {
+        !game.active -> {},
+        key == 27 && game.page >= 8 && game.page <= 10 -> { game.page = 7; },
+        key == 27 || (confirm && game.page == 12) -> { game.active = false; },
+        confirm && game.page == 13 -> begin(game, false),
+        game.page < 7 && key == 83 -> { game.page = 7; },
+        game.page < 7 && confirm -> { game.page = game.page + 1; },
+        game.page >= 7 && game.page <= 10 && key >= 49 && key <= 51 && game.hand[key - 49] != 0 -> {
+            game.page = key - 41;
+        },
+        page >= 8 && page <= 10 && confirm -> play(game, page - 5),
+        game.page == 7 && key == 80 -> { game.page = 13; },
+        game.page == 11 && (key == 80 || confirm) && score(game, true) > score(game, false) -> {
+            game.page = 12;
+            game.pending = !game.won;
+            game.won = true;
+        },
+        _ -> {}
+    }
+}
+
+public machine click(game: @mutable Match, x: u64, y: u64) terminates? {
+    let button: u64 = match game.page == 7 { true -> 80, false -> 13 };
+    transition {
+        !game.active -> {},
+        x >= 744 && x < 934 && y >= 415 && y < 469 -> input(game, button),
+        x >= 736 && x < 942 && y >= 364 && y < 400 && game.page < 7 -> input(game, 83),
+        x >= 736 && x < 942 && y >= 364 && y < 400 && game.page >= 8 && game.page != 11 -> input(game, 27),
+        y >= 430 && y < 530 && x >= 342 && x < 410 -> input(game, 49),
+        y >= 430 && y < 530 && x >= 446 && x < 514 -> input(game, 50),
+        y >= 430 && y < 530 && x >= 550 && x < 618 -> input(game, 51),
+        x >= 246 && x < 714 && y >= 211 && y < 418 -> play(game, (y - 4) / 69),
+        _ -> {}
+    }
+}
+
+public machine render(game: @Match, pixels: @mutable [u32], arena: @|sprites|::SpriteArena, pool: @[u32]) terminates? {
+    |ui|::draw(pixels, arena, pool, game.images[0], 0, 0);
+    let status: u64 = match { game.page == 12 -> 55, game.page == 13 -> 56, _ -> 54 };
+    |ui|::draw(pixels, arena, pool, game.images[status % 57], 101, 326);
+    rows(game, pixels, arena, pool, 0);
+    hand(game, pixels, arena, pool, 0);
+    number(game, pixels, arena, pool, score(game, false), 15, 156, 172);
+    number(game, pixels, arena, pool, score(game, true), 15, 156, 365);
+    let enemy: u64 = match game.page == 12 { true -> 52, false -> 53 };
+    let player: u64 = match game.page == 13 { true -> 52, false -> 53 };
+    |ui|::draw(pixels, arena, pool, game.images[enemy % 54], 121, 222);
+    |ui|::draw(pixels, arena, pool, game.images[player % 54], 121, 415);
+    |ui|::draw(pixels, arena, pool, game.images[35 + game.page % 14], 730, 12);
+    transition {
+        game.page < 2 -> {
+            let y: i32 = match game.page == 0 { true -> 171, false -> 218 };
+            |ui|::draw(pixels, arena, pool, game.images[49 + game.page], 24, y);
+            |ui|::draw(pixels, arena, pool, game.images[49 + game.page], 24, y + 193);
+        },
+        game.page == 6 -> |ui|::draw(pixels, arena, pool, game.images[51], 248, 424),
+        _ -> {}
+    }
+}
+
+machine number(game: @Match, pixels: @mutable [u32], arena: @|sprites|::SpriteArena, pool: @[u32], n: u64, first: u64, x: i32, y: i32) terminates?
+requires first <= 25
+requires x > 30 && x < 900 {
+    let width: i32 = match first == 15 { true -> 24, false -> 14 };
+    let offset: i32 = match n < 10 { true -> width / 2, false -> 0 };
+    |ui|::draw(pixels, arena, pool, game.images[first + n % 10], x - offset, y);
+    transition n >= 10 {
+        true -> |ui|::draw(pixels, arena, pool, game.images[first + (n / 10) % 10], x - width, y),
+        false -> {}
+    }
+}
+
+machine rows(game: @Match, pixels: @mutable [u32], arena: @|sprites|::SpriteArena, pool: @[u32], i: u64) terminates? {
+    transition i < 6 {
+        true -> {
+            let y: i32 = (i * 69 + 4) as i32;
+            highlight(game, pixels, arena, pool, i, y);
+            cards(game, pixels, arena, pool, i, 0);
+            number(game, pixels, arena, pool, game.rows[i].total, 25, 679, y + 18);
+            transition { _ -> rows(game, pixels, arena, pool, i + 1) }
+        },
+        false -> {}
+    }
+}
+
+machine highlight(game: @Match, pixels: @mutable [u32], arena: @|sprites|::SpriteArena, pool: @[u32], i: u64, y: i32) terminates?
+requires i < 6 {
+    transition (game.page == 2 && i >= 3) || game.page == 3 + i % 3 || (i >= 3 && game.page == 5 + i) {
+        true -> |ui|::draw(pixels, arena, pool, game.images[14], 246, y),
+        false -> {}
+    }
+}
+
+machine cards(game: @Match, pixels: @mutable [u32], arena: @|sprites|::SpriteArena, pool: @[u32], row: u64, i: u64) terminates?
+requires row < 6 {
+    let count: u64 = game.rows[row].count;
+    transition i < count && count <= 8 {
+        true -> {
+            let id: u64 = game.rows[row].cards[i];
+            let x: i32 = (472 + i * 46 - (count - 1) * 23) as i32;
+            let y: i32 = (row * 69 + 7) as i32;
+            transition id > 0 && id < 32 && game.cards[id].face < 54 {
+                true -> {
+                    |ui|::draw(pixels, arena, pool, game.images[game.cards[id].face], x, y);
+                    transition { _ -> cards(game, pixels, arena, pool, row, i + 1) }
+                },
+                false -> {}
+            }
+        },
+        false -> {}
+    }
+}
+
+machine hand(game: @Match, pixels: @mutable [u32], arena: @|sprites|::SpriteArena, pool: @[u32], i: u64) terminates? {
+    transition {
+        i < 3 && game.hand[i] != 0 -> {
+            let x: i32 = (342 + 104 * i) as i32;
+            |ui|::draw(pixels, arena, pool, game.images[10 + i], x, 430);
+            transition game.page == 8 + i {
+                true -> {
+                    |ui|::draw(pixels, arena, pool, game.images[13], x - 5, 425);
+                    transition { _ -> hand(game, pixels, arena, pool, i + 1) }
+                },
+                false -> hand(game, pixels, arena, pool, i + 1)
+            }
+        },
+        i < 3 -> hand(game, pixels, arena, pool, i + 1),
+        _ -> {}
+    }
+}
