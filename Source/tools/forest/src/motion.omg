@@ -1,4 +1,4 @@
-use src/xml.omg as xml;
+use src/xml.omg;
 use src/drawing.omg as d;
 use src/packets.omg;
 use {omega}/language/core/float/float_operations.omg as floats;
@@ -27,10 +27,16 @@ data Part [copy] {
 
 // All references are indices or spans into this import's SCML buffer.
 // Keep one pose live and write its quantized values before the next key.
+public data Catalog {
+    files: [|xml|::Span; 128];
+    ends: [u64; 128];
+    folders: u64;
+    count: u64;
+}
+
 public data Scratch {
     source: [u8; 1048576];
-    files: [|xml|::Span; 128];
-    file_count: u64;
+    catalog: Catalog;
     tracks: [Track; 128];
     track_count: u64;
     bones: [Transform; 64];
@@ -45,13 +51,18 @@ public data Scratch {
     permute: bool;
 }
 
-machine identity() -> Transform {
+machine identity(
+) -> Transform {
     Transform { x: 0.0, y: 0.0, angle: 0.0, sx: 1.0, sy: 1.0 }
 }
 
 // Reduce before evaluating the odd Taylor terms through x^19. For
 // |x| <= pi/2 the first omitted term is below 3e-16.
-public machine sine_degrees(angle: f64) -> f64 terminates? {
+public machine sine_degrees(
+    angle: f64
+) -> f64
+    terminates?
+{
     let a: f64 = degrees(angle);
     let folded: f64 = match {
         a > 270.0 -> a - 360.0,
@@ -71,40 +82,61 @@ public machine sine_degrees(angle: f64) -> f64 terminates? {
     x * (1.0 - t * c / 6.0)
 }
 
-machine compose(src: @[u8], node: |xml|::Span, parent: Transform) -> Transform
-reaches |d|::Native + |presentation|::SurfacePresentation terminates? {
+machine compose(
+    src: @[u8],
+    node: |xml|::Span,
+    parent: Transform
+) -> Transform
+    reaches |d|::Native + |presentation|::SurfacePresentation
+    terminates?
+{
     let angle: f64 = parent.angle;
-    let x: f64 = |xml|::number(src,node," x=\"",0.0) * parent.sx;
-    let y: f64 = |xml|::number(src,node," y=\"",0.0) * parent.sy;
+    let x: f64 = |xml|::number(src, node, " x=\"", 0.0) * parent.sx;
+    let y: f64 = |xml|::number(src, node, " y=\"", 0.0) * parent.sy;
     let cosine: f64 = sine_degrees(angle + 90.0);
     let sine: f64 = sine_degrees(angle);
     Transform {
         x: parent.x + x * cosine - y * sine,
         y: parent.y + x * sine + y * cosine,
-        angle: parent.angle + |xml|::number(src,node," angle=\"",0.0),
-        sx: parent.sx * |xml|::number(src,node," scale_x=\"",1.0),
-        sy: parent.sy * |xml|::number(src,node," scale_y=\"",1.0)
+        angle: parent.angle + |xml|::number(src, node, " angle=\"", 0.0),
+        sx: parent.sx * |xml|::number(src, node, " scale_x=\"", 1.0),
+        sy: parent.sy * |xml|::number(src, node, " scale_y=\"", 1.0)
     }
 }
 
-machine centered(src: @[u8], node: |xml|::Span, file: |xml|::Span, pose: Transform, wand: bool) -> Transform
-reaches |d|::Native + |presentation|::SurfacePresentation terminates? {
-    let px: f64 = |xml|::number(src,node," pivot_x=\"",|xml|::number(src,file," pivot_x=\"",0.0));
-    let py: f64 = |xml|::number(src,node," pivot_y=\"",|xml|::number(src,file," pivot_y=\"",0.0));
-    let dx: f64 = (0.5 - px) * |xml|::number(src,file," width=\"",0.0) * pose.sx;
-    let dy: f64 = (0.5 - py) * |xml|::number(src,file," height=\"",0.0) * pose.sy - match wand { true -> 16.0, false -> 0.0 };
+machine centered(
+    src: @[u8],
+    node: |xml|::Span,
+    file: |xml|::Span,
+    pose: Transform,
+    wand: bool
+) -> Transform
+    reaches |d|::Native + |presentation|::SurfacePresentation
+    terminates?
+{
+    let px: f64 = |xml|::number(src, node, " pivot_x=\"", |xml|::number(src, file, " pivot_x=\"", 0.0));
+    let py: f64 = |xml|::number(src, node, " pivot_y=\"", |xml|::number(src, file, " pivot_y=\"", 0.0));
+    let dx: f64 = (0.5 - px) * |xml|::number(src, file, " width=\"", 0.0) * pose.sx;
+    let dy: f64 = (0.5 - py) * |xml|::number(src, file, " height=\"", 0.0) * pose.sy - match wand {
+        true -> 16.0,
+        false -> 0.0
+    };
     let angle: f64 = pose.angle;
     let cosine: f64 = sine_degrees(angle + 90.0);
     let sine: f64 = sine_degrees(angle);
     Transform {
         x: pose.x + (dx * cosine - dy * sine),
         y: pose.y + (dx * sine + dy * cosine),
-        angle: pose.angle, sx: pose.sx, sy: pose.sy
+        angle: pose.angle,
+        sx: pose.sx,
+        sy: pose.sy
     }
 }
 
 // The original packs use round-to-nearest with ties to even.
-public machine quantize(value: f64) -> u64 {
+public machine quantize(
+    value: f64
+) -> u64 {
     let whole: u32 in |numeric_policy|::Saturating = |floats|::U32::from_f64(value);
     let n: u32 = whole as - |numeric_policy|::Saturating;
     let fraction: f64 = value - |floats|::F64::from_u32(n);
@@ -117,7 +149,11 @@ public machine quantize(value: f64) -> u64 {
 
 // Preserve the source packer's signed remainder, then add one turn
 // before reducing again. This matters for roundoff at exactly 360.
-public machine rotation(angle: f64) -> u64 terminates? {
+public machine rotation(
+    angle: f64
+) -> u64
+    terminates?
+{
     transition {
         angle < -36000.0 || angle > 36000.0 -> 65536,
         angle >= 360.0 -> rotation(angle - 360.0),
@@ -126,7 +162,11 @@ public machine rotation(angle: f64) -> u64 terminates? {
     }
 }
 
-machine degrees(angle: f64) -> f64 terminates? {
+machine degrees(
+    angle: f64
+) -> f64
+    terminates?
+{
     transition {
         angle < -36000.0 || angle > 36000.0 -> 1000.0,
         angle < 0.0 -> degrees(angle + 360.0),
@@ -135,75 +175,187 @@ machine degrees(angle: f64) -> f64 terminates? {
     }
 }
 
-machine files(s: @mutable Scratch, start: u64, end: u64, i: u64) -> bool terminates? {
-    let node: |xml|::Span = |xml|::tag(@s.source[..],start,end,"<file ");
+// Spriter restarts file IDs in each folder. Flatten them before computing
+// draw permutations so a mount and its rider can both reference file zero.
+public machine index_files(
+    c: @mutable Catalog,
+    src: @[u8],
+    end: u64
+) -> bool
+    terminates?
+{
+    c.count = 0;
+    c.folders = 0;
+    transition end <= src.length {
+        true -> folders(c, src, 0, end),
+        false -> false
+    }
+}
+
+machine folders(
+    c: @mutable Catalog,
+    src: @[u8],
+    start: u64,
+    end: u64
+) -> bool
+    terminates?
+{
+    let node: |xml|::Span = |xml|::tag(src, start, end, "<folder ");
+    let id: u64 = c.folders;
     transition {
-        node.start == end && i > 0 -> {
-            s.file_count = i;
-            transition { _ -> true }
-        },
-        i < 128 && node.start < end && |xml|::integer(@s.source[..],node," id=\"",128) == i -> {
-            s.files[i] = node;
-            transition { _ -> files(s,node.end,end,i + 1) }
+        node.start == end -> (c.count > 0),
+        id < 128 && |xml|::integer(src, node, " id=\"", 128) == id -> {
+            let stop: u64 = |xml|::find(src, node.end, end, "</folder>");
+            let base: u64 = c.count;
+            transition stop < end && files(c, src, node.end, stop, base, base) {
+                true -> {
+                    c.ends[id] = c.count;
+                    c.folders = id + 1;
+                    transition {
+                        _ -> folders(c, src, stop, end)
+                    }
+                },
+                false -> false
+            }
         },
         _ -> false
     }
 }
 
-machine timelines(s: @mutable Scratch, start: u64, end: u64, i: u64) -> bool terminates? {
-    let node: |xml|::Span = |xml|::tag(@s.source[..],start,end,"<timeline ");
-    let last: u64 = |xml|::find(@s.source[..],node.end,end,"</timeline>");
+public machine file_index(
+    c: @Catalog,
+    folder: u64,
+    id: u64
+) -> u64 {
+    transition folder < c.folders && folder < 128 && id < 128 {
+        true -> {
+            let base: u64 = match folder > 0 {
+                true -> c.ends[folder - 1],
+                false -> 0
+            };
+            transition base <= 128 && base + id < c.ends[folder] {
+                true -> (base + id),
+                false -> 128
+            }
+        },
+        false -> 128
+    }
+}
+
+machine files(
+    s: @mutable Catalog,
+    src: @[u8],
+    start: u64,
+    end: u64,
+    base: u64,
+    i: u64
+) -> bool
+    terminates?
+    requires i >= base
+{
+    let node: |xml|::Span = |xml|::tag(src, start, end, "<file ");
+    transition {
+        node.start == end -> {
+            s.count = i;
+            transition {
+                _ -> true
+            }
+        },
+        i < 128 && node.start < end && |xml|::integer(src, node, " id=\"", 128) == i - base -> {
+            s.files[i] = node;
+            transition {
+                _ -> files(s, src, node.end, end, base, i + 1)
+            }
+        },
+        _ -> false
+    }
+}
+
+machine timelines(
+    s: @mutable Scratch,
+    start: u64,
+    end: u64,
+    i: u64
+) -> bool
+    terminates?
+{
+    let node: |xml|::Span = |xml|::tag(@s.source[..], start, end, "<timeline ");
+    let last: u64 = |xml|::find(@s.source[..], node.end, end, "</timeline>");
     transition {
         node.start == end && i > 0 -> {
             s.track_count = i;
-            transition { _ -> true }
+            transition {
+                _ -> true
+            }
         },
-        i < 128 && last < end && |xml|::integer(@s.source[..],node," id=\"",128) == i -> {
+        i < 128 && last < end && |xml|::integer(@s.source[..], node, " id=\"", 128) == i -> {
             s.tracks[i] = Track { node: node, end: last };
-            transition { _ -> timelines(s,last,end,i + 1) }
+            transition {
+                _ -> timelines(s, last, end, i + 1)
+            }
         },
         _ -> false
     }
 }
 
-machine get_key(src: @[u8], start: u64, end: u64, i: u64, bone: bool) -> |xml|::Span terminates? {
-    let key: |xml|::Span = |xml|::tag(src,start,end,"<key ");
+machine get_key(
+    src: @[u8],
+    start: u64,
+    end: u64,
+    i: u64,
+    bone: bool
+) -> |xml|::Span
+    terminates?
+{
+    let key: |xml|::Span = |xml|::tag(src, start, end, "<key ");
     transition {
         key.start == end -> key,
-        i > 0 -> get_key(src,key.end,end,i - 1,bone),
+        i > 0 -> get_key(src, key.end, end, i - 1, bone),
         _ -> {
-            let last: u64 = |xml|::find(src,key.end,end,"</key>");
+            let last: u64 = |xml|::find(src, key.end, end, "</key>");
             transition {
-                bone -> |xml|::tag(src,key.end,last,"<bone"),
-                _ -> |xml|::tag(src,key.end,last,"<object ")
+                bone -> |xml|::tag(src, key.end, last, "<bone"),
+                _ -> |xml|::tag(src, key.end, last, "<object ")
             }
         }
     }
 }
 
-
-machine collect(s: @mutable Scratch, start: u64, end: u64, bones: u64, z: u64) -> bool
-reaches |d|::Native + |presentation|::SurfacePresentation terminates? {
-    let node: |xml|::Span = |xml|::tag(@s.source[..],start,end,"_ref ");
+machine collect(
+    s: @mutable Scratch,
+    start: u64,
+    end: u64,
+    bones: u64,
+    z: u64
+) -> bool
+    reaches |d|::Native + |presentation|::SurfacePresentation
+    terminates?
+{
+    let node: |xml|::Span = |xml|::tag(@s.source[..], start, end, "_ref ");
     let bone: bool = node.start >= 5 && node.start <= 1048576 && @s.source[node.start - 5..node.start] == "<bone";
-    let index: u64 = |xml|::integer(@s.source[..],node," timeline=\"",128);
-    let parent: u64 = |xml|::integer(@s.source[..],node," parent=\"",128);
-    let frame: u64 = |xml|::integer(@s.source[..],node," key=\"",65536);
+    let index: u64 = |xml|::integer(@s.source[..], node, " timeline=\"", 128);
+    let parent: u64 = |xml|::integer(@s.source[..], node, " parent=\"", 128);
+    let frame: u64 = |xml|::integer(@s.source[..], node, " key=\"", 65536);
     transition {
         node.start == end -> (s.count > 0),
         index < 128 && index < s.track_count && (parent == 128 || (parent < bones && parent < 64)) && frame < 65536 -> {
             let track: Track = s.tracks[index];
-            let key: |xml|::Span = get_key(@s.source[..],track.node.end,track.end,frame,bone);
-            let base: Transform = match parent < 64 { true -> s.bones[parent], false -> identity() };
-            let t: Transform = compose(@s.source[..],key,base);
+            let key: |xml|::Span = get_key(@s.source[..], track.node.end, track.end, frame, bone);
+            let base: Transform = match parent < 64 {
+                true -> s.bones[parent],
+                false -> identity()
+            };
+            let t: Transform = compose(@s.source[..], key, base);
             transition {
                 key.start >= key.end -> false,
-                bone && bones < 64 && |xml|::integer(@s.source[..],node," id=\"",128) == bones -> {
+                bone && bones < 64 && |xml|::integer(@s.source[..], node, " id=\"", 128) == bones -> {
                     s.bones[bones] = t;
-                    transition { _ -> collect(s,node.end,end,bones + 1,z) }
+                    transition {
+                        _ -> collect(s, node.end, end, bones + 1, z)
+                    }
                 },
-                !bone && z < 128 && |xml|::integer(@s.source[..],node," z_index=\"",128) == z
-                    && add_part(s,track.node,key,t) -> collect(s,node.end,end,bones,z + 1),
+                !bone && z < 128 && |xml|::integer(@s.source[..], node, " z_index=\"", 128) == z && add_part(s, track.node, key, t) ->
+                    collect(s, node.end, end, bones, z + 1),
                 _ -> false
             }
         },
@@ -211,23 +363,33 @@ reaches |d|::Native + |presentation|::SurfacePresentation terminates? {
     }
 }
 
-machine add_part(s: @mutable Scratch, timeline: |xml|::Span, key: |xml|::Span, t: Transform) -> bool
-reaches |d|::Native + |presentation|::SurfacePresentation terminates? {
-    let index: u64 = |xml|::integer(@s.source[..],key," file=\"",128);
-    let hand: |xml|::Span = |xml|::attr(@s.source[..],timeline," name=\"");
-    let wand: bool = s.hero && |xml|::equals(@s.source[..],hand,"mainhand");
-    transition index < 128 && index < s.file_count {
+machine add_part(
+    s: @mutable Scratch,
+    timeline: |xml|::Span,
+    key: |xml|::Span,
+    t: Transform
+) -> bool
+    reaches |d|::Native + |presentation|::SurfacePresentation
+    terminates?
+{
+    let folder: u64 = |xml|::integer(@s.source[..], key, " folder=\"", 0);
+    let index: u64 = file_index(@s.catalog, folder, |xml|::integer(@s.source[..], key, " file=\"", 128));
+    let hand: |xml|::Span = |xml|::attr(@s.source[..], timeline, " name=\"");
+    let wand: bool = s.hero && |xml|::equals(@s.source[..], hand, "mainhand");
+    transition index < 128 && index < s.catalog.count {
         true -> {
-            let file: |xml|::Span = s.files[index];
-            let name: |xml|::Span = |xml|::attr(@s.source[..],file," name=\"");
+            let file: |xml|::Span = s.catalog.files[index];
+            let name: |xml|::Span = |xml|::attr(@s.source[..], file, " name=\"");
             let n: u64 = s.count;
             transition {
-                !wand && |xml|::find(@s.source[..],name.start,name.end,"PLACEHOLDER") < name.end -> true,
+                !wand && |xml|::find(@s.source[..], name.start, name.end, "PLACEHOLDER") < name.end -> true,
                 n < 32 && name.start < name.end -> {
-                    let pose: Transform = centered(@s.source[..],key,file,t,wand);
+                    let pose: Transform = centered(@s.source[..], key, file, t, wand);
                     s.parts[n] = Part { pose: pose, file: index, wand: wand };
                     s.count = n + 1;
-                    transition { _ -> true }
+                    transition {
+                        _ -> true
+                    }
                 },
                 _ -> false
             }
@@ -236,30 +398,42 @@ reaches |d|::Native + |presentation|::SurfacePresentation terminates? {
     }
 }
 
-machine word(s: @mutable Scratch, out: @mutable [u8], value: u64) -> bool {
+machine word(
+    s: @mutable Scratch,
+    out: @mutable [u8],
+    value: u64
+) -> bool {
     let i: u64 = s.used;
     transition value < 65536 && out.length >= 2 && i <= out.length - 2 {
         true -> {
-            |packets|::put(out,i,value as u16);
+            |packets|::put(out, i, value as u16);
             s.used = i + 2;
-            transition { _ -> true }
+            transition {
+                _ -> true
+            }
         },
         false -> false
     }
 }
 
-machine poses(s: @mutable Scratch, out: @mutable [u8], i: u64) -> bool terminates? {
+machine poses(
+    s: @mutable Scratch,
+    out: @mutable [u8],
+    i: u64
+) -> bool
+    terminates?
+{
     transition {
         i == s.total -> true,
         i < 32 && s.order[i] == s.parts[i].file -> {
             let p: Transform = s.parts[i].pose;
-            let sign: f64 = match s.flipped { true -> -1.0, false -> 1.0 };
+            let sign: f64 = match s.flipped {
+                true -> -1.0,
+                false -> 1.0
+            };
             transition {
-                word(s,out,quantize(p.x * 64.0 + 32768.0))
-                    && word(s,out,quantize(p.y * sign * 64.0 + 32768.0))
-                    && word(s,out,quantize(p.sx * 4096.0))
-                    && word(s,out,quantize(p.sy * 4096.0))
-                    && word(s,out,rotation(p.angle * sign)) -> poses(s,out,i + 1),
+                word(s, out, quantize(p.x * 64.0 + 32768.0)) && word(s, out, quantize(p.y * sign * 64.0 + 32768.0)) && word(s, out, quantize(p.sx * 4096.0)) && word(s, out, quantize(p.sy * 4096.0)) && word(s, out, rotation(p.angle * sign)) ->
+                    poses(s, out, i + 1),
                 _ -> false
             }
         },
@@ -267,28 +441,43 @@ machine poses(s: @mutable Scratch, out: @mutable [u8], i: u64) -> bool terminate
     }
 }
 
-machine locate(s: @Scratch, file: u64, i: u64) -> u64 terminates? {
+machine locate(
+    s: @Scratch,
+    file: u64,
+    i: u64
+) -> u64
+    terminates?
+{
     transition {
         i >= s.total -> 32,
         i < 32 && s.base[i] == file -> i,
-        i < 32 -> locate(s,file,i + 1),
+        i < 32 -> locate(s, file, i + 1),
         _ -> 32
     }
 }
 
-machine permutation(s: @mutable Scratch, out: @mutable [u8], i: u64, seen: u64) -> bool terminates? {
+machine permutation(
+    s: @mutable Scratch,
+    out: @mutable [u8],
+    i: u64,
+    seen: u64
+) -> bool
+    terminates?
+{
     let at: u64 = s.used;
     transition {
         i == s.total -> true,
         i < 32 && at < out.length -> {
             let file: u64 = s.parts[i].file;
-            let id: u64 = locate(s,file,0);
+            let id: u64 = locate(s, file, 0);
             transition id < 32 && (seen & (1 << id)) == 0 {
                 true -> {
                     s.order[i] = file;
                     out[at] = id as u8;
                     s.used = at + 1;
-                    transition { _ -> permutation(s,out,i + 1,seen | (1 << id)) }
+                    transition {
+                        _ -> permutation(s, out, i + 1, seen | (1 << id))
+                    }
                 },
                 false -> false
             }
@@ -297,21 +486,37 @@ machine permutation(s: @mutable Scratch, out: @mutable [u8], i: u64, seen: u64) 
     }
 }
 
-machine pixels(out: @mutable [u8], at: u64, image: u64, x: u64, y: u64, w: u64, h: u64, flipped: bool) -> bool
-reaches |d|::Native + |presentation|::SurfacePresentation terminates? {
+machine pixels(
+    out: @mutable [u8],
+    at: u64,
+    image: u64,
+    x: u64,
+    y: u64,
+    w: u64,
+    h: u64,
+    flipped: bool
+) -> bool
+    reaches |d|::Native + |presentation|::SurfacePresentation
+    terminates?
+{
     transition {
         y == h -> true,
-        x == w && y < h -> pixels(out,at,image,0,y + 1,w,h,flipped),
+        x == w && y < h -> pixels(out, at, image, 0, y + 1, w, h, flipped),
         x < w && y < h && w <= 4096 && h <= 4096 && out.length >= 4 && at <= out.length - 4 -> {
             mutable color: u32;
-            let row: u64 = match flipped { true -> h - 1 - y, false -> y };
-            transition row < 4096 && |d|::Native::GdipBitmapGetPixel(image,x as i32,row as i32,@mutable color) == 0 {
+            let row: u64 = match flipped {
+                true -> h - 1 - y,
+                false -> y
+            };
+            transition row < 4096 && |d|::Native::GdipBitmapGetPixel(image, x as i32, row as i32, @mutable color) == 0 {
                 true -> {
                     out[at] = ((color / 65536) % 256) as u8;
                     out[at + 1] = ((color / 256) % 256) as u8;
                     out[at + 2] = (color % 256) as u8;
                     out[at + 3] = (color / 16777216) as u8;
-                    transition { _ -> pixels(out,at + 4,image,x + 1,y,w,h,flipped) }
+                    transition {
+                        _ -> pixels(out, at + 4, image, x + 1, y, w, h, flipped)
+                    }
                 },
                 false -> false
             }
@@ -320,28 +525,44 @@ reaches |d|::Native + |presentation|::SurfacePresentation terminates? {
     }
 }
 
-machine pixel_end(at: u64, width: u64, height: u64) -> u64 {
+machine pixel_end(
+    at: u64,
+    width: u64,
+    height: u64
+) -> u64 {
     transition {
         at <= 33554432 && width <= 4096 && height <= 4096 -> (at + 4 * width * height),
         _ -> 0
     }
 }
 
-machine bitmap(s: @mutable Scratch, out: @mutable [u8], image: u64, wand: bool) -> bool
-reaches |d|::Native + |presentation|::SurfacePresentation terminates? {
+machine bitmap(
+    s: @mutable Scratch,
+    out: @mutable [u8],
+    image: u64,
+    wand: bool
+) -> bool
+    reaches |d|::Native + |presentation|::SurfacePresentation
+    terminates?
+{
     mutable width: u32;
     mutable height: u32;
-    let ok: bool = |d|::Native::GdipGetImageWidth(image,@mutable width) == 0 && |d|::Native::GdipGetImageHeight(image,@mutable height) == 0;
+    let ok: bool = |d|::Native::GdipGetImageWidth(image, @mutable width) == 0 && |d|::Native::GdipGetImageHeight(image, @mutable height) == 0;
     let w: u64 = width as u64;
     let h: u64 = height as u64;
-    let flag: u64 = match wand { true -> 1, false -> 0 };
-    transition ok && w > 0 && w <= 4096 && h > 0 && h <= 4096 && word(s,out,w) && word(s,out,h) && word(s,out,flag) {
+    let flag: u64 = match wand {
+        true -> 1,
+        false -> 0
+    };
+    transition ok && w > 0 && w <= 4096 && h > 0 && h <= 4096 && word(s, out, w) && word(s, out, h) && word(s, out, flag) {
         true -> {
             let start: u64 = s.used;
-            transition start <= 33554432 && w <= 4096 && h <= 4096 && pixels(out,start,image,0,0,w,h,s.flipped) {
+            transition start <= 33554432 && w <= 4096 && h <= 4096 && pixels(out, start, image, 0, 0, w, h, s.flipped) {
                 true -> {
-                    s.used = pixel_end(start,w,h);
-                    transition { _ -> true }
+                    s.used = pixel_end(start, w, h);
+                    transition {
+                        _ -> true
+                    }
                 },
                 false -> false
             }
@@ -350,26 +571,34 @@ reaches |d|::Native + |presentation|::SurfacePresentation terminates? {
     }
 }
 
-machine images(s: @mutable Scratch, out: @mutable [u8], c: @mutable |d|::Canvas, dir: u64, i: u64) -> bool
-reaches |d|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead terminates? {
+machine images(
+    s: @mutable Scratch,
+    out: @mutable [u8],
+    c: @mutable |d|::Canvas,
+    dir: u64,
+    i: u64
+) -> bool
+    reaches |d|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
     transition {
         i == s.total -> true,
         i < 32 && s.parts[i].file < 128 -> {
             let part: Part = s.parts[i];
             let file: u64 = s.parts[i].file;
-            let name: |xml|::Span = |xml|::attr(@s.source[..],s.files[file]," name=\"");
+            let name: |xml|::Span = |xml|::attr(@s.source[..], s.catalog.files[file], " name=\"");
             let ready: bool = match {
-                part.wand -> |d|::append(@mutable c.root,dir,"../../Items/Equipment/Weapons/Wands/WoodenWand.png",0),
-                name.start < name.end && name.end <= 1048576 -> |d|::append(@mutable c.root,dir,@s.source[name.start..name.end],0),
+                part.wand -> |d|::append(@mutable c.root, dir, "../../Items/Equipment/Weapons/Wands/WoodenWand.png", 0),
+                name.start < name.end && name.end <= 1048576 -> |d|::append(@mutable c.root, dir, @s.source[name.start..name.end], 0),
                 _ -> false
             };
             mutable image: u64;
-            let ok: bool = ready && |d|::Native::GdipLoadImageFromFile(@c.root,@mutable image) == 0 && bitmap(s,out,image,part.wand);
+            let ok: bool = ready && |d|::Native::GdipLoadImageFromFile(@c.root, @mutable image) == 0 && bitmap(s, out, image, part.wand);
             let closed: bool = image == 0 || |d|::Native::GdipDisposeImage(image) == 0;
             s.base[i] = file;
             s.order[i] = file;
             transition {
-                ok && closed -> images(s,out,c,dir,i + 1),
+                ok && closed -> images(s, out, c, dir, i + 1),
                 _ -> false
             }
         },
@@ -377,38 +606,60 @@ reaches |d|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemCont
     }
 }
 
-machine animation(src: @[u8], start: u64, end: u64, name: @[u8]) -> |xml|::Span terminates? {
-    let node: |xml|::Span = |xml|::tag(src,start,end,"<animation ");
+machine animation(
+    src: @[u8],
+    start: u64,
+    end: u64,
+    name: @[u8]
+) -> |xml|::Span
+    terminates?
+{
+    let node: |xml|::Span = |xml|::tag(src, start, end, "<animation ");
     transition {
-        node.start == end || |xml|::equals(src,|xml|::attr(src,node," name=\""),name) -> node,
-        _ -> animation(src,node.end,end,name)
+        node.start == end || |xml|::equals(src, |xml|::attr(src, node, " name=\""), name) -> node,
+        _ -> animation(src, node.end, end, name)
     }
 }
 
-machine frames(s: @mutable Scratch, out: @mutable [u8], start: u64, end: u64, at: u64, duration: u64, count: u64, previous: u64) -> bool
-reaches |d|::Native + |presentation|::SurfacePresentation terminates? {
-    let key: |xml|::Span = |xml|::tag(@s.source[..],start,end,"<key ");
+machine frames(
+    s: @mutable Scratch,
+    out: @mutable [u8],
+    start: u64,
+    end: u64,
+    at: u64,
+    duration: u64,
+    count: u64,
+    previous: u64
+) -> bool
+    reaches |d|::Native + |presentation|::SurfacePresentation
+    terminates?
+{
+    let key: |xml|::Span = |xml|::tag(@s.source[..], start, end, "<key ");
     transition {
         key.start == end && count > 0 && count <= 16 && duration < 65536 && previous < 65535 && out.length >= 4 && at <= out.length - 4 -> {
             // Spriter allows a terminal pose at the advertised end time.
-            let length: u64 = match duration > previous { true -> duration, false -> previous + 1 };
+            let length: u64 = match duration > previous {
+                true -> duration,
+                false -> previous + 1
+            };
             transition length <= 65535 {
                 true -> {
-                    |packets|::put(out,at,length as u16);
-                    |packets|::put(out,at + 2,count as u16);
-                    transition { _ -> true }
+                    |packets|::put(out, at, length as u16);
+                    |packets|::put(out, at + 2, count as u16);
+                    transition {
+                        _ -> true
+                    }
                 },
                 false -> false
             }
         },
         key.start < end && count < 16 -> {
-            let time: u64 = |xml|::integer(@s.source[..],key," time=\"",0);
-            let stop: u64 = |xml|::find(@s.source[..],key.end,end,"</key>");
+            let time: u64 = |xml|::integer(@s.source[..], key, " time=\"", 0);
+            let stop: u64 = |xml|::find(@s.source[..], key.end, end, "</key>");
             s.count = 0;
             transition {
-                stop < end && (count == 0 || time > previous) && collect(s,key.end,stop,0,0) && s.count == s.total
-                    && (count != 0 || !s.permute || permutation(s,out,0,0))
-                    && word(s,out,time) && poses(s,out,0) -> frames(s,out,stop,end,at,duration,count + 1,time),
+                stop < end && (count == 0 || time > previous) && collect(s, key.end, stop, 0, 0) && s.count == s.total && (count != 0 || !s.permute || permutation(s, out, 0, 0)) && word(s, out, time) && poses(s, out, 0) ->
+                    frames(s, out, stop, end, at, duration, count + 1, time),
                 _ -> false
             }
         },
@@ -416,79 +667,117 @@ reaches |d|::Native + |presentation|::SurfacePresentation terminates? {
     }
 }
 
-machine clip(s: @mutable Scratch, out: @mutable [u8], c: @mutable |d|::Canvas, dir: u64, length: u64, name: @[u8]) -> bool
-reaches |d|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead terminates? {
-    let node: |xml|::Span = animation(@s.source[..],0,length,name);
-    let end: u64 = |xml|::find(@s.source[..],node.end,length,"</animation>");
-    let last: u64 = |xml|::find(@s.source[..],node.end,end,"</mainline>");
-    let duration: u64 = |xml|::integer(@s.source[..],node," length=\"",65536);
-    transition last < end && end < length && timelines(s,last,end,0) && (s.total > 0 || initial(s,out,c,dir,node.end,last)) {
+machine clip(
+    s: @mutable Scratch,
+    out: @mutable [u8],
+    c: @mutable |d|::Canvas,
+    dir: u64,
+    length: u64,
+    name: @[u8]
+) -> bool
+    reaches |d|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let node: |xml|::Span = animation(@s.source[..], 0, length, name);
+    let end: u64 = |xml|::find(@s.source[..], node.end, length, "</animation>");
+    let last: u64 = |xml|::find(@s.source[..], node.end, end, "</mainline>");
+    let duration: u64 = |xml|::integer(@s.source[..], node, " length=\"", 65536);
+    transition last < end && end < length && timelines(s, last, end, 0) && (s.total > 0 || initial(s, out, c, dir, node.end, last)) {
         true -> {
             let at: u64 = s.used;
-            transition { _ -> (word(s,out,0) && word(s,out,0) && frames(s,out,node.end,last,at,duration,0,0)) }
+            transition {
+                _ -> (word(s, out, 0) && word(s, out, 0) && frames(s, out, node.end, last, at, duration, 0, 0))
+            }
         },
         false -> false
     }
 }
 
-machine initial(s: @mutable Scratch, out: @mutable [u8], c: @mutable |d|::Canvas, dir: u64, start: u64, end: u64) -> bool
-reaches |d|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead terminates? {
-    let key: |xml|::Span = |xml|::tag(@s.source[..],start,end,"<key ");
-    let stop: u64 = |xml|::find(@s.source[..],key.end,end,"</key>");
+machine initial(
+    s: @mutable Scratch,
+    out: @mutable [u8],
+    c: @mutable |d|::Canvas,
+    dir: u64,
+    start: u64,
+    end: u64
+) -> bool
+    reaches |d|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let key: |xml|::Span = |xml|::tag(@s.source[..], start, end, "<key ");
+    let stop: u64 = |xml|::find(@s.source[..], key.end, end, "</key>");
     s.count = 0;
-    transition stop < end && collect(s,key.end,stop,0,0) {
+    transition stop < end && collect(s, key.end, stop, 0, 0) {
         true -> {
             let n: u64 = s.count;
             s.total = n;
-            transition { _ -> (word(s,out,n) && images(s,out,c,dir,0)) }
+            transition {
+                _ -> (word(s, out, n) && images(s, out, c, dir, 0))
+            }
         },
         false -> false
     }
 }
 
-machine read(s: @mutable Scratch, c: @mutable |d|::Canvas, dir: u64) -> u64
-reaches |d|::Native + |fs|::FilesystemContentRead terminates? {
-    let ready: bool = |d|::append(@mutable c.root,dir,"Animations.scml",0);
+machine read(
+    s: @mutable Scratch,
+    c: @mutable |d|::Canvas,
+    dir: u64
+) -> u64
+    reaches |d|::Native + |fs|::FilesystemContentRead
+    terminates?
+{
+    let ready: bool = |d|::append(@mutable c.root, dir, "Animations.scml", 0);
     let file: u64 = match ready {
-        true -> |d|::Native::CreateFileW(@c.root,2147483648,1,0,3,128,0),
+        true -> |d|::Native::CreateFileW(@c.root, 2147483648, 1, 0, 3, 128, 0),
         false -> 18446744073709551615
     };
     mutable count: u32;
-    let ok: bool = file != 18446744073709551615 && |d|::Native::ReadFile(file,@mutable s.source,1048576,@mutable count,0) == 1;
+    let ok: bool = file != 18446744073709551615 && |d|::Native::ReadFile(file, @mutable s.source, 1048576, @mutable count, 0) == 1;
     let closed: bool = file != 18446744073709551615 && |d|::Native::CloseHandle(file) == 1;
-    transition ok && closed && count < 1048576 { true -> count as u64, false -> 0 }
+    transition ok && closed && count < 1048576 {
+        true -> count as u64,
+        false -> 0
+    }
 }
 
-public machine build(s: @mutable Scratch, out: @mutable [u8], c: @mutable |d|::Canvas, path: @[u8], format: @[u8], hero: bool, flipped: bool) -> u64
-reaches |d|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead terminates? {
+public machine build(
+    s: @mutable Scratch,
+    out: @mutable [u8],
+    c: @mutable |d|::Canvas,
+    path: @[u8],
+    format: @[u8],
+    hero: bool,
+    flipped: bool
+) -> u64
+    reaches |d|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
     let base: u64 = c.prefix;
     s.total = 0;
     s.used = 4;
     s.hero = hero;
     s.permute = format == "SQA3" || format == "SQAB" || format == "SQAP";
-    transition base < 1024 && path.length < 1024 && format.length == 4 && |d|::insert(out,format,0,0) && |d|::append(@mutable c.root,base,path,0) {
+    transition base < 1024 && path.length < 1024 && format.length == 4 && |d|::insert(out, format, 0, 0) && |d|::append(@mutable c.root, base, path, 0) {
         true -> {
             let dir: u64 = base + path.length;
-            let n: u64 = read(s,c,dir);
-            let end: u64 = |xml|::find(@s.source[..],0,n,"</folder>");
+            let n: u64 = read(s, c, dir);
+            let end: u64 = |xml|::find(@s.source[..], 0, n, "<entity ");
             s.flipped = flipped;
             transition {
-                n == 0 || end >= n || !files(s,0,end,0) || !clip(s,out,c,dir,n,"Idle") -> 0,
+                n == 0 || end >= n || !index_files(@mutable s.catalog, @s.source[..], end) || !clip(s, out, c, dir, n, "Idle") -> 0,
                 format == "SQAI" -> s.used,
-                format == "SQAL" && clip(s,out,c,dir,n,"PullBack") && clip(s,out,c,dir,n,"Reset") -> s.used,
+                format == "SQAL" && clip(s, out, c, dir, n, "PullBack") && clip(s, out, c, dir, n, "Reset") -> s.used,
                 format == "SQAL" -> 0,
-                format == "SQAP" && clip(s,out,c,dir,n,"Walk") -> s.used,
+                format == "SQAP" && clip(s, out, c, dir, n, "Walk") -> s.used,
                 format == "SQAP" -> 0,
-                s.permute && clip(s,out,c,dir,n,match { path == "Entities/Enemies/EndianForest/Ogre/" -> "AttackCast", format == "SQAB" -> "AttackThrow", _ -> "ThrowItem" })
-                    && clip(s,out,c,dir,n,"Attack") && clip(s,out,c,dir,n,"Death")
-                    && (format != "SQAB" || clip(s,out,c,dir,n,"ThrowItem")) -> s.used,
-                s.permute || !clip(s,out,c,dir,n,"Walk") -> 0,
+                s.permute && clip(s, out, c, dir, n, match { path == "Entities/Enemies/EndianForest/Ogre/" || path == "Entities/Enemies/EndianForest/GoblinWarriorPig/" -> "AttackCast", format == "SQAB" -> "AttackThrow", _ -> "ThrowItem" }) && clip(s, out, c, dir, n, "Attack") && clip(s, out, c, dir, n, "Death") && (format != "SQAB" || clip(s, out, c, dir, n, "ThrowItem")) ->
+                    s.used,
+                s.permute || !clip(s, out, c, dir, n, "Walk") -> 0,
                 format == "SQAW" -> s.used,
-                hero && clip(s,out,c,dir,n,"Jump") && clip(s,out,c,dir,n,"AttackOverworldPunch")
-                    && ((format != "SQAS" && format != "SQAC" && format != "SQAT") || (clip(s,out,c,dir,n,"Swim") && clip(s,out,c,dir,n,"SwimVertical")))
-                    && ((format != "SQAC" && format != "SQAT") || clip(s,out,c,dir,n,"AttackPunch"))
-                    && (format != "SQAT" || clip(s,out,c,dir,n,"ThrowItem")) -> s.used,
-                !hero && clip(s,out,c,dir,n,"AttackCast") && clip(s,out,c,dir,n,"Death") -> s.used,
+                hero && clip(s, out, c, dir, n, "Jump") && clip(s, out, c, dir, n, "AttackOverworldPunch") && ((format != "SQAS" && format != "SQAC" && format != "SQAT") || (clip(s, out, c, dir, n, "Swim") && clip(s, out, c, dir, n, "SwimVertical"))) && ((format != "SQAC" && format != "SQAT") || clip(s, out, c, dir, n, "AttackPunch")) && (format != "SQAT" || clip(s, out, c, dir, n, "ThrowItem")) ->
+                    s.used,
+                !hero && clip(s, out, c, dir, n, "AttackCast") && clip(s, out, c, dir, n, "Death") -> s.used,
                 _ -> 0
             }
         },
