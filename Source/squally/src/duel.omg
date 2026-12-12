@@ -1,4 +1,4 @@
-// Sarude's full Hexus game. A handle is an index in cards, zero means absent.
+// Full Hexus matches. A handle is an index in cards, zero means absent.
 // The shuffled draw piles and the display lists refer to the same slots.
 public data Card [copy] {
     // 0 binary, 1 decimal, 2 hexadecimal, 3 MOV, 4 ADD
@@ -25,6 +25,7 @@ public data Side {
 }
 
 public data Game {
+    chiron: bool;
     cards: [Card; 64];
     sides: [Side; 2];
     rows: [Pile; 6];
@@ -208,14 +209,39 @@ machine refresh(game: @mutable Game, i: u64) terminates? {
     }
 }
 
+// Tier2EF uses strength (2/6)/10. The two-point ceiling gives
+// only 18 candidates for the requested 25, so subsetSum keeps all
+// nine twos and nine ones. The five guaranteed cards come first.
+machine chiron_deck(game: @mutable Game, i: u64) terminates? {
+    let suits: [u64; 23] = [0,1,2,4,3, 0,2,1,0,2,1,0,2,1, 2,2,2,1,1,1,0,0,0];
+    transition i < 23 {
+        true -> {
+            let value: u64 = match { i < 5 -> 0, i < 14 -> 2, _ -> 1 };
+            game.cards[29 + i] = Card { suit: suits[i], base: value, value: value, side: 1, zone: 1 };
+            push(@mutable game.sides[1].deck,29 + i);
+            transition { _ -> chiron_deck(game,i + 1) }
+        },
+        false -> {}
+    }
+}
+
+machine build_deck(game: @mutable Game) terminates? {
+    transition game.chiron {
+        true -> chiron_deck(game,0),
+        false -> {
+            mutable work: Search;
+            subset(@mutable work,0,47,0,0);
+            transition { _ -> opponent(game,@work,0,0) }
+        }
+    }
+}
+
 public machine begin(game: @mutable Game, seed: u64) terminates? {
-    mutable work: Search;
-    subset(@mutable work, 0, 47, 0, 0);
     game.seed = seed;
     game.sides[0].deck.count = 0;
     game.sides[1].deck.count = 0;
     starter(game, 0);
-    opponent(game, @work, 0, 0);
+    build_deck(game);
     let size: u64 = game.sides[1].deck.count;
     shuffle(game, 0, 28);
     shuffle(game, 1, size);
@@ -470,16 +496,108 @@ machine priority(game: @Game, i: u64, fallback: u64) -> u64 terminates? {
     }
 }
 
+data Move {
+    source: u64;
+    target: u64;
+    gain: u64;
+}
+
+// Evaluate the change to the score difference, including overflow
+// and reductions to Squally's cards. A zero-gain operation is skipped.
+machine targets(game: @Game, move: @mutable Move, suit: u64, src: u64, dst: u64) terminates?
+requires src < 64 {
+    transition {
+        dst >= 64 -> {},
+        dst == src || game.cards[dst].zone != 3 -> targets(game,move,suit,src,dst + 1),
+        _ -> {
+            let value: u64 = game.cards[src].value % 16;
+            let before: u64 = game.cards[dst].value % 16;
+            let after: u64 = match suit == 3 { true -> value, false -> (value + before) % 16 };
+            let gain: u64 = match {
+                game.cards[dst].side == 1 && after > before -> after - before,
+                game.cards[dst].side == 0 && before > after -> before - after,
+                _ -> 0
+            };
+            transition gain > move.gain {
+                true -> {
+                    move.source = src;
+                    move.target = dst;
+                    move.gain = gain;
+                    transition { _ -> targets(game,move,suit,src,dst + 1) }
+                },
+                false -> targets(game,move,suit,src,dst + 1)
+            }
+        }
+    }
+}
+
+machine sources(game: @Game, move: @mutable Move, suit: u64, i: u64) terminates? {
+    transition {
+        i >= 64 -> {},
+        game.cards[i].zone == 3 && game.cards[i].side == 1 -> {
+            targets(game,move,suit,i,1);
+            transition { _ -> sources(game,move,suit,i + 1) }
+        },
+        _ -> sources(game,move,suit,i + 1)
+    }
+}
+
+// Randomize a copy of the hand, then visit priority cards first.
+machine order(game: @mutable Game, ids: @mutable [u64; 32], n: u64) terminates? {
+    transition n > 1 && n <= 32 {
+        true -> {
+            let j: u64 = (random(game) % 65536 * n / 65536) % 32;
+            let last: u64 = ids[n - 1];
+            ids[n - 1] = ids[j];
+            ids[j] = last;
+            transition { _ -> order(game,ids,n - 1) }
+        },
+        false -> {}
+    }
+}
+
+machine choose(game: @mutable Game, ids: @[u64; 32], i: u64, preferred: bool) terminates? {
+    transition {
+        i >= 32 || i >= game.sides[1].hand.count -> {
+            transition preferred { true -> choose(game,ids,0,false), false -> pass(game) }
+        },
+        _ -> {
+            let id: u64 = ids[i] % 64;
+            let card: Card = game.cards[id];
+            let zero: bool = card.suit < 3 && card.base == 0;
+            let early: bool = (card.suit == 1 && card.base == 1) || zero != game.sides[0].passed;
+            transition {
+                early != preferred -> choose(game,ids,i + 1,preferred),
+                card.suit < 3 -> play(game,id,0,0),
+                _ -> {
+                    mutable move: Move;
+                    sources(game,@mutable move,card.suit,1);
+                    transition move.gain > 0 {
+                        true -> play(game,id,move.source,move.target),
+                        false -> choose(game,ids,i + 1,preferred)
+                    }
+                }
+            }
+        }
+    }
+}
+
 // Advance at most one opponent action per call so the client can show
 // each reply. Sarude's strongest card is 3, so floor(2.5 * 3) = 7.
 public machine reply(game: @mutable Game) terminates? {
     let player: u64 = score(game, 0);
     let enemy: u64 = score(game, 1);
+    let threshold: u64 = match game.chiron { true -> 5, false -> 7 };
     let count: u64 = game.sides[1].hand.count;
     transition {
         game.phase != 2 || game.turn != 1 -> {},
         count == 0 || (game.sides[0].passed && enemy > player) -> pass(game),
-        game.sides[1].lives == 2 && (player >= enemy + 7 || enemy >= player + 7) -> pass(game),
+        game.sides[1].lives == 2 && (player >= enemy + threshold || enemy >= player + threshold) -> pass(game),
+        game.chiron && count <= 32 -> {
+            mutable ids: [u64; 32] = game.sides[1].hand.ids;
+            order(game,@mutable ids,count);
+            transition { _ -> choose(game,@ids,0,true) }
+        },
         count > 0 && count <= 32 -> {
             let i: u64 = (random(game) % 65536) * count / 65536;
             // Decimal 1 returns to its owner next round. It has priority
