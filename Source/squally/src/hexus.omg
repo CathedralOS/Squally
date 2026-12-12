@@ -21,10 +21,11 @@ public data Match {
     rows: [Row; 6];
     hand: [u64; 3];
     images: [|sprites|::SpriteHandle; 70];
-    // 0 Alder, 1 Aster, 2 Necron, 3 Igneus. Each room owns its sprite table.
+    // 0..3 guild opponents, 4..6 Endian Forest puzzles A, B and C.
     tutorial: u64;
     // MOV stages the source handle before selecting a different destination.
     source: u64;
+    staged_slot: u64;
     changed: u64;
     player_lives: u64;
     enemy_lives: u64;
@@ -94,8 +95,7 @@ machine deal(
         row < 9 -> {
             game.hand[row - 6] = id;
         },
-        _ -> {
-        }
+        _ -> {}
     }
 }
 
@@ -113,8 +113,7 @@ machine clear_rows(
                 _ -> clear_rows(game, i + 1)
             }
         },
-        false -> {
-        }
+        false -> {}
     }
 }
 
@@ -205,6 +204,24 @@ machine waterfall_deal(
     game.hand[1] = 7;
 }
 
+// EF puzzle C. IDs 1..6 are number cards, 7 and 8 protect the hex row.
+machine warrior_deal(
+    game: @mutable Match
+) {
+    deal(game, 1, 4, 15, 2);
+    deal(game, 2, 4, 0, 3);
+    deal(game, 3, 1, 15, 2);
+    deal(game, 4, 2, 9, 4);
+    deal(game, 5, 2, 9, 4);
+    deal(game, 6, 2, 9, 4);
+    deal(game, 7, 2, 0, 5);
+    deal(game, 8, 2, 0, 5);
+    game.cards[9] = Card { suit: 3, value: 0, face: 11 };
+    game.cards[10] = game.cards[9];
+    game.hand[1] = 9;
+    game.hand[2] = 10;
+}
+
 public machine begin(
     game: @mutable Match,
     lesson: bool
@@ -225,6 +242,7 @@ public machine begin(
     game.hand[2] = 0;
     game.enemy_hand = 0;
     game.source = 0;
+    game.staged_slot = 1;
     game.changed = 0;
     game.active = true;
     game.first_win = false;
@@ -233,6 +251,7 @@ public machine begin(
         false -> 7
     };
     transition game.tutorial {
+        6 -> warrior_deal(game),
         5 -> waterfall_deal(game),
         4 -> puzzle_deal(game),
         3 -> igneus_deal(game),
@@ -278,12 +297,10 @@ public machine play(
                         }
                     }
                 },
-                false -> {
-                }
+                false -> {}
             }
         },
-        false -> {
-        }
+        false -> {}
     }
 }
 
@@ -338,8 +355,7 @@ machine defend(
                 _ -> finish_round(game)
             }
         },
-        false -> {
-        }
+        false -> {}
     }
 }
 
@@ -365,8 +381,7 @@ machine next_round(
         true -> {
             game.enemy_hand = 0;
         },
-        false -> {
-        }
+        false -> {}
     }
 }
 
@@ -387,9 +402,10 @@ machine combine_pick(
     key: u64
 ) {
     let own: u64 = own_cards(game.tutorial);
-    let last: u64 = match game.tutorial >= 4 {
-        true -> 6,
-        false -> 4
+    let last: u64 = match {
+        game.tutorial == 6 -> 8,
+        game.tutorial >= 4 -> 6,
+        _ -> 4
     };
     let id: u64 = match key >= 49 && key <= 48 + last {
         true -> key - 48,
@@ -402,37 +418,70 @@ machine combine_pick(
     let row: u64 = side + game.cards[id % 32].suit % 3;
     let source: u64 = game.source;
     transition {
-        key == 27 && game.page == 10 -> {
+        game.page == 10 && (key == 27 || (game.tutorial == 6 && source == id && id > 0)) -> {
             game.source = 0;
             game.page = 9;
         },
         key == 27 -> {
             game.page = 7;
         },
-        id == 0 || id >= 32 || game.hand[1] == 0 -> {
-        },
+        id == 0 || id >= 32 || game.hand[1] == 0 -> {},
+        game.tutorial == 6 && ((id == 7 && game.rows[2].count < 5) || (id == 8 && game.rows[2].count < 4)) -> {},
         game.page == 9 && id <= own -> {
             game.source = id;
             game.page = 10;
         },
         game.page == 10 && source > 0 && source < 32 && source != id && row < 6 && game.cards[source].value <= 15 && game.rows[row].total >= game.cards[id].value && game.rows[row].total <= 120 -> {
-            let value: u64 = match game.tutorial >= 4 {
-                true -> (game.cards[source].value % 16 + game.cards[id].value % 16) % 16,
-                false -> game.cards[source].value
-            };
-            game.rows[row].total = game.rows[row].total - game.cards[id].value + value % 16;
-            game.cards[id].value = value;
-            game.changed = id;
-            game.source = 0;
-            game.hand[1] = 0;
-            game.page = match score(game, true) > score(game, false) {
-                true -> 11,
-                false -> 16
-            };
+            transition {
+                // The first Absorb in the destination row takes the hit, even
+                // when the selected destination was the other Absorb.
+                game.tutorial == 6 && row == 2 && game.rows[2].count > 3 -> {
+                    game.rows[2].cards[3] = game.rows[2].cards[4];
+                    game.rows[2].cards[4] = 0;
+                    game.rows[2].count = game.rows[2].count - 1;
+                    transition {
+                        _ -> consume(game)
+                    }
+                },
+                _ -> {
+                    let value: u64 = match game.tutorial == 4 || game.tutorial == 5 {
+                        true -> (game.cards[source].value % 16 + game.cards[id].value % 16) % 16,
+                        false -> game.cards[source].value
+                    };
+                    game.rows[row].total = game.rows[row].total - game.cards[id].value + value % 16;
+                    game.cards[id].value = value;
+                    game.changed = id;
+                    transition game.tutorial == 6 {
+                        true -> {
+                            game.cards[id].face = game.cards[source].face;
+                            transition {
+                                _ -> consume(game)
+                            }
+                        },
+                        false -> consume(game)
+                    }
+                }
+            }
         },
-        _ -> {
-        }
+        _ -> {}
     }
+}
+
+machine consume(
+    game: @mutable Match
+) {
+    game.source = 0;
+    game.hand[1] = match game.staged_slot == 2 {
+        true -> game.hand[1],
+        false -> game.hand[2]
+    };
+    game.staged_slot = 1;
+    game.hand[2] = 0;
+    game.page = match {
+        game.hand[1] != 0 -> 7,
+        score(game, true) > score(game, false) -> 11,
+        _ -> 16
+    };
 }
 
 public machine input(
@@ -444,9 +493,12 @@ public machine input(
     let page: u64 = game.page;
     let confirm: bool = key == 13 || key == 32;
     transition {
-        !game.active -> {
-        },
+        !game.active -> {},
         game.tutorial >= 3 && (page == 9 || page == 10) -> combine_pick(game, key),
+        game.tutorial == 6 && page == 7 && (key == 50 || key == 51) && game.hand[key - 49] != 0 -> {
+            game.staged_slot = key - 49;
+            game.page = 9;
+        },
         game.tutorial == 3 && page == 0 && confirm -> {
             game.page = 7;
         },
@@ -474,8 +526,7 @@ public machine input(
         game.tutorial == 1 && page == 7 && key == 80 -> defend(game),
         (page == 7 || page == 15 || page == 16) && key == 80 -> finish_round(game),
         page == 11 && (key == 80 || confirm) -> finish_round(game),
-        _ -> {
-        }
+        _ -> {}
     }
 }
 
@@ -496,25 +547,29 @@ public machine click(
         _ -> 13
     };
     transition {
-        !game.active -> {
-        },
+        !game.active -> {},
         game.tutorial >= 4 && (game.page == 9 || game.page == 10) -> {
             let row: u64 = match y >= 7 {
                 true -> (y - 7) / 69,
                 false -> 6
             };
-            let column: u64 = match x >= 362 {
-                true -> (x - 362) / 80,
-                false -> 8
+            let tight: bool = game.tutorial == 6 && row == 2;
+            let column: u64 = match {
+                tight && x >= 358 -> (x - 358) / 58,
+                x >= 362 -> (x - 362) / 80,
+                _ -> 8
+            };
+            let over: bool = match tight {
+                true -> x >= 358 && (x - 358) % 58 < 54,
+                false -> x >= 362 && (x - 362) % 80 < 72
             };
             transition {
                 x >= 744 && x < 934 && y >= 415 && y < 469 -> input(game, 27),
-                row < 6 && column < 8 && column < game.rows[row].count && x >= 362 && (x - 362) % 80 < 72 && y >= 7 && (y - 7) % 69 < 60 -> {
+                row < 6 && column < 8 && column < game.rows[row].count && over && y >= 7 && (y - 7) % 69 < 60 -> {
                     let id: u64 = game.rows[row].cards[column];
                     combine_pick(game, 48 + id % 32);
                 },
-                _ -> {
-                }
+                _ -> {}
             }
         },
         game.tutorial == 3 && (game.page == 9 || game.page == 10) -> {
@@ -538,8 +593,7 @@ public machine click(
                             false -> 52
                         }
                     ),
-                _ -> {
-                }
+                _ -> {}
             }
         },
         x >= 744 && x < 934 && y >= 415 && y < 469 && game.page == 15 -> input(game, select),
@@ -554,8 +608,7 @@ public machine click(
         y >= 430 && y < 530 && x >= 446 && x < 514 -> input(game, 50),
         y >= 430 && y < 530 && x >= 550 && x < 618 -> input(game, 51),
         x >= 246 && x < 714 && y >= 211 && y < 418 -> play(game, (y - 4) / 69),
-        _ -> {
-        }
+        _ -> {}
     }
 }
 
@@ -596,6 +649,8 @@ public machine render(
     |ui|::draw(pixels, arena, pool, game.images[life_image(game.enemy_lives)], 121, 222);
     |ui|::draw(pixels, arena, pool, game.images[life_image(game.player_lives)], 121, 415);
     let panel: u64 = match {
+        game.tutorial == 6 && game.page == 7 && game.rows[2].count == 4 -> 67,
+        game.tutorial == 6 && game.page == 7 && game.hand[2] == 0 -> 64,
         game.tutorial == 5 && game.page == 17 -> 69,
         game.tutorial >= 3 && game.page == 16 -> 43,
         game.page >= 14 && game.page <= 17 -> 60 + (game.page - 14),
@@ -614,8 +669,7 @@ public machine render(
             |ui|::draw(pixels, arena, pool, game.images[49 + game.page], 24, y + 193);
         },
         game.page == 6 -> |ui|::draw(pixels, arena, pool, game.images[51], 248, 424),
-        _ -> {
-        }
+        _ -> {}
     }
 }
 
@@ -644,8 +698,7 @@ machine number(
     |ui|::draw(pixels, arena, pool, game.images[first + n % 10], x - offset, y);
     transition n >= 10 {
         true -> |ui|::draw(pixels, arena, pool, game.images[first + (n / 10) % 10], x - width, y),
-        false -> {
-        }
+        false -> {}
     }
 }
 
@@ -668,8 +721,7 @@ machine rows(
                 _ -> rows(game, pixels, arena, pool, i + 1)
             }
         },
-        false -> {
-        }
+        false -> {}
     }
 }
 
@@ -686,8 +738,7 @@ machine highlight(
 {
     transition (game.tutorial == 0 && game.page == 2 && i >= 3) || game.page == 3 + i % 3 || (game.tutorial < 3 && i >= 3 && game.page == 5 + i) {
         true -> |ui|::draw(pixels, arena, pool, game.images[14], 246, y),
-        false -> {
-        }
+        false -> {}
     }
 }
 
@@ -704,8 +755,8 @@ machine combine_marker(
     requires id > 0 && id < 32
 {
     transition {
-        game.tutorial < 3 || id > 6 || x < 40 || x > 800 || y < 4 || y > 480 -> {
-        },
+        game.tutorial == 6 && x >= 40 && x <= 800 && y >= 4 && y <= 480 -> warrior_marker(game, pixels, arena, pool, id, x, y),
+        game.tutorial < 3 || id > 6 || x < 40 || x > 800 || y < 4 || y > 480 -> {},
         // Preserve the printed value for a zero addend. Only four new
         // non-decimal labels are reachable with the waterfall deal.
         game.tutorial == 5 && game.changed == id && game.cards[id].suit != 1 -> {
@@ -715,8 +766,7 @@ machine combine_marker(
                 game.cards[id].suit == 0 && value == 14 -> |ui|::draw(pixels, arena, pool, game.images[65], x + 4, y + 42),
                 game.cards[id].suit == 2 && value == 12 -> |ui|::draw(pixels, arena, pool, game.images[66], x + 4, y + 42),
                 game.cards[id].suit == 2 && value == 15 -> |ui|::draw(pixels, arena, pool, game.images[67], x + 4, y + 42),
-                _ -> {
-                }
+                _ -> {}
             }
         },
         game.tutorial >= 4 && game.changed == id -> {
@@ -745,8 +795,7 @@ machine combine_marker(
             };
             |ui|::draw(pixels, arena, pool, game.images[56 + id], badge, y + 16);
         },
-        _ -> {
-        }
+        _ -> {}
     }
 }
 
@@ -765,9 +814,10 @@ machine cards(
     transition i < count && count <= 8 {
         true -> {
             let id: u64 = game.rows[row].cards[i];
-            let x: i32 = match game.tutorial >= 4 {
-                true -> (392 + i * 80) as i32,
-                false -> (472 + i * 46 - (count - 1) * 23) as i32
+            let x: i32 = match {
+                game.tutorial == 6 && row == 2 -> (364 + i * 58) as i32,
+                game.tutorial >= 4 -> (392 + i * 80) as i32,
+                _ -> (472 + i * 46 - (count - 1) * 23) as i32
             };
             let y: i32 = (row * 69 + 7) as i32;
             transition id > 0 && id < 32 && game.cards[id].face < 54 {
@@ -778,12 +828,10 @@ machine cards(
                         _ -> cards(game, pixels, arena, pool, row, i + 1)
                     }
                 },
-                false -> {
-                }
+                false -> {}
             }
         },
-        false -> {
-        }
+        false -> {}
     }
 }
 
@@ -799,8 +847,16 @@ machine hand(
     transition {
         i < 3 && game.hand[i] != 0 -> {
             let x: i32 = (342 + 104 * i) as i32;
-            |ui|::draw(pixels, arena, pool, game.images[10 + i], x, 430);
-            transition game.page == 8 + i || (game.tutorial >= 3 && game.page == 10) {
+            let face: u64 = match game.tutorial == 6 {
+                true -> 11,
+                false -> 10 + i
+            };
+            |ui|::draw(pixels, arena, pool, game.images[face % 70], x, 430);
+            let selected: bool = match game.tutorial == 6 {
+                true -> (game.page == 9 || game.page == 10) && i == game.staged_slot,
+                false -> game.page == 8 + i || (game.tutorial >= 3 && game.page == 10)
+            };
+            transition selected {
                 true -> {
                     |ui|::draw(pixels, arena, pool, game.images[13], x - 5, 425);
                     transition {
@@ -811,8 +867,7 @@ machine hand(
             }
         },
         i < 3 -> hand(game, pixels, arena, pool, i + 1),
-        _ -> {
-        }
+        _ -> {}
     }
 }
 
@@ -842,7 +897,36 @@ public machine prize(
             number(game, pixels, arena, pool, (card - 1) % 4, 25, 615, 469);
         },
         card >= 13 && card <= 19 -> |ui|::draw(pixels, arena, pool, game.images[22 + card], 487, 461),
-        _ -> {
-        }
+        _ -> {}
+    }
+}
+
+machine warrior_marker(
+    game: @Match,
+    pixels: @mutable [u32],
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32],
+    id: u64,
+    x: i32,
+    y: i32
+)
+    terminates?
+    requires x >= 40 && x <= 800 && y >= 4 && y <= 480
+{
+    transition {
+        game.source == id -> |ui|::draw(pixels, arena, pool, game.images[61], x - 2, y - 2),
+        (game.page == 9 && id <= 2) || (game.page == 10 && id <= 8) -> {
+            let slot: u64 = match {
+                id <= 4 -> 56 + id,
+                id <= 6 -> 57 + id,
+                _ -> 58 + id
+            };
+            let left: i32 = match id >= 4 {
+                true -> x + 7,
+                false -> x - 30
+            };
+            |ui|::draw(pixels, arena, pool, game.images[slot % 70], left, y + 8);
+        },
+        _ -> {}
     }
 }

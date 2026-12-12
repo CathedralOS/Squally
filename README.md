@@ -626,6 +626,13 @@ Move left onto the upper gallery to activate its life stone. Press R
 to recall to the last stone activated in this hall. Jump across the
 gap to the west and up the stairs to reach the upper door.
 
+Just west of the upper stone, press V at the Orc Warrior shrine to start
+the third Endian Forest Hexus puzzle. Press 2 to select MOV, then 1 or 2
+for the source and 1–8 for the target. You can also click the cards.
+Each Absorb on the opponent’s hex row blocks one MOV against that row.
+Press P to pass. Enter retries a loss or returns you to the gallery after
+a win. Only the first win awards a prize.
+
 The left edge of the lower hall returns you to the upper temple stairs.
 The upper exit, enemies and treasure passage are pending.
 
@@ -787,6 +794,10 @@ Byte 78 uses bits 0, 1 and 2 for the floor, ledge and gallery IOUs.
 Byte 79 holds its complement. Earlier saves start with no hall IOUs.
 Reloading reconstructs the wallet from claimed pickups and rewards.
 
+Solving the Orc Warrior shrine writes SQH2 (82 bytes). Byte 80 uses the
+same Tier 1 card and IOU encoding as the earlier shrines. Byte 81 holds
+its complement. Byte 78 may be zero if no hall IOUs have been collected.
+
 The lower wind tunnel, drops from the upper street, the docks,
 the rest of Sullen Forest, the rest of Elriel’s quest,
 the palace’s other exits, wind editing, foreground cells with
@@ -842,7 +853,7 @@ audio, inventory and other menu destinations are pending.
 
 The Omega tests cover profile selection, map decoding, slopes, jump and
 landing, camera bounds, respawn, save validation, clip changes, looping,
-rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 281 scenarios.
+rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 284 scenarios.
 A nonzero exit identifies the failed trip. Codes 1000–1005 indicate a setup,
 startup probe or cleanup failure. Each run uses
 isolated packs and saves. It exercises menu paths, slot isolation, restoration across launches,
@@ -944,6 +955,8 @@ three vents through the hatch and recall to the upper stone after restart.
 Trip 276 edits the lower right log and rides the shaft to the middle landing.
 Trips 277–281 collect all three loose IOUs and revisit the pickups after
 restart. The ledge fixtures carry forward the previous pickup history.
+Trips 282–284 spend two moves against Absorb, retry with the keyboard,
+replay with the mouse and check that the prize survives recall.
 Temple road trips test dialogue movement locks, stone activation, autosave
 and local recall after a restart. The rear passage trips check both
 bridge endpoints, the IOU autosave, reloading and recall across layers.
