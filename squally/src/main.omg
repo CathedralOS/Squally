@@ -1,0 +1,207 @@
+use src/title.omg;
+use {omega}/language/core/authority/filesystem_authority.omg as fs;
+use {omega}/language/core/authority/native_execution_authority.omg as native_exec;
+use {omega}/language/core/authority/presentation_authority.omg as presentation;
+use {omega}/language/core/authority/time_authority.omg as time;
+use {omega}/language/core/memory/unsafe.omg as trust;
+use {omega}/language/core/authority/process_authority.omg as streams;
+use {omega}/language/core/process/process_exit.omg as process;
+use {omega}/language/core/memory/extent.omg;
+use {omega}/language/core/memory/run.omg;
+use {system}/virtual_memory.omg as vm;
+use {system}/filesystem_host.omg as paths;
+use {system}/families/windows/filesystem_host.omg as files;
+use {system}/families/windows/gui_host.omg as gui;
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {squally_engine}/src/rendering/sprites.omg;
+use {squally_engine}/src/rendering/renderer.omg;
+use {squally_engine}/src/rendering/camera.omg;
+
+public boundary trait Clock {
+    machine sleep(milliseconds: u32) reaches |time|::ClockObservation + |time|::ExecutionDelay;
+}
+
+public domain<T> T::PagePlacement;
+
+data Game {
+    menu: |title|::Menu;
+    requested: |title|::Action;
+    scene: |nodes|::NodeArena;
+    sprites: |sprites|::SpriteArena;
+    pool: [u32; 4194304];
+    rgba: [u8; 16777216];
+    pixels: [u32; 518400];
+    dib: [i32; 518400];
+    info: [i32; 11];
+    message: |gui|::WindowsMessage;
+    window: u64;
+}
+
+public machine entry_start() reaches
+    |native_exec|::NativeImageLoad + |trust|::ForeignCodeExecution + |presentation|::WindowManagement + |presentation|::SurfacePresentation +
+    |presentation|::WindowEventObservation + |presentation|::WindowEventDispatch + |presentation|::GlobalInputObservation +
+    |time|::ClockObservation + |time|::ExecutionDelay + |fs|::FilesystemContentRead + |fs|::FilesystemContentWrite +
+    |fs|::FilesystemMetadataQuery + |fs|::FilesystemMetadataMutation + |fs|::DirectoryEnumeration +
+    |fs|::FilesystemNamespaceMutation + |streams|::StandardInput + |streams|::StandardOutput +
+    |process|::ProcessExit + Clock + |vm|::OsPageMemory
+blocks? terminates? crashes? Abort crashes? Trap {
+    let size: u64 = |vm|::page_round_up_4k(size_of::<Game>());
+    transition |vm|::VirtualMemoryHost::try_allocate(size) {
+        |vm|::VirtualMemoryResult::Ok { extent } -> blocks? with_storage(move extent),
+        |vm|::VirtualMemoryResult::Failed { code } -> { |process|::ProcessExit::exit_process(1); }
+    }
+
+    machine with_storage(storage: |extent|::Extent in |extent|::Extent::Granted & |extent|::Extent::Vacant) blocks? terminates? crashes? Abort crashes? Trap {
+        mutable games: |run|::Run<Game in PagePlacement, Game> in |run|::Run::Live<Game in PagePlacement, Game> = |run|::Run::initialize_zeroed::<Game in PagePlacement, Game>(move storage);
+        let status: i32 = blocks? start(@mutable games);
+        let vacant: |extent|::Extent in |extent|::Extent::Granted & |extent|::Extent::Vacant = |run|::Run::retire_plain::<Game in PagePlacement, Game>(move games);
+        |vm|::VirtualMemoryHost::deallocate(move vacant);
+        |process|::ProcessExit::exit_process(status);
+    }
+
+    machine start(games: @mutable |run|::Run<Game in PagePlacement, Game> in |run|::Run::Live<Game in PagePlacement, Game>) -> i32 blocks? terminates? crashes? Abort crashes? Trap {
+        let data_view: @mutable [Game] = |run|::Run::as_mut_slice(games);
+        transition data_view.length == 1 {
+            true -> blocks? invoke_game(data_view),
+            false -> 1
+        }
+    }
+
+    machine invoke_game(view: @mutable [Game]) -> i32 blocks? terminates?
+    requires view.length == 1 {
+        let status: i32 = blocks? launch(@mutable view[0]);
+        transition { _ -> status }
+    }
+}
+
+machine launch(game: @mutable Game) -> i32 reaches
+    |native_exec|::NativeImageLoad + |trust|::ForeignCodeExecution + |presentation|::WindowManagement + |presentation|::SurfacePresentation +
+    |presentation|::WindowEventObservation + |presentation|::WindowEventDispatch + |presentation|::GlobalInputObservation +
+    |time|::ClockObservation + |time|::ExecutionDelay + |fs|::FilesystemContentRead + |fs|::FilesystemContentWrite +
+    |fs|::FilesystemMetadataQuery + |fs|::FilesystemMetadataMutation + |fs|::DirectoryEnumeration +
+    |fs|::FilesystemNamespaceMutation + |streams|::StandardInput + |streams|::StandardOutput +
+    |process|::ProcessExit + Clock
+blocks? terminates? {
+    let file: u64 = blocks? |files|::WindowsFilesystemHost::create_file("title.rgba" as + |paths|::Path, 2147483648, 1, 3, 128);
+    transition file != 0 {
+        true -> blocks? read(game, file),
+        false -> 2
+    }
+
+    machine read(game: @mutable Game, file: u64) -> i32 blocks? terminates? {
+        let count: i64 = blocks? |files|::WindowsFilesystemHost::read_file(file, @mutable game.rgba[..], 16777216);
+        let closed: i32 = blocks? |files|::WindowsFilesystemHost::close_handle(file);
+        transition count > 0 && count < 16777216 && closed == 0 {
+            true -> {
+                let ok: bool = |title|::load(@mutable game.menu, @mutable game.scene, @mutable game.sprites, @mutable game.pool[..], @game.rgba[0..count as u64]);
+                transition ok { true -> open_window(game), false -> 7 }
+            },
+            false -> 3
+        }
+    }
+
+    machine open_window(game: @mutable Game) -> i32 terminates? {
+        game.info[0] = 40;
+        game.info[1] = 960;
+        game.info[2] = -540;
+        game.info[3] = 0x00200001;
+        game.window = create_window();
+        transition game.window != 0 {
+            true -> redraw(game),
+            false -> 4
+        }
+    }
+
+    machine redraw(game: @mutable Game) -> i32 terminates? {
+        mutable origin: |nodes|::NodeHandle;
+        let lens: |camera|::Camera = |camera|::orthographic(origin, 1.0);
+        let size: |renderer|::Size = |renderer|::Size { width: 960, height: 540 };
+        |renderer|::render(@mutable game.pixels[..], size, @game.scene, @game.sprites, @game.pool[..], lens);
+        transition { _ -> copy_pixels(game, 0) }
+    }
+
+    machine copy_pixels(game: @mutable Game, i: u64) -> i32 terminates? {
+        transition i < 518400 {
+            true -> {
+                game.dib[i] = (game.pixels[i] & 0xFFFFFF) as i32;
+                transition { _ -> copy_pixels(game, i + 1) }
+            },
+            false -> present(game)
+        }
+    }
+
+    // The top-down DIB stays live through the synchronous Windows call.
+    machine present(game: @mutable Game) -> i32 terminates? {
+        let dc: u64 = |gui|::WindowsGuiHost::get_dc(game.window);
+        let copied: i32 = |gui|::WindowsGuiHost::stretch_dibits(dc, 0, 0, 960, 540, 0, 0, 960, 540, @game.dib[0], @game.info[0], 0, 0x00CC0020);
+        let released: i32 = |gui|::WindowsGuiHost::release_dc(game.window, dc);
+        transition copied > 0 && released != 0 {
+            true -> pump(game),
+            false -> finish(game, 5)
+        }
+    }
+
+    machine pump(game: @mutable Game) -> i32 terminates? {
+        let event: bool = |gui|::WindowsGuiHost::pump_message(@mutable game.message);
+        let kind: u64 = |gui|::windows_message_kind(@game.message);
+        let key: u64 = |gui|::windows_message_word_parameter(@game.message);
+        transition {
+            !|gui|::WindowsGuiHost::is_window(game.window) -> 0,
+            event && kind == 18 -> finish(game, 0),
+            event && |gui|::windows_message_window(@game.message) != game.window -> pump(game),
+            event && (kind == 16 || (kind == 256 && key == 27) || (kind == 273 && key == 2)) -> finish(game, 0),
+            event && kind >= 512 && kind <= 514 -> pointer(game, kind),
+            event && kind == 256 && (key == 13 || key == 32) -> {
+                game.requested = |title|::Action::SaveSelect;
+                transition { _ -> pump(game) }
+            },
+            event && kind == 8 -> {
+                game.menu.pressed = 0;
+                transition { _ -> pump(game) }
+            },
+            event -> pump(game),
+            _ -> wait_frame(game)
+        }
+    }
+
+    machine pointer(game: @mutable Game, kind: u64) -> i32 terminates? {
+        // Win64 MSG.lParam packs signed client coordinates. Negative
+        // coordinates become large unsigned values and miss the controls.
+        let packed: u64 = game.message.words[3];
+        let old: u64 = game.menu.hovered;
+        let requested: |title|::Action = |title|::pointer(@mutable game.menu, @mutable game.scene,
+            packed & 65535, (packed / 65536) & 65535, kind == 513, kind == 514);
+        transition {
+            requested in |title|::Action::Exit -> finish(game, 0),
+            !(requested in |title|::Action::None) -> {
+                game.requested = requested;
+                transition { _ -> pump(game) }
+            },
+            old != game.menu.hovered -> redraw(game),
+            _ -> pump(game)
+        }
+    }
+
+    machine wait_frame(game: @mutable Game) -> i32 terminates? {
+        Clock::sleep(16);
+        transition { _ -> present(game) }
+    }
+
+    machine finish(game: @mutable Game, status: i32) -> i32 {
+        let closed: bool = |gui|::WindowsGuiHost::window_destroy(game.window);
+        transition closed { true -> status, false -> 6 }
+    }
+}
+
+machine create_window() -> u64 reaches
+    |native_exec|::NativeImageLoad + |trust|::ForeignCodeExecution + |presentation|::WindowManagement + |presentation|::SurfacePresentation +
+    |presentation|::WindowEventObservation + |presentation|::WindowEventDispatch + |presentation|::GlobalInputObservation +
+    |time|::ClockObservation + |time|::ExecutionDelay + |fs|::FilesystemContentRead + |fs|::FilesystemContentWrite +
+    |fs|::FilesystemMetadataQuery + |fs|::FilesystemMetadataMutation + |fs|::DirectoryEnumeration +
+    |fs|::FilesystemNamespaceMutation + |streams|::StandardInput + |streams|::StandardOutput +
+    |process|::ProcessExit
+{
+    let class_name: [u8; 7] = [35,51,50,55,55,48,0];
+    let title: [u8; 8] = [83,113,117,97,108,108,121,0];
+    |gui|::WindowsGuiHost::window_create_client(@class_name[..], @title[..], 0x10CA0000, 120, 120, 960, 540)
+}

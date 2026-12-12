@@ -1,0 +1,166 @@
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {squally_engine}/src/rendering/sprites.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+
+data Button {
+    node: |nodes|::NodeHandle;
+    normal: |sprites|::SpriteHandle;
+    hover: |sprites|::SpriteHandle;
+    width: u16;
+    height: u16;
+    x: u16;
+    y: u16;
+}
+
+public data Menu {
+    buttons: [Button; 5];
+    hovered: u64;
+    pressed: u64;
+}
+
+// SQT1: fourteen background layers followed by five normal/hover pairs.
+// Each record has little-endian u16 width, height, center X and center Y,
+// then width * height straight RGBA pixels. Centers use 1920x1080 Y-up.
+public machine load(menu: @mutable Menu, scene: @mutable |nodes|::NodeArena, arena: @mutable |sprites|::SpriteArena, pool: @mutable [u32], bytes: @[u8]) -> bool terminates? {
+    transition bytes.length >= 4 && bytes[0] == 83 && bytes[1] == 81 && bytes[2] == 84 && bytes[3] == 49 {
+        true -> record(menu, scene, arena, pool, bytes, 4, 0),
+        false -> false
+    }
+
+    machine record(menu: @mutable Menu, scene: @mutable |nodes|::NodeArena, arena: @mutable |sprites|::SpriteArena, pool: @mutable [u32], bytes: @[u8], at: u64, n: u64) -> bool terminates? {
+        transition {
+            n == 24 -> (at == bytes.length),
+            n < 24 && bytes.length >= 8 && at <= bytes.length - 8 && at < 16777216 -> header(menu, scene, arena, pool, bytes, at, n),
+            _ -> false
+        }
+    }
+
+    machine header(menu: @mutable Menu, scene: @mutable |nodes|::NodeArena, arena: @mutable |sprites|::SpriteArena, pool: @mutable [u32], bytes: @[u8], at: u64, n: u64) -> bool terminates?
+    requires n < 24 && bytes.length >= 8 && at <= bytes.length - 8 && at < 16777216 {
+        let w: u16 = (bytes[at] as u16) | ((bytes[at + 1] as u16) * 256);
+        let h: u16 = (bytes[at + 2] as u16) | ((bytes[at + 3] as u16) * 256);
+        let x: u16 = (bytes[at + 4] as u16) | ((bytes[at + 5] as u16) * 256);
+        let y: u16 = (bytes[at + 6] as u16) | ((bytes[at + 7] as u16) * 256);
+        let end: u64 = at + 8 + (w as u64) * (h as u64) * 4;
+        transition end <= bytes.length && end > at + 8 && x <= 1920 && y <= 1080 {
+            true -> {
+                let sprite: |sprites|::SpriteHandle = |sprites|::upload(arena, pool, w, h, @bytes[at + 8..end]);
+                transition sprite.index != 0 && attach(menu, scene, n, sprite, x, y, w, h) {
+                    true -> record(menu, scene, arena, pool, bytes, end, n + 1),
+                    false -> false
+                }
+            },
+            false -> false
+        }
+    }
+}
+
+machine attach(menu: @mutable Menu, scene: @mutable |nodes|::NodeArena, n: u64, sprite: |sprites|::SpriteHandle, x: u16, y: u16, w: u16, h: u16) -> bool
+requires n < 24 && y <= 1080 {
+    transition n >= 14 && n % 2 == 1 {
+        true -> {
+            menu.buttons[(n - 14) / 2].hover = sprite;
+            transition { _ -> true }
+        },
+        false -> {
+            mutable node: |nodes|::Node;
+            node.sprite = sprite;
+            node.opacity = 255;
+            node.render_at_camera = true;
+            node.position.x = |floats|::F32::from_u16(x) * 0.5 - 480.0;
+            node.position.y = |floats|::F32::from_u16(y) * 0.5 - 270.0;
+            let handle: |nodes|::NodeHandle = |nodes|::insert(scene, node);
+            transition n >= 14 {
+                true -> {
+                    let i: u64 = (n - 14) / 2;
+                    menu.buttons[i].node = handle;
+                    menu.buttons[i].normal = sprite;
+                    menu.buttons[i].width = w;
+                    menu.buttons[i].height = h;
+                    menu.buttons[i].x = x / 2;
+                    menu.buttons[i].y = 540 - (y / 2);
+                    transition { _ -> (handle.index != 0) }
+                },
+                false -> (handle.index != 0)
+            }
+        }
+    }
+}
+
+// Zero means the pointer is outside all controls. Button numbers match
+// the normal/hover pairs in the pack, in the Rust title menu order.
+public data Action [copy] {
+    case None;
+    case SaveSelect;
+    case Tutorials;
+    case Options;
+    case Exit;
+    case Developer;
+}
+
+machine hit(menu: @Menu, x: u64, y: u64, i: u64) -> u64 terminates? {
+    transition i < 5 && x < 960 && y < 540 {
+        true -> {
+            let cx: u64 = menu.buttons[i].x as u64;
+            let cy: u64 = menu.buttons[i].y as u64;
+            let w: u64 = menu.buttons[i].width as u64;
+            let h: u64 = menu.buttons[i].height as u64;
+            transition x + w / 2 >= cx && x < cx + (w + 1) / 2 && y + h / 2 >= cy && y < cy + (h + 1) / 2 {
+                true -> (i + 1),
+                false -> hit(menu, x, y, i + 1)
+            }
+        },
+        false -> 0
+    }
+}
+
+machine highlight(menu: @Menu, scene: @mutable |nodes|::NodeArena, id: u64, on: bool) {
+    transition id > 0 && id <= 5 {
+        true -> {
+            let index: u64 = menu.buttons[id - 1].node.index;
+            transition index > 0 && index <= scene.count && index < 4096 {
+                true -> {
+                    scene.nodes[index].sprite = match on {
+                        true -> menu.buttons[id - 1].hover,
+                        false -> menu.buttons[id - 1].normal
+                    };
+                },
+                false -> {}
+            }
+        },
+        false -> {}
+    }
+}
+
+public machine pointer(menu: @mutable Menu, scene: @mutable |nodes|::NodeArena, x: u64, y: u64, down: bool, up: bool) -> Action terminates? {
+    let id: u64 = hit(menu, x, y, 0);
+    highlight(menu, scene, menu.hovered, false);
+    highlight(menu, scene, id, true);
+    menu.hovered = id;
+    transition {
+        down -> {
+            menu.pressed = id;
+            transition { _ -> Action::None }
+        },
+        up -> {
+            let old: u64 = menu.pressed;
+            menu.pressed = 0;
+            transition old == id {
+                true -> action(id),
+                false -> Action::None
+            }
+        },
+        _ -> Action::None
+    }
+}
+
+machine action(id: u64) -> Action {
+    transition id {
+        1 -> Action::SaveSelect,
+        2 -> Action::Tutorials,
+        3 -> Action::Options,
+        4 -> Action::Exit,
+        5 -> Action::Developer,
+        _ -> Action::None
+    }
+}
