@@ -1,0 +1,110 @@
+use {squally_engine}/src/rendering/renderer.omg;
+use {squally_engine}/src/rendering/sprites.omg;
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {squally_engine}/src/rendering/camera.omg;
+
+machine expect(ok: bool) crashes? Trap {
+    transition ok { true -> {}, false -> { crash Trap; } }
+}
+
+public machine check() terminates? crashes? Trap {
+    mutable scene: |nodes|::NodeArena;
+    mutable origin: |nodes|::NodeHandle;
+    let flat: |camera|::Camera = |camera|::orthographic(origin, 1.0);
+    let view: |camera|::View = |camera|::resolve(@scene, flat, 100, 80);
+    let p: |nodes|::Vec3 = |nodes|::Vec3 { x: 0.25, y: -0.5, z: 0.0 };
+    let projected: |camera|::Projection = |camera|::project(view, p, false);
+    expect(projected.x == 50.25 && projected.y_up == 39.5 && projected.scale == 1.0);
+
+    mutable mount: |nodes|::Node;
+    mount.position.x = 8.0;
+    let parent: |nodes|::NodeHandle = |nodes|::insert(@mutable scene, mount);
+    mutable eye: |nodes|::Node;
+    eye.parent = parent;
+    eye.position.x = 2.0;
+    eye.position.y = 5.0;
+    let handle: |nodes|::NodeHandle = |nodes|::insert(@mutable scene, eye);
+    let lens: |camera|::Camera = |camera|::perspective(handle);
+    let depth_view: |camera|::View = |camera|::resolve(@scene, lens, 100, 80);
+    expect(depth_view.focal_length > 69.28 && depth_view.focal_length < 69.29);
+    let distant: |nodes|::Vec3 = |nodes|::Vec3 { x: 14.0, y: 3.0, z: 0.0 - depth_view.focal_length };
+    let far: |camera|::Projection = |camera|::project(depth_view, distant, false);
+    expect(far.x == 52.0 && far.y_up == 39.0 && far.scale == 0.5);
+    let near: |nodes|::Vec3 = |nodes|::Vec3 { x: 14.0, y: 3.0, z: 40.0 };
+    let close: |camera|::Projection = |camera|::project(depth_view, near, false);
+    expect(close.x == 54.0 && close.y_up == 38.0 && close.scale == 1.0);
+    draw_scene(@mutable scene, handle);
+}
+
+machine draw_scene(scene: @mutable |nodes|::NodeArena, handle: |nodes|::NodeHandle) terminates? crashes? Trap {
+    mutable arena: |sprites|::SpriteArena;
+    mutable pool: [u32; 4];
+    let rgba: [u8; 16] = [255,0,0,255, 0,255,0,255, 0,0,255,255, 255,255,255,255];
+    let sprite: |sprites|::SpriteHandle = |sprites|::upload(@mutable arena, @mutable pool[..], 2, 2, @rgba[..]);
+    mutable actor: |nodes|::Node;
+    actor.sprite = sprite;
+    actor.opacity = 255;
+    actor.position.x = 11.0;
+    actor.position.y = 5.0;
+    actor.position.z = -3.0;
+    let player: |nodes|::NodeHandle = |nodes|::insert(scene, actor);
+    mutable hud: |nodes|::Node;
+    hud.render_at_camera = true;
+    hud.sprite = sprite;
+    hud.opacity = 255;
+    hud.position.x = -3.0;
+    hud.position.y = 2.0;
+    let overlay: |nodes|::NodeHandle = |nodes|::insert(scene, hud);
+    expect(player.index == 3 && overlay.index == 4);
+
+    let size: |renderer|::Size = |renderer|::Size { width: 8, height: 6 };
+    let flat: |camera|::Camera = |camera|::orthographic(handle, 2.0);
+    mutable zoomed: [u32; 48];
+    |renderer|::render(@mutable zoomed[..], size, scene, @arena, @pool[..], flat);
+    // The actor covers [4,8) x [1,5), with each texel repeated twice.
+    expect(zoomed[11] == 0 && zoomed[12] == 0xFF0000 && zoomed[21] == 0xFF0000);
+    expect(zoomed[14] == 0x00FF00 && zoomed[23] == 0x00FF00);
+    expect(zoomed[28] == 0x0000FF && zoomed[39] == 0xFFFFFF && zoomed[40] == 0);
+    check_hud(@zoomed);
+
+    let lens: |camera|::Camera = |camera|::Camera { node: handle, zoom: 2.0, half_fov_tangent: 1.0 };
+    mutable depth: [u32; 48];
+    |renderer|::render(@mutable depth[..], size, scene, @arena, @pool[..], lens);
+    // A depth of one focal length halves both displacement and scale.
+    expect(depth[12] == 0 && depth[20] == 0xFF0000 && depth[21] == 0x00FF00);
+    expect(depth[28] == 0x0000FF && depth[29] == 0xFFFFFF && depth[30] == 0);
+    check_hud(@depth);
+
+    scene.nodes[1].position.x = 11.0;
+    scene.nodes[3].flip_x = true;
+    mutable moved: [u32; 48];
+    |renderer|::render(@mutable moved[..], size, scene, @arena, @pool[..], flat);
+    // Moving the camera mount clips the left half of the flipped actor.
+    expect(moved[16] == 0xFF0000 && moved[17] == 0xFF0000 && moved[18] == 0);
+    expect(moved[24] == 0x0000FF && moved[28] == 0);
+    check_hud(@moved);
+
+    // At a half-pixel origin the entire unscaled sprite must snap together.
+    scene.nodes[1].position.x = 8.0;
+    scene.nodes[3].flip_x = false;
+    scene.nodes[3].position.x = 11.5;
+    let unit: |camera|::Camera = |camera|::orthographic(handle, 1.0);
+    mutable half: [u32; 48];
+    |renderer|::render(@mutable half[..], size, scene, @arena, @pool[..], unit);
+    expect(half[20] == 0 && half[21] == 0xFF0000 && half[22] == 0x00FF00);
+    expect(half[29] == 0x0000FF && half[30] == 0xFFFFFF);
+
+    scene.nodes[3].position.x = 6.5;
+    mutable edge: [u32; 48];
+    |renderer|::render(@mutable edge[..], size, scene, @arena, @pool[..], unit);
+    expect(edge[16] == 0xFF0000 && edge[17] == 0x00FF00);
+    scene.nodes[3].position.x = 6.25;
+    mutable clipped: [u32; 48];
+    |renderer|::render(@mutable clipped[..], size, scene, @arena, @pool[..], unit);
+    expect(clipped[16] == 0x00FF00 && clipped[17] == 0);
+}
+
+machine check_hud(frame: @[u32; 48]) crashes? Trap {
+    expect(frame[0] == 0xFF0000 && frame[1] == 0x00FF00 && frame[2] == 0);
+    expect(frame[8] == 0x0000FF && frame[9] == 0xFFFFFF);
+}
