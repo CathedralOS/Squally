@@ -520,6 +520,19 @@ the card and targets. Card values wrap at 16. Press P to finish or Esc
 to back up one selection. Enter retries a loss.
 
 Continue east past the life stone on the main road to enter Zone 2-2.
+An ogre and a troll guard the waterfall bank. Use Left or Right to
+select the enemy on that side. Press Tab on the ogre and enter SUB to
+reverse Strength for the rest of its 12 seconds. Select the troll and
+enter ADD to reverse Fortitude for the rest of its 16 seconds. The
+clocks pause while editing. Each enemy can recast its own effect.
+The troll carries one healing flask. During the cast, press Tab and
+enter DEC to drain up to 8 HP.
+
+The pair awards 47 XP, including the level 3 map’s catch-up bonus.
+Clearing all three forest parties brings the total to 182 XP. At 160
+XP Squally reaches level 3, refills to 20 HP and 10 MP, and gains a
+second point of bonus damage on punches and Pound.
+
 Follow the bank down into the water and hold S to dive into the shaft.
 Hold W and A to swim back up the bank. Walk west to return to Zone 2-1
 or press R to recall to the last active stone. Walking through the edge
@@ -527,15 +540,15 @@ portal preserves HP and MP in both directions. Saves use room 9 for
 the waterfall bank.
 
 The upper crossing, upper temple, Chiron’s card match and pickpocket
-interaction are pending. Zone 2-2 still needs the ogre and troll fight,
-access to the high ledge with the cow and second Hexus shrine, and the
+interaction are pending. Zone 2-2 still needs access to the high ledge with the cow and second Hexus shrine, and the
 underwater crossing to Zone 2-3.
 
 Walking into the potion totem unlocks Quick Potion for this profile.
 Click the flask in the upper left or press P outside combat. The game
 pauses while you choose. Click a row or use Up/Down and Enter to drink.
 Escape or P closes the panel. Health potions restore 10 HP and mana
-potions restore 3 MP, capped at 18 HP and 9 MP. A full stat leaves the
+potions restore 3 MP, capped at 18 HP and 9 MP at level 2 or 20 HP and
+10 MP at level 3. A full stat leaves the
 potion in the bag.
 
 Each use autosaves and consumes one copy from the rear chest first,
@@ -558,7 +571,9 @@ SQPC extends the town record to 20 bytes in the palace, on the upper
 street, on the hill or after receiving directions or finishing the audience.
 Byte 18 stores the room in the low four bits (1 for the upper street,
 2 for the slope, 3 for Sullen Forest, 4 for its rear path, 5 for the island,
-6 for the high trail, 7 for the temple road, 11–15 for town and zero elsewhere). Bit 5 records directions until the
+6 for the high trail, 7 for the temple road, 8 for the temple passage,
+9 for the waterfall bank, 11–15 for town and zero elsewhere).
+Bit 5 records directions until the
 audience replaces it with bit 4. Bits 6–7 store the forest checkpoint
 (0 for none, 1 for the first stone, 2 for the island). Byte 19 is the complement.
 
@@ -622,6 +637,12 @@ The first shrine win writes a 44-byte SQPQ record. Byte 42 stores
 five bits. Zero means the card roll missed. Byte 43 is its complement.
 The completed shrine allows replays without another award.
 
+Winning the waterfall battle writes a 48-byte SQPR record. Bytes
+44–45 hold the little-endian drop roll and bytes 46–47 its complement.
+Byte 42 can be zero if the shrine is still unsolved. The three forest
+victories determine level 3 independently of the order of completion.
+Loading an earlier record leaves the waterfall encounter available.
+
 The lower wind tunnel, drops from the upper street, the docks,
 the rest of Sullen Forest, the rest of Elriel’s quest,
 the palace’s other exits, wind editing, foreground cells with
@@ -658,7 +679,7 @@ audio, inventory and other menu destinations are pending.
 
 The Omega tests cover profile selection, map decoding, slopes, jump and
 landing, camera bounds, respawn, save validation, clip changes, looping,
-rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 231 scenarios.
+rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 232 scenarios.
 A nonzero exit identifies the failed trip. Codes 1000–1005 indicate a setup,
 startup probe or cleanup failure. Each run uses
 isolated packs and saves. It exercises menu paths, slot isolation, restoration across launches,
@@ -728,6 +749,9 @@ island with both payouts intact. Ledge trips test the rock face, the jump
 past the horse, the second IOU autosave, the return jump and recall with
 a ten-IOU wallet. Channel trips cover diving east, reloading underwater,
 climbing the ridge, swimming back and recalling across the map boundary.
+Waterfall trips verify the crossing in both directions, both enemy buffs,
+flask reversal, the level 3 refill and the exact saved reward after a
+return to the shaft and recall to the temple stone.
 Temple road trips test dialogue movement locks, stone activation, autosave
 and local recall after a restart. The rear passage trips check both
 bridge endpoints, the IOU autosave, reloading and recall across layers.
