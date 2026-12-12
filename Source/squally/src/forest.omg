@@ -1,6 +1,7 @@
 use src/Objects/Platformer/Physics/Wind/Wind.omg as wind;
 use src/guano.omg;
 use src/Scenes/Platformer/Quests/EndianForest/FindElriel/TownArrival.omg as arrival;
+use src/Scenes/Platformer/Quests/EndianForest/FindElriel/TownExitBlocked.omg as exit_guard;
 use src/pocket.omg;
 use src/prison.omg;
 use src/inventory.omg;
@@ -49,6 +50,7 @@ public data Resident {
 
 public data Level {
     arrival: |arrival|::State;
+    guard: |exit_guard|::State;
     wind: |wind|::Field;
     warning: |prison|::Warning;
     pocket: |pocket|::Task;
@@ -133,7 +135,7 @@ public data Catalog {
 }
 
 machine image_kind(kind: u16) -> bool {
-    (kind >= 1 && kind <= 13 && kind != 11) || kind == 16 || kind == 20 || kind == 22 || kind == 24 || kind == 27 || kind == 29 || kind == 31 || kind == 34 || kind == 35 || kind == 36 || kind == 37 || kind == 42 || kind == 43 || kind == 44 || kind == 45 || kind == 47 || kind == 48 || kind == 50 || kind == 53 || kind == 54 || kind == 56 || kind == 60 || kind == 61
+    (kind >= 1 && kind <= 13 && kind != 11) || kind == 16 || kind == 20 || kind == 22 || kind == 24 || kind == 27 || kind == 29 || kind == 31 || kind == 34 || kind == 35 || kind == 36 || kind == 37 || kind == 42 || kind == 43 || kind == 44 || kind == 45 || kind == 47 || kind == 48 || kind == 50 || kind == 53 || kind == 54 || kind == 56 || kind == 60 || kind == 61 || kind == 64
 }
 
 machine define(catalog: @mutable Catalog, arena: @mutable |sprites|::SpriteArena, pool: @mutable [u32],
@@ -400,7 +402,7 @@ public machine load(level: @mutable Level, catalog: @mutable Catalog, arena: @mu
                         transition { _ -> record(level, catalog, arena, pool, bytes, at + 14) }
                     },
                     (kind == 30 || kind == 62) && low.y < high.y && high.x <= level.width && high.y <= level.height
-                        && level.door_count < 8 && doors_ready(level) && word(bytes, at + 10) > 0 && word(bytes, at + 10) < 17
+                        && level.door_count < 8 && doors_ready(level) && word(bytes, at + 10) > 0 && word(bytes, at + 10) < 19
                         && ((kind == 30 && (word(bytes, at + 12) == 0 || (word(bytes, at + 12) == 1 && word(bytes, at + 10) == 11)))
                             || (kind == 62 && word(bytes, at + 12) >= 64)) -> {
                         level.doors[level.door_count].entry_x = match kind == 62 { true -> word(bytes, at + 12), false -> 0 };
@@ -477,6 +479,14 @@ machine bind_challenger(game: @mutable |hexus|::Match, i: u64, kind: u16) -> boo
 machine spawn(level: @mutable Level, node: |nodes|::Node, kind: u16, width: f32) -> bool terminates? {
     transition {
         kind >= 12 && level.objects.pending != 0 -> false,
+        kind == 64 && level.guard.actor == 0 && level.resident_count > 0 && level.resident_count <= 8 -> {
+            let x: f32 = level.residents[level.resident_count - 1].patrol.home;
+            level.guard.actor = level.resident_count;
+            level.guard.x = x;
+            level.guard.floor = ground(level,x);
+            level.guard.speech = node.sprite;
+            transition { _ -> true }
+        },
         kind == 60 && level.arrival.right > 0.0 && level.arrival.speech.index == 0 -> {
             level.arrival.speech = node.sprite;
             transition { _ -> true }
@@ -694,7 +704,7 @@ public machine tick(level: @mutable Level, dt: f32) terminates? {
     patrols(level, 0, dt, false);
     |guano|::tick(@mutable level.cell, level.position.x, level.battle.won, dt);
     transition {
-        level.arrival.speaking || level.pocket.page != 0 || |guano|::busy(@level.cell) || |prison|::hijacked(@level.warning) -> {
+        level.guard.speaking || level.arrival.speaking || level.pocket.page != 0 || |guano|::busy(@level.cell) || |prison|::hijacked(@level.warning) -> {
             level.left = false;
             level.right = false;
             level.jump = false;
@@ -791,10 +801,17 @@ requires i < 8 {
 public machine animate_residents(level: @mutable Level, ms: f32, i: u64) terminates? {
     transition i < 8 && i < level.resident_count {
         true -> {
-            let flipped: bool = level.residents[i].patrol.left;
+            let flipped: bool = match level.guard.actor == i + 1 {
+                true -> level.position.x < level.guard.x,
+                false -> level.residents[i].patrol.left
+            };
             let clip: u64 = match level.residents[i].patrol.walking { true -> 1, false -> 0 };
             |animation|::play(@level.residents[i].rig, @mutable level.scene, @mutable level.residents[i].playback, clip, ms, flipped);
-            let alpha: u8 = match level.warning.actor == i + 1 { true -> |prison|::opacity(@level.warning), false -> 255 };
+            let alpha: u8 = match {
+                level.guard.actor == i + 1 && level.guard.cleared -> 0,
+                level.warning.actor == i + 1 -> |prison|::opacity(@level.warning),
+                _ -> 255
+            };
             |prison|::fade(@mutable level.scene, level.residents[i].playback.span.first.index, level.residents[i].playback.span.length, alpha);
             transition { _ -> animate_residents(level, ms, i + 1) }
         },
@@ -828,7 +845,8 @@ machine move_player(level: @mutable Level, dt: f32) terminates? {
     };
     // A sharp downward step begins free fall. Reject the reverse step when
     // the player is below the lip, including while jumping at the wall.
-    let next: f32 = clamp(level.position.x + dx * dt, 64.0, level.width - 64.0);
+    let wanted: f32 = clamp(level.position.x + dx * dt, 64.0, level.width - 64.0);
+    let next: f32 = |exit_guard|::contact(@mutable level.guard,level.position.x,wanted,level.position.y,dt);
     let surface: f32 = ground(level, next) + 176.0;
     let blocked: bool = dt > 0.0 && surface > level.position.y + 48.0;
     let x: f32 = match blocked { true -> level.position.x, false -> next };
@@ -854,7 +872,7 @@ machine move_player(level: @mutable Level, dt: f32) terminates? {
     |life_stones|::tick(@mutable level.life, @mutable level.scene, x, level.position.y, dt, level.encounter.joined);
     |training|::approach(@mutable level.battle, x, level.position.y, dt, level.encounter.joined, landed);
     |arrival|::enter(@mutable level.arrival, x, level.position.y, level.encounter.joined);
-    transition level.battle.active || level.arrival.speaking {
+    transition level.battle.active || level.guard.speaking || level.arrival.speaking {
         true -> {
             level.left = false;
             level.right = false;
@@ -1011,7 +1029,7 @@ public machine enter_door(level: @mutable Level) terminates? {
 
 public machine crossing(level: @Level) -> u16 {
     transition {
-        level.arrival.speaking || level.greeting.page != 0 || level.encounter.active || level.battle.active -> 0,
+        level.guard.speaking || level.arrival.speaking || level.greeting.page != 0 || level.encounter.active || level.battle.active -> 0,
         level.requested != 0 -> level.requested,
         level.left == level.right -> 0,
         inside(@level.portal, level.position, level.left) -> level.portal.destination,
@@ -1096,6 +1114,7 @@ public machine render(level: @Level, pixels: @mutable [u32], arena: @|sprites|::
     transition {
         |guano|::busy(@level.cell) || |guano|::available(@level.cell, level.position.x) -> |guano|::overlay(@level.cell, level.position.x, pixels, arena, pool),
         level.pocket.page != 0 || level.pocket.remaining > 0.0 || |pocket|::near(@level.pocket, level.position.x) -> |pocket|::overlay(@level.pocket, pixels, arena, pool),
+        level.guard.speaking -> |hacking|::draw(pixels, arena, pool, level.guard.speech, 88, 18),
         level.arrival.speaking -> |hacking|::draw(pixels, arena, pool, level.arrival.speech, 88, 18),
         level.warning.phase == 3 -> |hacking|::draw(pixels, arena, pool, level.warning.speech, 88, 18),
         level.greeting.page > 0 && level.greeting.page <= 9 -> |hacking|::draw(pixels, arena, pool, level.greeting.images[level.greeting.page], 88, 18),
