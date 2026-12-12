@@ -1,3 +1,4 @@
+use src/guano.omg;
 use src/prison.omg;
 use src/inventory.omg;
 use src/hexus.omg;
@@ -43,6 +44,8 @@ public data Resident {
 
 public data Level {
     warning: |prison|::Warning;
+    cell: |guano|::Cell;
+    helper: |guano|::Follower;
     greeting: |welcome|::State;
     frost: |nodes|::NodeHandle;
     frames: [|sprites|::SpriteHandle; 16];
@@ -119,7 +122,7 @@ public data Catalog {
 }
 
 machine image_kind(kind: u16) -> bool {
-    (kind >= 1 && kind <= 13 && kind != 11) || kind == 16 || kind == 20 || kind == 22 || kind == 24 || kind == 27 || kind == 29 || kind == 31 || kind == 34 || kind == 35 || kind == 36 || kind == 37 || kind == 42 || kind == 43 || kind == 44 || kind == 45 || kind == 47 || kind == 48 || kind == 50
+    (kind >= 1 && kind <= 13 && kind != 11) || kind == 16 || kind == 20 || kind == 22 || kind == 24 || kind == 27 || kind == 29 || kind == 31 || kind == 34 || kind == 35 || kind == 36 || kind == 37 || kind == 42 || kind == 43 || kind == 44 || kind == 45 || kind == 47 || kind == 48 || kind == 50 || kind == 53 || kind == 54
 }
 
 machine define(catalog: @mutable Catalog, arena: @mutable |sprites|::SpriteArena, pool: @mutable [u32],
@@ -254,6 +257,16 @@ public machine load(level: @mutable Level, catalog: @mutable Catalog, arena: @mu
                     true -> record(level, catalog, arena, pool, bytes, at + 14),
                     false -> false
                 }
+            },
+            kind == 52 && level.cell.left == 0.0 && w > 0 && w < h && |floats|::F32::from_u16(h) < level.width -> {
+                level.cell.left = |floats|::F32::from_u16(w);
+                level.cell.right = |floats|::F32::from_u16(h);
+                level.cell.center = |floats|::F32::from_u16(word(bytes, at + 6));
+                level.cell.y = |floats|::F32::from_u16(word(bytes, at + 8));
+                // Keep Guano between the jambs of the 256-unit opening.
+                level.cell.captive_x = clamp(|floats|::F32::from_u16(word(bytes, at + 10)), level.cell.center - 48.0, level.cell.center + 48.0);
+                level.cell.captive_y = |floats|::F32::from_u16(word(bytes, at + 12));
+                transition { _ -> record(level, catalog, arena, pool, bytes, at + 14) }
             },
             kind == 49 && level.warning.actor == 0 && level.resident_count < 8 && w > h && h > 0 && |floats|::F32::from_u16(w) < level.width -> {
                 level.warning.actor = level.resident_count + 1;
@@ -408,6 +421,11 @@ machine spawn(level: @mutable Level, node: |nodes|::Node, kind: u16, width: f32)
             level.next_objective = node.sprite;
             transition { _ -> true }
         },
+        kind == 53 && level.cell.gate.index == 0 -> {
+            level.cell.gate = |nodes|::insert(@mutable level.scene, node);
+            transition { _ -> (level.cell.gate.index > 0) }
+        },
+        kind == 54 -> |guano|::texture(@mutable level.cell, node.sprite),
         kind == 50 && level.warning.actor != 0 && level.warning.speech.index == 0 -> {
             level.warning.speech = node.sprite;
             transition { _ -> true }
@@ -560,6 +578,9 @@ public machine load_profile(level: @mutable Level, profile: u64, saved_x: u16, j
     level.table.active = false;
     |welcome|::reset(@mutable level.greeting);
     |prison|::reset(@mutable level.warning);
+    |guano|::reset(@mutable level.cell);
+    level.helper.following = false;
+    level.helper.x = 0.0;
     patrols(level, 0, 0.0, true);
     update_portal(level, 0.0);
     level.profile = profile;
@@ -596,8 +617,9 @@ machine update_portal(level: @mutable Level, dt: f32) {
 public machine tick(level: @mutable Level, dt: f32) terminates? {
     update_portal(level, dt);
     patrols(level, 0, dt, false);
+    |guano|::tick(@mutable level.cell, level.position.x, level.battle.won, dt);
     transition {
-        |prison|::hijacked(@level.warning) -> {
+        |guano|::busy(@level.cell) || |prison|::hijacked(@level.warning) -> {
             level.left = false;
             level.right = false;
             level.jump = false;
@@ -965,6 +987,7 @@ public machine render(level: @Level, pixels: @mutable [u32], arena: @|sprites|::
     let page: u64 = |scrappy|::page(@level.encounter);
     let door: u64 = nearby(level, 0);
     transition {
+        |guano|::busy(@level.cell) || |guano|::available(@level.cell, level.position.x) -> |guano|::overlay(@level.cell, level.position.x, pixels, arena, pool),
         level.warning.phase == 3 -> |hacking|::draw(pixels, arena, pool, level.warning.speech, 88, 18),
         level.greeting.page > 0 && level.greeting.page <= 9 -> |hacking|::draw(pixels, arena, pool, level.greeting.images[level.greeting.page], 88, 18),
         near_sarude(level) -> |hacking|::draw(pixels, arena, pool, level.table.images[1], 376, 36),
@@ -1004,5 +1027,56 @@ public machine motion_clip(level: @Level) -> u64 {
         !level.grounded && level.velocity_y > 0.01 -> 2,
         level.left != level.right -> 1,
         _ -> 0
+    }
+}
+
+public machine companion(level: @mutable Level, joined: bool, rig: @|animation|::Rig, ms: f32) terminates? {
+    |guano|::pose(@level.cell, @mutable level.scene);
+    let id: u64 = level.helper.root.index;
+    let gate: |nodes|::NodeHandle = level.cell.gate;
+    transition id > 0 && id < 4096 {
+        true -> {
+            position_helper(level, joined, ms, id, gate);
+            let clip: u64 = match joined && level.helper.moving { true -> 1, false -> 0 };
+            let left: bool = !joined || level.helper.left;
+            transition joined || gate.index > 0 {
+                true -> |animation|::play(rig, @mutable level.scene, @mutable level.helper.actor, clip, ms, left),
+                false -> {}
+            }
+        },
+        false -> {}
+    }
+
+    machine position_helper(level: @mutable Level, joined: bool, ms: f32, id: u64, gate: |nodes|::NodeHandle) terminates?
+    requires id < 4096 {
+        let previous: bool = level.helper.following;
+        transition {
+            joined -> {
+                // Let the captive walk out from behind the gate on recruitment.
+                level.helper.following = previous || (gate.index != 0 && level.helper.x == level.cell.captive_x);
+                |guano|::follow(@mutable level.helper, level.position.x, level.width, ms);
+                let x: f32 = level.helper.x;
+                let y: f32 = ground(level, x);
+                level.scene.nodes[id].position.x = x * 0.5;
+                level.scene.nodes[id].position.y = y * 0.5;
+                level.helper.following = true;
+                transition !previous {
+                    true -> |nodes|::move_span(@mutable level.scene, level.helper.actor.span, level.player, false),
+                    false -> {}
+                }
+            },
+            gate.index > 0 -> {
+                level.scene.nodes[id].position.x = level.cell.captive_x * 0.5;
+                level.scene.nodes[id].position.y = level.cell.captive_y * 0.5;
+                transition level.helper.x != level.cell.captive_x {
+                    true -> {
+                        level.helper.x = level.cell.captive_x;
+                        |nodes|::move_span(@mutable level.scene, level.helper.actor.span, gate, false);
+                    },
+                    false -> {}
+                }
+            },
+            _ -> { level.scene.nodes[id].position.x = -2048.0; }
+        }
     }
 }

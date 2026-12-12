@@ -2,6 +2,7 @@ param([string]$Resources = "$PSScriptRoot/../../Squally/Resources")
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
 . "$PSScriptRoot/Hexus.ps1"
+. "$PSScriptRoot/Guano.ps1"
 $art = (Resolve-Path "$Resources/Private/Platformer").Path
 $dest = Join-Path $PSScriptRoot '../squally/build'
 New-Item -ItemType Directory -Force -Path $dest | Out-Null
@@ -221,7 +222,8 @@ function Write-Dialogue([string]$Speaker, [string]$Line, [string]$Portrait, [str
     $image = [Drawing.Bitmap]::new(784,$panelHeight)
     $g = [Drawing.Graphics]::FromImage($image)
     $face = [Drawing.Image]::FromFile("$art/Entities/$Portrait/Emblem.png")
-    $font = [Drawing.Font]::new('Segoe UI',18,[Drawing.FontStyle]::Regular,[Drawing.GraphicsUnit]::Pixel)
+    $bodySize = if ($Kind -eq 54) { 16 } else { 18 }
+    $font = [Drawing.Font]::new('Segoe UI',$bodySize,[Drawing.FontStyle]::Regular,[Drawing.GraphicsUnit]::Pixel)
     $nameFont = [Drawing.Font]::new('Segoe UI',16,[Drawing.FontStyle]::Bold,[Drawing.GraphicsUnit]::Pixel)
     $small = [Drawing.Font]::new('Segoe UI',13,[Drawing.FontStyle]::Regular,[Drawing.GraphicsUnit]::Pixel)
     try {
@@ -234,6 +236,10 @@ function Write-Dialogue([string]$Speaker, [string]$Line, [string]$Portrait, [str
         if ($Kind -in 34,43) {
             $box = [Drawing.RectangleF]::new(108,38,660,78)
             if ($g.MeasureString($Line,$font,660).Height -gt $box.Height) { throw "Guild dialogue overflows: $Line" }
+            $g.DrawString($Line,$font,[Drawing.Brushes]::White,$box)
+        } elseif ($Kind -eq 54) {
+            $box = [Drawing.RectangleF]::new(108,32,660,46)
+            if ($g.MeasureString($Line,$font,660).Height -gt $box.Height) { throw "Guano dialogue overflows: $Line" }
             $g.DrawString($Line,$font,[Drawing.Brushes]::White,$box)
         } else { $g.DrawString($Line,$font,[Drawing.Brushes]::White,108,38) }
         $g.DrawString($Foot,$small,[Drawing.Brushes]::LightSteelBlue,108,($panelHeight-33))
@@ -940,6 +946,14 @@ function Write-Zone([int]$Zone) {
                         Write-Layer $wall 2 $x $y $z
                     } finally { $graphics.Dispose(); $wall.Dispose() }
                 } elseif ($obj.type -eq 'decor') {
+                    # The moving gate replaces the fixed bars over Guano's cell.
+                    if ($Zone -eq 10 -and $obj.id -eq '1049') { continue }
+                    # Each 749-unit cell fits one 759-unit panel. Infinite tiling
+                    # would draw the neighboring bars over the opening gate.
+                    if ($Zone -eq 10 -and $obj.name -eq 'Generic/Background/Jail') {
+                        Write-Decor "Decor/$($obj.name)" 2 $x $y $z
+                        continue
+                    }
                     $repeat = ($obj.properties.property | Where-Object name -eq 'repeat-x').value
                     $kind = if ($repeat -eq 'true') { 4 } else { 2 }
                     $flipY = ($obj.properties.property | Where-Object name -eq 'flip-y').value -eq 'true'
@@ -950,6 +964,7 @@ function Write-Zone([int]$Zone) {
                     elseif ($Zone -eq 3) { Write-BackdropTerrain $obj $z }
                     else { Write-Overhang $obj }
                 }
+                elseif ($Zone -eq 10 -and $obj.name -eq 'mul-door') { Write-GuanoGate $obj $x $y }
                 elseif ($obj.name -in 'portal','mage-portal') { Write-Door $obj $x $y }
                 elseif ($Zone -ge 4 -and $obj.type -eq 'entity' -and $obj.name -ne 'squally') {
                     if ($Zone -eq 10 -and $obj.name -eq 'merlin') {
@@ -963,7 +978,7 @@ function Write-Zone([int]$Zone) {
                         $warning = Read-GuildString 'Quests/EndianForest/RescueGuano/Alder/A_TrollInTheDungeon'
                         Write-Dialogue 'Merlin' $warning 'Npcs/Mages/Merlin' '' 50
                     }
-                    if ($Zone -ne 10 -or $obj.name -in 'merlin','guano') { Write-Mage $obj $x $y $z }
+                    if ($Zone -ne 10 -or $obj.name -eq 'merlin') { Write-Mage $obj $x $y $z }
                 }
                 elseif ($obj.name -eq 'water') { Write-Water $obj $x $y $z }
                 elseif ($obj.name -eq 'edge-lantern-gate' -and $Zone -eq 3) {
@@ -1091,11 +1106,11 @@ try {
     }
 } finally { $hash.Dispose() }
 
-foreach ($name in 'squally','dummy','orc','troll') {
+foreach ($name in 'squally','dummy','orc','troll','guano') {
     $stream = [IO.MemoryStream]::new()
     $writer = [IO.BinaryWriter]::new($stream)
     try {
-        Write-Motion $name
+        Write-Motion $name ($name -eq 'guano') $false ($name -eq 'guano')
         [IO.File]::WriteAllBytes((Join-Path $dest "$name.sqa"),$stream.ToArray())
     } finally { $writer.Dispose(); $stream.Dispose() }
 }

@@ -70,7 +70,7 @@ Start-Process ./squally/build/omega-program.exe -WorkingDirectory ./squally/buil
 ```
 
 The app reads `title.rgba`, `save-select.rgba`, `squally.sqa`, `dummy.sqa`, `orc.sqa`,
-`troll.sqa`,
+`troll.sqa`, `guano.sqa`,
 `zone-1-0.sqm`, `zone-1-1.sqm`, `zone-1-2.sqm`, `zone-1-3.sqm`, `mages-guild.sqm`,
 `gauntlet-entrance.sqm`, `gauntlet-1.sqm`, `gauntlet-2.sqm`, `gauntlet-3.sqm`,
 `gauntlet-4.sqm` and `mages-prison.sqm` from its working directory.
@@ -288,8 +288,17 @@ The flask uses up the troll's turn. Defeat returns you to the prison
 entrance. Victory autosaves after the death animation and the troll
 stays gone on later visits.
 
-Guano's rescue, foreground cells with depth fading, deck editing,
-general inventory, pickpocketing and town access are pending.
+Continue right to Guano's cell. Press Space or Enter through the
+conversation. Hold near the gate and press Tab. Use 0–9 to change the
+multiplier and compare the four products with their targets. Escape
+cancels the edit. Enter runs the new operation. Each rune takes 1.5
+seconds to check. Four green runes raise the gate over five seconds.
+Advance the remaining dialogue to recruit Guano. He follows Squally
+between maps, alongside Scrappy. SQP6 autosaves the explanation and
+recruitment. Leaving before recruitment resets the gate puzzle.
+
+Foreground cells with depth fading, deck editing, general inventory,
+pickpocketing and town access are pending.
 Combat takes place at the encounter point. Enemy patrols and loot are pending.
 
 Omega interpolates part positions, scales and shortest-arc rotations
@@ -335,3 +344,6 @@ The prison trips check key requirements, unlock autosave, held-key repeat
 suppression, entry, Merlin's warning, interrupted visits, return and
 re-entry across launches. They also check troll defeat, reversing both
 effects, victory autosave and crossing the cleared encounter after reload.
+Rescue scenarios interrupt and resume the gate conversation, cancel an
+edit, try a wrong answer, recruit Guano, walk back through the prison
+and cross the guild door in both directions.
