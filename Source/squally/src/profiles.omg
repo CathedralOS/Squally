@@ -36,6 +36,7 @@ public data Slot [copy] {
     queen: bool;
     directions: bool;
     sullen: u64;
+    temple: bool;
     island: bool;
     chest: u16;
     cavern_iou: bool;
@@ -54,7 +55,7 @@ public data Slot [copy] {
 // Store whole logical pixels and a one's complement to detect damaged records.
 // SQPK separates the totem unlock from the presence of saved vitals.
 machine vitals(progress: Slot) -> bool {
-    progress.ledge_iou || progress.bank_loot != 0 || progress.quick || (progress.troll && progress.queen && progress.hp > 0 && progress.mp < 9)
+    progress.temple || progress.ledge_iou || progress.bank_loot != 0 || progress.quick || (progress.troll && progress.queen && progress.hp > 0 && progress.mp < 9)
 }
 
 public machine encode(position: f32, progress: Slot, bytes: @mutable [u8]) -> u16
@@ -133,9 +134,11 @@ requires bytes.length >= 18 {
         progress.zone < 15 && !progress.queen && !progress.directions -> x,
         bytes.length >= 20 -> {
             write_tag(bytes,"SQPC");
-            // Room codes 1–6 extend the route beyond the original 11–15.
+            // Room codes 1–7 extend the route beyond the original 11–15.
             let room: u8 = match { progress.zone == 16 -> 1, progress.zone == 17 -> 2, progress.zone == 18 && progress.island -> 5, progress.zone == 18 -> 3, progress.zone == 19 -> 4, progress.zone == 20 -> 6, progress.zone == 21 -> 7, progress.zone >= 11 && progress.zone <= 15 -> progress.zone as u8, _ -> 0 };
-            bytes[18] = match { progress.queen && progress.sullen == 2 -> room | 144, progress.queen && progress.sullen == 1 -> room | 80, progress.queen -> room | 16, progress.directions -> room | 32, _ -> room };
+            let cavern: u8 = match progress.sullen { 2 -> 128, 1 -> 64, _ -> 0 };
+            let objective: u8 = match { progress.queen -> 16 | cavern, progress.directions -> 32, _ -> 0 };
+            bytes[18] = room | objective;
             bytes[19] = 255 - bytes[18];
             transition {
                 progress.chest == 0 && !progress.cavern_iou && progress.island_chest == 0 && !progress.bridge_raised && !progress.trail_cleared && !vitals(progress) -> x,
@@ -152,7 +155,8 @@ requires bytes.length >= 18 {
                             let pickup: u8 = match progress.cavern_iou { true -> 1, false -> 0 };
                             let forest: u8 = match progress.bridge_raised { true -> pickup | 2, false -> pickup };
                             let trail: u8 = match progress.trail_cleared { true -> forest | 4, false -> forest };
-                            bytes[24] = match progress.ledge_iou { true -> trail | 8, false -> trail };
+                            let ledge: u8 = match progress.ledge_iou { true -> trail | 8, false -> trail };
+                            bytes[24] = match progress.temple { true -> ledge | 16, false -> ledge };
                             bytes[25] = 255 - bytes[24];
                             transition {
                                 progress.island_chest == 0 && !progress.bridge_raised && !progress.trail_cleared && !vitals(progress) -> x,
@@ -200,9 +204,9 @@ requires bytes.length >= 34 {
             bytes[36] = 255 - bytes[34];
             bytes[37] = 255 - bytes[35];
             transition {
-                progress.bank_loot == 0 && !progress.ledge_iou -> x,
+                progress.bank_loot == 0 && !progress.ledge_iou && !progress.temple -> x,
                 bytes.length >= 42 && (progress.bank_loot == 0 || |drops|::valid(progress.bank_loot)) -> {
-                    write_tag(bytes,match progress.ledge_iou { true -> "SQPM", false -> "SQPL" });
+                    write_tag(bytes,match { progress.temple -> "SQPN", progress.ledge_iou -> "SQPM", _ -> "SQPL" });
                     bytes[38] = (progress.bank_loot % 256) as u8;
                     bytes[39] = (progress.bank_loot / 256) as u8;
                     bytes[40] = 255 - bytes[38];
@@ -233,7 +237,7 @@ public machine record_size(tag: @[u8]) -> u64 {
     match {
         tag == "SQP1" -> 8, tag == "SQP2" -> 10, tag == "SQP3" -> 12,
         tag == "SQP4" -> 14, tag == "SQP5" || tag == "SQP6" -> 16,
-        tag == "SQP7" || tag == "SQP8" || tag == "SQP9" || tag == "SQPA" || tag == "SQPB" -> 18, tag == "SQPC" -> 20, tag == "SQPD" -> 24, tag == "SQPE" -> 26, tag == "SQPF" || tag == "SQPG" || tag == "SQPH" -> 30, tag == "SQPI" -> 34, tag == "SQPJ" || tag == "SQPK" -> 38, tag == "SQPL" || tag == "SQPM" -> 42, _ -> 0
+        tag == "SQP7" || tag == "SQP8" || tag == "SQP9" || tag == "SQPA" || tag == "SQPB" -> 18, tag == "SQPC" -> 20, tag == "SQPD" -> 24, tag == "SQPE" -> 26, tag == "SQPF" || tag == "SQPG" || tag == "SQPH" -> 30, tag == "SQPI" -> 34, tag == "SQPJ" || tag == "SQPK" -> 38, tag == "SQPL" || tag == "SQPM" || tag == "SQPN" -> 42, _ -> 0
     }
 }
 
@@ -252,13 +256,13 @@ public machine decode(bytes: @[u8], widths: @[f32]) -> Slot {
             let zone: u64 = match { (court & 15) == 7 -> 21, (court & 15) == 6 -> 20, (court & 15) == 4 -> 19, (court & 15) == 3 || (court & 15) == 5 -> 18, (court & 15) == 2 -> 17, (court & 15) == 1 -> 16, (court & 15) != 0 -> (court & 15) as u64, @bytes[0..4] == "SQPB" -> 14, @bytes[0..4] == "SQPA" -> 13, @bytes[0..4] == "SQP9" -> 12, (guard & 128) != 0 -> 11, (result_flags & 8) != 0 -> 10, (challenges & 32) != 0 -> 9, (challenges & 8) != 0 -> 8, (challenges & 2) != 0 -> 7, (extra & 64) != 0 -> 6, (extra & 32) != 0 -> 5, (extra & 8) != 0 -> 4, (extra & 2) != 0 -> 3, (flags & 64) != 0 -> 2, (flags & 2) != 0 -> 1, _ -> 0 };
             let bound: f32 = match zone < widths.length { true -> widths[zone], false -> 0.0 };
             transition x >= 64 && |floats|::F32::from_u16(x) <= bound - 64.0 {
-                true -> Slot { x: x, unavailable: false, joined: flags % 2 == 1, zone: zone, ridge: (flags & 128) != 0, checkpoint: ((flags / 4) % 4) as u64, warned: (flags & 16) != 0, won: (flags & 32) != 0, orc: bytes.length >= 12, guild: (extra & 4) != 0, welcomed: (extra & 16) != 0, introduced: (extra & 128) != 0, alder: (challenges & 1) != 0, aster: (challenges & 4) != 0, necron: (challenges & 16) != 0, igneus: (challenges & 64) != 0, sarude: result_flags & 3, prison_open: (result_flags & 4) != 0, merlin: (result_flags & 16) != 0, troll: (result_flags & 32) != 0, explained: (result_flags & 64) != 0, guano: (result_flags & 128) != 0, pocket: guard & 31, queen: (court & 16) != 0, directions: (court & 32) != 0, ledge_iou: bytes.length == 42 && (bytes[24] & 8) != 0, bank_loot: match bytes.length == 42 { true -> bank_mask(bytes), false -> 0 }, quick: bytes.length >= 38 && (@bytes[0..4] == "SQPJ" || (bytes[34] & 128) != 0),
+                true -> Slot { x: x, unavailable: false, joined: flags % 2 == 1, zone: zone, ridge: (flags & 128) != 0, checkpoint: ((flags / 4) % 4) as u64, warned: (flags & 16) != 0, won: (flags & 32) != 0, orc: bytes.length >= 12, guild: (extra & 4) != 0, welcomed: (extra & 16) != 0, introduced: (extra & 128) != 0, alder: (challenges & 1) != 0, aster: (challenges & 4) != 0, necron: (challenges & 16) != 0, igneus: (challenges & 64) != 0, sarude: result_flags & 3, prison_open: (result_flags & 4) != 0, merlin: (result_flags & 16) != 0, troll: (result_flags & 32) != 0, explained: (result_flags & 64) != 0, guano: (result_flags & 128) != 0, pocket: guard & 31, queen: (court & 16) != 0, directions: (court & 32) != 0, temple: bytes.length == 42 && (bytes[24] & 16) != 0, ledge_iou: bytes.length == 42 && (bytes[24] & 8) != 0, bank_loot: match bytes.length == 42 { true -> bank_mask(bytes), false -> 0 }, quick: bytes.length >= 38 && (@bytes[0..4] == "SQPJ" || (bytes[34] & 128) != 0),
                     hp: match { bytes.length >= 38 -> (bytes[34] & 127) as u16, (result_flags & 32) != 0 -> 18, _ -> 16 },
                     mp: match { bytes.length >= 38 -> bytes[35] as u16, (result_flags & 32) != 0 -> 9, _ -> 8 }, trail_loot: match bytes.length >= 34 { true -> trail_mask(bytes), false -> 0 }, trail_cleared: bytes.length >= 30 && (bytes[24] & 4) != 0, bridge_raised: bytes.length >= 30 && (bytes[24] & 2) != 0, sullen: (court / 64) as u64, island: (court & 15) == 5, chest: chest, cavern_iou: bytes.length >= 26 && (bytes[24] & 1) != 0, island_chest: match bytes.length >= 30 { true -> island_mask(bytes), false -> 0 }, arrived: (challenges & 128) != 0, town: match { (guard & 64) != 0 -> 2, (guard & 32) != 0 -> 1, _ -> 0 } },
-                false -> Slot { x: 0, unavailable: true, joined: false, zone: 0, checkpoint: 0, ridge: false, warned: false, won: false, orc: false, guild: false, welcomed: false, introduced: false, alder: false, aster: false, necron: false, igneus: false, sarude: 0, prison_open: false, merlin: false, troll: false, explained: false, guano: false, pocket: 0, town: 0, arrived: false, queen: false, directions: false, sullen: 0, island: false, chest: 0, cavern_iou: false, ledge_iou: false, island_chest: 0, bridge_raised: false, trail_cleared: false, trail_loot: 0, bank_loot: 0, quick: false, hp: 16, mp: 8 }
+                false -> Slot { x: 0, unavailable: true, joined: false, zone: 0, checkpoint: 0, ridge: false, warned: false, won: false, orc: false, guild: false, welcomed: false, introduced: false, alder: false, aster: false, necron: false, igneus: false, sarude: 0, prison_open: false, merlin: false, troll: false, explained: false, guano: false, pocket: 0, town: 0, arrived: false, queen: false, directions: false, sullen: 0, temple: false, island: false, chest: 0, cavern_iou: false, ledge_iou: false, island_chest: 0, bridge_raised: false, trail_cleared: false, trail_loot: 0, bank_loot: 0, quick: false, hp: 16, mp: 8 }
             }
         },
-        false -> Slot { x: 0, unavailable: true, joined: false, zone: 0, checkpoint: 0, ridge: false, warned: false, won: false, orc: false, guild: false, welcomed: false, introduced: false, alder: false, aster: false, necron: false, igneus: false, sarude: 0, prison_open: false, merlin: false, troll: false, explained: false, guano: false, pocket: 0, town: 0, arrived: false, queen: false, directions: false, sullen: 0, island: false, chest: 0, cavern_iou: false, ledge_iou: false, island_chest: 0, bridge_raised: false, trail_cleared: false, trail_loot: 0, bank_loot: 0, quick: false, hp: 16, mp: 8 }
+        false -> Slot { x: 0, unavailable: true, joined: false, zone: 0, checkpoint: 0, ridge: false, warned: false, won: false, orc: false, guild: false, welcomed: false, introduced: false, alder: false, aster: false, necron: false, igneus: false, sarude: 0, prison_open: false, merlin: false, troll: false, explained: false, guano: false, pocket: 0, town: 0, arrived: false, queen: false, directions: false, sullen: 0, temple: false, island: false, chest: 0, cavern_iou: false, ledge_iou: false, island_chest: 0, bridge_raised: false, trail_cleared: false, trail_loot: 0, bank_loot: 0, quick: false, hp: 16, mp: 8 }
     }
 }
 
@@ -272,7 +276,7 @@ machine valid_challenges(flags: u8, in_gauntlet: bool) -> bool {
 machine valid_progress(bytes: @[u8]) -> bool
 requires bytes.length >= 16 {
     let rooms: u8 = bytes[12] & 127;
-    ((bytes[12] & 128) == 0 || @bytes[0..4] == "SQP8" || @bytes[0..4] == "SQP9" || @bytes[0..4] == "SQPA" || @bytes[0..4] == "SQPB" || @bytes[0..4] == "SQPC" || @bytes[0..4] == "SQPD" || @bytes[0..4] == "SQPE" || @bytes[0..4] == "SQPF" || @bytes[0..4] == "SQPG" || @bytes[0..4] == "SQPH" || @bytes[0..4] == "SQPI" || @bytes[0..4] == "SQPJ" || @bytes[0..4] == "SQPK" || @bytes[0..4] == "SQPL" || @bytes[0..4] == "SQPM")
+    ((bytes[12] & 128) == 0 || @bytes[0..4] == "SQP8" || @bytes[0..4] == "SQP9" || @bytes[0..4] == "SQPA" || @bytes[0..4] == "SQPB" || @bytes[0..4] == "SQPC" || @bytes[0..4] == "SQPD" || @bytes[0..4] == "SQPE" || @bytes[0..4] == "SQPF" || @bytes[0..4] == "SQPG" || @bytes[0..4] == "SQPH" || @bytes[0..4] == "SQPI" || @bytes[0..4] == "SQPJ" || @bytes[0..4] == "SQPK" || @bytes[0..4] == "SQPL" || @bytes[0..4] == "SQPM" || @bytes[0..4] == "SQPN")
         && (rooms == 0 || valid_challenges(rooms, (bytes[10] & 64) != 0))
 }
 
@@ -330,7 +334,7 @@ requires bytes.length >= 24 {
             bytes.length >= 26 && (chest_mask(bytes) == 0 || |chest_pool|::valid(chest_mask(bytes)))
                 && bytes[25] == 255 - bytes[24] -> match {
                     bytes.length == 26 -> @bytes[0..4] == "SQPE" && bytes[24] == 1,
-                    bytes.length >= 34 -> (bytes[24] <= 7 || (bytes.length == 42 && bytes[24] <= 15 && @bytes[0..4] == "SQPM"))
+                    bytes.length >= 34 -> (bytes[24] <= 7 || (bytes.length == 42 && ((bytes[24] <= 15 && @bytes[0..4] == "SQPM") || (bytes[24] <= 31 && @bytes[0..4] == "SQPN"))))
                         && bytes[28] == 255 - bytes[26] && bytes[29] == 255 - bytes[27]
                         && (island_mask(bytes) == 0 || |chest_pool|::valid(island_mask(bytes)))
                         && bytes[32] == 255 - bytes[30] && bytes[33] == 255 - bytes[31]
@@ -338,7 +342,8 @@ requires bytes.length >= 24 {
                         && match {
                             bytes.length == 34 -> @bytes[0..4] == "SQPI",
                             bytes.length == 42 -> ((@bytes[0..4] == "SQPL" && |drops|::valid(bank_mask(bytes)))
-                                || (@bytes[0..4] == "SQPM" && (bytes[24] & 8) != 0 && (bank_mask(bytes) == 0 || |drops|::valid(bank_mask(bytes)))))
+                                || (((@bytes[0..4] == "SQPM" && (bytes[24] & 8) != 0) || (@bytes[0..4] == "SQPN" && (bytes[24] & 16) != 0))
+                                    && (bank_mask(bytes) == 0 || |drops|::valid(bank_mask(bytes)))))
                                 && (bytes[14] & 32) != 0
                                 && (bytes[34] & 127) > 0 && (bytes[34] & 127) <= 18 && bytes[35] <= 9
                                 && bytes[36] == 255 - bytes[34] && bytes[37] == 255 - bytes[35]
