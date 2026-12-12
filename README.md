@@ -576,7 +576,9 @@ Steer right onto the rising ridge and keep going into Zone 2-1.
 Walk left to return or drop off the eastern end toward the lower road.
 Both crossings preserve HP and MP and save at the destination spawn.
 
-The metal chest on the upper shelf and the upper temple are pending.
+Press V beside the metal chest on the upper shelf to collect two Copper
+and sometimes one Quartz. Hold I to review the haul. The upper temple
+is still pending.
 
 Walking into the potion totem unlocks Quick Potion for this profile.
 Click the flask in the upper left or press P outside combat. The game
@@ -683,10 +685,12 @@ unlock changes the 48-byte record tag to SQPS. Its waterfall loot
 field can be zero if the party skipped the fight. The editor, active
 swim time and cooldown reset on profile load.
 
-Saving on the high ledge or rescuing the cow writes a 50-byte SQPT
+Saving on the high ledge, opening its chest or rescuing the cow writes a 50-byte SQPT
 record. Bit 0 of byte 48 marks the rescued cow, bit 1 selects the upper
 platform in room 9, bit 2 preserves the Water Spellbook and bit 3 selects
-the upper shelf in room 7. Byte 49 holds the complement. The platform
+the upper shelf in room 7. Bit 4 records two Copper and bit 5 records
+two Copper plus one Quartz. Both bits clear means unopened, including
+in older saves. Both set is invalid. Byte 49 holds the complement. The platform
 flags clear when Squally leaves the ledge. Without them, the same
 horizontal position loads on the lower route. Room 5 covers the island
 and the eastern ridge in Zone 2-0.
@@ -760,7 +764,7 @@ audio, inventory and other menu destinations are pending.
 
 The Omega tests cover profile selection, map decoding, slopes, jump and
 landing, camera bounds, respawn, save validation, clip changes, looping,
-rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 249 scenarios.
+rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 251 scenarios.
 A nonzero exit identifies the failed trip. Codes 1000–1005 indicate a setup,
 startup probe or cleanup failure. Each run uses
 isolated packs and saves. It exercises menu paths, slot isolation, restoration across launches,
@@ -844,6 +848,8 @@ one-time reward across launches. Trips 244–245 play two matches across
 restarts and check the loss counter without taking his pocket loot.
 Trips 246–249 use the swim hack to reach the high crossing, reload on
 both sides and drop from the shelf onto the lower route.
+Trips 250–251 open the metal chest and verify that trying again after a
+restart leaves the save unchanged.
 Temple road trips test dialogue movement locks, stone activation, autosave
 and local recall after a restart. The rear passage trips check both
 bridge endpoints, the IOU autosave, reloading and recall across layers.
