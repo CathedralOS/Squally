@@ -567,13 +567,14 @@ function Write-Marble($Object, $X, $Y, $Z) {
     } finally { $g.Dispose(); $image.Dispose() }
 }
 
-function Write-Welcome($Actor) {
+function Read-GuildString($Key) {
     $base = "$Resources/../Data/Strings/Platformer"
-    function Read-GuildString($Key) {
-        $line = (Get-Content "$base/$Key.json" -Raw -Encoding UTF8 | ConvertFrom-Json).en
-        if (!$line) { throw "Missing English text for $Key" }
-        return $line
-    }
+    $line = (Get-Content "$base/$Key.json" -Raw -Encoding UTF8 | ConvertFrom-Json).en
+    if (!$line) { throw "Missing English text for $Key" }
+    return $line
+}
+
+function Write-Welcome($Actor) {
     $speaker = Read-GuildString 'Entities/Names/Npcs/EndianForest/Marcel'
     $scrappy = Read-GuildString 'Entities/Names/Helpers/EndianForest/Scrappy'
     $sarude = Read-GuildString 'Entities/Names/Npcs/DataMines/Sarude'
@@ -603,6 +604,10 @@ function Write-Welcome($Actor) {
         $portrait = if ($reply) { 'Squally' } else { "Npcs/Mages/$Actor" }
         Write-Dialogue $name $lines[$i] $portrait "$($i+1) / $($lines.Count)     Space or Enter to continue" 34
     }
+    Write-Objective $objective 34
+}
+
+function Write-Objective($objective, $kind) {
     $image = [Drawing.Bitmap]::new(340,78)
     $g = [Drawing.Graphics]::FromImage($image)
     $font = [Drawing.Font]::new('Segoe UI',15,[Drawing.FontStyle]::Regular,[Drawing.GraphicsUnit]::Pixel)
@@ -614,7 +619,7 @@ function Write-Welcome($Actor) {
         $g.DrawString('OBJECTIVE',$label,[Drawing.Brushes]::Gold,14,7)
         $g.DrawString($objective,$font,[Drawing.Brushes]::White,[Drawing.RectangleF]::new(13,26,316,48))
         $g.Flush()
-        Write-Layer $image 34 0 0 0
+        Write-Layer $image $kind 0 0 0
     } finally { $label.Dispose(); $font.Dispose(); $g.Dispose(); $image.Dispose() }
 }
 
@@ -628,6 +633,7 @@ function Write-Mage($Object, $X, $Y, $Z) {
     if ($Zone -eq 6 -and $Object.name -eq 'alder' -and $Object.properties.property.value -contains 'beat-tutorial-A') { $kind = 38 }
     if ($Zone -eq 7 -and $Object.name -eq 'aster' -and $Object.properties.property.value -contains 'beat-tutorial-B') { $kind = 39 }
     if ($Zone -eq 8 -and $Object.name -eq 'necron' -and $Object.properties.property.value -contains 'beat-tutorial-C') { $kind = 40 }
+    if ($Zone -eq 9 -and $Object.name -eq 'igneus' -and $Object.properties.property.value -contains 'beat-tutorial-D') { $kind = 41 }
     if ($Object.name -in 'marcel','sarude') {
         $quest = if ($Object.name -eq 'sarude') { 'talk-to-sarude' } else { 'mages-guild' }
         $props = $Object.properties.property
@@ -700,6 +706,10 @@ function Write-Door($Object, $X, $Y) {
     } elseif ($Zone -in 6,7,8 -and $target -eq "MagesGuild/Mages_Gauntlet_$($Zone-4)" -and $transition -eq 'main') {
         $to = $Zone+1
         $hint = 'V   Next challenge'
+        Write-FrostPortal $X $Y
+    } elseif ($Zone -eq 9 -and $target -eq 'MagesGuild/Mages_Gauntlet_Entrance' -and $transition -eq 'gauntlet') {
+        $to = 5
+        $hint = 'V   Return to Sarude'
         Write-FrostPortal $X $Y
     } else { return }
     $top = $height-[double]$Object.y
@@ -917,6 +927,12 @@ function Write-Zone([int]$Zone) {
         if ($Zone -eq 6) { Write-Hexus 'Alder' }
         if ($Zone -eq 7) { Write-Hexus 'Aster' }
         if ($Zone -eq 8) { Write-Hexus 'Necron' }
+        if ($Zone -eq 9) {
+            Write-Hexus 'Igneus'
+            $sarude = Read-GuildString 'Entities/Names/Npcs/DataMines/Sarude'
+            $hexus = Read-GuildString '../Hexus/Hexus'
+            Write-Objective (Read-GuildString 'Objectives/EndianForest/EF_BeatSarude').Replace('%s1',$sarude).Replace('%s2',$hexus) 42
+        }
         if ($Zone -in 6,7,8,9) { Write-Hint 0 0 'R   Return to Sarude' 36 }
         if ($stream.Length -ge 33554432) { throw "Map size $($stream.Length) exceeds staging buffer" }
         $fileName = switch ($Zone) {

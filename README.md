@@ -235,14 +235,22 @@ Press P to surrender this round and keep Binary 14. Press Enter to
 start the final round. Necron plays Decimal 8. Press 1 and Enter to
 play Binary 14, then P to claim victory and open the portal to Igneus.
 
+Press V near Igneus for the fourth lesson. Press Enter, then 2 to
+select MOV. Click one of your cards to copy its value, then click
+a different card to replace its value. The gold numbers are keyboard
+shortcuts. Escape backs up one selection. To win, press 1 to copy
+your zero and 4 to replace the opposing 15. Press P to claim the
+2–1 victory. The right portal opens and the objective changes to
+defeating Sarude. Press V at the portal to return to the entrance.
+
 Outside a match, R returns from any challenge room to Sarude.
-The moon door leads back to the guild stairs. The three lessons use
-fixed deals. Igneus's match, pickpocketing and town access are pending.
+The moon door leads back to the guild stairs. All four lessons use
+fixed deals. Sarude's match, pickpocketing and town access are pending.
 
 After the orc fight, saves use SQP3. They preserve the dummy and orc
 victories, the checkpoint in each forest zone and the current map,
 including the guild and gauntlet rooms. Beating Alder upgrades the slot
-to SQP4, which records three Hexus victories and distinguishes the four
+to SQP4, which records four Hexus victories and distinguishes the four
 challenge rooms. The loader accepts all four save formats.
 Combat takes place at the encounter point. Enemy patrols and loot are pending.
 
@@ -282,5 +290,5 @@ key repeat suppression, out-of-range interaction, interrupting Marcel's
 welcome, quest autosave, Sarude's introduction, the locked and open
 portal, cancelling a Hexus play, defeat and retry, winning with mouse
 and keyboard, drawing and retrying Aster's match, losing to Necron,
-surrendering a round, reopening all three victory portals after relaunch
-and returning from each challenge room.
+surrendering a round, playing MOV with both input methods, reopening
+all four victory portals after relaunch and returning from each room.

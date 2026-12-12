@@ -3,7 +3,8 @@
 function Write-Hexus($Mage) {
     $second = $Mage -eq 'Aster'
     $third = $Mage -eq 'Necron'
-    $roomNumber = if ($third) { '03' } elseif ($second) { '02' } else { '01' }
+    $fourth = $Mage -eq 'Igneus'
+    $roomNumber = if ($fourth) { '04' } elseif ($third) { '03' } elseif ($second) { '02' } else { '01' }
     $deck = "$Resources/Private/Hexus"
     $tutorial = "$Resources/../Data/Strings/Hexus/Tutorials/A"
     $gold = '#ffdb80'
@@ -82,7 +83,7 @@ function Write-Hexus($Mage) {
             Draw-Box 246 209 468 3 $gold
             Draw-Box 246 422 468 118 '#19131d' 209
             Draw-TextBox 'HAND' 251 448 73 36 15 $gold
-            $keys = if ($third) { 'KEY 1' } elseif ($second) { 'KEY 2' } else { '1   2   3' }
+            $keys = if ($third) { 'KEY 1' } elseif ($second -or $fourth) { 'KEY 2' } else { '1   2   3' }
             Draw-TextBox $keys 251 479 73 26 13 $paper
         }
         Write-Hint 0 0 "V   Challenge $Mage" 37
@@ -98,7 +99,21 @@ function Write-Hexus($Mage) {
             $suits = 0,0,0,1,1,1,2,2,0,1,2
             $values = 0,12,14,6,13,5,7,13,14,8,13
         }
+        if ($fourth) {
+            $suits = 1,1,1,1
+            $values = 0,2,1,15
+        }
         foreach ($index in 0..10) {
+            if ($fourth -and $index -eq 9) {
+                Write-Piece 68 100 {
+                    Draw-Picture "$deck/Special/Mov.png" 0 0 68 100
+                    Draw-Box 0 74 68 26 '#120f1b' 239
+                    Draw-TextBox 'MOV' 0 73 68 26 17 $gold
+                    Draw-Rim 1 1 66 98 $gold 2
+                }
+                continue
+            }
+            if ($fourth -and $index -gt 3) { Write-Piece 1 1 {}; continue }
             $suit = $suits[$index]
             $value = $values[$index]
             $type = @('Binary','Decimal','Hex')[$suit]
@@ -156,7 +171,7 @@ function Write-Hexus($Mage) {
         }
         foreach ($n in 0..13) {
             # Reserve the shared page indices without rasterizing unreachable panels.
-            if (($second -and $n -in 3,4,5,6,8,10,13) -or ($third -and $n -in 3,4,5,6,9,10)) {
+            if (($fourth -and $n -in 1,2,3,4,5,6) -or ($second -and $n -in 3,4,5,6,8,10,13) -or ($third -and $n -in 3,4,5,6,9,10)) {
                 Write-Piece 1 1 {}
                 continue
             }
@@ -210,6 +225,41 @@ function Write-Hexus($Mage) {
                 if ($n -eq 11) { $tip = 'Necron has passed.' }
                 if ($n -eq 13) { $line = 'Necron won the last round with Decimal 8. Try surrendering the earlier round and saving Binary 14.' }
             }
+            if ($fourth) {
+                if ($n -eq 0) {
+                    $tag = 'LESSON    1 / 1'
+                    $heading = 'Copy a value'
+                    $line = (Get-Content "$tutorial/../D/UseMov.json" -Raw -Encoding UTF8 | ConvertFrom-Json).en
+                }
+                if ($n -eq 7) {
+                    $heading = 'Play MOV'
+                    $line = 'Igneus has passed. You have one card left. Copy a low value onto a high card to turn the round around.'
+                    $button = '2    Select MOV'
+                    $tip = 'P    Surrender'
+                }
+                if ($n -eq 8) {
+                    $heading = 'Out of cards'
+                    $line = 'The copy is complete, but Igneus still leads. Pass to finish the match.'
+                    $button = 'P    Pass'
+                    $tip = 'Igneus has passed.'
+                }
+                if ($n -eq 9) {
+                    $tag = 'MOV    1 / 2'
+                    $heading = 'Pick a source'
+                    $line = 'Click one of your two cards or press its gold number. MOV copies the value and leaves the original card in place.'
+                    $tip = '1 or 2    Choose'
+                    $button = 'Esc    Cancel'
+                }
+                if ($n -eq 10) {
+                    $tag = 'MOV    2 / 2'
+                    $heading = 'Pick a target'
+                    $line = 'The blue border marks your source. Click a different card or press its gold number to replace its value.'
+                    $tip = '1 to 4    Choose'
+                    $button = 'Esc    Back'
+                }
+                if ($n -eq 11) { $tip = 'Igneus has passed.' }
+                if ($n -eq 13) { $line = 'Igneus won the final round. Try copying your zero onto the most valuable opposing card.' }
+            }
             Write-Panel
         }
         # 49..51 focus borders, 52..53 life counters.
@@ -223,6 +273,24 @@ function Write-Hexus($Mage) {
         }
         foreach ($label in 'YOUR TURN','VICTORY','DEFEAT') {
             Write-Piece 108 22 { Draw-TextBox $label 0 0 108 22 12 $green }
+        }
+        if ($fourth) {
+            # 57..60 field shortcuts, 61 selected source, 62..63 copied values.
+            foreach ($shortcut in 1..4) {
+                Write-Piece 28 28 {
+                    Draw-Box 0 0 28 28 '#251a14'
+                    Draw-Rim 1 1 26 26 $gold
+                    Draw-TextBox $shortcut 0 0 28 28 16 $gold
+                }
+            }
+            Write-Piece 46 64 { Draw-Rim 2 2 42 60 $blue 3 }
+            foreach ($copied in 0,2) {
+                Write-Piece 42 20 {
+                    Draw-Box 0 0 42 20 '#143449'
+                    Draw-TextBox $copied 0 0 42 20 13 $blue
+                    Draw-Rim 1 1 40 18 $blue 1
+                }
+            }
         }
         if ($third) {
             Write-Piece 70 24 { Draw-TextBox '2  /  2' 0 0 70 24 16 $paper }
