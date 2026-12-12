@@ -69,7 +69,7 @@ omega squally/build.omg
 Start-Process ./squally/build/omega-program.exe -WorkingDirectory ./squally/build
 ```
 
-The app reads `title.rgba`, `save-select.rgba`, `squally.sqa`, `zone-1-0.sqm` and `zone-1-1.sqm` from
+The app reads `title.rgba`, `save-select.rgba`, `squally.sqa`, `dummy.sqa`, `zone-1-0.sqm` and `zone-1-1.sqm` from
 its working directory. The packers use Windows System.Drawing to resize
 the PNG layers and bake English labels into menu buttons. The generated
 files stay in the ignored build directory. No game artwork is included.
@@ -123,8 +123,9 @@ back toward the center of the map to meet Scrappy.
 
 Walk right through the east edge of Zone 1-0 to reach the main spawn
 of Zone 1-1. This is a one-way transition. The second zone includes the
-terrain, waterfall layers, foreground trees and two life stones. The
-training battle is pending and the exit to Zone 1-2 remains locked.
+terrain, waterfall layers, foreground trees, two life stones and the
+cursed training dummy. Rebuild the forest packs with `Prepare-Forest.ps1`
+to add the enemy rig and tutorial panels.
 
 Walking into a life stone restores party health, loops the healing effect
 and saves its linked spawn immediately. The next stone replaces the
@@ -145,6 +146,14 @@ seconds of protection. These are initial balance settings. Scrappy's
 warning is recorded per profile. Health and temporary timer changes
 reset on map entry.
 
+Past the second stone, approach the dummy to enter combat. Press Space
+to punch. Wait for seven healing pulses, then press Space again. On the
+second cast, press Tab, type `sub` and press Enter. This reverses the
+dummy's healing. Tab or Escape closes the editor without applying a change.
+Victory unlocks the east exit and persists with the next profile save.
+Leaving mid-battle restarts the encounter on Continue. Combat currently
+runs in the forest. The separate combat map and Zone 1-2 are pending.
+
 Omega interpolates part positions, scales and shortest-arc rotations
 into a contiguous span of nodes. The title uses a mirrored, half-speed
 Idle with a wooden wand. In the forest, Jump plays while rising. Idle or
@@ -156,13 +165,14 @@ updates movement, floor contact and the camera in logical map coordinates.
 Collision supports one continuous floor and sloped ceiling segments.
 Vertical wall collision and general polygon collision are pending.
 
-This is an exploration build. The ship intro, other NPCs, combat,
+This is an exploration build. The ship intro, other NPCs, general combat,
 audio, inventory and other menu destinations are pending.
 
 The Omega tests cover profile selection, map decoding, slopes, jump and
 landing, camera bounds, respawn, save validation, clip changes, looping,
 rotated pixels and tutorial interactions. The Windows smoke test runs with
 isolated packs and saves. It exercises menu paths, slot isolation, restoration across launches,
-write failure and retry, damaged saves, deletion, slot reuse, recruitment
+write failure and retry, damaged saves, deletion, slot reuse, recruitment,
 zone transitions, automatic checkpoint saves, recall after relaunch,
-editing the puzzle answer, crossing the corridor and defeat recovery.
+editing the puzzle answer, crossing the corridor, defeat recovery,
+the training battle and walking past the defeated dummy after relaunch.

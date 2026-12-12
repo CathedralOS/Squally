@@ -1,3 +1,4 @@
+use src/training.omg;
 use src/hacker_mode.omg as hacking;
 use src/scrappy.omg;
 use src/profiles.omg;
@@ -37,6 +38,7 @@ data Screen {
 
 data Game {
     rig: |animation|::Rig;
+    dummy: |animation|::Rig;
     idle: |animation|::Playback;
     actors: [|animation|::Playback; 2];
     zones: [|forest|::Level; 2];
@@ -150,7 +152,7 @@ blocks? terminates? {
                         transition {
                             !ok -> 10,
                             id == 0 -> blocks? load_map(game, 1),
-                            _ -> blocks? load_motion(game)
+                            _ -> blocks? load_motion(game, false)
                         }
                     },
                     false -> 9
@@ -160,16 +162,27 @@ blocks? terminates? {
         }
     }
 
-    machine load_motion(game: @mutable Game) -> i32 blocks? terminates? {
-        let file: u64 = blocks? |files|::WindowsFilesystemHost::create_file("squally.sqa" as + |paths|::Path, 2147483648, 1, 3, 128);
+    machine load_motion(game: @mutable Game, enemy: bool) -> i32 blocks? terminates? {
+        let file: u64 = match enemy {
+            true -> blocks? |files|::WindowsFilesystemHost::create_file("dummy.sqa" as + |paths|::Path, 2147483648, 1, 3, 128),
+            false -> blocks? |files|::WindowsFilesystemHost::create_file("squally.sqa" as + |paths|::Path, 2147483648, 1, 3, 128)
+        };
         transition file != 0 {
             true -> {
                 let count: i64 = blocks? |files|::WindowsFilesystemHost::read_file(file, @mutable game.rgba[..], 33554432);
                 let closed: i32 = blocks? |files|::WindowsFilesystemHost::close_handle(file);
                 transition count > 0 && count < 33554432 && closed == 0 {
                     true -> {
-                        let loaded: bool = |animation|::load(@mutable game.rig, @mutable game.sprites, @mutable game.pool[..], @game.rgba[0..count as u64]);
-                        transition loaded && bind_actors(game) { true -> blocks? open_window(game), false -> 12 }
+                        let loaded: bool = match enemy {
+                            true -> |animation|::load(@mutable game.dummy, @mutable game.sprites, @mutable game.pool[..], @game.rgba[0..count as u64]),
+                            false -> |animation|::load(@mutable game.rig, @mutable game.sprites, @mutable game.pool[..], @game.rgba[0..count as u64])
+                        };
+                        transition {
+                            !loaded -> 12,
+                            !enemy -> blocks? load_motion(game, true),
+                            bind_actors(game) -> blocks? open_window(game),
+                            _ -> 12
+                        }
                     },
                     false -> 11
                 }
@@ -189,7 +202,7 @@ blocks? terminates? {
                 let slot: |profiles|::Slot = match {
                     count == 8 && closed == 0 -> |profiles|::decode(@bytes[0..8], game.zones[0].width, game.zones[1].width),
                     count == 10 && closed == 0 -> |profiles|::decode(@bytes[0..10], game.zones[0].width, game.zones[1].width),
-                    _ -> |profiles|::Slot { x: 0, unavailable: true, joined: false, zone: 0, checkpoint: 0, warned: false }
+                    _ -> |profiles|::Slot { x: 0, unavailable: true, joined: false, zone: 0, checkpoint: 0, warned: false, won: false }
                 };
                 game.slots[id] = slot;
                 |menus|::occupied(@mutable game.selector.menu, @mutable game.selector.scene, id, slot.unavailable);
@@ -222,7 +235,7 @@ blocks? terminates? {
             dead -> game.zones[zone].spawn.x,
             _ -> game.zones[zone].position.x
         };
-        let x: u16 = |profiles|::encode(position, game.zones[zone].encounter.joined, game.zone, checkpoint, game.zones[zone].corridor.warned, @mutable bytes);
+        let x: u16 = |profiles|::encode(position, game.zones[zone].encounter.joined, game.zone, checkpoint, game.zones[zone].corridor.warned, game.zones[zone].battle.won, @mutable bytes);
         let joined: bool = game.zones[zone].encounter.joined;
         let extended: bool = joined || game.zone == 1;
         let length: u64 = match extended { true -> 10, false -> 8 };
@@ -248,6 +261,7 @@ blocks? terminates? {
             true -> {
                 game.slots[id].x = x;
                 game.slots[id].zone = game.zone;
+                game.slots[id].won = game.zones[zone_index(game.zone)].battle.won;
                 game.slots[id].warned = game.zones[zone_index(game.zone)].corridor.warned;
                 game.slots[id].checkpoint = game.zones[zone_index(game.zone)].life.checkpoint;
                 game.slots[id].joined = game.zones[zone_index(game.zone)].encounter.joined;
@@ -393,6 +407,7 @@ blocks? terminates? {
                         game.slots[profile].joined = false;
                         game.slots[profile].zone = 0;
                         game.slots[profile].checkpoint = 0;
+                        game.slots[profile].won = false;
                         game.slots[profile].warned = false;
                         |menus|::deleted(@mutable game.selector.menu, @mutable game.selector.scene, profile);
                         transition { _ -> blocks? redraw(game) }
@@ -425,7 +440,7 @@ blocks? terminates? {
     requires profile < 3 {
         game.zone = game.slots[profile].zone;
         let zone: u64 = zone_index(game.zone);
-        |forest|::load_profile(@mutable game.zones[zone], profile, game.slots[profile].x, game.slots[profile].joined, game.slots[profile].checkpoint, game.slots[profile].warned);
+        |forest|::load_profile(@mutable game.zones[zone], profile, game.slots[profile].x, game.slots[profile].joined, game.slots[profile].checkpoint, game.slots[profile].warned, game.slots[profile].won);
         game.playing = true;
         game.actors[zone].clip = 0;
         game.actors[zone].elapsed = 0.0;
@@ -436,6 +451,10 @@ blocks? terminates? {
 
     machine back(game: @mutable Game) -> i32 blocks? terminates? {
         transition {
+            game.playing && game.zones[zone_index(game.zone)].battle.open -> {
+                |training|::input(@mutable game.zones[zone_index(game.zone)].battle, 27);
+                transition { _ -> blocks? redraw(game) }
+            },
             game.playing && game.zones[zone_index(game.zone)].corridor.open -> {
                 |hacking|::input(@mutable game.zones[zone_index(game.zone)].corridor, 27);
                 transition { _ -> blocks? redraw(game) }
@@ -568,6 +587,8 @@ machine pointer_event(game: @mutable Game, packed: u64, kind: u64) -> |menus|::A
 machine keyboard(level: @mutable |forest|::Level, key: u64, down: bool, repeated: bool) {
     transition {
         level.life.health == 0 -> {},
+        level.battle.active && down && !repeated -> |training|::input(@mutable level.battle, key),
+        level.battle.active -> {},
         down && !repeated && (level.corridor.open || (key == 9 && level.corridor.count > 0)) -> {
             level.left = false;
             level.right = false;
@@ -603,7 +624,7 @@ requires i < 2 {
 
 machine bind_actors(game: @mutable Game) -> bool terminates? {
     game.idle.appearance = |animation|::Appearance { scale: 0.5, offset_y: 0.0, equipped: true };
-    let world_ok: bool = bind_zone(game, 0) && bind_zone(game, 1);
+    let world_ok: bool = bind_zone(game, 0) && bind_zone(game, 1) && |training|::bind(@mutable game.zones[1].battle, @mutable game.zones[1].scene, @game.dummy);
     mutable root: |nodes|::Node;
     root.position.x = 114.0;
     root.position.y = 80.0;
@@ -618,6 +639,7 @@ machine bind_actors(game: @mutable Game) -> bool terminates? {
 
 machine update_actor(game: @mutable Game, dt_ms: f32) terminates? {
     let zone: u64 = zone_index(game.zone);
+    |training|::animate(@mutable game.zones[zone].battle, @mutable game.zones[zone].scene, @game.dummy, @game.zones[zone].life.frames, dt_ms);
     let id: u64 = game.zones[zone].player.index;
     transition id > 0 && id < 4096 {
         true -> {

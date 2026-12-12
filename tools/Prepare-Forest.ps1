@@ -88,7 +88,7 @@ function Get-Parts($Clip, $Pose) {
         $timeline = $Clip.timeline[[int]$ref.timeline]
         $obj = @($timeline.key)[[int]$ref.key].object
         $file = $rig.spriter_data.folder.file[[int]$obj.file]
-        $wand = $timeline.name -eq 'mainhand'
+        $wand = !$Enemy -and $timeline.name -eq 'mainhand'
         if (!$wand -and $file.name -like '*PLACEHOLDER*') { continue }
         $part = Get-Transform $obj $bones[$ref.parent]
         $px = if ($obj.HasAttribute('pivot_x')) { [double]$obj.pivot_x } else { [double]$file.pivot_x }
@@ -108,10 +108,11 @@ function Get-Parts($Clip, $Pose) {
     }
 }
 
-function Write-Motion {
-    $dir = "$art/Entities/Squally"
+function Write-Motion([bool]$Enemy) {
+    $dir = if ($Enemy) { "$art/Entities/Misc/EndianForest/TrainingDummy" } else { "$art/Entities/Squally" }
+    $names = if ($Enemy) { 'Idle','Walk','AttackCast','Death' } else { 'Idle','Walk','Jump','AttackOverworldPunch' }
     [xml]$rig = Get-Content "$dir/Animations.scml" -Raw
-    $clips = foreach ($name in 'Idle','Walk','Jump','AttackOverworldPunch') {
+    $clips = foreach ($name in $names) {
         $rig.spriter_data.entity.animation | Where-Object name -eq $name
     }
     $parts = @(Get-Parts $clips[0] $clips[0].mainline.key[0])
@@ -125,7 +126,10 @@ function Write-Motion {
         } finally { $image.Dispose() }
     }
     foreach ($clip in $clips) {
-        $writer.Write([uint16]$clip.length)
+        # Spriter permits a terminal pose exactly at the end of a non-looping
+        # clip. SQA2 uses an exclusive upper bound for all key times.
+        $duration = [Math]::Max([int]$clip.length, 1 + [int]$clip.mainline.key[-1].time)
+        $writer.Write([uint16]$duration)
         $writer.Write([uint16]$clip.mainline.key.Count)
         foreach ($key in $clip.mainline.key) {
             $writer.Write([uint16]$key.time)
@@ -184,7 +188,7 @@ function Write-Dialogue([string]$Speaker, [string]$Line, [string]$Portrait, [str
     } finally { $small.Dispose(); $nameFont.Dispose(); $font.Dispose(); $face.Dispose(); $g.Dispose(); $image.Dispose() }
 }
 
-function Write-PuzzlePanel([string]$InputText, [string]$Hint) {
+function Write-PuzzlePanel([string]$InputText, [string]$Hint, [int]$Kind = 20) {
     $image = [Drawing.Bitmap]::new(520,218)
     $g = [Drawing.Graphics]::FromImage($image)
     $font = [Drawing.Font]::new('Segoe UI',16,[Drawing.FontStyle]::Regular,[Drawing.GraphicsUnit]::Pixel)
@@ -194,14 +198,52 @@ function Write-PuzzlePanel([string]$InputText, [string]$Hint) {
         $g.Clear([Drawing.Color]::FromArgb(250,10,26,32))
         $g.TextRenderingHint = 'AntiAliasGridFit'
         $g.FillRectangle([Drawing.Brushes]::SpringGreen,0,0,520,3)
-        $g.DrawString('HACKER MODE     /     FOREST TRAPS',$small,[Drawing.Brushes]::SpringGreen,24,18)
-        $g.DrawString('Pause the corridor timers for 12 seconds.',$font,[Drawing.Brushes]::White,24,48)
+        $title = if ($Kind -eq 22) { 'TRAINING HEAL' } else { 'FOREST TRAPS' }
+        $task = if ($Kind -eq 22) { 'Change add to sub to reverse the healing effect.' } else { 'Pause the corridor timers for 12 seconds.' }
+        $g.DrawString("HACKER MODE     /     $title",$small,[Drawing.Brushes]::SpringGreen,24,18)
+        $g.DrawString($task,$font,[Drawing.Brushes]::White,24,48)
         $g.FillRectangle([Drawing.Brushes]::Black,26,84,468,46)
         $g.DrawString("> $InputText",$code,[Drawing.Brushes]::SpringGreen,38,93)
         $g.DrawString($Hint,$font,[Drawing.Brushes]::White,24,140)
         $g.DrawString('Enter   Apply          Backspace   Edit          Tab   Cancel',$small,[Drawing.Brushes]::LightSteelBlue,24,182)
-        Write-Layer $image 20 0 0 0
+        Write-Layer $image $Kind 0 0 0
     } finally { $small.Dispose(); $code.Dispose(); $font.Dispose(); $g.Dispose(); $image.Dispose() }
+}
+
+function Write-Training {
+    $trigger = $map.objectgroup.object | Where-Object { $_.name -eq 'trigger' -and $_.properties.property.value -contains 'spot-training-dummy' }
+    $dummy = $map.objectgroup.object | Where-Object name -eq 'training-dummy'
+    if (!$trigger -or !$dummy -or ($dummy.properties.property | Where-Object name -eq 'send-event').value -ne 'event-door-open' -or
+        ($props | Where-Object name -eq 'listen-event').value -ne 'event-door-open') { throw 'Missing dummy door event' }
+    $top = $height - [double]$trigger.y
+    foreach ($field in 21,$trigger.x,([double]$trigger.x+[double]$trigger.width),($top-[double]$trigger.height),$top,([double]$dummy.x+[double]$dummy.width/2),($height-[double]$dummy.y-[double]$dummy.height/2)) {
+        $writer.Write([uint16][double]$field)
+    }
+    $intro = "$Resources/../Data/Strings/Platformer/Quests/EndianForest/Intro"
+    $line = (Get-Content "$intro/N_TrainingDummySpotted.json" -Raw -Encoding UTF8 | ConvertFrom-Json).en
+    Write-Dialogue 'Scrappy' $line 'Helpers/EndianForest/Scrappy' 'Move closer to begin.' 22
+    $line = (Get-Content "$intro/Z_HackerModeCombat.json" -Raw -Encoding UTF8 | ConvertFrom-Json).en.Replace('%s1','Tab')
+    $split = $line.LastIndexOf('Press')
+    Write-Dialogue 'Scrappy' $line.Substring(0,$split) 'Helpers/EndianForest/Scrappy' $line.Substring($split) 22
+    foreach ($text in 'add','s_','su_','sub') {
+        Write-PuzzlePanel $text 'Each pulse restores 255 health.' 22
+    }
+    Write-PuzzlePanel '_' 'Try again. Type S, U, B in order, then press Enter.' 22
+    foreach ($mode in 'Your turn     /     Space to punch','Training Heal     /     +255','Training Heal     /     -255','Victory     /     East exit unlocked','Cursed Training Dummy') {
+        $image = [Drawing.Bitmap]::new(300,44)
+        $g = [Drawing.Graphics]::FromImage($image)
+        $font = [Drawing.Font]::new('Segoe UI',16,[Drawing.FontStyle]::Bold,[Drawing.GraphicsUnit]::Pixel)
+        try {
+            $g.Clear([Drawing.Color]::FromArgb(234,10,26,32))
+            $g.TextRenderingHint = 'AntiAliasGridFit'
+            $g.DrawString($mode,$font,[Drawing.Brushes]::White,14,7)
+            Write-Layer $image 22 0 0 0
+        } finally { $font.Dispose(); $g.Dispose(); $image.Dispose() }
+    }
+    $image = [Drawing.Bitmap]::new(15,6)
+    $g = [Drawing.Graphics]::FromImage($image)
+    try { $g.Clear([Drawing.Color]::Coral); Write-Layer $image 22 0 0 0 }
+    finally { $g.Dispose(); $image.Dispose() }
 }
 
 function Write-Corridor {
@@ -392,6 +434,7 @@ function Write-Zone([int]$Zone) {
         }
         if ($Zone -eq 1) {
             Write-Corridor
+            Write-Training
             $heal = @(Get-ChildItem "$art/FX/Heal/Heal_*.png" | Sort-Object Name)
             if ($heal.Count -ne 23) { throw 'Expected 23 life stone frames' }
             foreach ($frame in $heal) { Write-Decor "FX/Heal/$($frame.BaseName)" 16 0 0 0 }
@@ -468,9 +511,11 @@ function Write-Zone([int]$Zone) {
 Write-Zone 0
 Write-Zone 1
 
-$stream = [IO.MemoryStream]::new()
-$writer = [IO.BinaryWriter]::new($stream)
-try {
-    Write-Motion
-    [IO.File]::WriteAllBytes((Join-Path $dest 'squally.sqa'),$stream.ToArray())
-} finally { $writer.Dispose(); $stream.Dispose() }
+foreach ($name in 'squally','dummy') {
+    $stream = [IO.MemoryStream]::new()
+    $writer = [IO.BinaryWriter]::new($stream)
+    try {
+        Write-Motion ($name -eq 'dummy')
+        [IO.File]::WriteAllBytes((Join-Path $dest "$name.sqa"),$stream.ToArray())
+    } finally { $writer.Dispose(); $stream.Dispose() }
+}

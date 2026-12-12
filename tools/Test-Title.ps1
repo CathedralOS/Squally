@@ -59,11 +59,15 @@ try {
 # Run real saves only against copies of the packs in a disposable directory.
 New-Item -ItemType Directory -Path $fixture | Out-Null
 try {
-    foreach ($pack in 'title.rgba','save-select.rgba','squally.sqa','zone-1-0.sqm','zone-1-1.sqm') {
+    foreach ($pack in 'title.rgba','save-select.rgba','squally.sqa','dummy.sqa','zone-1-0.sqm','zone-1-1.sqm') {
         Copy-Item -LiteralPath (Join-Path $directory $pack) -Destination $fixture
     }
     $first = Join-Path $fixture 'omega-1.sqp'
-    foreach ($trip in 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15) {
+    foreach ($trip in 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17) {
+        if ($trip -eq 16) {
+            # X 9630, second stone, Scrappy and corridor warning.
+            [IO.File]::WriteAllBytes($first, [byte[]](83,81,80,50,158,37,97,218,27,228))
+        }
         if ($trip -eq 14 -or $trip -eq 15) {
             # A party with the first life stone, inside the tutorial trigger or in the first hazard.
             $x = if ($trip -eq 14) { 2290 } else { 3465 }
@@ -124,6 +128,34 @@ try {
             Send-TitleMessage $window 514 160 414
             Start-Sleep -Milliseconds 450
             if ($game.HasExited) { throw "Title controls active behind selector on trip $trip" }
+            if ($trip -ge 16) {
+                Send-TitleClick $window 480 174
+                Start-Sleep -Milliseconds 400
+                if ($trip -eq 16) {
+                    # The first heal must finish before the second punch.
+                    if (![TitleTest]::PostMessage($window, 256, 32, 0)) { throw 'Battle key failed' }
+                    Start-Sleep -Milliseconds 4300
+                    if (![TitleTest]::PostMessage($window, 256, 32, 0)) { throw 'Battle key failed' }
+                    Start-Sleep -Milliseconds 800
+                    foreach ($key in 9,78,13,27,9,83,85,8,85,66,13) {
+                        if (![TitleTest]::PostMessage($window, 256, $key, 0)) { throw 'Battle key failed' }
+                        Start-Sleep -Milliseconds 50
+                    }
+                    Start-Sleep -Milliseconds 2700
+                } else {
+                    if (![TitleTest]::PostMessage($window, 256, 68, 0)) { throw 'Battle key failed' }
+                    Start-Sleep -Milliseconds 1600
+                    if (![TitleTest]::PostMessage($window, 257, 68, 0)) { throw 'Stop failed' }
+                }
+                if (![TitleTest]::PostMessage($window, 16, 0, 0)) { throw 'Close failed' }
+                if (!$game.WaitForExit(10000) -or $game.ExitCode -ne 0) { throw 'Battle exit failed' }
+                $saved = [IO.File]::ReadAllBytes($first)
+                $at = [BitConverter]::ToUInt16($saved,4)
+                if ($saved[8] -ne 59 -or $saved[9] -ne 196) { throw "Victory missing on trip $trip, flags $($saved[8])" }
+                if ($trip -eq 17 -and $at -lt 10300) { throw "Battle repeated after victory at X=$at" }
+                Write-Output "Training trip $trip passed at X=$at"
+                continue
+            }
             if ($trip -ge 14) {
                 Send-TitleClick $window 480 174
                 Start-Sleep -Milliseconds 350
@@ -331,7 +363,7 @@ try {
         }
     }
 } finally {
-    foreach ($name in 'title.rgba','save-select.rgba','squally.sqa','zone-1-0.sqm','zone-1-1.sqm','omega-1.sqp','omega-2.sqp','omega-3.sqp') {
+    foreach ($name in 'title.rgba','save-select.rgba','squally.sqa','dummy.sqa','zone-1-0.sqm','zone-1-1.sqm','omega-1.sqp','omega-2.sqp','omega-3.sqp') {
         $path = Join-Path $fixture $name
         if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path }
         if (Test-Path -LiteralPath "$path.tmp") { Remove-Item -LiteralPath "$path.tmp" }
