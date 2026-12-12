@@ -7,27 +7,32 @@ public data Slot [copy] {
     joined: bool;
     zone: u64;
     checkpoint: u64;
+    ridge: bool;
     warned: bool;
     won: bool;
 }
 
 // SQP1 identifies the first forest map. Zero is reserved for an empty slot.
 // Store whole logical pixels and a one's complement to detect damaged records.
-public machine encode(position: f32, joined: bool, zone: u64, checkpoint: u64, warned: bool, won: bool, bytes: @mutable [u8; 10]) -> u16 {
+public machine encode(position: f32, joined: bool, zone: u64, checkpoint: u64, warned: bool, won: bool, ridge: bool, bytes: @mutable [u8; 10]) -> u16 {
     let rounded: u16 in |numeric|::Saturating = |floats|::U16::from_f32(position + 0.5);
     let x: u16 = rounded as - |numeric|::Saturating;
     bytes[0] = 83;
     bytes[1] = 81;
     bytes[2] = 80;
-    bytes[3] = match joined || zone == 1 { true -> 50, false -> 49 };
+    bytes[3] = match joined || zone > 0 { true -> 50, false -> 49 };
     // Bit zero is Scrappy, bit one is Zone 1-1, bits two and three
     // identify its last life stone. Unvisited profiles retain their layout.
-    let flags: u8 = match zone == 1 { true -> match joined { true -> 3, false -> 2 }, false -> 1 };
+    let flags: u8 = match zone > 0 { true -> match joined { true -> 3, false -> 2 }, false -> 1 };
     let stone: u8 = match { checkpoint == 1 -> 4, checkpoint == 2 -> 8, _ -> 0 };
     // Bit four records Scrappy's warning, independent of the temporary timer pause.
     let tutorial: u8 = match warned && joined { true -> 16, false -> 0 };
     let victory: u8 = match won { true -> 32, false -> 0 };
-    bytes[8] = match zone == 1 { true -> flags | stone | tutorial | victory, false -> flags };
+    // Keep both zones' checkpoint selections across return trips. The two
+    // upper bits require the victory that opened the way to Zone 1-2.
+    let location: u8 = match zone == 2 { true -> 64, false -> 0 };
+    let activated: u8 = match ridge { true -> 128, false -> 0 };
+    bytes[8] = match zone > 0 { true -> flags | stone | tutorial | victory | location | activated, false -> flags };
     bytes[9] = 255 - bytes[8];
     bytes[4] = (x % 256) as u8;
     bytes[5] = (x / 256) as u8;
@@ -36,7 +41,7 @@ public machine encode(position: f32, joined: bool, zone: u64, checkpoint: u64, w
     transition { _ -> x }
 }
 
-public machine decode(bytes: @[u8], width: f32, next_width: f32) -> Slot {
+public machine decode(bytes: @[u8], width: f32, next_width: f32, ridge_width: f32) -> Slot {
     // SQP2 extends the original record with party and zone flags and their complement.
     transition bytes.length >= 8 && bytes[0] == 83 && bytes[1] == 81 && bytes[2] == 80
         && ((bytes.length == 8 && bytes[3] == 49)
@@ -45,17 +50,18 @@ public machine decode(bytes: @[u8], width: f32, next_width: f32) -> Slot {
         true -> {
             let x: u16 = (bytes[4] as u16) | ((bytes[5] as u16) * 256);
             let flags: u8 = match bytes.length == 10 { true -> bytes[8], false -> 0 };
-            let bound: f32 = match flags >= 2 { true -> next_width, false -> width };
+            let zone: u64 = match { (flags & 64) != 0 -> 2, (flags & 2) != 0 -> 1, _ -> 0 };
+            let bound: f32 = match { zone == 2 -> ridge_width, zone == 1 -> next_width, _ -> width };
             transition x >= 64 && |floats|::F32::from_u16(x) <= bound - 64.0 {
-                true -> Slot { x: x, unavailable: false, joined: flags % 2 == 1, zone: ((flags / 2) % 2) as u64, checkpoint: ((flags / 4) % 4) as u64, warned: (flags & 16) != 0, won: (flags & 32) != 0 },
-                false -> Slot { x: 0, unavailable: true, joined: false, zone: 0, checkpoint: 0, warned: false, won: false }
+                true -> Slot { x: x, unavailable: false, joined: flags % 2 == 1, zone: zone, ridge: (flags & 128) != 0, checkpoint: ((flags / 4) % 4) as u64, warned: (flags & 16) != 0, won: (flags & 32) != 0 },
+                false -> Slot { x: 0, unavailable: true, joined: false, zone: 0, checkpoint: 0, ridge: false, warned: false, won: false }
             }
         },
-        false -> Slot { x: 0, unavailable: true, joined: false, zone: 0, checkpoint: 0, warned: false, won: false }
+        false -> Slot { x: 0, unavailable: true, joined: false, zone: 0, checkpoint: 0, ridge: false, warned: false, won: false }
     }
 }
 
 machine valid_flags(flags: u8) -> bool {
     let base: u8 = flags & 31;
-    flags == 1 || (flags < 64 && ((base <= 11 && (base & 2) != 0) || base == 19 || base == 23 || base == 27))
+    flags == 1 || ((flags < 64 || (flags & 32) != 0) && ((base <= 11 && (base & 2) != 0) || base == 19 || base == 23 || base == 27))
 }

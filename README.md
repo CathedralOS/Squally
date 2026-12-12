@@ -53,7 +53,7 @@ the eye's Z plane and falls to half that value one focal length behind it.
 The renderer clips to the viewport and samples scaled sprites with nearest
 neighbors. It snaps unit-scale sprites as a whole to preserve every texel.
 
-## Play the first zone on Windows
+## Play Endian Forest on Windows
 
 Run these commands from the repository root with a development compiler.
 Both packers default to the sibling C++ checkout. To use another copy,
@@ -69,7 +69,8 @@ omega squally/build.omg
 Start-Process ./squally/build/omega-program.exe -WorkingDirectory ./squally/build
 ```
 
-The app reads `title.rgba`, `save-select.rgba`, `squally.sqa`, `dummy.sqa`, `zone-1-0.sqm` and `zone-1-1.sqm` from
+The app reads `title.rgba`, `save-select.rgba`, `squally.sqa`, `dummy.sqa`,
+`zone-1-0.sqm`, `zone-1-1.sqm` and `zone-1-2.sqm` from
 its working directory. The packers use Windows System.Drawing to resize
 the PNG layers and bake English labels into menu buttons. The generated
 files stay in the ignored build directory. No game artwork is included.
@@ -98,7 +99,7 @@ Escape shows Save unavailable, check directory permissions and try
 Escape again. Closing the window retries once and exits with code 13
 if the write fails. Forced exits can lose progress since the last save.
 
-The forest packer reads `Zone_1_0.tmx` and `Zone_1_1.tmx`, extracts the
+The forest packer reads `Zone_1_0.tmx` through `Zone_1_2.tmx`, extracts the
 floor and ceiling edges, and prepares textured terrain and individual decor
 sprites. It also reads Squally's Spriter rig and packs the Idle, Walk,
 Jump and AttackOverworldPunch keyframes with one texture per part. Rebuild
@@ -125,7 +126,7 @@ Walk right through the east edge of Zone 1-0 to reach the main spawn
 of Zone 1-1. This is a one-way transition. The second zone includes the
 terrain, waterfall layers, foreground trees, two life stones and the
 cursed training dummy. Rebuild the forest packs with `Prepare-Forest.ps1`
-to add the enemy rig and tutorial panels.
+to include the return spawn and the third zone.
 
 Walking into a life stone restores party health, loops the healing effect
 and saves its linked spawn immediately. The next stone replaces the
@@ -152,7 +153,13 @@ second cast, press Tab, type `sub` and press Enter. This reverses the
 dummy's healing. Tab or Escape closes the editor without applying a change.
 Victory unlocks the east exit and persists with the next profile save.
 Leaving mid-battle restarts the encounter on Continue. Combat currently
-runs in the forest. The separate combat map and Zone 1-2 are pending.
+runs in the forest. The separate combat map is pending.
+
+After defeating the dummy, walk right into Zone 1-2. Walk left through
+the west edge to return near the east exit of Zone 1-1. The save tracks
+each zone's life stone separately. Activate the stone at the top of the
+ridge before dropping to the lower path. Press R to get back up.
+The moving hazards, orc encounter and exit to Zone 1-3 are still pending.
 
 Omega interpolates part positions, scales and shortest-arc rotations
 into a contiguous span of nodes. The title uses a mirrored, half-speed
@@ -160,10 +167,12 @@ Idle with a wooden wand. In the forest, Jump plays while rising. Idle or
 Walk resumes on descent. These clips share one part order. The packer
 does not support arbitrary timeline swaps or nonlinear curves yet.
 
-Omega preloads both node arenas with a shared sprite pool and
+Omega preloads three forest node arenas with a shared sprite pool and
 updates movement, floor contact and the camera in logical map coordinates.
 Collision supports one continuous floor and sloped ceiling segments.
-Vertical wall collision and general polygon collision are pending.
+The ridge uses a vertical collision edge at the lip of the cliff while
+the renderer follows the original overhang. General polygon collision
+is pending.
 
 This is an exploration build. The ship intro, other NPCs, general combat,
 audio, inventory and other menu destinations are pending.
@@ -175,4 +184,5 @@ isolated packs and saves. It exercises menu paths, slot isolation, restoration a
 write failure and retry, damaged saves, deletion, slot reuse, recruitment,
 zone transitions, automatic checkpoint saves, recall after relaunch,
 editing the puzzle answer, crossing the corridor, defeat recovery,
-the training battle and walking past the defeated dummy after relaunch.
+the training battle, walking past the defeated dummy after relaunch,
+both directions of the Zone 1-2 crossing and recall from the lower path.

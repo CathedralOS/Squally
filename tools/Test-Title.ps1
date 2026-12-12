@@ -59,11 +59,19 @@ try {
 # Run real saves only against copies of the packs in a disposable directory.
 New-Item -ItemType Directory -Path $fixture | Out-Null
 try {
-    foreach ($pack in 'title.rgba','save-select.rgba','squally.sqa','dummy.sqa','zone-1-0.sqm','zone-1-1.sqm') {
+    foreach ($pack in 'title.rgba','save-select.rgba','squally.sqa','dummy.sqa','zone-1-0.sqm','zone-1-1.sqm','zone-1-2.sqm') {
         Copy-Item -LiteralPath (Join-Path $directory $pack) -Destination $fixture
     }
     $first = Join-Path $fixture 'omega-1.sqp'
-    foreach ($trip in 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17) {
+    foreach ($trip in 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21) {
+        if ($trip -eq 18) {
+            # X 11520 with the east exit unlocked. Trip 19 returns from Zone 1-2.
+            [IO.File]::WriteAllBytes($first, [byte[]](83,81,80,50,0,45,255,210,59,196))
+        }
+        if ($trip -eq 20) {
+            # X 6300 before the life stone. Trip 21 recalls after the drop.
+            [IO.File]::WriteAllBytes($first, [byte[]](83,81,80,50,156,24,99,231,123,132))
+        }
         if ($trip -eq 16) {
             # X 9630, second stone, Scrappy and corridor warning.
             [IO.File]::WriteAllBytes($first, [byte[]](83,81,80,50,158,37,97,218,27,228))
@@ -128,6 +136,31 @@ try {
             Send-TitleMessage $window 514 160 414
             Start-Sleep -Milliseconds 450
             if ($game.HasExited) { throw "Title controls active behind selector on trip $trip" }
+            if ($trip -ge 18) {
+                Send-TitleClick $window 480 174
+                Start-Sleep -Milliseconds 400
+                $key = switch ($trip) { 19 { 65 } 21 { 82 } default { 68 } }
+                $duration = switch ($trip) { 18 { 600 } 19 { 1600 } 20 { 3100 } 21 { 450 } }
+                if (![TitleTest]::PostMessage($window, 256, $key, 0)) { throw 'Route input failed' }
+                Start-Sleep -Milliseconds $duration
+                if (![TitleTest]::PostMessage($window, 257, $key, 0)) { throw 'Release failed' }
+                if ($trip -eq 20) {
+                    $stone = [IO.File]::ReadAllBytes($first)
+                    if ($stone[8] -ne 251 -or [BitConverter]::ToUInt16($stone,4) -ne 6630) { throw 'Ridge autosave failed' }
+                }
+                if (![TitleTest]::PostMessage($window, 16, 0, 0)) { throw 'Close failed' }
+                if (!$game.WaitForExit(10000) -or $game.ExitCode -ne 0) { throw 'Route exit failed' }
+                $saved = [IO.File]::ReadAllBytes($first)
+                $at = [BitConverter]::ToUInt16($saved,4)
+                $flags = switch ($trip) { 18 { 123 } 19 { 59 } default { 251 } }
+                if ($saved[8] -ne $flags -or $saved[9] -ne 255-$flags) { throw "Route $trip lost progress at X=$at, flags $($saved[8])" }
+                if ($trip -eq 18 -and ($at -lt 500 -or $at -gt 950)) { throw "Wrong east spawn at X=$at" }
+                if ($trip -eq 19 -and ($at -lt 10300 -or $at -gt 11239)) { throw "Wrong west spawn at X=$at" }
+                if ($trip -eq 20 -and $at -lt 7650) { throw "Cliff crossing failed at X=$at" }
+                if ($trip -eq 21 -and $at -ne 6630) { throw "Ridge recall failed at X=$at" }
+                Write-Output "Zone 1-2 trip $trip passed at X=$at"
+                continue
+            }
             if ($trip -ge 16) {
                 Send-TitleClick $window 480 174
                 Start-Sleep -Milliseconds 400
@@ -363,7 +396,7 @@ try {
         }
     }
 } finally {
-    foreach ($name in 'title.rgba','save-select.rgba','squally.sqa','dummy.sqa','zone-1-0.sqm','zone-1-1.sqm','omega-1.sqp','omega-2.sqp','omega-3.sqp') {
+    foreach ($name in 'title.rgba','save-select.rgba','squally.sqa','dummy.sqa','zone-1-0.sqm','zone-1-1.sqm','zone-1-2.sqm','omega-1.sqp','omega-2.sqp','omega-3.sqp') {
         $path = Join-Path $fixture $name
         if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path }
         if (Test-Path -LiteralPath "$path.tmp") { Remove-Item -LiteralPath "$path.tmp" }

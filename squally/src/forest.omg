@@ -24,12 +24,14 @@ public data Exit {
     high: Point;
     destination: u16;
     locked: bool;
+    west: bool;
 }
 
 public data Level {
     battle: |training|::Battle;
     corridor: |hacking|::Corridor;
     portal: Exit;
+    return_x: u16;
     life: |life_stones|::State;
     recall: bool;
     defeated: f32;
@@ -109,7 +111,7 @@ public machine load(level: @mutable Level, arena: @mutable |sprites|::SpriteAren
                 level.eye = handle;
                 transition { _ -> (handle.index != 0) }
             },
-            bytes.length >= 14 && at <= bytes.length - 14 && at < 33554432 -> layer(level, arena, pool, bytes, at),
+            bytes.length >= 14 && at <= bytes.length - 14 && at < 50331648 -> layer(level, arena, pool, bytes, at),
             _ -> false
         }
     }
@@ -120,7 +122,7 @@ public machine load(level: @mutable Level, arena: @mutable |sprites|::SpriteAren
     }
 
     machine layer(level: @mutable Level, arena: @mutable |sprites|::SpriteArena, pool: @mutable [u32], bytes: @[u8], at: u64) -> bool terminates?
-    requires bytes.length >= 14 && at <= bytes.length - 14 && at < 33554432 {
+    requires bytes.length >= 14 && at <= bytes.length - 14 && at < 50331648 {
         let kind: u16 = word(bytes, at);
         let w: u16 = word(bytes, at + 2);
         let h: u16 = word(bytes, at + 4);
@@ -130,6 +132,10 @@ public machine load(level: @mutable Level, arena: @mutable |sprites|::SpriteAren
         let z: f32 = signed(word(bytes, at + 12));
         let end: u64 = at + 14 + (w as u64) * (h as u64) * 4;
         transition {
+            kind == 23 && level.return_x == 0 && w >= 64 && |floats|::F32::from_u16(w) <= level.width - 64.0 -> {
+                level.return_x = w;
+                transition { _ -> record(level, arena, pool, bytes, at + 14) }
+            },
             kind == 21 && level.battle.x == 0.0 && level.objects.pending == 0 && level.portal.locked -> {
                 level.battle.left = |floats|::F32::from_u16(w);
                 level.battle.right = |floats|::F32::from_u16(h);
@@ -180,11 +186,12 @@ public machine load(level: @mutable Level, arena: @mutable |sprites|::SpriteAren
                 let i: u64 = level.ceiling_count;
                 transition {
                     low.x >= high.x -> false,
-                    kind == 14 && low.y < high.y && level.portal.destination == 0 && word(bytes, at + 10) > 0 -> {
+                    kind == 14 && low.y < high.y && level.portal.destination == 0 && word(bytes, at + 10) > 0 && word(bytes, at + 12) < 4 -> {
                         level.portal.low = low;
                         level.portal.high = high;
                         level.portal.destination = word(bytes, at + 10);
-                        level.portal.locked = word(bytes, at + 12) != 0;
+                        level.portal.locked = (word(bytes, at + 12) & 1) != 0;
+                        level.portal.west = (word(bytes, at + 12) & 2) != 0;
                         transition { _ -> record(level, arena, pool, bytes, at + 14) }
                     },
                     kind == 15 && i < 32 -> {
@@ -386,8 +393,13 @@ machine move_player(level: @mutable Level, dt: f32) terminates? {
         true -> 0.0,
         false -> match level.left { true -> -600.0, false -> 600.0 }
     };
-    let x: f32 = clamp(level.position.x + dx * dt, 64.0, level.width - 64.0);
-    let floor: f32 = ground(level, x) + 112.0 + 64.0;
+    // A sharp downward step begins free fall. Reject the reverse step when
+    // the player is below the lip, including while jumping at the wall.
+    let next: f32 = clamp(level.position.x + dx * dt, 64.0, level.width - 64.0);
+    let surface: f32 = ground(level, next) + 176.0;
+    let blocked: bool = dt > 0.0 && surface > level.position.y + 48.0;
+    let x: f32 = match blocked { true -> level.position.x, false -> next };
+    let floor: f32 = match blocked { true -> ground(level, x) + 176.0, false -> surface };
     let launch: bool = level.jump && level.grounded && !level.encounter.active;
     let vy: f32 = match launch {
         true -> 720.0,
@@ -395,7 +407,7 @@ machine move_player(level: @mutable Level, dt: f32) terminates? {
     };
     let y: f32 = level.position.y + vy * dt;
     let roof: f32 = ceiling(level, x, 0) - 112.0;
-    let landed: bool = y <= floor || (level.grounded && !launch);
+    let landed: bool = y <= floor || (level.grounded && !launch && level.position.y <= floor + 48.0);
     level.position.x = x;
     level.position.y = match landed { true -> floor, false -> clamp(y, floor, roof) };
     level.velocity_y = match landed || (y >= roof && vy > 0.0) { true -> 0.0, false -> vy };
@@ -432,7 +444,8 @@ machine ceiling(level: @Level, x: f32, i: u64) -> f32 terminates? {
 }
 
 public machine crossing(level: @Level) -> u16 {
-    transition !level.portal.locked && !level.encounter.active && level.right && !level.left
+    let outward: bool = match level.portal.west { true -> level.left && !level.right, false -> level.right && !level.left };
+    transition outward && !level.portal.locked && !level.encounter.active && !level.battle.active
         && level.position.x >= level.portal.low.x && level.position.x <= level.portal.high.x
         && level.position.y >= level.portal.low.y && level.position.y <= level.portal.high.y {
         true -> level.portal.destination,
