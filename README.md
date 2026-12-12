@@ -420,7 +420,11 @@ Walk off the first ledge to enter the flooded cavern. Hold S or Down to
 dive under the overhang. Hold W or Up to surface and steer left to
 jump back onto the bank. Use Tab to set the ceiling blades to 90 and
 the flails to 270 before swimming east. The passage opens into a second
-shaft beyond the traps. Saves retain horizontal position and place
+shaft beyond the traps. Swim along the bottom or punch toward the IOU
+to pick it up. Hold I to see the balance. The pickup autosaves and
+can only be collected once per profile.
+
+Saves retain horizontal position and place
 Squally on the cavern floor when reloading underwater.
 
 Press V near the first ledge to cross to the rear path. Walk left up
@@ -438,10 +442,15 @@ Byte 18 stores the room in the low four bits (1 for the upper street,
 zero elsewhere). Bit 5 records directions until the audience replaces
 it with bit 4. Bit 6 records the forest stone. Byte 19 is the complement.
 
-Opening the chest autosaves a 24-byte SQPD record. Bytes 20–21 store
+Opening the chest before collecting the IOU saves a 24-byte SQPD record. Bytes 20–21 store
 the twelve item flags and an opened flag in bit 12. Bytes 22–23 store
 their complements. Loading restores the chest and its rewards without
 rerolling them.
+
+Collecting the cavern IOU upgrades the profile to 26-byte SQPE. The
+chest mask can be zero until the chest opens. Byte 24 holds the pickup
+flag and byte 25 its complement. The balance comes from the collected
+drop, so loading a profile never grants it a second time.
 
 The lower wind tunnel, drops from the upper street, the docks,
 the rest of Sullen Forest beyond the flooded cavern, the rest of Elriel’s quest,
@@ -473,7 +482,7 @@ audio, inventory and other menu destinations are pending.
 
 The Omega tests cover profile selection, map decoding, slopes, jump and
 landing, camera bounds, respawn, save validation, clip changes, looping,
-rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 150 scenarios.
+rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 153 scenarios.
 A nonzero exit identifies the failed trip. Codes 1000–1005 indicate a setup,
 startup probe or cleanup failure. Each run uses
 isolated packs and saves. It exercises menu paths, slot isolation, restoration across launches,
@@ -519,3 +528,4 @@ Chest trips cover the crossing, climbing the slope, interaction range,
 autosaving and retaining the same items after reloading and recall.
 Cavern trips check the overhang, crossing after editing both trap groups,
 the submerged cliff, swimming back onto the ledge and recalling from the far shaft.
+IOU trips verify punch collection, autosave, relaunch and recall.
