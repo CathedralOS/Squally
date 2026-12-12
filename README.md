@@ -148,10 +148,10 @@ ordered object references and fixed-point decimal attributes. Rebuild the
 maps and motion packs together with the forest commands above. The packer
 also reads English quest text from `Data/Strings` beside `Resources`.
 
-Regenerate all 25 maps together after updating the packer. SQM3 assigns
+Regenerate all 27 maps together after updating the packer. SQM4 assigns
 a texture ID on first use in zone order. Later layers reference that ID
 and retain their own transform. The loader checks dimensions and an
-eight-byte fingerprint before reusing a sprite handle. Keep the 21
+eight-byte fingerprint before reusing a sprite handle. Keep the 27
 maps from the same build together. Profile saves are independent.
 
 The Omega packer reads Tiled object groups directly from the source TMX
@@ -166,7 +166,10 @@ identify failures for Squally, the dummy, the orc, the troll, Guano and the ogre
 in that order. Codes 10 through 30 identify the failed map in load order.
 After correcting the source assets, rerun the forest packer to regenerate the full set.
 
-Bit 14 of the SQM3 record tag marks compressed sprites. The payload starts
+SQM4 uses the top two bits of each record tag to select its payload.
+`00` carries gameplay data, `01` carries raw RGBA, `10` references an existing
+texture and `11` carries compressed pixels. The lower 14 bits identify the
+object that receives the data. The compressed payload starts
 with a 32-bit byte length followed by little-endian 16-bit packet headers.
 The lower 15 bits count pixels. A clear high bit introduces literal RGBA
 pixels. A set high bit introduces a 16-bit backward distance in pixels
@@ -175,8 +178,7 @@ the encoded data and length prefix would take at least as much space.
 
 Omega decodes directly into the unused tail of the pixel pool and copies
 already premultiplied pixels for repeats. It publishes a handle only when
-the input and destination both end exactly at a packet boundary. Existing
-raw sprites and texture references still load. Compression reduces the
+the input and destination both end exactly at a packet boundary. Compression reduces the
 map files on disk. The renderer uses the same pixel layout as before.
 
 The tutorial totem displays a hint on approach. Face the cage just to
