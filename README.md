@@ -311,8 +311,15 @@ Advance the remaining dialogue to recruit Guano. He follows Squally
 between maps, alongside Scrappy. SQP6 autosaves the explanation and
 recruitment. Leaving before recruitment resets the gate puzzle.
 
+Return through the guild to the forest and head east to Lycan at the
+town gate. Press V to talk. With Guano in the party, hold Shift and
+click Lycan to send Guano over. He brings back the Town Key, one
+alchemy ingredient and one smithing material. Hold I to check the
+rewards. SQP7 saves the pair when Guano reaches Lycan. Each profile
+can collect it once. Earlier SQP1 through SQP6 saves remain readable.
+
 Foreground cells with depth fading, deck editing, general inventory,
-pickpocketing and town access are pending.
+other pickpocket targets and town access are pending.
 Combat takes place at the encounter point. Enemy patrols and loot are pending.
 
 Omega interpolates part positions, scales and shortest-arc rotations
@@ -360,4 +367,6 @@ re-entry across launches. They also check troll defeat, reversing both
 effects, victory autosave and crossing the cleared encounter after reload.
 Rescue scenarios interrupt and resume the gate conversation, cancel an
 edit, try a wrong answer, recruit Guano, walk back through the prison
-and cross the guild door in both directions.
+and cross the guild door in both directions. Guard trips check recruitment,
+Shift and target requirements, dialogue blocking, autosave and repeat
+attempts after reloading.

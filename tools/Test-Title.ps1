@@ -65,7 +65,12 @@ try {
         Copy-Item -LiteralPath (Join-Path $directory $pack) -Destination $fixture
     }
     $first = Join-Path $fixture 'omega-1.sqp'
-    foreach ($trip in 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81) {
+    foreach ($trip in 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81,82,83,84,85) {
+        if ($trip -in 82,83) {
+            # X 4480 at Lycan, before and after recruiting Guano.
+            $flags = if ($trip -eq 82) { 54 } else { 246 }
+            [IO.File]::WriteAllBytes($first, [byte[]](83,81,80,54,128,17,127,238,251,4,151,104,0,255,$flags,(255-$flags)))
+        }
         if ($trip -eq 76) {
             # X 7740 in the explain-door trigger after defeating the troll.
             [IO.File]::WriteAllBytes($first, [byte[]](83,81,80,54,60,30,195,225,251,4,159,96,0,255,62,193))
@@ -214,6 +219,41 @@ try {
             Send-TitleMessage $window 514 160 414
             Start-Sleep -Milliseconds 450
             if ($game.HasExited) { throw "Title controls active behind selector on trip $trip" }
+            if ($trip -ge 82) {
+                Send-TitleClick $window 480 174
+                Start-Sleep -Milliseconds 450
+                $target = 556 + 65536 * 374
+                if ($trip -eq 83) {
+                    Send-TitleClick $window 556 374
+                    if (![TitleTest]::PostMessage($window,514,4,120)) { throw 'Missed click failed' }
+                    Start-Sleep -Milliseconds 650
+                    if (![TitleTest]::PostMessage($window,256,86,0)) { throw 'Guard dialogue failed' }
+                    Start-Sleep -Milliseconds 150
+                }
+                if (![TitleTest]::PostMessage($window,514,4,$target)) { throw 'Guard click failed' }
+                Start-Sleep -Milliseconds 1100
+                if ($trip -eq 83) {
+                    foreach ($key in 13,32) {
+                        if (![TitleTest]::PostMessage($window,256,$key,0)) { throw 'Advance dialogue failed' }
+                        Start-Sleep -Milliseconds 150
+                    }
+                }
+                if ($trip -eq 84) {
+                    $auto = [IO.File]::ReadAllBytes($first)
+                    if ($auto.Length -ne 18) { throw 'Missing town key autosave' }
+                    $reward = $auto[16]
+                }
+                if (![TitleTest]::PostMessage($window,16,0,0)) { throw 'Close guard failed' }
+                if (!$game.WaitForExit(10000) -or $game.ExitCode -ne 0) { throw 'Guard exit failed' }
+                $saved = [IO.File]::ReadAllBytes($first)
+                if ([BitConverter]::ToUInt16($saved,4) -ne 4480) { throw 'Unexpected guard position' }
+                if ($trip -lt 84) {
+                    if ($saved.Length -ne 16 -or $saved[14] -ne $flags) { throw "Unexpected loot on $trip" }
+                } elseif ($saved.Length -ne 18 -or $saved[3] -ne 55 -or $saved[16] -ne $reward -or
+                    $reward -lt 1 -or $reward -gt 24 -or $saved[17] -ne 255-$reward) { throw "Invalid loot on $trip" }
+                Write-Output "Town guard trip $trip passed"
+                continue
+            }
             if ($trip -ge 76) {
                 Send-TitleClick $window 480 174
                 Start-Sleep -Milliseconds 400

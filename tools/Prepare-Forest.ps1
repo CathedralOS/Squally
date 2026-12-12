@@ -4,6 +4,7 @@ Add-Type -AssemblyName System.Drawing
 if (-not ('SpritePackets' -as [type])) { Add-Type -Path "$PSScriptRoot/SpritePackets.cs" }
 . "$PSScriptRoot/Hexus.ps1"
 . "$PSScriptRoot/Guano.ps1"
+. "$PSScriptRoot/Pocket.ps1"
 $art = (Resolve-Path "$Resources/Private/Platformer").Path
 $dest = Join-Path $PSScriptRoot '../squally/build'
 New-Item -ItemType Directory -Force -Path $dest | Out-Null
@@ -144,7 +145,7 @@ function Write-Motion([string]$Actor, $Mage = $false, $Inverted = $false, $Pacin
     $dir = if ($Enemy) { "$art/Entities/Misc/EndianForest/TrainingDummy" } else { "$art/Entities/Squally" }
     $names = if ($Enemy) { 'Idle','Walk','AttackCast','Death' } else { 'Idle','Walk','Jump','AttackOverworldPunch' }
     if ($Mage) {
-        $group = if ($Actor -eq 'luna') { 'BallmerPeaks' } else { 'Mages' }
+        $group = if ($Actor -eq 'luna') { 'BallmerPeaks' } elseif ($Actor -eq 'lycan') { 'EndianForest' } else { 'Mages' }
         $dir = "$art/Entities/Npcs/$group/$Actor"
         if ($Actor -eq 'guano') { $dir = "$art/Entities/Helpers/EndianForest/Guano" }
         $names = if ($Pacing) { 'Idle','Walk' } else { 'Idle' }
@@ -713,7 +714,7 @@ function Write-Mage($Object, $X, $Y, $Z) {
     if (($Object.properties.property | Where-Object name -eq 'flip-x').value -eq 'true') { $scale += 32768 }
     $offset = if ($inverted) { 64 } else { -64 }
     $start = $stream.Position
-    $kind = 32
+    $kind = if ($Object.name -eq 'lycan') { 55 } else { 32 }
     if ($Zone -eq 6 -and $Object.name -eq 'alder' -and $Object.properties.property.value -contains 'beat-tutorial-A') { $kind = 38 }
     if ($Zone -eq 7 -and $Object.name -eq 'aster' -and $Object.properties.property.value -contains 'beat-tutorial-B') { $kind = 39 }
     if ($Zone -eq 8 -and $Object.name -eq 'necron' -and $Object.properties.property.value -contains 'beat-tutorial-C') { $kind = 40 }
@@ -971,6 +972,11 @@ function Write-Zone([int]$Zone) {
                     elseif ($obj.id -eq $terrain.id) { Write-Terrain }
                     elseif ($Zone -eq 3) { Write-BackdropTerrain $obj $z }
                     else { Write-Overhang $obj }
+                }
+                elseif ($Zone -eq 3 -and $obj.name -eq 'lycan') {
+                    if ($obj.properties.property.value -notcontains 'town-guard') { throw 'Missing town guard pool' }
+                    Write-Mage $obj $x $y $z
+                    Write-Pocket
                 }
                 elseif ($Zone -eq 10 -and $obj.name -eq 'mul-door') { Write-GuanoGate $obj $x $y }
                 elseif ($obj.name -in 'portal','mage-portal') { Write-Door $obj $x $y }

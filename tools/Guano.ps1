@@ -10,8 +10,7 @@ function Write-GuanoGate($Object, $X, $Y) {
     $base = 'Objects/Doors/PuzzleDoor'
     Write-Decor "$base/Gate/Gate" 53 $X ($Y-128) 0
     Write-Decor "$base/Gate/Front" 2 $X ($Y-24) 0
-    # 0..8 dialogue and party notification. The final hint describes
-    # following, until the separate pickpocket interaction is available.
+    # 0..8 dialogue and party notification.
     $folder = 'Quests/EndianForest/RescueGuano'
     $name = Read-GuildString 'Entities/Names/Helpers/EndianForest/Guano'
     $portrait = 'Helpers/EndianForest/Guano'
