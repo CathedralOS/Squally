@@ -11,7 +11,22 @@ public data Point [copy] {
     y: f32;
 }
 
+data Ceiling {
+    a: Point;
+    b: Point;
+}
+
+public data Exit {
+    low: Point;
+    high: Point;
+    destination: u16;
+    locked: bool;
+}
+
 public data Level {
+    portal: Exit;
+    ceilings: [Ceiling; 32];
+    ceiling_count: u64;
     scene: |nodes|::NodeArena;
     player: |nodes|::NodeHandle;
     eye: |nodes|::NodeHandle;
@@ -92,7 +107,7 @@ public machine load(level: @mutable Level, arena: @mutable |sprites|::SpriteAren
     }
 
     machine complete(event: @|scrappy|::Encounter) -> bool {
-        (event.actor.index == 0 && event.count == 0 && event.right == 0.0)
+        (event.count == 0 && event.right == 0.0)
             || (event.actor.index > 0 && event.count == 6 && event.right > event.left && event.top > event.bottom)
     }
 
@@ -107,6 +122,28 @@ public machine load(level: @mutable Level, arena: @mutable |sprites|::SpriteAren
         let z: f32 = signed(word(bytes, at + 12));
         let end: u64 = at + 14 + (w as u64) * (h as u64) * 4;
         transition {
+            (kind == 14 || kind == 15) && level.objects.pending == 0 -> {
+                let low: Point = Point { x: |floats|::F32::from_u16(w), y: |floats|::F32::from_u16(h) };
+                let high: Point = Point { x: |floats|::F32::from_u16(word(bytes, at + 6)), y: |floats|::F32::from_u16(word(bytes, at + 8)) };
+                let i: u64 = level.ceiling_count;
+                transition {
+                    low.x >= high.x -> false,
+                    kind == 14 && low.y < high.y && level.portal.destination == 0 && word(bytes, at + 10) > 0 -> {
+                        level.portal.low = low;
+                        level.portal.high = high;
+                        level.portal.destination = word(bytes, at + 10);
+                        level.portal.locked = word(bytes, at + 12) != 0;
+                        transition { _ -> record(level, arena, pool, bytes, at + 14) }
+                    },
+                    kind == 15 && i < 32 -> {
+                        level.ceilings[i].a = low;
+                        level.ceilings[i].b = high;
+                        level.ceiling_count = i + 1;
+                        transition { _ -> record(level, arena, pool, bytes, at + 14) }
+                    },
+                    _ -> false
+                }
+            },
             kind == 11 && level.encounter.right == 0.0 && level.objects.pending == 0 -> {
                 level.encounter.left = |floats|::F32::from_u16(w);
                 level.encounter.bottom = |floats|::F32::from_u16(h);
@@ -251,14 +288,38 @@ public machine tick(level: @mutable Level, dt: f32) terminates? {
         false -> clamp(level.velocity_y - level.gravity * dt, -840.0, 720.0)
     };
     let y: f32 = level.position.y + vy * dt;
+    let roof: f32 = ceiling(level, x, 0) - 112.0;
     let landed: bool = y <= floor || (level.grounded && !launch);
     level.position.x = x;
-    level.position.y = match landed { true -> floor, false -> y };
-    level.velocity_y = match landed { true -> 0.0, false -> vy };
+    level.position.y = match landed { true -> floor, false -> clamp(y, floor, roof) };
+    level.velocity_y = match landed || (y >= roof && vy > 0.0) { true -> 0.0, false -> vy };
     level.grounded = landed;
     level.jump = false;
     sync(level, dx);
     interact(level, dt);
+}
+
+machine ceiling(level: @Level, x: f32, i: u64) -> f32 terminates? {
+    transition i < level.ceiling_count && i < 32 {
+        true -> {
+            let a: Point = level.ceilings[i].a;
+            let b: Point = level.ceilings[i].b;
+            transition x >= a.x && x <= b.x && b.x > a.x {
+                true -> (a.y + (b.y - a.y) * ((x - a.x) / (b.x - a.x))),
+                false -> ceiling(level, x, i + 1)
+            }
+        },
+        false -> level.height
+    }
+}
+
+public machine crossing(level: @Level) -> u16 {
+    transition !level.portal.locked && !level.encounter.active && level.right && !level.left
+        && level.position.x >= level.portal.low.x && level.position.x <= level.portal.high.x
+        && level.position.y >= level.portal.low.y && level.position.y <= level.portal.high.y {
+        true -> level.portal.destination,
+        false -> 0
+    }
 }
 
 machine interact(level: @mutable Level, dt: f32) terminates? {
@@ -277,6 +338,24 @@ machine interact(level: @mutable Level, dt: f32) terminates? {
             };
             |interactions|::update(@mutable level.objects, @mutable level.scene, actor, dt, false);
             |scrappy|::tick(@mutable level.encounter, @mutable level.scene, actor.x, actor.y, actor.facing_left, dt);
+            keep_below_roof(level);
+        },
+        false -> {}
+    }
+}
+
+// Scrappy normally hovers above the player. Lower the rendered sprite
+// under low terrain without changing the companion's follow target.
+machine keep_below_roof(level: @mutable Level) terminates? {
+    let id: u64 = level.encounter.actor.index;
+    transition level.encounter.joined && level.ceiling_count > 0 && id > 0 && id < 4096 {
+        true -> {
+            let left: f32 = ceiling(level, level.encounter.x - 38.0, 0);
+            let right: f32 = ceiling(level, level.encounter.x + 38.0, 0);
+            let low: f32 = match left < right { true -> left, false -> right };
+            let limit: f32 = (low - 68.0) * 0.5;
+            let y: f32 = level.scene.nodes[id].position.y;
+            level.scene.nodes[id].position.y = match y > limit { true -> limit, false -> y };
         },
         false -> {}
     }
