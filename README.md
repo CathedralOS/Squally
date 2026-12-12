@@ -358,8 +358,16 @@ can collect it once. Earlier SQP1 through SQP6 saves remain readable.
 
 With the Town Key, stand at the wooden door east of Lycan and press V
 to enter Elbridge. Press V inside the gate to return. Both crossings
-autosave. Walk right to activate the life stone and press R to recall
-the party. SQP8 keeps the guard roll, visit and checkpoint in 18 bytes.
+autosave. Walk east to hear Scrappy suggest borrowing a boat. Press
+Space or Enter to continue. The objective changes to “Find a ship.”
+The game saves the event when the dialogue opens, so reloading skips
+the conversation. Older profiles already past the trigger, inside the
+house or with the town stone activated resume with the new objective.
+
+Walk right to activate the life stone and press R to recall the party.
+SQP8 keeps the guard roll, visit and checkpoint in 18 bytes. SQP8 and
+SQP9 store the arrival event in bit 7 of byte 12 (zero-based), alongside
+the existing Hexus progress.
 Walk east past the stone to drop through the wind shaft onto the road
 by Gramps’s house. Press V at the shack to enter, then walk right and
 press V near Gramps. Space or Enter dismisses his warning. You can
@@ -398,8 +406,8 @@ audio, inventory and other menu destinations are pending.
 
 The Omega tests cover profile selection, map decoding, slopes, jump and
 landing, camera bounds, respawn, save validation, clip changes, looping,
-rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 99 scenarios.
-A nonzero exit identifies the failed trip. Codes 100–105 indicate a setup,
+rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 101 scenarios.
+A nonzero exit identifies the failed trip. Codes 1000–1005 indicate a setup,
 startup probe or cleanup failure. Each run uses
 isolated packs and saves. It exercises menu paths, slot isolation, restoration across launches,
 write failure and retry, damaged saves, deletion, slot reuse, recruitment,
@@ -426,7 +434,8 @@ edit, try a wrong answer, recruit Guano, walk back through the prison
 and cross the guild door in both directions. Guard trips check recruitment,
 Shift and target requirements, dialogue blocking, autosave and repeat
 attempts after reloading. Elbridge tests cover the lock, both directions
-through the gate, the lower road, the cliff blocking the climb back up,
+through the gate, Scrappy’s one-time dialogue and autosave, the lower
+road, the cliff blocking the climb back up,
 and recall to the town stone before and after relaunch. The house tests
 cover both doorways, resuming inside, repeating Gramps’s warning and
 blocking movement until the player dismisses it.
