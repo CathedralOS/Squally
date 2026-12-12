@@ -715,6 +715,11 @@ SQA3 to change draw order between clips while reusing part textures.
 The Warrior uses SQAB to keep AttackThrow and ThrowItem separate.
 The guild, prison and gauntlet maps embed SQAI rigs for stationary residents
 and SQAW rigs for pacing characters. Idle and Walk share part textures.
+Residents wait 0.5 to 4 seconds before their first walk. A conversation
+pauses the speaker’s patrol. The importer preserves `face-squally` and
+its alias `look-at-squally` in record 101. On the temple road Chiron
+turns toward Squally, as does Merlin in the sanctum. Patrols and scripted
+movement keep control of the character’s direction while active.
 The horse’s SQAP rig also preserves the different draw order of each clip.
 The high trail lever uses an SQAL rig with Idle, PullBack and Reset clips.
 Draw order within a clip stays fixed. Nonlinear curves are pending.
