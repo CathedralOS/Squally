@@ -96,7 +96,9 @@ The app reads `title.rgba`, `save-select.rgba`, `squally.sqa`, `dummy.sqa`, `orc
 `elbridge-rear.sqm`, `liana-entrance.sqm`, `liana.sqm`, `elbridge-upper.sqm`,
 `elbridge-east.sqm`, `zone-2-0.sqm`, `zone-2-0-chest.sqm` and `zone-2-0-trail.sqm`
 from its working directory. Game exit codes 30 through 50 identify a
-map decoding failure in the order listed above.
+map decoding failure in the order listed above. Codes 60 through 65
+identify animation decoding failures for Squally, the dummy, Orc Grunt,
+Troll, Guano and Ogre respectively.
 The Omega menu packer uses Windows GDI+ to resize PNG layers and draw
 English labels. It publishes each pack from a temporary file. Exit codes
 4 and 6 indicate a rendering or input error for the title and selector
@@ -445,6 +447,12 @@ The editor pauses the timer. Surviving enemies take turns responding
 to punches. Victory autosaves. Quitting mid-fight restarts the encounter
 on Continue.
 
+The Ogre awards 2–4 IOUs and draws once or twice from each of the
+tier-one alchemy and smithing pools. A draw can miss. Each pool removes
+successful picks, so this encounter can award up to four distinct
+materials. The Grunt has no separate drop pool. Hold I to review the
+payout, both chests and the total IOU balance.
+
 Walk east past the potion totem and press V at
 the lever by the far wall. Once the three sections rise, walk left to
 Bridge C and press V to cross to the eastern bank. Press V there to
@@ -480,8 +488,8 @@ rerolling them.
 
 Collecting the cavern IOU before opening the island chest uses 26-byte SQPE. The
 chest mask can be zero until the chest opens. Byte 24 holds the pickup
-flag and byte 25 its complement. The balance comes from the collected
-drop, so loading a profile never grants it a second time.
+flag and byte 25 its complement. The wallet adds this pickup to any high trail
+payout each time it reconstructs the balance.
 
 Opening the island chest autosaves a 30-byte SQPF record. Bytes 26–27
 store its item and opened flags. Bytes 28–29 store their complements.
@@ -492,16 +500,19 @@ Raising Bridge C before defeating the Ogre writes a 30-byte SQPG record. Bit 1 o
 keeps both ends open and bit 0 still records the IOU. Both chest fields
 are optional. Older profiles start with the bridge lowered.
 
-Defeating both enemies on the high trail writes SQPH. This keeps the
-30-byte layout and sets bit 2 of byte 24. The bridge and fight flags are
-independent. The order in which you complete them does not matter.
+Older SQPH profiles store victory in bit 2 of byte 24. They keep the
+encounter cleared and retain their original inventory. New victories
+write 34-byte SQPI records. Bytes 30–31 store the ten material flags in
+bits 0–9 and the IOU award in bits 10–12. Bytes 32–33 store their
+complements. Both the bridge and victory flags survive either order of
+completion. Loading restores the exact payout without another roll.
 
 The lower wind tunnel, drops from the upper street, the docks,
 the rest of Sullen Forest, the rest of Elriel’s quest,
 the palace’s other exits, wind editing, foreground cells with
 depth fading, deck editing, general inventory and other pickpocket
 targets are pending.
-Combat takes place at the encounter point. Enemy patrols and loot are pending.
+Combat takes place at the encounter point. Enemy patrols and loot for earlier encounters are pending.
 
 Omega interpolates part positions, scales and shortest-arc rotations
 into a contiguous span of nodes. The title uses a mirrored, half-speed
@@ -529,7 +540,7 @@ audio, inventory and other menu destinations are pending.
 
 The Omega tests cover profile selection, map decoding, slopes, jump and
 landing, camera bounds, respawn, save validation, clip changes, looping,
-rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 189 scenarios.
+rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 191 scenarios.
 A nonzero exit identifies the failed trip. Codes 1000–1005 indicate a setup,
 startup probe or cleanup failure. Each run uses
 isolated packs and saves. It exercises menu paths, slot isolation, restoration across launches,
@@ -587,3 +598,5 @@ check both locked entrances, lever autosave, crossing both ways after
 reload, the eastern bank boundary and recall to the island. The group
 fight trips check defeat, mid-fight reload, both hacks, victory autosave,
 walking past the cleared encounter and raising the bridge afterward.
+They compare the payout across reloads and check both a legacy victory
+and a new victory with two chests and the cavern IOU.
