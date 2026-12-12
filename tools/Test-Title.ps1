@@ -59,12 +59,16 @@ try {
 # Run real saves only against copies of the packs in a disposable directory.
 New-Item -ItemType Directory -Path $fixture | Out-Null
 try {
-    foreach ($pack in 'title.rgba','save-select.rgba','squally.sqa','dummy.sqa','zone-1-0.sqm','zone-1-1.sqm','zone-1-2.sqm') {
+    foreach ($pack in 'title.rgba','save-select.rgba','squally.sqa','dummy.sqa','orc.sqa','zone-1-0.sqm','zone-1-1.sqm','zone-1-2.sqm') {
         Copy-Item -LiteralPath (Join-Path $directory $pack) -Destination $fixture
     }
     $first = Join-Path $fixture 'omega-1.sqp'
-    foreach ($trip in 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23) {
-        if ($trip -ge 22) {
+    foreach ($trip in 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26) {
+        if ($trip -eq 24 -or $trip -eq 26) {
+            # X 8430 at the orc with the ridge stone and dummy victory.
+            [IO.File]::WriteAllBytes($first, [byte[]](83,81,80,50,238,32,17,223,251,4))
+        }
+        if ($trip -in 22,23) {
             # Start before the swings or under the longest ceiling swing.
             $x = if ($trip -eq 22) { 1580 } else { 2820 }
             $lo = $x % 256
@@ -143,6 +147,47 @@ try {
             Send-TitleMessage $window 514 160 414
             Start-Sleep -Milliseconds 450
             if ($game.HasExited) { throw "Title controls active behind selector on trip $trip" }
+            if ($trip -ge 24) {
+                Send-TitleClick $window 480 174
+                Start-Sleep -Milliseconds 400
+                if ($trip -eq 25) {
+                    if (![TitleTest]::PostMessage($window, 256, 68, 0)) { throw 'Walk failed' }
+                    Start-Sleep -Milliseconds 2850
+                    if (![TitleTest]::PostMessage($window, 257, 68, 0)) { throw 'Release failed' }
+                } else {
+                    if (![TitleTest]::PostMessage($window, 256, 32, 0)) { throw 'First strike failed' }
+                    if ($trip -eq 24) {
+                        Start-Sleep -Milliseconds 750
+                        # Incorrect answer, backspace and apply dec while the flask is in flight.
+                        foreach ($key in 9,83,13,8,68,69,67,13) {
+                            if (![TitleTest]::PostMessage($window, 256, $key, 0)) { throw 'Flask input failed' }
+                            Start-Sleep -Milliseconds 45
+                        }
+                        Start-Sleep -Milliseconds 5400
+                    } else {
+                        # Leave the flask alone and trade turns until the party falls.
+                        Start-Sleep -Milliseconds 6200
+                        foreach ($turn in 1,2,3) {
+                            if (![TitleTest]::PostMessage($window, 256, 32, 0)) { throw 'Turn failed' }
+                            Start-Sleep -Milliseconds 1550
+                        }
+                        Start-Sleep -Milliseconds 1900
+                    }
+                }
+                if (![TitleTest]::PostMessage($window, 16, 0, 0)) { throw 'Close failed' }
+                if (!$game.WaitForExit(10000) -or $game.ExitCode -ne 0) { throw 'Orc exit failed' }
+                $saved = [IO.File]::ReadAllBytes($first)
+                $at = [BitConverter]::ToUInt16($saved,4)
+                if ($saved[8] -ne 251) { throw 'Lost ridge or dummy progress' }
+                if ($trip -eq 26) {
+                    if ($saved.Length -ne 10 -or $at -ne 6630) { throw "Orc defeat failed at X=$at" }
+                } elseif ($saved.Length -ne 12 -or $saved[3] -ne 51 -or $saved[10] -ne 1 -or $saved[11] -ne 254) {
+                    throw 'Orc victory missing'
+                }
+                if ($trip -eq 25 -and $at -lt 9850) { throw "Failed to reach lanterns at X=$at" }
+                Write-Output "Orc trip $trip passed at X=$at"
+                continue
+            }
             if ($trip -ge 22) {
                 Send-TitleClick $window 480 174
                 Start-Sleep -Milliseconds 400
@@ -429,7 +474,7 @@ try {
         }
     }
 } finally {
-    foreach ($name in 'title.rgba','save-select.rgba','squally.sqa','dummy.sqa','zone-1-0.sqm','zone-1-1.sqm','zone-1-2.sqm','omega-1.sqp','omega-2.sqp','omega-3.sqp') {
+    foreach ($name in 'title.rgba','save-select.rgba','squally.sqa','dummy.sqa','orc.sqa','zone-1-0.sqm','zone-1-1.sqm','zone-1-2.sqm','omega-1.sqp','omega-2.sqp','omega-3.sqp') {
         $path = Join-Path $fixture $name
         if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path }
         if (Test-Path -LiteralPath "$path.tmp") { Remove-Item -LiteralPath "$path.tmp" }

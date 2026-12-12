@@ -17,13 +17,14 @@ data Frame {
 }
 
 data Clip {
+    order: [u8; 32];
     length: f32;
     count: u64;
     keys: [Frame; 16];
 }
 
 // A single set of part textures is shared by all instances of the rig.
-// The packer validates a common, stable timeline order for these clips.
+// SQA2 uses a common part order. SQA3 supplies a permutation per clip.
 public data Rig {
     count: u64;
     sprites: [|sprites|::SpriteHandle; 32];
@@ -50,7 +51,7 @@ requires bytes.length >= 2 && at <= bytes.length - 2 {
 }
 
 public machine load(rig: @mutable Rig, arena: @mutable |sprites|::SpriteArena, pool: @mutable [u32], bytes: @[u8]) -> bool terminates? {
-    transition bytes.length >= 6 && bytes[0] == 83 && bytes[1] == 81 && bytes[2] == 65 && bytes[3] == 50 {
+    transition bytes.length >= 6 && bytes[0] == 83 && bytes[1] == 81 && bytes[2] == 65 && (bytes[3] == 50 || bytes[3] == 51) {
         true -> {
             rig.count = word(bytes, 4) as u64;
             transition rig.count > 0 && rig.count <= 32 {
@@ -95,11 +96,35 @@ machine clips(rig: @mutable Rig, bytes: @[u8], at: u64, c: u64) -> bool terminat
             rig.clips[c].length = |floats|::F32::from_u16(duration);
             rig.clips[c].count = count as u64;
             transition count > 0 && count <= 16 && duration > 0 {
-                true -> frame(rig, bytes, at + 4, c, 0, -1.0),
+                true -> order(rig, bytes, at + 4, c, 0),
                 false -> false
             }
         },
         _ -> false
+    }
+
+    machine order(rig: @mutable Rig, bytes: @[u8], at: u64, c: u64, i: u64) -> bool terminates?
+    requires c < 4 {
+        transition {
+            i == rig.count -> frame(rig, bytes, at, c, 0, -1.0),
+            i < 32 && bytes.length > 3 && bytes[3] == 50 -> {
+                rig.clips[c].order[i] = i as u8;
+                transition { _ -> order(rig, bytes, at, c, i + 1) }
+            },
+            i < 32 && at < bytes.length && (bytes[at] as u64) < rig.count && fresh(@rig.clips[c], i, bytes[at]) -> {
+                rig.clips[c].order[i] = bytes[at];
+                transition { _ -> order(rig, bytes, at + 1, c, i + 1) }
+            },
+            _ -> false
+        }
+    }
+
+    machine fresh(clip: @Clip, n: u64, id: u8) -> bool terminates? {
+        transition {
+            n == 0 -> true,
+            n <= 32 && clip.order[n - 1] != id -> fresh(clip, n - 1, id),
+            _ -> false
+        }
     }
 
     machine frame(rig: @mutable Rig, bytes: @[u8], at: u64, c: u64, k: u64, previous: f32) -> bool terminates?
@@ -217,8 +242,9 @@ requires c < 4 && k < 16 && next < 16 {
             let index: u64 = first + i;
             let scale: f32 = style.scale;
             let sign: f32 = match flipped { true -> -1.0, false -> 1.0 };
-            scene.nodes[index].sprite = rig.sprites[i];
-            scene.nodes[index].opacity = match (rig.equipment[i] && !style.equipped) || part.sx <= 0.0 || part.sy <= 0.0 { true -> 0, false -> 255 };
+            let source: u64 = (rig.clips[c].order[i] as u64) % 32;
+            scene.nodes[index].sprite = rig.sprites[source];
+            scene.nodes[index].opacity = match (rig.equipment[source] && !style.equipped) || part.sx <= 0.0 || part.sy <= 0.0 { true -> 0, false -> 255 };
             scene.nodes[index].position.x = sign * part.x * scale;
             scene.nodes[index].position.y = part.y * scale + style.offset_y;
             scene.nodes[index].flip_x = flipped;

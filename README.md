@@ -69,7 +69,7 @@ omega squally/build.omg
 Start-Process ./squally/build/omega-program.exe -WorkingDirectory ./squally/build
 ```
 
-The app reads `title.rgba`, `save-select.rgba`, `squally.sqa`, `dummy.sqa`,
+The app reads `title.rgba`, `save-select.rgba`, `squally.sqa`, `dummy.sqa`, `orc.sqa`,
 `zone-1-0.sqm`, `zone-1-1.sqm` and `zone-1-2.sqm` from
 its working directory. The packers use Windows System.Drawing to resize
 the PNG layers and bake English labels into menu buttons. The generated
@@ -103,7 +103,7 @@ The forest packer reads `Zone_1_0.tmx` through `Zone_1_2.tmx`, extracts the
 floor and ceiling edges, and prepares textured terrain and individual decor
 sprites. It also reads Squally's Spriter rig and packs the Idle, Walk,
 Jump and AttackOverworldPunch keyframes with one texture per part. Rebuild
-the SQM3 maps and SQA2 motion packs with `Prepare-Forest.ps1`. The packer
+the SQM3 maps and SQA2/SQA3 motion packs with `Prepare-Forest.ps1`. The packer
 also reads English quest text from `Data/Strings` beside `Resources`.
 
 Regenerate all three maps together when upgrading from SQM2. SQM3 assigns
@@ -165,7 +165,6 @@ After defeating the dummy, walk right into Zone 1-2. Walk left through
 the west edge to return near the east exit of Zone 1-1. The save tracks
 each zone's life stone separately. Activate the stone at the top of the
 ridge before dropping to the lower path. Press R to get back up.
-The orc encounter and exit to Zone 1-3 are still pending.
 
 At the swings, press Tab to pause. Use Left for the ceiling group or
 Right for the floor group. Enter an angle from 0 to 359 with the number
@@ -179,11 +178,25 @@ This build groups the five ceiling swings and four floor swings by type.
 Each swing keeps its own timing and a contiguous span of scene nodes.
 The animated endpoints drive circle and rotated rectangle collision tests.
 
+On the lower path, press Space to punch the orc. When the flask appears,
+press Tab to pause, type `dec` and press Enter. Each remaining pulse
+removes one health point. Apply the edit before the first pulse to
+reverse all eight. If the orc survives, wait for its counterattack and
+press Space on your turn. The orc has 11 health and one flask. Squally
+deals three damage per punch here. Counterattacks cycle through four,
+three and five damage. These values and turn timing are provisional.
+
+Winning lights the lantern gate. Travel into Zone 1-3 is pending.
+The next save upgrades the slot to SQP3, preserving the dummy and orc
+victories separately. The loader still accepts SQP1 and SQP2 saves.
+Combat takes place at the encounter point. Patrols and loot are pending.
+
 Omega interpolates part positions, scales and shortest-arc rotations
 into a contiguous span of nodes. The title uses a mirrored, half-speed
 Idle with a wooden wand. In the forest, Jump plays while rising. Idle or
-Walk resumes on descent. These clips share one part order. The packer
-does not support arbitrary timeline swaps or nonlinear curves yet.
+Walk resumes on descent. SQA2 clips share one part order. The orc uses
+SQA3 to change draw order between clips while reusing part textures.
+Draw order within a clip stays fixed. Nonlinear curves are pending.
 
 Omega preloads three forest node arenas. Menus, rigs and maps share a
 112 MiB sprite pool. Loading reuses a 32 MiB staging buffer. Movement,
@@ -205,4 +218,5 @@ zone transitions, automatic checkpoint saves, recall after relaunch,
 editing the puzzle answer, crossing the corridor, defeat recovery,
 the training battle, walking past the defeated dummy after relaunch,
 both directions of the Zone 1-2 crossing, recall from the lower path,
-angle editing, crossing the swings and respawning after contact.
+angle editing, crossing the swings, respawning after contact, reversing
+the flask, reaching the lantern gate after relaunch and losing the orc fight.

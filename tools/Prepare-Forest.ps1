@@ -127,15 +127,21 @@ function Get-Parts($Clip, $Pose) {
     }
 }
 
-function Write-Motion([bool]$Enemy) {
+function Write-Motion([string]$Actor) {
+    $Enemy = $Actor -ne 'squally'
     $dir = if ($Enemy) { "$art/Entities/Misc/EndianForest/TrainingDummy" } else { "$art/Entities/Squally" }
     $names = if ($Enemy) { 'Idle','Walk','AttackCast','Death' } else { 'Idle','Walk','Jump','AttackOverworldPunch' }
+    if ($Actor -eq 'orc') {
+        $dir = "$art/Entities/Enemies/EndianForest/OrcGrunt"
+        $names = 'Idle','ThrowItem','Attack','Death'
+    }
     [xml]$rig = Get-Content "$dir/Animations.scml" -Raw
     $clips = foreach ($name in $names) {
         $rig.spriter_data.entity.animation | Where-Object name -eq $name
     }
     $parts = @(Get-Parts $clips[0] $clips[0].mainline.key[0])
-    $writer.Write([Text.Encoding]::ASCII.GetBytes('SQA2'))
+    $format = if ($Actor -eq 'orc') { 'SQA3' } else { 'SQA2' }
+    $writer.Write([Text.Encoding]::ASCII.GetBytes($format))
     $writer.Write([uint16]$parts.Count)
     foreach ($part in $parts) {
         $image = [Drawing.Bitmap]::new($part.Path)
@@ -150,13 +156,22 @@ function Write-Motion([bool]$Enemy) {
         $duration = [Math]::Max([int]$clip.length, 1 + [int]$clip.mainline.key[-1].time)
         $writer.Write([uint16]$duration)
         $writer.Write([uint16]$clip.mainline.key.Count)
+        $order = $parts
+        if ($format -eq 'SQA3') {
+            $order = @(Get-Parts $clip $clip.mainline.key[0])
+            $indices = @($order | ForEach-Object { [Array]::IndexOf($parts.Path,$_.Path) })
+            if ($indices.Count -ne $parts.Count -or ($indices | Sort-Object -Unique).Count -ne $parts.Count -or $indices -contains -1) {
+                throw "Invalid sprite order for $Actor $($clip.name)"
+            }
+            foreach ($index in $indices) { $writer.Write([byte]$index) }
+        }
         foreach ($key in $clip.mainline.key) {
             $writer.Write([uint16]$key.time)
             $pose = @(Get-Parts $clip $key)
             if ($pose.Count -ne $parts.Count) { throw 'Part count changed' }
             for ($i=0; $i -lt $parts.Count; $i++) {
                 $p = $pose[$i]
-                if ($parts[$i].Path -ne $p.Path) { throw 'Part order changed' }
+                if ($order[$i].Path -ne $p.Path) { throw 'Part order changed' }
                 $degrees = (($p.Angle % 360) + 360) % 360
                 foreach ($field in ($p.X*64+32768),($p.Y*64+32768),($p.SX*4096),($p.SY*4096),($degrees*100)) {
                     $writer.Write([uint16]$field)
@@ -217,8 +232,8 @@ function Write-PuzzlePanel([string]$InputText, [string]$Hint, [int]$Kind = 20, [
         $g.Clear([Drawing.Color]::FromArgb(250,10,26,32))
         $g.TextRenderingHint = 'AntiAliasGridFit'
         $g.FillRectangle([Drawing.Brushes]::SpringGreen,0,0,520,3)
-        $title = if ($Kind -eq 22) { 'TRAINING HEAL' } else { 'FOREST TRAPS' }
-        $task = if ($Kind -eq 22) { 'Change add to sub to reverse the healing effect.' } else { 'Pause the corridor timers for 12 seconds.' }
+        $title = if ($Kind -eq 22) { 'HEALING EFFECT' } else { 'FOREST TRAPS' }
+        $task = if ($Kind -eq 22) { 'Reverse the effect to drain health with each pulse.' } else { 'Pause the corridor timers for 12 seconds.' }
         if ($Kind -eq 24) {
             $title = "$Group SWINGS"
             $task = 'Choose an angle for 20 seconds. Left / Right changes group.'
@@ -233,26 +248,42 @@ function Write-PuzzlePanel([string]$InputText, [string]$Hint, [int]$Kind = 20, [
     } finally { $small.Dispose(); $code.Dispose(); $font.Dispose(); $g.Dispose(); $image.Dispose() }
 }
 
-function Write-Training {
-    $trigger = $map.objectgroup.object | Where-Object { $_.name -eq 'trigger' -and $_.properties.property.value -contains 'spot-training-dummy' }
-    $dummy = $map.objectgroup.object | Where-Object name -eq 'training-dummy'
-    if (!$trigger -or !$dummy -or ($dummy.properties.property | Where-Object name -eq 'send-event').value -ne 'event-door-open' -or
-        ($props | Where-Object name -eq 'listen-event').value -ne 'event-door-open') { throw 'Missing dummy door event' }
+function Write-Battle([bool]$Orc) {
+    $key = if ($Orc) { 'orc-grunt' } else { 'training-dummy' }
+    $tag = if ($Orc) { 26 } else { 21 }
+    $gate = if ($Orc) { 'edge-lantern-gate' } else { 'edge-portal' }
+    $trigger = $map.objectgroup.object | Where-Object { $_.name -eq 'trigger' -and $_.properties.property.value -contains "spot-$key" }
+    $enemy = $map.objectgroup.object | Where-Object name -eq $key
+    $door = $map.objectgroup.object | Where-Object name -eq $gate
+    if (!$trigger -or !$enemy -or ($enemy.properties.property | Where-Object name -eq 'send-event').value -ne 'event-door-open' -or
+        ($door.properties.property | Where-Object name -eq 'listen-event').value -ne 'event-door-open') { throw "Missing $key door event" }
     $top = $height - [double]$trigger.y
-    foreach ($field in 21,$trigger.x,([double]$trigger.x+[double]$trigger.width),($top-[double]$trigger.height),$top,([double]$dummy.x+[double]$dummy.width/2),($height-[double]$dummy.y-[double]$dummy.height/2)) {
+    foreach ($field in $tag,$trigger.x,([double]$trigger.x+[double]$trigger.width),($top-[double]$trigger.height),$top,([double]$enemy.x+[double]$enemy.width/2),($height-[double]$enemy.y-[double]$enemy.height/2)) {
         $writer.Write([uint16][double]$field)
     }
     $intro = "$Resources/../Data/Strings/Platformer/Quests/EndianForest/Intro"
-    $line = (Get-Content "$intro/N_TrainingDummySpotted.json" -Raw -Encoding UTF8 | ConvertFrom-Json).en
+    $page = if ($Orc) { 'V_OrcGruntSpotted' } else { 'N_TrainingDummySpotted' }
+    $line = (Get-Content "$intro/$page.json" -Raw -Encoding UTF8 | ConvertFrom-Json).en
     Write-Dialogue 'Scrappy' $line 'Helpers/EndianForest/Scrappy' 'Move closer to begin.' 22
     $line = (Get-Content "$intro/Z_HackerModeCombat.json" -Raw -Encoding UTF8 | ConvertFrom-Json).en.Replace('%s1','Tab')
     $split = $line.LastIndexOf('Press')
     Write-Dialogue 'Scrappy' $line.Substring(0,$split) 'Helpers/EndianForest/Scrappy' $line.Substring($split) 22
-    foreach ($text in 'add','s_','su_','sub') {
-        Write-PuzzlePanel $text 'Each pulse restores 255 health.' 22
+    # Only the short editable line changes between keystrokes.
+    $words = if ($Orc) { 'inc','d_','de_','dec','Retry' } else { 'add','s_','su_','sub','Retry' }
+    foreach ($text in $words) {
+        $image = [Drawing.Bitmap]::new(96,36)
+        $g = [Drawing.Graphics]::FromImage($image)
+        $code = [Drawing.Font]::new('Consolas',23,[Drawing.FontStyle]::Bold,[Drawing.GraphicsUnit]::Pixel)
+        try {
+            $g.TextRenderingHint = 'AntiAliasGridFit'
+            $g.DrawString($text,$code,[Drawing.Brushes]::SpringGreen,0,0)
+            Write-Layer $image 22 0 0 0
+        } finally { $code.Dispose(); $g.Dispose(); $image.Dispose() }
     }
-    Write-PuzzlePanel '_' 'Try again. Type S, U, B in order, then press Enter.' 22
-    foreach ($mode in 'Your turn     /     Space to punch','Training Heal     /     +255','Training Heal     /     -255','Victory     /     East exit unlocked','Cursed Training Dummy') {
+    $heal = if ($Orc) { 'Flask     /     +1' } else { 'Training Heal     /     +255' }
+    $drain = if ($Orc) { 'Flask     /     -1' } else { 'Training Heal     /     -255' }
+    $title = if ($Orc) { 'Orc Grunt' } else { 'Cursed Training Dummy' }
+    foreach ($mode in 'Your turn     /     Space to punch',$heal,$drain,'Victory     /     East exit unlocked',$title) {
         $image = [Drawing.Bitmap]::new(300,44)
         $g = [Drawing.Graphics]::FromImage($image)
         $font = [Drawing.Font]::new('Segoe UI',16,[Drawing.FontStyle]::Bold,[Drawing.GraphicsUnit]::Pixel)
@@ -267,6 +298,8 @@ function Write-Training {
     $g = [Drawing.Graphics]::FromImage($image)
     try { $g.Clear([Drawing.Color]::Coral); Write-Layer $image 22 0 0 0 }
     finally { $g.Dispose(); $image.Dispose() }
+    Write-PuzzlePanel '' 'Change add to sub or inc to dec.' 22
+    if ($Orc) { Write-Decor 'Items/Consumables/Potions/HealthFlaskIncrement' 22 0 0 0 }
 }
 
 function Write-Corridor {
@@ -504,12 +537,12 @@ function Write-Zone([int]$Zone) {
         }
         if ($Zone -eq 1) {
             Write-Corridor
-            Write-Training
+            Write-Battle $false
             $return = $map.objectgroup.object | Where-Object { $_.name -eq 'spawn' -and $_.properties.property.value -contains 'left' }
             if (!$return) { throw 'Missing return spawn' }
             foreach ($field in 23,([double]$return.x+[double]$return.width/2),0,0,0,0,0) { $writer.Write([uint16]$field) }
         }
-        if ($Zone -eq 2) { Write-Swings }
+        if ($Zone -eq 2) { Write-Swings; Write-Battle $true }
         if ($Zone -ge 1) {
             $heal = @(Get-ChildItem "$art/FX/Heal/Heal_*.png" | Sort-Object Name)
             if ($heal.Count -ne 23) { throw 'Expected 23 life stone frames' }
@@ -526,6 +559,15 @@ function Write-Zone([int]$Zone) {
                     Write-Decor "Decor/$($obj.name)" $kind $x $y $z ([double]$obj.rotation) ([double]$obj.width) ([double]$obj.height)
                 } elseif ($obj.type -eq 'terrain') {
                     if ($obj.id -eq $terrain.id) { Write-Terrain } else { Write-Overhang $obj }
+                }
+                elseif ($obj.name -eq 'edge-lantern-gate') {
+                    if (($obj.properties.property | Where-Object name -eq 'map').value -ne 'EndianForest/Zone_1_3') { throw 'Unexpected lantern route' }
+                    $top = $height - [double]$obj.y
+                    foreach ($field in 28,$obj.x,($top-[double]$obj.height),([double]$obj.x+[double]$obj.width),$top,3,1) {
+                        $writer.Write([uint16][double]$field)
+                    }
+                    Write-Decor 'Objects/Doors/LanternGate/LanternRight' 27 ($x-40) ($y+24) 0
+                    Write-Decor 'Objects/Doors/LanternGate/LanternRight' 27 ($x+56) ($y-8) 0
                 }
                 elseif ($obj.name -eq 'help-totem-hacking') {
                     Write-Decor 'Objects/Interactive/Help/HelpTotem' 5 $x $y 0
@@ -601,11 +643,11 @@ try {
     Write-Zone 2
 } finally { $hash.Dispose() }
 
-foreach ($name in 'squally','dummy') {
+foreach ($name in 'squally','dummy','orc') {
     $stream = [IO.MemoryStream]::new()
     $writer = [IO.BinaryWriter]::new($stream)
     try {
-        Write-Motion ($name -eq 'dummy')
+        Write-Motion $name
         [IO.File]::WriteAllBytes((Join-Path $dest "$name.sqa"),$stream.ToArray())
     } finally { $writer.Dispose(); $stream.Dispose() }
 }
