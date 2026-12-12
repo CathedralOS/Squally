@@ -627,6 +627,7 @@ function Write-Mage($Object, $X, $Y, $Z) {
     $kind = 32
     if ($Zone -eq 6 -and $Object.name -eq 'alder' -and $Object.properties.property.value -contains 'beat-tutorial-A') { $kind = 38 }
     if ($Zone -eq 7 -and $Object.name -eq 'aster' -and $Object.properties.property.value -contains 'beat-tutorial-B') { $kind = 39 }
+    if ($Zone -eq 8 -and $Object.name -eq 'necron' -and $Object.properties.property.value -contains 'beat-tutorial-C') { $kind = 40 }
     if ($Object.name -in 'marcel','sarude') {
         $quest = if ($Object.name -eq 'sarude') { 'talk-to-sarude' } else { 'mages-guild' }
         $props = $Object.properties.property
@@ -696,7 +697,7 @@ function Write-Door($Object, $X, $Y) {
         $to = 6
         $hint = 'V   Enter the gauntlet'
         Write-FrostPortal $X $Y
-    } elseif ($Zone -in 6,7 -and $target -eq "MagesGuild/Mages_Gauntlet_$($Zone-4)" -and $transition -eq 'main') {
+    } elseif ($Zone -in 6,7,8 -and $target -eq "MagesGuild/Mages_Gauntlet_$($Zone-4)" -and $transition -eq 'main') {
         $to = $Zone+1
         $hint = 'V   Next challenge'
         Write-FrostPortal $X $Y
@@ -715,6 +716,7 @@ function Write-Zone([int]$Zone) {
         6 { 'MagesGuild/Mages_Gauntlet_1' }
         7 { 'MagesGuild/Mages_Gauntlet_2' }
         8 { 'MagesGuild/Mages_Gauntlet_3' }
+        9 { 'MagesGuild/Mages_Gauntlet_4' }
         default { "EndianForest/Zone_1_${Zone}" }
     }
     [xml]$tmx = Get-Content "$Resources/Public/Platformer/Maps/$name.tmx" -Raw
@@ -899,7 +901,7 @@ function Write-Zone([int]$Zone) {
                 }
                 elseif ($obj.name -eq 'squally') {
                     if ($Zone -ge 1) {
-                        $entrance = if ($Zone -in 1,4,5,6,7,8) { 'main' } else { 'right' }
+                        $entrance = if ($Zone -in 1,4,5,6,7,8,9) { 'main' } else { 'right' }
                         $spawn = $layer.object | Where-Object { $_.name -eq 'spawn' -and $_.properties.property.value -contains $entrance }
                         if (!$spawn) { throw "Missing spawn $entrance" }
                         $x = [double]$spawn.x + [double]$spawn.width/2
@@ -914,7 +916,8 @@ function Write-Zone([int]$Zone) {
         }
         if ($Zone -eq 6) { Write-Hexus 'Alder' }
         if ($Zone -eq 7) { Write-Hexus 'Aster' }
-        if ($Zone -in 6,7,8) { Write-Hint 0 0 'R   Return to Sarude' 36 }
+        if ($Zone -eq 8) { Write-Hexus 'Necron' }
+        if ($Zone -in 6,7,8,9) { Write-Hint 0 0 'R   Return to Sarude' 36 }
         if ($stream.Length -ge 33554432) { throw "Map size $($stream.Length) exceeds staging buffer" }
         $fileName = switch ($Zone) {
             4 { 'mages-guild.sqm' }
@@ -922,6 +925,7 @@ function Write-Zone([int]$Zone) {
             6 { 'gauntlet-1.sqm' }
             7 { 'gauntlet-2.sqm' }
             8 { 'gauntlet-3.sqm' }
+            9 { 'gauntlet-4.sqm' }
             default { "zone-1-$Zone.sqm" }
         }
         [IO.File]::WriteAllBytes((Join-Path $dest $fileName),$stream.ToArray())
@@ -947,6 +951,7 @@ try {
         Write-Zone 6
         Write-Zone 7
         Write-Zone 8
+        Write-Zone 9
     } finally {
         if ($marbleBrush) { $marbleBrush.Dispose() }
         foreach ($image in $marble.Values) { $image.Dispose() }
