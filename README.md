@@ -94,8 +94,8 @@ The app reads `title.rgba`, `save-select.rgba`, `squally.sqa`, `dummy.sqa`, `orc
 `gauntlet-entrance.sqm`, `gauntlet-1.sqm`, `gauntlet-2.sqm`, `gauntlet-3.sqm`,
 `gauntlet-4.sqm`, `mages-prison.sqm`, `elbridge.sqm`, `gramps.sqm`,
 `elbridge-rear.sqm`, `liana-entrance.sqm`, `liana.sqm`, `elbridge-upper.sqm`,
-`elbridge-east.sqm` and `zone-2-0.sqm`
-from its working directory. Game exit codes 30 through 48 identify a
+`elbridge-east.sqm`, `zone-2-0.sqm` and `zone-2-0-chest.sqm`
+from its working directory. Game exit codes 30 through 49 identify a
 map decoding failure in the order listed above.
 The Omega menu packer uses Windows GDI+ to resize PNG layers and draw
 English labels. It publishes each pack from a temporary file. Exit codes
@@ -130,7 +130,7 @@ if the write fails. Forced exits can lose progress since the last save.
 The forest packer reads `Zone_1_0.tmx` through `Zone_1_3.tmx`, seven
 guild maps, the three streets and eastern slope of `Town_Main.tmx`,
 `Home_Gramps.tmx`, `Town_Liana_Entrance.tmx`, `Town_Liana.tmx` and the first
-path in `Zone_2_0.tmx`. It extracts the
+path and rear chest route in `Zone_2_0.tmx`. It extracts the
 floor and ceiling edges and prepares terrain and decor sprites. It reads
 Spriter `Animations.scml` files for all five
 standalone characters and the residents embedded in the maps. It resolves
@@ -141,10 +141,10 @@ ordered object references and fixed-point decimal attributes. Rebuild the
 maps and motion packs together with the forest commands above. The packer
 also reads English quest text from `Data/Strings` beside `Resources`.
 
-Regenerate all nineteen maps together after updating the packer. SQM3 assigns
+Regenerate all twenty maps together after updating the packer. SQM3 assigns
 a texture ID on first use in zone order. Later layers reference that ID
 and retain their own transform. The loader checks dimensions and an
-eight-byte fingerprint before reusing a sprite handle. Keep the nineteen
+eight-byte fingerprint before reusing a sprite handle. Keep the twenty
 maps from the same build together. Profile saves are independent.
 
 The Omega packer reads Tiled object groups directly from the source TMX
@@ -156,7 +156,7 @@ and the Hexus boards, cards and lessons.
 
 Each pack is published from a temporary file. Exit codes 4 through 8
 identify failures for Squally, the dummy, the orc, the troll and Guano
-in that order. Codes 10 through 28 identify the failed map in load order.
+in that order. Codes 10 through 29 identify the failed map in load order.
 After correcting the source assets, rerun the forest packer to regenerate the full set.
 
 Bit 14 of the SQM3 record tag marks compressed sprites. The payload starts
@@ -416,12 +416,25 @@ autosaves at the destination spawn. On the slope, R recalls the party
 to the activated town stone. In the forest, walk past the first life
 stone to activate it and use R to recall the party there.
 
+Press V near the first ledge to cross to the rear path. Walk left up
+the slope and press V beside the chest. Hold I to review its contents.
+The chest draws three to five times from a combined tier-one pool of
+alchemy materials, smithing materials and potions. Each draw tries items
+in shuffled order until one succeeds or all fail. The same chest cannot
+award an item twice. Return at the crossing or press R to recall the
+party to the activated forest stone.
+
 SQPC extends the town record to 20 bytes in the palace, on the upper
 street, on the hill or after receiving directions or finishing the audience.
 Byte 18 stores the room in the low four bits (1 for the upper street,
-2 for the slope, 3 for Sullen Forest, 11–15 for earlier town rooms and
+2 for the slope, 3 for Sullen Forest, 4 for its rear path, 11–15 for town and
 zero elsewhere). Bit 5 records directions until the audience replaces
 it with bit 4. Bit 6 records the forest stone. Byte 19 is the complement.
+
+Opening the chest autosaves a 24-byte SQPD record. Bytes 20–21 store
+the twelve item flags and an opened flag in bit 12. Bytes 22–23 store
+their complements. Loading restores the chest and its rewards without
+rerolling them.
 
 The lower wind tunnel, drops from the upper street, the docks,
 the rest of Sullen Forest beyond the first ledge, the rest of Elriel’s quest,
@@ -439,7 +452,7 @@ The guild, prison and gauntlet maps embed SQAI rigs for stationary residents
 and SQAW rigs for pacing characters. Idle and Walk share part textures.
 Draw order within a clip stays fixed. Nonlinear curves are pending.
 
-Omega preloads nineteen map node arenas. Menus, rigs and maps share a
+Omega preloads twenty map node arenas. Menus, rigs and maps share a
 320 MiB sprite pool. Loading reuses a 32 MiB staging buffer. Movement,
 floor contact and the camera use logical map coordinates.
 Collision supports one continuous floor and sloped ceiling segments.
@@ -452,7 +465,7 @@ audio, inventory and other menu destinations are pending.
 
 The Omega tests cover profile selection, map decoding, slopes, jump and
 landing, camera bounds, respawn, save validation, clip changes, looping,
-rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 135 scenarios.
+rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 145 scenarios.
 A nonzero exit identifies the failed trip. Codes 1000–1005 indicate a setup,
 startup probe or cleanup failure. Each run uses
 isolated packs and saves. It exercises menu paths, slot isolation, restoration across launches,
@@ -494,3 +507,5 @@ Upper street tests cover both bridge directions, each guide before and
 after the audience, the road boundary and recall across street levels.
 Eastern trips cover the uphill crossing, Chiron’s warning, both gate
 directions and independent life stones on either side of the gate.
+Chest trips cover the crossing, climbing the slope, interaction range,
+autosaving and retaining the same items after reloading and recall.
