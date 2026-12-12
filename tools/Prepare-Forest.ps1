@@ -5,22 +5,41 @@ $art = (Resolve-Path "$Resources/Private/Platformer").Path
 $dest = Join-Path $PSScriptRoot '../squally/build'
 New-Item -ItemType Directory -Force -Path $dest | Out-Null
 
-# SQM2 records have a kind, pixel size, Q10 scale and logical world center in Y-up
-# coordinates. Signed fields are biased by 32768. Pixel data is straight RGBA.
+# SQM3 records have a kind, pixel size, Q10 scale and logical world center in Y-up
+# coordinates. Signed fields are biased by 32768. Image records append a
+# one-based ID and an eight-byte stamp. Bit 15 of the kind marks a reference,
+# which omits the straight RGBA payload. Hash BGRA before the channel swap.
 function Write-Layer([Drawing.Bitmap]$Image, $Kind, $X, $Y, $Z, $Scale = 1) {
-    foreach ($field in $Kind,$Image.Width,$Image.Height,($Scale*1024),($X+32768),($Y+32768),($Z+32768)) {
+    $bytes = Get-Pixels $Image
+    $digest = $hash.ComputeHash($bytes)
+    $key = "$($Image.Width)x$($Image.Height):" + [Convert]::ToBase64String($digest)
+    $reference = $textures.ContainsKey($key)
+    if ($reference) {
+        $Kind += 32768
+    } else {
+        if ($textures.Count -ge 4095) { throw 'Too many forest sprites' }
+        $textures[$key] = $textures.Count + 1
+    }
+    foreach ($field in $Kind,$Image.Width,$Image.Height,($Scale*1024),($X+32768),($Y+32768),($Z+32768),$textures[$key]) {
         $writer.Write([uint16]$field)
     }
-    Write-Rgba $Image
+    # Keep the first eight digest bytes so a stale reference cannot silently
+    # resolve to another texture of the same size from a different build.
+    $writer.Write($digest,0,8)
+    if (!$reference) { Write-Rgba $bytes }
 }
 
-function Write-Rgba([Drawing.Bitmap]$Image) {
+function Get-Pixels([Drawing.Bitmap]$Image) {
     $rect = [Drawing.Rectangle]::new(0,0,$Image.Width,$Image.Height)
     $bits = $Image.LockBits($rect, 'ReadOnly', 'Format32bppArgb')
     try {
         $bytes = [byte[]]::new(4 * $Image.Width * $Image.Height)
         [Runtime.InteropServices.Marshal]::Copy($bits.Scan0,$bytes,0,$bytes.Length)
     } finally { $Image.UnlockBits($bits) }
+    return ,$bytes
+}
+
+function Write-Rgba([byte[]]$bytes) {
     for ($i=0; $i -lt $bytes.Length; $i+=4) {
         $blue = $bytes[$i]
         $bytes[$i] = $bytes[$i+2]
@@ -122,7 +141,7 @@ function Write-Motion([bool]$Enemy) {
         $image = [Drawing.Bitmap]::new($part.Path)
         try {
             foreach ($field in $image.Width,$image.Height,$part.Wand) { $writer.Write([uint16]$field) }
-            Write-Rgba $image
+            Write-Rgba (Get-Pixels $image)
         } finally { $image.Dispose() }
     }
     foreach ($clip in $clips) {
@@ -419,7 +438,7 @@ function Write-Zone([int]$Zone) {
     $stream = [IO.MemoryStream]::new()
     $writer = [IO.BinaryWriter]::new($stream)
     try {
-        $writer.Write([Text.Encoding]::ASCII.GetBytes('SQM2'))
+        $writer.Write([Text.Encoding]::ASCII.GetBytes('SQM3'))
         $meta = ($map.objectgroup | Where-Object name -eq meta).properties.property
         $gravity = [double]($meta | Where-Object name -eq gravity).value
         foreach ($field in $width,$height,(-$gravity),$floor.Count) { $writer.Write([uint16]$field) }
@@ -528,14 +547,20 @@ function Write-Zone([int]$Zone) {
                 }
             }
         }
-        if ($stream.Length -ge 50331648) { throw "Map size $($stream.Length) exceeds staging buffer" }
+        if ($stream.Length -ge 33554432) { throw "Map size $($stream.Length) exceeds staging buffer" }
         [IO.File]::WriteAllBytes((Join-Path $dest "zone-1-$Zone.sqm"),$stream.ToArray())
     } finally { $writer.Dispose(); $stream.Dispose() }
 }
 
-Write-Zone 0
-Write-Zone 1
-Write-Zone 2
+# IDs are local to this ordered set of maps, independent of the runtime
+# sprite handles used by menus and animation rigs.
+$textures = [Collections.Generic.Dictionary[string,int]]::new([StringComparer]::Ordinal)
+$hash = [Security.Cryptography.SHA256]::Create()
+try {
+    Write-Zone 0
+    Write-Zone 1
+    Write-Zone 2
+} finally { $hash.Dispose() }
 
 foreach ($name in 'squally','dummy') {
     $stream = [IO.MemoryStream]::new()
