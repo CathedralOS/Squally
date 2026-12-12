@@ -59,11 +59,15 @@ try {
 # Run real saves only against copies of the packs in a disposable directory.
 New-Item -ItemType Directory -Path $fixture | Out-Null
 try {
-    foreach ($pack in 'title.rgba','save-select.rgba','squally.sqa','dummy.sqa','orc.sqa','zone-1-0.sqm','zone-1-1.sqm','zone-1-2.sqm') {
+    foreach ($pack in 'title.rgba','save-select.rgba','squally.sqa','dummy.sqa','orc.sqa','zone-1-0.sqm','zone-1-1.sqm','zone-1-2.sqm','zone-1-3.sqm') {
         Copy-Item -LiteralPath (Join-Path $directory $pack) -Destination $fixture
     }
     $first = Join-Path $fixture 'omega-1.sqp'
-    foreach ($trip in 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26) {
+    foreach ($trip in 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29) {
+        if ($trip -eq 27) {
+            # X 1170, just west of the guild life stone.
+            [IO.File]::WriteAllBytes($first, [byte[]](83,81,80,51,146,4,109,251,251,4,3,252))
+        }
         if ($trip -eq 24 -or $trip -eq 26) {
             # X 8430 at the orc with the ridge stone and dummy victory.
             [IO.File]::WriteAllBytes($first, [byte[]](83,81,80,50,238,32,17,223,251,4))
@@ -147,7 +151,7 @@ try {
             Send-TitleMessage $window 514 160 414
             Start-Sleep -Milliseconds 450
             if ($game.HasExited) { throw "Title controls active behind selector on trip $trip" }
-            if ($trip -ge 24) {
+            if ($trip -in 24,25,26) {
                 Send-TitleClick $window 480 174
                 Start-Sleep -Milliseconds 400
                 if ($trip -eq 25) {
@@ -179,16 +183,17 @@ try {
                 $saved = [IO.File]::ReadAllBytes($first)
                 $at = [BitConverter]::ToUInt16($saved,4)
                 if ($saved[8] -ne 251) { throw 'Lost ridge or dummy progress' }
+                $events = if ($trip -eq 25) { 3 } else { 1 }
                 if ($trip -eq 26) {
                     if ($saved.Length -ne 10 -or $at -ne 6630) { throw "Orc defeat failed at X=$at" }
-                } elseif ($saved.Length -ne 12 -or $saved[3] -ne 51 -or $saved[10] -ne 1 -or $saved[11] -ne 254) {
+                } elseif ($saved.Length -ne 12 -or $saved[3] -ne 51 -or $saved[10] -ne $events -or $saved[11] -ne 255-$events) {
                     throw 'Orc victory missing'
                 }
-                if ($trip -eq 25 -and $at -lt 9850) { throw "Failed to reach lanterns at X=$at" }
+                if ($trip -eq 25 -and ($at -lt 437 -or $at -gt 1150)) { throw "Failed to enter Zone 1-3 at X=$at" }
                 Write-Output "Orc trip $trip passed at X=$at"
                 continue
             }
-            if ($trip -ge 22) {
+            if ($trip -in 22,23) {
                 Send-TitleClick $window 480 174
                 Start-Sleep -Milliseconds 400
                 if ($trip -eq 22) {
@@ -217,11 +222,15 @@ try {
             if ($trip -ge 18) {
                 Send-TitleClick $window 480 174
                 Start-Sleep -Milliseconds 400
-                $key = switch ($trip) { 19 { 65 } 21 { 82 } default { 68 } }
-                $duration = switch ($trip) { 18 { 600 } 19 { 1600 } 20 { 3100 } 21 { 450 } }
+                $key = switch ($trip) { 19 { 65 } 21 { 82 } 28 { 82 } 29 { 65 } default { 68 } }
+                $duration = switch ($trip) { 18 { 600 } 19 { 1600 } 20 { 3100 } 21 { 450 } 27 { 3000 } 28 { 450 } 29 { 2600 } }
                 if (![TitleTest]::PostMessage($window, 256, $key, 0)) { throw 'Route input failed' }
                 Start-Sleep -Milliseconds $duration
                 if (![TitleTest]::PostMessage($window, 257, $key, 0)) { throw 'Release failed' }
+                if ($trip -eq 27) {
+                    $stone = [IO.File]::ReadAllBytes($first)
+                    if ($stone[10] -ne 7 -or [BitConverter]::ToUInt16($stone,4) -ne 1516) { throw 'Guild autosave failed' }
+                }
                 if ($trip -eq 20) {
                     $stone = [IO.File]::ReadAllBytes($first)
                     if ($stone[8] -ne 251 -or [BitConverter]::ToUInt16($stone,4) -ne 6630) { throw 'Ridge autosave failed' }
@@ -236,7 +245,14 @@ try {
                 if ($trip -eq 19 -and ($at -lt 10300 -or $at -gt 11239)) { throw "Wrong west spawn at X=$at" }
                 if ($trip -eq 20 -and $at -lt 7650) { throw "Cliff crossing failed at X=$at" }
                 if ($trip -eq 21 -and $at -ne 6630) { throw "Ridge recall failed at X=$at" }
-                Write-Output "Zone 1-2 trip $trip passed at X=$at"
+                if ($trip -ge 27) {
+                    $events = if ($trip -eq 29) { 5 } else { 7 }
+                    if ($saved.Length -ne 12 -or $saved[10] -ne $events -or $saved[11] -ne 255-$events) { throw 'Lost guild progress' }
+                    if ($trip -eq 27 -and $at -lt 2500) { throw "Guild approach failed at X=$at" }
+                    if ($trip -eq 28 -and $at -ne 1516) { throw "Guild recall failed at X=$at" }
+                    if ($trip -eq 29 -and ($at -lt 8900 -or $at -gt 9730)) { throw "Wrong ridge spawn at X=$at" }
+                }
+                Write-Output "Forest route trip $trip passed at X=$at"
                 continue
             }
             if ($trip -ge 16) {
@@ -474,7 +490,7 @@ try {
         }
     }
 } finally {
-    foreach ($name in 'title.rgba','save-select.rgba','squally.sqa','dummy.sqa','orc.sqa','zone-1-0.sqm','zone-1-1.sqm','zone-1-2.sqm','omega-1.sqp','omega-2.sqp','omega-3.sqp') {
+    foreach ($name in 'title.rgba','save-select.rgba','squally.sqa','dummy.sqa','orc.sqa','zone-1-0.sqm','zone-1-1.sqm','zone-1-2.sqm','zone-1-3.sqm','omega-1.sqp','omega-2.sqp','omega-3.sqp') {
         $path = Join-Path $fixture $name
         if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path }
         if (Test-Path -LiteralPath "$path.tmp") { Remove-Item -LiteralPath "$path.tmp" }

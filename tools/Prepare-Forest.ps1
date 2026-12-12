@@ -467,6 +467,58 @@ function Write-Overhang($Object) {
     } finally { $edge.Dispose(); $brush.Dispose(); $texture.Dispose(); $g.Dispose(); $image.Dispose() }
 }
 
+# One periodic wave tile serves all five decorative water planes. Leave a
+# little transparent space above the crest and fade the body over 192 units.
+function Write-Water($Object, $X, $Y, $Z) {
+    if (($Object.properties.property | Where-Object name -eq 'disable-physics').value -ne 'true') {
+        throw 'Interactive water needs liquid collision'
+    }
+    $h = [int][Math]::Ceiling([double]$Object.height / 2)
+    $image = [Drawing.Bitmap]::new(512,($h+6))
+    $g = [Drawing.Graphics]::FromImage($image)
+    $surface = [Drawing.Color]::FromArgb(212,105,190,206)
+    $body = [Drawing.Color]::FromArgb(64,98,186,209)
+    $brush = [Drawing.Drawing2D.LinearGradientBrush]::new([Drawing.Point]::new(0,6),[Drawing.Point]::new(0,102),$surface,$body)
+    $fill = [Drawing.SolidBrush]::new($body)
+    $line = [Drawing.Pen]::new([Drawing.Color]::FromArgb(220,162,229,236),1.5)
+    try {
+        $g.SmoothingMode = 'AntiAlias'
+        [Drawing.PointF[]]$wave = foreach ($i in -2..514) {
+            $phase = $i * 2 * [Math]::PI / 512
+            [Drawing.PointF]::new($i,(6 + 2.3*[Math]::Sin(3*$phase) + 1.4*[Math]::Sin(7*$phase) + 0.6*[Math]::Sin(13*$phase)))
+        }
+        $g.FillRectangle($fill,0,102,512,($h-96))
+        $poly = $wave + @([Drawing.PointF]::new(514,102),[Drawing.PointF]::new(-2,102))
+        $brush.WrapMode = 'TileFlipY'
+        $g.FillPolygon($brush,[Drawing.PointF[]]$poly)
+        $g.DrawLines($line,$wave)
+        $g.Flush()
+        Write-Layer $image 29 $X ($Y+6) $Z
+    } finally { $line.Dispose(); $fill.Dispose(); $brush.Dispose(); $g.Dispose(); $image.Dispose() }
+}
+
+function Write-BackdropTerrain($Object, $Z) {
+    $castle = $Object.name -eq 'castle'
+    $style = if ($castle) { 'Castle' } else { 'BlueGrass' }
+    $w = if ($castle) { [int][Math]::Ceiling([double]$Object.width/2) } else { [int][Math]::Ceiling(($width-[double]$Object.x+640)/2) }
+    $h = if ($castle) { [int][Math]::Ceiling([double]$Object.height/2) } else { 180 }
+    $image = [Drawing.Bitmap]::new($w,($h+32))
+    $g = [Drawing.Graphics]::FromImage($image)
+    $texture = [Drawing.Image]::FromFile("$art/Textures/${style}Texture.png")
+    $edge = [Drawing.Image]::FromFile("$art/Terrain/$style/Top.png")
+    $brush = [Drawing.TextureBrush]::new($texture)
+    try {
+        $g.ScaleTransform(0.5,0.5)
+        $g.InterpolationMode = 'HighQualityBicubic'
+        $g.FillRectangle($brush,0,64,($w*2),($h*2))
+        for ($i=0; $i -lt $w*2; $i+=$edge.Width) {
+            $g.DrawImage($edge,$i,[int](64-$edge.Height/2),$edge.Width,$edge.Height)
+        }
+        $g.Flush()
+        Write-Layer $image 2 ([double]$Object.x+$w) ($height-[double]$Object.y-$h+32) $Z
+    } finally { $brush.Dispose(); $edge.Dispose(); $texture.Dispose(); $g.Dispose(); $image.Dispose() }
+}
+
 function Write-Zone([int]$Zone) {
     [xml]$tmx = Get-Content "$Resources/Public/Platformer/Maps/EndianForest/Zone_1_${Zone}.tmx" -Raw
     $map = $tmx.map
@@ -513,15 +565,17 @@ function Write-Zone([int]$Zone) {
         }
         $sky = ($meta | Where-Object name -eq background).value
         Write-Decor "Backgrounds/$sky" 1 0 0 0
-        $portal = $map.objectgroup.object | Where-Object name -eq 'edge-portal'
+        $edgeName = if ($Zone -eq 3) { 'edge-lantern-gate' } else { 'edge-portal' }
+        $portal = $map.objectgroup.object | Where-Object name -eq $edgeName
         $props = $portal.properties.property
         $target = ($props | Where-Object name -eq 'map').value
         $entry = ($props | Where-Object name -eq 'transition').value
         $locked = [bool]($props | Where-Object name -eq 'listen-event')
-        $destination = @(1,2,1)[$Zone]
+        $destination = @(1,2,1,2)[$Zone]
         $direction = ($props | Where-Object name -eq 'direction').value
-        if ($target -ne "EndianForest/Zone_1_$destination" -or $entry -ne @('main','right','left')[$Zone] -or
-            ($direction -eq 'left') -ne ($Zone -eq 2)) { throw 'Unknown forest route' }
+        if ($Zone -eq 3 -and ($props | Where-Object name -eq 'flip-x').value -eq 'true') { $direction = 'left' }
+        if ($target -ne "EndianForest/Zone_1_$destination" -or $entry -ne @('main','right','left','left')[$Zone] -or
+            ($direction -eq 'left') -ne ($Zone -ge 2)) { throw 'Unknown forest route' }
         $route = [int]$locked
         if ($direction -eq 'left') { $route += 2 }
         $top = $height - [double]$portal.y
@@ -538,6 +592,8 @@ function Write-Zone([int]$Zone) {
         if ($Zone -eq 1) {
             Write-Corridor
             Write-Battle $false
+        }
+        if ($Zone -in 1,2) {
             $return = $map.objectgroup.object | Where-Object { $_.name -eq 'spawn' -and $_.properties.property.value -contains 'left' }
             if (!$return) { throw 'Missing return spawn' }
             foreach ($field in 23,([double]$return.x+[double]$return.width/2),0,0,0,0,0) { $writer.Write([uint16]$field) }
@@ -558,7 +614,14 @@ function Write-Zone([int]$Zone) {
                     $kind = if ($repeat -eq 'true') { 4 } else { 2 }
                     Write-Decor "Decor/$($obj.name)" $kind $x $y $z ([double]$obj.rotation) ([double]$obj.width) ([double]$obj.height)
                 } elseif ($obj.type -eq 'terrain') {
-                    if ($obj.id -eq $terrain.id) { Write-Terrain } else { Write-Overhang $obj }
+                    if ($obj.id -eq $terrain.id) { Write-Terrain }
+                    elseif ($Zone -eq 3) { Write-BackdropTerrain $obj $z }
+                    else { Write-Overhang $obj }
+                }
+                elseif ($obj.name -eq 'water') { Write-Water $obj $x $y $z }
+                elseif ($obj.name -eq 'edge-lantern-gate' -and $Zone -eq 3) {
+                    Write-Decor 'Objects/Doors/LanternGate/LanternLeft' 2 ($x+56) ($y+24) 0
+                    Write-Decor 'Objects/Doors/LanternGate/LanternLeft' 2 ($x-40) ($y-8) 0
                 }
                 elseif ($obj.name -eq 'edge-lantern-gate') {
                     if (($obj.properties.property | Where-Object name -eq 'map').value -ne 'EndianForest/Zone_1_3') { throw 'Unexpected lantern route' }
@@ -641,6 +704,7 @@ try {
     Write-Zone 0
     Write-Zone 1
     Write-Zone 2
+    Write-Zone 3
 } finally { $hash.Dispose() }
 
 foreach ($name in 'squally','dummy','orc') {
