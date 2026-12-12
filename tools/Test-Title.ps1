@@ -61,11 +61,15 @@ try {
 # Run real saves only against copies of the packs in a disposable directory.
 New-Item -ItemType Directory -Path $fixture | Out-Null
 try {
-    foreach ($pack in 'title.rgba','save-select.rgba','squally.sqa','dummy.sqa','orc.sqa','zone-1-0.sqm','zone-1-1.sqm','zone-1-2.sqm','zone-1-3.sqm','mages-guild.sqm','gauntlet-entrance.sqm','gauntlet-1.sqm','gauntlet-2.sqm','gauntlet-3.sqm') {
+    foreach ($pack in 'title.rgba','save-select.rgba','squally.sqa','dummy.sqa','orc.sqa','zone-1-0.sqm','zone-1-1.sqm','zone-1-2.sqm','zone-1-3.sqm','mages-guild.sqm','gauntlet-entrance.sqm','gauntlet-1.sqm','gauntlet-2.sqm','gauntlet-3.sqm','gauntlet-4.sqm') {
         Copy-Item -LiteralPath (Join-Path $directory $pack) -Destination $fixture
     }
     $first = Join-Path $fixture 'omega-1.sqp'
-    foreach ($trip in 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53) {
+    foreach ($trip in 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57) {
+        if ($trip -eq 54) {
+            # X 1250 beside Necron. The first two lessons are complete.
+            [IO.File]::WriteAllBytes($first, [byte[]](83,81,80,52,226,4,29,251,251,4,223,32,13,242))
+        }
         if ($trip -eq 50) {
             # X 1250 beside Aster, with Alder defeated.
             [IO.File]::WriteAllBytes($first, [byte[]](83,81,80,52,226,4,29,251,251,4,223,32,3,252))
@@ -184,7 +188,7 @@ try {
             if ($trip -ge 45) {
                 Send-TitleClick $window 480 174
                 Start-Sleep -Milliseconds 400
-                if ($trip -in 45,46,47,50,51) {
+                if ($trip -in 45,46,47,50,51,54,55) {
                     if (![TitleTest]::PostMessage($window,256,86,0)) { throw 'Challenge failed' }
                     Start-Sleep -Milliseconds 200
                 }
@@ -238,21 +242,40 @@ try {
                     $auto = [IO.File]::ReadAllBytes($first)
                     if ($auto.Length -ne 14 -or $auto[12] -ne 7) { throw 'No Aster victory autosave' }
                 }
-                if ($trip -in 48,52) {
+                if ($trip -in 54,55) {
+                    # Spend Binary 14 too early. The last round is lost to Decimal 8.
+                    foreach ($key in 13,13,13,49,13,13,80) {
+                        if (![TitleTest]::PostMessage($window,256,$key,0)) { throw 'Necron play failed' }
+                        Start-Sleep -Milliseconds 60
+                    }
+                }
+                if ($trip -eq 55) {
+                    foreach ($key in 13,80,13) {
+                        if (![TitleTest]::PostMessage($window,256,$key,0)) { throw 'Surrender failed' }
+                        Start-Sleep -Milliseconds 60
+                    }
+                    Send-TitleClick $window 375 480
+                    Send-TitleClick $window 420 238
+                    Send-TitleClick $window 810 440
+                    Start-Sleep -Milliseconds 450
+                    $auto = [IO.File]::ReadAllBytes($first)
+                    if ($auto.Length -ne 14 -or $auto[12] -ne 29) { throw 'No Necron victory autosave' }
+                }
+                if ($trip -in 48,52,56) {
                     if (![TitleTest]::PostMessage($window,256,68,0)) { throw 'Portal walk failed' }
-                    Start-Sleep -Milliseconds $(if ($trip -eq 52) { 1120 } else { 1160 })
+                    Start-Sleep -Milliseconds $(if ($trip -in 52,56) { 1120 } else { 1160 })
                     if (![TitleTest]::PostMessage($window,257,68,0)) { throw 'Release failed' }
                     if (![TitleTest]::PostMessage($window,256,86,0)) { throw 'Portal input failed' }
                 }
-                if ($trip -in 49,53 -and ![TitleTest]::PostMessage($window,256,82,0)) { throw 'Gauntlet return failed' }
+                if ($trip -in 49,53,57 -and ![TitleTest]::PostMessage($window,256,82,0)) { throw 'Gauntlet return failed' }
                 Start-Sleep -Milliseconds 400
                 if (![TitleTest]::PostMessage($window,16,0,0)) { throw 'Close failed' }
                 if (!$game.WaitForExit(10000) -or $game.ExitCode -ne 0) { throw 'Hexus exit failed' }
                 $saved = [IO.File]::ReadAllBytes($first)
                 $at = [BitConverter]::ToUInt16($saved,4)
-                $spawn = @(1340,1340,1340,449,1431,1250,1250,573,1431)[$trip-45]
-                $events = if ($trip -in 49,53) { 191 } else { 223 }
-                $challenge = @(0,0,1,3,1,3,7,13,5)[$trip-45]
+                $spawn = @(1340,1340,1340,449,1431,1250,1250,573,1431,1250,1250,449,1431)[$trip-45]
+                $events = if ($trip -in 49,53,57) { 191 } else { 223 }
+                $challenge = @(0,0,1,3,1,3,7,13,5,13,29,53,21)[$trip-45]
                 if ($saved[8] -ne 251 -or $at -ne $spawn -or $saved[10] -ne $events) { throw "Hexus trip $trip at X=$at, events $($saved[10])" }
                 if ($trip -lt 47) {
                     if ($saved.Length -ne 12 -or $saved[3] -ne 51) { throw 'Unwon challenge recorded' }
@@ -706,7 +729,7 @@ try {
         }
     }
 } finally {
-    foreach ($name in 'title.rgba','save-select.rgba','squally.sqa','dummy.sqa','orc.sqa','zone-1-0.sqm','zone-1-1.sqm','zone-1-2.sqm','zone-1-3.sqm','mages-guild.sqm','gauntlet-entrance.sqm','gauntlet-1.sqm','gauntlet-2.sqm','gauntlet-3.sqm','omega-1.sqp','omega-2.sqp','omega-3.sqp') {
+    foreach ($name in 'title.rgba','save-select.rgba','squally.sqa','dummy.sqa','orc.sqa','zone-1-0.sqm','zone-1-1.sqm','zone-1-2.sqm','zone-1-3.sqm','mages-guild.sqm','gauntlet-entrance.sqm','gauntlet-1.sqm','gauntlet-2.sqm','gauntlet-3.sqm','gauntlet-4.sqm','omega-1.sqp','omega-2.sqp','omega-3.sqp') {
         $path = Join-Path $fixture $name
         if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path }
         if (Test-Path -LiteralPath "$path.tmp") { Remove-Item -LiteralPath "$path.tmp" }

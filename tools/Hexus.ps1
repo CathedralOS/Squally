@@ -2,7 +2,8 @@
 # from the source deck and are shared by all matching card handles.
 function Write-Hexus($Mage) {
     $second = $Mage -eq 'Aster'
-    $roomNumber = if ($second) { '02' } else { '01' }
+    $third = $Mage -eq 'Necron'
+    $roomNumber = if ($third) { '03' } elseif ($second) { '02' } else { '01' }
     $deck = "$Resources/Private/Hexus"
     $tutorial = "$Resources/../Data/Strings/Hexus/Tutorials/A"
     $gold = '#ffdb80'
@@ -81,7 +82,7 @@ function Write-Hexus($Mage) {
             Draw-Box 246 209 468 3 $gold
             Draw-Box 246 422 468 118 '#19131d' 209
             Draw-TextBox 'HAND' 251 448 73 36 15 $gold
-            $keys = if ($second) { 'KEY 2' } else { '1   2   3' }
+            $keys = if ($third) { 'KEY 1' } elseif ($second) { 'KEY 2' } else { '1   2   3' }
             Draw-TextBox $keys 251 479 73 26 13 $paper
         }
         Write-Hint 0 0 "V   Challenge $Mage" 37
@@ -92,6 +93,11 @@ function Write-Hexus($Mage) {
             $suits = 0,0,1,1,1,2,2,2,0,1,2
             $values = 0,8,15,7,9,4,7,12,12,15,13
         }
+        if ($third) {
+            # Decimal 8 occupies the unused middle hand slot as a field face.
+            $suits = 0,0,0,1,1,1,2,2,0,1,2
+            $values = 0,12,14,6,13,5,7,13,14,8,13
+        }
         foreach ($index in 0..10) {
             $suit = $suits[$index]
             $value = $values[$index]
@@ -99,7 +105,7 @@ function Write-Hexus($Mage) {
             $base = @(2,10,16)[$suit]
             $text = [Convert]::ToString($value,$base).ToUpperInvariant()
             if ($base -eq 2) { $text = $text.PadLeft(4,'0') }
-            $big = $index -ge 8
+            $big = $index -ge 8 -and !($third -and $index -eq 9)
             $w = if ($big) { 68 } else { 42 }
             $h = if ($big) { 100 } else { 60 }
             Write-Piece $w $h {
@@ -126,6 +132,13 @@ function Write-Hexus($Mage) {
             $labels[7] = 'Defend'
             $labels[9] = 'Decimal  15'
         }
+        if ($third) {
+            $labels[0] = 'Behind on points'
+            $labels[1] = 'Your hand'
+            $labels[2] = 'Surrender'
+            $labels[7] = 'Save your card'
+            $labels[8] = 'Binary  1110'
+        }
         function Write-Panel {
             Write-Piece 218 516 {
                 Draw-Box 0 0 218 516 '#15111e' 236
@@ -143,7 +156,7 @@ function Write-Hexus($Mage) {
         }
         foreach ($n in 0..13) {
             # Reserve the shared page indices without rasterizing unreachable panels.
-            if ($second -and $n -in 3,4,5,6,8,10,13) {
+            if (($second -and $n -in 3,4,5,6,8,10,13) -or ($third -and $n -in 3,4,5,6,9,10)) {
                 Write-Piece 1 1 {}
                 continue
             }
@@ -181,6 +194,22 @@ function Write-Hexus($Mage) {
                 if ($n -eq 9) { $tag = 'PLAY CARD'; $line = 'Add 15 to your decimal row. Once played, this card is gone for the rest of the match.' }
                 if ($n -eq 11) { $tip = 'Aster has passed.' }
             }
+            if ($third) {
+                if ($n -lt 3) {
+                    $tag = "LESSON    $($n+1) / 3"
+                    $step = @('OpponentLead','NotEnoughToWin','UseSurrender')[$n]
+                    $line = (Get-Content "$tutorial/../C/$step.json" -Raw -Encoding UTF8 | ConvertFrom-Json).en
+                }
+                if ($n -eq 7) {
+                    $tag = 'ROUND   2'
+                    $line = 'Necron has passed at 38. Even with 14 more points you would only reach 32. Give up one life to keep your card.'
+                    $button = 'P    Surrender'
+                    $tip = '1    Select card'
+                }
+                if ($n -eq 8) { $tag = 'PLAY CARD'; $line = '1110 in binary is 14. Play it on the blue row to add 14 points.' }
+                if ($n -eq 11) { $tip = 'Necron has passed.' }
+                if ($n -eq 13) { $line = 'Necron won the last round with Decimal 8. Try surrendering the earlier round and saving Binary 14.' }
+            }
             Write-Panel
         }
         # 49..51 focus borders, 52..53 life counters.
@@ -194,6 +223,29 @@ function Write-Hexus($Mage) {
         }
         foreach ($label in 'YOUR TURN','VICTORY','DEFEAT') {
             Write-Piece 108 22 { Draw-TextBox $label 0 0 108 22 12 $green }
+        }
+        if ($third) {
+            Write-Piece 70 24 { Draw-TextBox '2  /  2' 0 0 70 24 16 $paper }
+            Write-Piece 108 22 { Draw-TextBox 'ROUND LOST' 0 0 108 22 12 $gold }
+            Write-Piece 1 1 {}
+            $tag = 'ROUND   2'
+            $heading = 'Round lost'
+            $line = 'You lost one life. Both players now have one life left. Only Binary 0 and cards still in hand carry over.'
+            $tip = 'Necron plays first'
+            $button = 'Enter    Next round'
+            Write-Panel
+            $tag = 'FINAL ROUND'
+            $heading = 'Your move'
+            $line = 'Necron played Decimal 8 and passed. Play the 14 you saved to take the lead.'
+            $tip = 'P    Surrender'
+            $button = '1    Select card'
+            Write-Panel
+            $heading = 'Empty hand'
+            $line = 'Necron played Decimal 8. You have no cards left to answer it.'
+            $tip = 'Necron has passed.'
+            $button = 'P    Surrender'
+            Write-Panel
+            Write-Piece 1 1 {}
         }
         if ($second) {
             Write-Piece 70 24 { Draw-TextBox '2  /  2' 0 0 70 24 16 $paper }
