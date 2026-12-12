@@ -89,7 +89,7 @@ Start-Process ./Source/squally/build/omega-program.exe -WorkingDirectory ./Sourc
 ```
 
 The app reads `title.rgba`, `save-select.rgba`, `squally.sqa`, `dummy.sqa`, `orc.sqa`,
-`troll.sqa`, `guano.sqa`,
+`troll.sqa`, `guano.sqa`, `ogre.sqa`,
 `zone-1-0.sqm`, `zone-1-1.sqm`, `zone-1-2.sqm`, `zone-1-3.sqm`, `mages-guild.sqm`,
 `gauntlet-entrance.sqm`, `gauntlet-1.sqm`, `gauntlet-2.sqm`, `gauntlet-3.sqm`,
 `gauntlet-4.sqm`, `mages-prison.sqm`, `elbridge.sqm`, `gramps.sqm`,
@@ -155,8 +155,8 @@ scenery, preserving scale, rotation, vertical flips and tile period. It also
 renders water, frost portals, dialogue, objectives, combat and puzzle panels,
 and the Hexus boards, cards and lessons.
 
-Each pack is published from a temporary file. Exit codes 4 through 8
-identify failures for Squally, the dummy, the orc, the troll and Guano
+Each pack is published from a temporary file. Exit codes 4 through 9
+identify failures for Squally, the dummy, the orc, the troll, Guano and the ogre
 in that order. Codes 10 through 30 identify the failed map in load order.
 After correcting the source assets, rerun the forest packer to regenerate the full set.
 
@@ -433,13 +433,24 @@ stone touched, including from the rear path. Walk off either end to
 drop back into the water.
 
 Press V at the wooden bridge between the island chest and life stone to
-cross to the high trail. Walk east past the potion totem and press V at
+cross to the high trail. Approaching the Ogre starts a fight with the
+Ogre (20 HP) and an Orc Grunt (11 HP). Use the left and right arrows
+to pick a target and Space to punch. The Grunt starts selected.
+
+Punch the Grunt first. When it throws its flask, press Tab, type DEC
+and press Enter to drain eight health. Once the flask finishes, press
+Tab, type SUB and press Enter to turn the Ogre’s +3 Strength bonus into
+a penalty. Strength lasts 12 seconds and the Ogre can cast it again.
+The editor pauses the timer. Surviving enemies take turns responding
+to punches. Victory autosaves. Quitting mid-fight restarts the encounter
+on Continue.
+
+Walk east past the potion totem and press V at
 the lever by the far wall. Once the three sections rise, walk left to
 Bridge C and press V to cross to the eastern bank. Press V there to
 return, walk off the bank to the left to drop into the shaft, or press R
 to recall to the last forest stone. The lever and crossings autosave.
-The totem displays the original hint. The quick-potion menu and ogre
-encounter are pending.
+The totem displays the original hint. The quick-potion menu is pending.
 
 Saves retain horizontal position and distinguish the island from the
 tunnel below it. Reloading underwater places Squally on the cavern floor.
@@ -477,9 +488,13 @@ store its item and opened flags. Bytes 28–29 store their complements.
 This format preserves both chest rolls independently and allows the
 earlier chest and IOU fields to be empty.
 
-Raising Bridge C switches to the 30-byte SQPG format. Bit 1 of byte 24
+Raising Bridge C before defeating the Ogre writes a 30-byte SQPG record. Bit 1 of byte 24
 keeps both ends open and bit 0 still records the IOU. Both chest fields
 are optional. Older profiles start with the bridge lowered.
+
+Defeating both enemies on the high trail writes SQPH. This keeps the
+30-byte layout and sets bit 2 of byte 24. The bridge and fight flags are
+independent. The order in which you complete them does not matter.
 
 The lower wind tunnel, drops from the upper street, the docks,
 the rest of Sullen Forest, the rest of Elriel’s quest,
@@ -492,7 +507,7 @@ Omega interpolates part positions, scales and shortest-arc rotations
 into a contiguous span of nodes. The title uses a mirrored, half-speed
 Idle with a wooden wand. In the forest, Jump plays while rising. Idle or
 Walk resumes on descent. SQAS adds Swim and SwimVertical to the four
-SQA2 clips and shares their part order. The orc and troll use
+SQA2 clips and shares their part order. The orc, troll and ogre use
 SQA3 to change draw order between clips while reusing part textures.
 The guild, prison and gauntlet maps embed SQAI rigs for stationary residents
 and SQAW rigs for pacing characters. Idle and Walk share part textures.
@@ -514,7 +529,7 @@ audio, inventory and other menu destinations are pending.
 
 The Omega tests cover profile selection, map decoding, slopes, jump and
 landing, camera bounds, respawn, save validation, clip changes, looping,
-rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 183 scenarios.
+rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 189 scenarios.
 A nonzero exit identifies the failed trip. Codes 1000–1005 indicate a setup,
 startup probe or cleanup failure. Each run uses
 isolated packs and saves. It exercises menu paths, slot isolation, restoration across launches,
@@ -569,4 +584,6 @@ High trail trips check both directions of Bridge B, the tunnel below,
 the trail boundaries, recall with either or neither stone active and a
 round trip that preserves both chest rewards and the IOU. Bridge C trips
 check both locked entrances, lever autosave, crossing both ways after
-reload, the eastern bank boundary and recall to the island.
+reload, the eastern bank boundary and recall to the island. The group
+fight trips check defeat, mid-fight reload, both hacks, victory autosave,
+walking past the cleared encounter and raising the bridge afterward.
