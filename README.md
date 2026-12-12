@@ -53,6 +53,11 @@ the eye's Z plane and falls to half that value one focal length behind it.
 The renderer clips to the viewport and samples scaled sprites with nearest
 neighbors. It snaps unit-scale sprites as a whole to preserve every texel.
 
+On Windows x86-64 the 960 × 540 framebuffer is also the top-down
+32-bit DIB. The application lends the renderer's unsigned pixel array
+directly to GDI for the synchronous StretchDIBits call. The RGB channels
+occupy the low 24 bits. The fourth byte is ignored.
+
 ## Play Endian Forest on Windows
 
 Run these commands from the repository root with a development compiler.
