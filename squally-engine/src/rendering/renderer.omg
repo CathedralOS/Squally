@@ -1,3 +1,4 @@
+use {omega}/language/core/math/math.omg;
 use src/rendering/camera.omg;
 use src/nodes/node_arena.omg as nodes;
 use {omega}/language/core/float/float_operations.omg;
@@ -218,8 +219,93 @@ machine paint(dst: @mutable [u32], size: Size, scene: @|nodes|::NodeArena, arena
             mutable point: |camera|::Projection = |camera|::project(view, position, node.render_at_camera);
             let factor: f32 = match node.sprite_scale == 0.0 { true -> 1.0, false -> node.sprite_scale };
             point.scale = point.scale * factor;
-            raster(dst, size, arena, pool, draw, point, true);
+            transition node.scale_y > 0.0 || node.rotation_deg != 0.0 {
+                true -> {
+                    let sy: f32 = match node.scale_y > 0.0 { true -> node.scale_y, false -> factor };
+                    transformed(dst, size, arena, pool, draw, point, point.scale * sy / factor, node.rotation_deg);
+                },
+                false -> raster(dst, size, arena, pool, draw, point, true)
+            }
         },
+        false -> {}
+    }
+}
+
+// Inverse-map pixel centers in a clipped bounding box. Positive angles
+// rotate counterclockwise in world space, while framebuffer Y points down.
+data Transform [copy] {
+    cx: f32;
+    cy: f32;
+    u: f32;
+    v: f32;
+    ux: f32;
+    uy: f32;
+    vx: f32;
+    vy: f32;
+    start: u16;
+    end: u16;
+    bottom: u16;
+    opacity: u8;
+}
+
+machine magnitude(value: f32) -> f32 {
+    match value < 0.0 { true -> 0.0 - value, false -> value }
+}
+
+machine transformed(dst: @mutable [u32], size: Size, arena: @|sprites|::SpriteArena, pool: @[u32], draw: Draw, p: |camera|::Projection, sy: f32, angle: f32) terminates? {
+    let id: u64 = draw.sprite.index;
+    transition id > 0 && id < 4096 && id <= arena.count && p.scale > 0.000001 && sy > 0.000001
+        && (size.width as u64) * (size.height as u64) <= dst.length {
+        true -> {
+            let image: |sprites|::Sprite = arena.sprites[id];
+            let radians: f64 = |float_operations|::F64::from_f32(angle) * 0.017453292519943295f64;
+            let co: f32 = |float_operations|::F32::from_f64(|math|::cos(radians));
+            let sn: f32 = |float_operations|::F32::from_f64(|math|::sin(radians));
+            let u: f32 = |float_operations|::F32::from_u16(image.width) * 0.5;
+            let v: f32 = |float_operations|::F32::from_u16(image.height) * 0.5;
+            let w: f32 = magnitude(co) * p.scale * u + magnitude(sn) * sy * v;
+            let h: f32 = magnitude(sn) * p.scale * u + magnitude(co) * sy * v;
+            let cy: f32 = |float_operations|::F32::from_u16(size.height) - p.y_up;
+            let inv_x: f32 = match draw.flip_x { true -> -1.0 / p.scale, false -> 1.0 / p.scale };
+            let inv_y: f32 = match draw.flip_y { true -> -1.0 / sy, false -> 1.0 / sy };
+            let tr: Transform = Transform {
+                cx: p.x, cy: cy, u: u, v: v,
+                ux: co * inv_x, uy: (0.0 - sn) * inv_x, vx: sn * inv_y, vy: co * inv_y,
+                start: bounded(p.x - w, size.width), end: bounded(p.x + w + 1.0, size.width),
+                bottom: bounded(cy + h + 1.0, size.height), opacity: draw.opacity
+            };
+            let top: u64 = bounded(cy - h, size.height) as u64;
+            let end: u64 = (image.offset as u64) + (image.width as u64) * (image.height as u64);
+            transition end <= pool.length && tr.start < tr.end {
+                true -> quad(dst, size.width, pool, image, tr, top, tr.start as u64),
+                false -> {}
+            }
+        },
+        false -> {}
+    }
+}
+
+machine quad(dst: @mutable [u32], stride: u16, pool: @[u32], image: |sprites|::Sprite, tr: Transform, y: u64, x: u64) terminates? {
+    transition {
+        y >= (tr.bottom as u64) -> {},
+        x >= (tr.end as u64) -> quad(dst, stride, pool, image, tr, y + 1, tr.start as u64),
+        _ -> {
+            let dx: f32 = |float_operations|::F32::from_u64(x) + 0.5 - tr.cx;
+            let dy: f32 = |float_operations|::F32::from_u64(y) + 0.5 - tr.cy;
+            let u: f32 = tr.u + dx * tr.ux + dy * tr.uy;
+            let v: f32 = tr.v + dx * tr.vx + dy * tr.vy;
+            sample_part(dst, y * (stride as u64) + x, pool, image, tr.opacity, u, v);
+            transition { _ -> quad(dst, stride, pool, image, tr, y, x + 1) }
+        }
+    }
+}
+
+machine sample_part(dst: @mutable [u32], index: u64, pool: @[u32], image: |sprites|::Sprite, opacity: u8, u: f32, v: f32) {
+    let x: u16 = bounded(u, image.width);
+    let y: u16 = bounded(v, image.height);
+    let src: u64 = (image.offset as u64) + (y as u64) * (image.width as u64) + (x as u64);
+    transition u >= 0.0 && v >= 0.0 && x < image.width && y < image.height && src < pool.length && index < dst.length {
+        true -> { dst[index] = blend(pool[src], dst[index], opacity); },
         false -> {}
     }
 }

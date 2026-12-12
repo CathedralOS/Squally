@@ -15,6 +15,10 @@ function Write-Layer([Drawing.Bitmap]$Image, $Kind, $X, $Y, $Z, $Scale = 1) {
     foreach ($field in $Kind,$Image.Width,$Image.Height,($Scale*1024),($X+32768),($Y+32768),($Z+32768)) {
         $writer.Write([uint16]$field)
     }
+    Write-Rgba $Image
+}
+
+function Write-Rgba([Drawing.Bitmap]$Image) {
     $rect = [Drawing.Rectangle]::new(0,0,$Image.Width,$Image.Height)
     $bits = $Image.LockBits($rect, 'ReadOnly', 'Format32bppArgb')
     try {
@@ -75,42 +79,73 @@ function Get-Transform($Key, $Parent) {
     }
 }
 
-function Write-Player($X, $Y) {
-    $dir = "$art/Entities/Squally"
-    [xml]$rig = Get-Content "$dir/Animations.scml" -Raw
-    $idle = $rig.spriter_data.entity.animation | Where-Object name -eq Idle
-    $pose = $idle.mainline.key[0]
+# Resolve the SCML bone tree at each mainline key. The renderer expects
+# centers, not Spriter pivots. The clips share the same Z-ordered timelines.
+function Get-Parts($Clip, $Pose) {
     $bones = @{}
-    foreach ($ref in $pose.bone_ref) {
+    foreach ($ref in $Pose.bone_ref) {
         $parent = if ($ref.HasAttribute('parent')) { $bones[$ref.parent] } else { @{X=0;Y=0;Angle=0;SX=1;SY=1} }
-        $key = @($idle.timeline[[int]$ref.timeline].key)[[int]$ref.key]
+        $key = @($Clip.timeline[[int]$ref.timeline].key)[[int]$ref.key]
         $bones[$ref.id] = Get-Transform $key.bone $parent
     }
-    $image = [Drawing.Bitmap]::new(128,128)
-    $g = [Drawing.Graphics]::FromImage($image)
-    try {
-        $g.InterpolationMode = 'HighQualityBicubic'
-        foreach ($ref in $pose.object_ref | Sort-Object { [int]$_.z_index }) {
-            $obj = @($idle.timeline[[int]$ref.timeline].key)[[int]$ref.key].object
-            $file = $rig.spriter_data.folder.file[[int]$obj.file]
-            if ($file.name -like '*PLACEHOLDER*') { continue }
-            $transform = Get-Transform $obj $bones[$ref.parent]
-            $part = [Drawing.Image]::FromFile("$dir/$($file.name)")
-            try {
-                $g.ResetTransform()
-                $g.TranslateTransform(64,96)
-                $g.ScaleTransform(0.46,0.46)
-                $g.TranslateTransform($transform.X,(-$transform.Y))
-                $g.RotateTransform((-$transform.Angle))
-                $g.ScaleTransform($transform.SX,$transform.SY)
-                $g.DrawImage($part,0,0,$part.Width,$part.Height)
-            } finally { $part.Dispose() }
+    foreach ($ref in $Pose.object_ref | Sort-Object { [int]$_.z_index }) {
+        $timeline = $Clip.timeline[[int]$ref.timeline]
+        $obj = @($timeline.key)[[int]$ref.key].object
+        $file = $rig.spriter_data.folder.file[[int]$obj.file]
+        $wand = $timeline.name -eq 'mainhand'
+        if (!$wand -and $file.name -like '*PLACEHOLDER*') { continue }
+        $part = Get-Transform $obj $bones[$ref.parent]
+        $px = if ($obj.HasAttribute('pivot_x')) { [double]$obj.pivot_x } else { [double]$file.pivot_x }
+        $py = if ($obj.HasAttribute('pivot_y')) { [double]$obj.pivot_y } else { [double]$file.pivot_y }
+        $dx = (0.5-$px)*[double]$file.width*$part.SX
+        $dy = (0.5-$py)*[double]$file.height*$part.SY
+        $part.Path = "$dir/$($file.name)"
+        if ($wand) {
+            $part.Path = "$art/Items/Equipment/Weapons/Wands/WoodenWand.png"
+            $dy -= 16
         }
-        $g.Flush()
-        Write-Layer $image 3 $X $Y 0
-    } finally { $g.Dispose(); $image.Dispose() }
+        $angle = $part.Angle * [Math]::PI / 180
+        $part.X += $dx*[Math]::Cos($angle) - $dy*[Math]::Sin($angle)
+        $part.Y += $dx*[Math]::Sin($angle) + $dy*[Math]::Cos($angle)
+        $part.Wand = $wand
+        $part
+    }
 }
 
+function Write-Motion {
+    $dir = "$art/Entities/Squally"
+    [xml]$rig = Get-Content "$dir/Animations.scml" -Raw
+    $clips = foreach ($name in 'Idle','Walk','Jump') {
+        $rig.spriter_data.entity.animation | Where-Object name -eq $name
+    }
+    $parts = @(Get-Parts $clips[0] $clips[0].mainline.key[0])
+    $writer.Write([Text.Encoding]::ASCII.GetBytes('SQA1'))
+    $writer.Write([uint16]$parts.Count)
+    foreach ($part in $parts) {
+        $image = [Drawing.Bitmap]::new($part.Path)
+        try {
+            foreach ($field in $image.Width,$image.Height,$part.Wand) { $writer.Write([uint16]$field) }
+            Write-Rgba $image
+        } finally { $image.Dispose() }
+    }
+    foreach ($clip in $clips) {
+        $writer.Write([uint16]$clip.length)
+        $writer.Write([uint16]$clip.mainline.key.Count)
+        foreach ($key in $clip.mainline.key) {
+            $writer.Write([uint16]$key.time)
+            $pose = @(Get-Parts $clip $key)
+            if ($pose.Count -ne $parts.Count) { throw 'Part count changed' }
+            for ($i=0; $i -lt $parts.Count; $i++) {
+                $p = $pose[$i]
+                if ($parts[$i].Path -ne $p.Path) { throw 'Part order changed' }
+                $degrees = (($p.Angle % 360) + 360) % 360
+                foreach ($field in ($p.X*64+32768),($p.Y*64+32768),($p.SX*4096),($p.SY*4096),($degrees*100)) {
+                    $writer.Write([uint16]$field)
+                }
+            }
+        }
+    }
+}
 # Extract the left-to-right walkable chain from the first zone's polygon.
 $terrain = ($map.objectgroup | Where-Object name -eq terrain).object
 $points = foreach ($pair in $terrain.polygon.points.Split(' ')) {
@@ -182,9 +217,20 @@ try {
                 $kind = if ($repeat -eq 'true') { 4 } else { 2 }
                 Write-Decor "Decor/$($obj.name)" $kind $x $y $z ([double]$obj.rotation) ([double]$obj.width) ([double]$obj.height)
             } elseif ($obj.type -eq 'terrain') { Write-Terrain }
-            elseif ($obj.name -eq 'squally') { Write-Player $x $y }
+            elseif ($obj.name -eq 'squally') {
+                # The invisible spawn root owns the animated part span.
+                $root = [Drawing.Bitmap]::new(1,1)
+                try { Write-Layer $root 3 $x $y 0 } finally { $root.Dispose() }
+            }
         }
     }
     if ($stream.Length -ge 33554432) { throw 'Zone exceeds the map staging buffer' }
     [IO.File]::WriteAllBytes((Join-Path $dest 'zone-1-0.sqm'),$stream.ToArray())
+} finally { $writer.Dispose(); $stream.Dispose() }
+
+$stream = [IO.MemoryStream]::new()
+$writer = [IO.BinaryWriter]::new($stream)
+try {
+    Write-Motion
+    [IO.File]::WriteAllBytes((Join-Path $dest 'squally.sqa'),$stream.ToArray())
 } finally { $writer.Dispose(); $stream.Dispose() }
