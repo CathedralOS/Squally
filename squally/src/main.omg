@@ -1,4 +1,4 @@
-use src/title.omg;
+use src/menus.omg;
 use {omega}/language/core/authority/filesystem_authority.omg as fs;
 use {omega}/language/core/authority/native_execution_authority.omg as native_exec;
 use {omega}/language/core/authority/presentation_authority.omg as presentation;
@@ -23,12 +23,18 @@ public boundary trait Clock {
 
 public domain<T> T::PagePlacement;
 
-data Game {
-    menu: |title|::Menu;
-    requested: |title|::Action;
+data Screen {
+    menu: |menus|::Menu;
     scene: |nodes|::NodeArena;
+}
+
+data Game {
+    title: Screen;
+    selector: Screen;
+    selecting: bool;
+    requested: |menus|::Action;
     sprites: |sprites|::SpriteArena;
-    pool: [u32; 4194304];
+    pool: [u32; 8388608];
     rgba: [u8; 16777216];
     pixels: [u32; 518400];
     dib: [i32; 518400];
@@ -84,19 +90,31 @@ machine launch(game: @mutable Game) -> i32 reaches
 blocks? terminates? {
     let file: u64 = blocks? |files|::WindowsFilesystemHost::create_file("title.rgba" as + |paths|::Path, 2147483648, 1, 3, 128);
     transition file != 0 {
-        true -> blocks? read(game, file),
+        true -> blocks? read(game, file, false),
         false -> 2
     }
 
-    machine read(game: @mutable Game, file: u64) -> i32 blocks? terminates? {
+    machine read(game: @mutable Game, file: u64, selector: bool) -> i32 blocks? terminates? {
         let count: i64 = blocks? |files|::WindowsFilesystemHost::read_file(file, @mutable game.rgba[..], 16777216);
         let closed: i32 = blocks? |files|::WindowsFilesystemHost::close_handle(file);
         transition count > 0 && count < 16777216 && closed == 0 {
             true -> {
-                let ok: bool = |title|::load(@mutable game.menu, @mutable game.scene, @mutable game.sprites, @mutable game.pool[..], @game.rgba[0..count as u64]);
-                transition ok { true -> open_window(game), false -> 7 }
+                let ok: bool = load_screen(game, selector, count as u64);
+                transition {
+                    !ok -> 7,
+                    selector -> open_window(game),
+                    _ -> blocks? load_selector(game)
+                }
             },
             false -> 3
+        }
+    }
+
+    machine load_selector(game: @mutable Game) -> i32 blocks? terminates? {
+        let file: u64 = blocks? |files|::WindowsFilesystemHost::create_file("save-select.rgba" as + |paths|::Path, 2147483648, 1, 3, 128);
+        transition file != 0 {
+            true -> blocks? read(game, file, true),
+            false -> 8
         }
     }
 
@@ -113,10 +131,7 @@ blocks? terminates? {
     }
 
     machine redraw(game: @mutable Game) -> i32 terminates? {
-        mutable origin: |nodes|::NodeHandle;
-        let lens: |camera|::Camera = |camera|::orthographic(origin, 1.0);
-        let size: |renderer|::Size = |renderer|::Size { width: 960, height: 540 };
-        |renderer|::render(@mutable game.pixels[..], size, @game.scene, @game.sprites, @game.pool[..], lens);
+        render_screen(game);
         transition { _ -> copy_pixels(game, 0) }
     }
 
@@ -149,14 +164,13 @@ blocks? terminates? {
             !|gui|::WindowsGuiHost::is_window(game.window) -> 0,
             event && kind == 18 -> finish(game, 0),
             event && |gui|::windows_message_window(@game.message) != game.window -> pump(game),
-            event && (kind == 16 || (kind == 256 && key == 27) || (kind == 273 && key == 2)) -> finish(game, 0),
+            event && kind == 16 -> finish(game, 0),
+            event && ((kind == 256 && key == 27) || (kind == 273 && key == 2)) -> back(game),
             event && kind >= 512 && kind <= 514 -> pointer(game, kind),
-            event && kind == 256 && (key == 13 || key == 32) -> {
-                game.requested = |title|::Action::SaveSelect;
-                transition { _ -> pump(game) }
-            },
+            event && kind == 256 && (key == 13 || key == 32) && !game.selecting -> navigate(game, true),
             event && kind == 8 -> {
-                game.menu.pressed = 0;
+                game.title.menu.pressed = 0;
+                game.selector.menu.pressed = 0;
                 transition { _ -> pump(game) }
             },
             event -> pump(game),
@@ -168,18 +182,34 @@ blocks? terminates? {
         // Win64 MSG.lParam packs signed client coordinates. Negative
         // coordinates become large unsigned values and miss the controls.
         let packed: u64 = game.message.words[3];
-        let old: u64 = game.menu.hovered;
-        let requested: |title|::Action = |title|::pointer(@mutable game.menu, @mutable game.scene,
-            packed & 65535, (packed / 65536) & 65535, kind == 513, kind == 514);
+        let old: u64 = hovered(game);
+        let requested: |menus|::Action = pointer_event(game, packed, kind);
         transition {
-            requested in |title|::Action::Exit -> finish(game, 0),
-            !(requested in |title|::Action::None) -> {
+            requested in |menus|::Action::Exit -> finish(game, 0),
+            requested in |menus|::Action::SaveSelect -> navigate(game, true),
+            requested in |menus|::Action::Title -> navigate(game, false),
+            !(requested in |menus|::Action::None) -> {
                 game.requested = requested;
-                transition { _ -> pump(game) }
+                transition { _ -> redraw(game) }
             },
-            old != game.menu.hovered -> redraw(game),
+            old != hovered(game) -> redraw(game),
             _ -> pump(game)
         }
+    }
+
+    machine back(game: @mutable Game) -> i32 terminates? {
+        transition game.selecting {
+            true -> navigate(game, false),
+            false -> finish(game, 0)
+        }
+    }
+
+    machine navigate(game: @mutable Game, selecting: bool) -> i32 terminates? {
+        |menus|::reset(@mutable game.title.menu, @mutable game.title.scene);
+        |menus|::reset(@mutable game.selector.menu, @mutable game.selector.scene);
+        game.requested = |menus|::Action::None;
+        game.selecting = selecting;
+        transition { _ -> redraw(game) }
     }
 
     machine wait_frame(game: @mutable Game) -> i32 terminates? {
@@ -204,4 +234,36 @@ machine create_window() -> u64 reaches
     let class_name: [u8; 7] = [35,51,50,55,55,48,0];
     let title: [u8; 8] = [83,113,117,97,108,108,121,0];
     |gui|::WindowsGuiHost::window_create_client(@class_name[..], @title[..], 0x10CA0000, 120, 120, 960, 540)
+}
+
+machine load_screen(game: @mutable Game, selector: bool, count: u64) -> bool terminates?
+requires count < 16777216 {
+    game.selector.menu.save_select = true;
+    transition selector {
+        true -> (|menus|::load(@mutable game.selector.menu, @mutable game.selector.scene, @mutable game.sprites, @mutable game.pool[..], @game.rgba[0..count])),
+        false -> (|menus|::load(@mutable game.title.menu, @mutable game.title.scene, @mutable game.sprites, @mutable game.pool[..], @game.rgba[0..count]))
+    }
+}
+
+machine render_screen(game: @mutable Game) terminates? {
+    mutable origin: |nodes|::NodeHandle;
+    let lens: |camera|::Camera = |camera|::orthographic(origin, 1.0);
+    let size: |renderer|::Size = |renderer|::Size { width: 960, height: 540 };
+    transition game.selecting {
+        true -> { |renderer|::render(@mutable game.pixels[..], size, @game.selector.scene, @game.sprites, @game.pool[..], lens); },
+        false -> { |renderer|::render(@mutable game.pixels[..], size, @game.title.scene, @game.sprites, @game.pool[..], lens); }
+    }
+}
+
+machine hovered(game: @Game) -> u64 {
+    match game.selecting { true -> game.selector.menu.hovered, false -> game.title.menu.hovered }
+}
+
+machine pointer_event(game: @mutable Game, packed: u64, kind: u64) -> |menus|::Action terminates? {
+    let x: u64 = packed & 65535;
+    let y: u64 = (packed / 65536) & 65535;
+    transition game.selecting {
+        true -> (|menus|::pointer(@mutable game.selector.menu, @mutable game.selector.scene, x, y, kind == 513, kind == 514)),
+        false -> (|menus|::pointer(@mutable game.title.menu, @mutable game.title.scene, x, y, kind == 513, kind == 514))
+    }
 }

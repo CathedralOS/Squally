@@ -52,31 +52,34 @@ the eye's Z plane and falls to half that value one focal length behind it.
 The renderer clips to the viewport and samples scaled sprites with nearest
 neighbors. It snaps unit-scale sprites as a whole to preserve every texel.
 
-## Run the title screen on Windows
+## Run the menus on Windows
 
 From the repository root, build with the development compiler and prepare
 the local assets. The packer defaults to the sibling C++ checkout. Pass
 `-Resources` to select another checkout's `Resources/Private` directory.
 
 ```powershell
+omega run --tests squally/build.omg
 omega squally/build.omg
 ./tools/Prepare-Title.ps1
 ./tools/Test-Title.ps1
 Start-Process ./squally/build/omega-program.exe -WorkingDirectory ./squally/build
 ```
 
-The app reads `title.rgba` from its working directory. The packer uses
+The app reads `title.rgba` and `save-select.rgba` from its working directory. The packer uses
 Windows System.Drawing to resize individual PNG layers and bake English
-labels and icons into the button states. The generated pack stays in the
+labels and icons into the button states. The generated packs stay in the
 ignored build directory. No game artwork is included in this repository.
 
 Omega loads the sprites into page-backed storage, draws a 960x540 frame
-and presents it through the Windows GUI host. Hover the buttons to change
-their appearance. Click Exit or press Escape to close. Other buttons record
-navigation requests, but their destination scenes are still pending.
-The title background is static. Character animation, particles, sound and
-music are not yet connected.
+and presents it through the Windows GUI host. Click Story Mode or press
+Enter or Space to open the save selector. Click Return, the red X, or press
+Escape to return to the title. Exit or Escape on the title closes the game.
 
-The smoke test runs the native app in a hidden window, verifies missing
-and truncated pack handling, then checks that a mismatched press and
-release leave it open and a matching Exit click closes it.
+The selector shows three empty slots. Clicking one requests a zero-based
+profile ID. Existing saves are untouched. Profile persistence, map loading,
+other menu destinations, animation and audio are still pending.
+
+The Omega menu tests check the slot IDs and hover sprites with a small
+in-memory pack. The Windows smoke test checks startup errors, mismatched
+clicks, and all three ways into and out of the selector.
