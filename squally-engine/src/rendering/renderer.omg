@@ -1,0 +1,183 @@
+use src/nodes/node_arena.omg as nodes;
+use {omega}/language/core/float/float_operations.omg;
+use {omega}/language/core/numeric/numeric_policy.omg;
+use src/rendering/sprites.omg;
+
+public data Size [copy] {
+    width: u16;
+    height: u16;
+}
+
+public data Draw [copy] {
+    sprite: |sprites|::SpriteHandle;
+    x: i32;
+    y: i32;
+    opacity: u8;
+    flip_x: bool;
+    flip_y: bool;
+}
+
+machine channel(src: u8, dst: u8, opacity: u8, inverse: u8) -> u32 {
+    let total: u32 = (|sprites|::scale(src, opacity) as u32) + (|sprites|::scale(dst, inverse) as u32);
+    match total > 255 { true -> 255, false -> total }
+}
+
+public machine blend(src: u32, dst: u32, opacity: u8) -> u32 {
+    let alpha: u8 = |sprites|::scale((src / 16777216) as u8, opacity);
+    let inverse: u8 = 255 - alpha;
+    transition {
+        alpha == 0 -> dst,
+        alpha == 255 -> (src & 0xFFFFFF),
+        _ -> composite(src, dst, opacity, inverse)
+    }
+
+    machine composite(src: u32, dst: u32, opacity: u8, inverse: u8) -> u32 {
+        let r: u32 = channel(((src / 65536) % 256) as u8, ((dst / 65536) % 256) as u8, opacity, inverse);
+        let g: u32 = channel(((src / 256) % 256) as u8, ((dst / 256) % 256) as u8, opacity, inverse);
+        let b: u32 = channel((src % 256) as u8, (dst % 256) as u8, opacity, inverse);
+        transition { _ -> (((r & 255) * 65536) | ((g & 255) * 256) | b) }
+    }
+}
+
+data Axis [copy] {
+    start: u16;
+    end: u16;
+    origin: i32;
+    extent: u16;
+    flip: bool;
+}
+
+machine clamp(value: i64, limit: u16) -> u16 {
+    transition {
+        value < 0 -> 0,
+        value >= (limit as i64) -> limit,
+        _ -> (value as u16)
+    }
+}
+
+machine clip(origin: i32, extent: u16, limit: u16, flip: bool) -> Axis {
+    Axis {
+        start: clamp(origin as i64, limit),
+        end: clamp((origin as i64) + (extent as i64), limit),
+        origin: origin, extent: extent, flip: flip
+    }
+}
+
+machine sample(axis: Axis, point: u64) -> u16
+requires point < 65536 {
+    let local: i64 = (point as i64) - (axis.origin as i64);
+    transition axis.flip {
+        true -> clamp((axis.extent as i64) - 1 - local, axis.extent),
+        false -> clamp(local, axis.extent)
+    }
+}
+
+public machine blit(dst: @mutable [u32], size: Size, arena: @|sprites|::SpriteArena, pool: @[u32], draw: Draw) terminates? {
+    let index: u64 = draw.sprite.index;
+    transition index > 0 && index <= arena.count && index < 4096 && draw.opacity > 0 && (size.width as u64) * (size.height as u64) <= dst.length {
+        true -> prepare(dst, size, arena, pool, draw, index),
+        false -> {}
+    }
+
+    machine prepare(dst: @mutable [u32], size: Size, arena: @|sprites|::SpriteArena, pool: @[u32], draw: Draw, index: u64) terminates?
+    requires index < 4096 {
+        let image: |sprites|::Sprite = arena.sprites[index];
+        let x: Axis = clip(draw.x, image.width, size.width, draw.flip_x);
+        let y: Axis = clip(draw.y, image.height, size.height, draw.flip_y);
+        let count: u64 = (image.width as u64) * (image.height as u64);
+        transition x.start < x.end && (image.offset as u64) + count <= pool.length {
+            true -> rows(dst, size.width, @pool[(image.offset as u64)..(image.offset as u64) + count], image, x, y, y.start as u64, draw.opacity),
+            false -> {}
+        }
+    }
+}
+
+machine rows(dst: @mutable [u32], stride: u16, pool: @[u32], image: |sprites|::Sprite, x: Axis, y: Axis, row: u64, opacity: u8) terminates? {
+    transition row < (y.end as u64) {
+        true -> render_row(dst, stride, pool, image, x, y, row, opacity),
+        false -> {}
+    }
+
+    machine render_row(dst: @mutable [u32], stride: u16, pool: @[u32], image: |sprites|::Sprite, x: Axis, y: Axis, row: u64, opacity: u8) terminates?
+    requires row < 65536 {
+        let sy: u64 = sample(y, row) as u64;
+        let offset: u64 = sy * (image.width as u64);
+        scan(dst, row * (stride as u64), pool, offset, x, x.start as u64, opacity, image.opaque && opacity == 255);
+        transition { _ -> rows(dst, stride, pool, image, x, y, row + 1, opacity) }
+    }
+}
+
+machine scan(dst: @mutable [u32], base: u64, pixels: @[u32], offset: u64, x: Axis, col: u64, opacity: u8, copy_rgb: bool) terminates?
+requires base < 4294967296 && offset < 4294967296 {
+    transition col < (x.end as u64) {
+        true -> pixel(dst, base, pixels, offset, x, col, opacity, copy_rgb),
+        false -> {}
+    }
+
+    machine pixel(dst: @mutable [u32], base: u64, pixels: @[u32], offset: u64, x: Axis, col: u64, opacity: u8, copy_rgb: bool) terminates?
+    requires col < 65536 && base < 4294967296 && offset < 4294967296 {
+        let source: u64 = offset + (sample(x, col) as u64);
+        let target: u64 = base + col;
+        transition source < pixels.length && target < dst.length {
+            true -> {
+                let color: u32 = pixels[source];
+                dst[target] = match copy_rgb {
+                    true -> color & 0xFFFFFF,
+                    false -> blend(color, dst[target], opacity)
+                };
+                transition { _ -> scan(dst, base, pixels, offset, x, col + 1, opacity, copy_rgb) }
+            },
+            false -> {}
+        }
+    }
+}
+
+// Screen-space pass for unscaled nodes. Translation is accumulated before
+// snapping to pixels so fractional parent offsets are preserved.
+machine snap(value: f32) -> i32 {
+    let rounded: f32 = match value < 0.0 {
+        true -> value - 0.5,
+        false -> value + 0.5
+    };
+    let pixel: i32 in |numeric_policy|::Saturating = |float_operations|::I32::from_f32(rounded);
+    pixel as - |numeric_policy|::Saturating
+}
+
+public machine render(dst: @mutable [u32], size: Size, scene: @|nodes|::NodeArena, arena: @|sprites|::SpriteArena, pool: @[u32]) terminates? {
+    transition { _ -> visit(dst, size, scene, arena, pool, 0) }
+
+    machine visit(dst: @mutable [u32], size: Size, scene: @|nodes|::NodeArena, arena: @|sprites|::SpriteArena, pool: @[u32], i: u64) terminates? {
+        transition i < scene.count && i < 4096 {
+            true -> draw_node(dst, size, scene, arena, pool, i),
+            false -> {}
+        }
+    }
+
+    machine draw_node(dst: @mutable [u32], size: Size, scene: @|nodes|::NodeArena, arena: @|sprites|::SpriteArena, pool: @[u32], i: u64) terminates?
+    requires i < 4096 {
+        let handle: |nodes|::NodeHandle = scene.draw_order[i];
+        transition handle.index > 0 && handle.index <= scene.count && handle.index < 4096 {
+            true -> {
+                let node: |nodes|::Node = scene.nodes[handle.index];
+                paint(dst, size, scene, arena, pool, handle, node);
+                transition { _ -> visit(dst, size, scene, arena, pool, i + 1) }
+            },
+            false -> visit(dst, size, scene, arena, pool, i + 1)
+        }
+    }
+}
+
+machine paint(dst: @mutable [u32], size: Size, scene: @|nodes|::NodeArena, arena: @|sprites|::SpriteArena, pool: @[u32], handle: |nodes|::NodeHandle, node: |nodes|::Node) terminates? {
+    transition node.sprite.index != 0 && node.opacity > 0 {
+        true -> {
+            let position: |nodes|::Vec3 = |nodes|::world_position(scene, handle);
+            let draw: Draw = Draw {
+                sprite: node.sprite, opacity: node.opacity,
+                x: snap(position.x), y: snap(position.y),
+                flip_x: node.flip_x, flip_y: node.flip_y
+            };
+            blit(dst, size, arena, pool, draw);
+        },
+        false -> {}
+    }
+}
