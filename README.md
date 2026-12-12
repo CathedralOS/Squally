@@ -9,7 +9,8 @@ The engine follows the Rust port's arena and handle design.
   Insertion accepts an existing parent or null and returns null on failure.
   Move spans in draw order to change layers without moving nodes.
 - `squally-tests` exercises the engine in a headless application.
-  A failed expectation traps. The game itself is not runnable yet.
+  A failed expectation traps.
+- squally is the Windows x86-64 application. It opens the title menu.
 
 ## Build and test
 
@@ -51,5 +52,31 @@ the eye's Z plane and falls to half that value one focal length behind it.
 The renderer clips to the viewport and samples scaled sprites with nearest
 neighbors. It snaps unit-scale sprites as a whole to preserve every texel.
 
-Tests inspect in-memory pixels. Asset decoding and window presentation
-remain to be implemented.
+## Run the title screen on Windows
+
+From the repository root, build with the development compiler and prepare
+the local assets. The packer defaults to the sibling C++ checkout. Pass
+`-Resources` to select another checkout's `Resources/Private` directory.
+
+```powershell
+omega squally/build.omg
+./tools/Prepare-Title.ps1
+./tools/Test-Title.ps1
+Start-Process ./squally/build/omega-program.exe -WorkingDirectory ./squally/build
+```
+
+The app reads `title.rgba` from its working directory. The packer uses
+Windows System.Drawing to resize individual PNG layers and bake English
+labels and icons into the button states. The generated pack stays in the
+ignored build directory. No game artwork is included in this repository.
+
+Omega loads the sprites into page-backed storage, draws a 960x540 frame
+and presents it through the Windows GUI host. Hover the buttons to change
+their appearance. Click Exit or press Escape to close. Other buttons record
+navigation requests, but their destination scenes are still pending.
+The title background is static. Character animation, particles, sound and
+music are not yet connected.
+
+The smoke test runs the native app in a hidden window, verifies missing
+and truncated pack handling, then checks that a mismatched press and
+release leave it open and a matching Exit click closes it.

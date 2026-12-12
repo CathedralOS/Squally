@@ -1,0 +1,81 @@
+$ErrorActionPreference = 'Stop'
+$directory = (Resolve-Path "$PSScriptRoot/../squally/build").Path
+if (-not ('TitleTest' -as [type])) {
+Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public static class TitleTest {
+    delegate bool Callback(IntPtr window, IntPtr param);
+    [DllImport("user32.dll")] static extern bool EnumThreadWindows(int id, Callback callback, IntPtr p);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr h, System.Text.StringBuilder text, int len);
+    [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint kind, IntPtr word, IntPtr data);
+    public static IntPtr Find(int thread) {
+        IntPtr result = IntPtr.Zero;
+        EnumThreadWindows(thread, (h,p) => {
+            var title = new System.Text.StringBuilder(64);
+            GetWindowText(h, title, 64);
+            if(title.ToString()=="Squally") result=h;
+            return true;
+        }, IntPtr.Zero);
+        return result;
+    }
+}
+'@
+}
+
+function Send-TitleMessage([IntPtr]$Window, [uint32]$Kind, [int]$X, [int]$Y) {
+    if (![TitleTest]::PostMessage($Window, $Kind, 0, ($X + 65536 * $Y))) {
+        throw 'Could not post test input to the Squally window'
+    }
+}
+
+# Exercise startup failures in an isolated working directory without
+# touching the user's prepared title pack.
+$fixture = Join-Path $directory ([guid]::NewGuid().ToString())
+New-Item -ItemType Directory -Path $fixture | Out-Null
+try {
+    foreach ($expected in 2, 7) {
+        $probe = Start-Process "$directory/omega-program.exe" -WorkingDirectory $fixture -WindowStyle Hidden -PassThru
+        try {
+            if (!$probe.WaitForExit(5000)) { throw 'Bad pack unexpectedly opened a window' }
+            if ($probe.ExitCode -ne $expected) { throw "Expected $expected, saw $($probe.ExitCode)" }
+        } finally {
+            if (!$probe.HasExited) { $probe.Kill(); $probe.WaitForExit() }
+            $probe.Dispose()
+        }
+        [IO.File]::WriteAllBytes((Join-Path $fixture 'title.rgba'), [byte[]](83,81,84,49,1,0,1,0,0,0,0,0,255))
+    }
+} finally {
+    $badPack = Join-Path $fixture 'title.rgba'
+    if (Test-Path -LiteralPath $badPack) { Remove-Item -LiteralPath $badPack }
+    Remove-Item -LiteralPath $fixture
+}
+
+$game = Start-Process "$directory/omega-program.exe" -WorkingDirectory $directory -WindowStyle Hidden -PassThru
+try {
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    $window = [IntPtr]::Zero
+    while (!$game.HasExited -and $timer.Elapsed.TotalSeconds -lt 15 -and !$window.ToInt64()) {
+        Start-Sleep -Milliseconds 50
+        $game.Refresh()
+        foreach ($thread in $game.Threads) {
+            $window = [TitleTest]::Find($thread.Id)
+            if ($window.ToInt64()) { break }
+        }
+    }
+    if (!$window.ToInt64()) { throw "Title window unavailable, exit code $($game.ExitCode)" }
+    # A press on Story Mode followed by a release on Exit must not exit.
+    Send-TitleMessage $window 512 160 126
+    Send-TitleMessage $window 513 160 126
+    Send-TitleMessage $window 514 160 414
+    Start-Sleep -Milliseconds 800
+    if ($game.HasExited) { throw "Exited on mismatched click, code $($game.ExitCode)" }
+    Send-TitleMessage $window 513 160 414
+    Send-TitleMessage $window 514 160 414
+    if (!$game.WaitForExit(10000)) { throw 'Exit button failed to close the window' }
+    if ($game.ExitCode -ne 0) { throw "Squally exited with code $($game.ExitCode)" }
+    Write-Output 'Title window and Exit click passed'
+} finally {
+    if (!$game.HasExited) { $game.Kill(); $game.WaitForExit() }
+    $game.Dispose()
+}
