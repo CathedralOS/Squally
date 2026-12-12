@@ -314,7 +314,7 @@ function Write-Terrain {
     try {
         $g.ScaleTransform(0.5,0.5)
         $g.InterpolationMode = 'HighQualityBicubic'
-        [Drawing.PointF[]]$line = foreach ($p in $floor) { [Drawing.PointF]::new($p.X,($top-$p.Y)) }
+        [Drawing.PointF[]]$line = foreach ($p in $outline) { [Drawing.PointF]::new($p.X,($top-$p.Y)) }
         $polygon = $line + @([Drawing.PointF]::new($width,($top-$bottom)),[Drawing.PointF]::new(0,($top-$bottom)))
         $g.FillPolygon($brush,[Drawing.PointF[]]$polygon)
         for ($i=1; $i -lt $line.Count; $i++) {
@@ -400,6 +400,20 @@ function Write-Zone([int]$Zone) {
         elseif ($floor.Count) { $floor += $points[$i] }
         if ($points[$i].X -ge $width) { break }
     }
+    $outline = $floor
+    # Preserve the TMX silhouette for painting. For collisions collapse any
+    # inward-facing cliff to a one-pixel drop at the lip of the upper floor.
+    $floor = @()
+    for ($i=0; $i -lt $outline.Count; $i++) {
+        $p = $outline[$i]
+        if ($floor.Count -and $p.X -le $floor[-1].X) {
+            $lip = $floor[-1]
+            while ($i+1 -lt $outline.Count -and $outline[$i+1].X -le $lip.X) { $i++ }
+            if ($outline[$i].Y -ge $lip.Y) { throw 'Unsupported upward fold' }
+            $p = [Drawing.PointF]::new(($lip.X+1),$outline[$i].Y)
+        }
+        $floor += $p
+    }
     if ($floor.Count -lt 2 -or $floor.Count -gt 64) { throw 'Unsupported ground contour' }
 
     $stream = [IO.MemoryStream]::new()
@@ -420,9 +434,14 @@ function Write-Zone([int]$Zone) {
         $target = ($props | Where-Object name -eq 'map').value
         $entry = ($props | Where-Object name -eq 'transition').value
         $locked = [bool]($props | Where-Object name -eq 'listen-event')
-        if ($target -ne "EndianForest/Zone_1_$($Zone+1)" -or ($Zone -eq 0 -and $entry -ne 'main')) { throw 'Unknown forest route' }
+        $destination = @(1,2,1)[$Zone]
+        $direction = ($props | Where-Object name -eq 'direction').value
+        if ($target -ne "EndianForest/Zone_1_$destination" -or $entry -ne @('main','right','left')[$Zone] -or
+            ($direction -eq 'left') -ne ($Zone -eq 2)) { throw 'Unknown forest route' }
+        $route = [int]$locked
+        if ($direction -eq 'left') { $route += 2 }
         $top = $height - [double]$portal.y
-        foreach ($field in 14,$portal.x,($top-[double]$portal.height),([double]$portal.x+[double]$portal.width),$top,($Zone+1),$locked) {
+        foreach ($field in 14,([Math]::Max(0.0,[double]$portal.x)),($top-[double]$portal.height),([double]$portal.x+[double]$portal.width),$top,$destination,$route) {
             $writer.Write([uint16][double]$field)
         }
         if ($Zone -eq 0) {
@@ -435,6 +454,11 @@ function Write-Zone([int]$Zone) {
         if ($Zone -eq 1) {
             Write-Corridor
             Write-Training
+            $return = $map.objectgroup.object | Where-Object { $_.name -eq 'spawn' -and $_.properties.property.value -contains 'left' }
+            if (!$return) { throw 'Missing return spawn' }
+            foreach ($field in 23,([double]$return.x+[double]$return.width/2),0,0,0,0,0) { $writer.Write([uint16]$field) }
+        }
+        if ($Zone -ge 1) {
             $heal = @(Get-ChildItem "$art/FX/Heal/Heal_*.png" | Sort-Object Name)
             if ($heal.Count -ne 23) { throw 'Expected 23 life stone frames' }
             foreach ($frame in $heal) { Write-Decor "FX/Heal/$($frame.BaseName)" 16 0 0 0 }
@@ -490,9 +514,10 @@ function Write-Zone([int]$Zone) {
                     Write-Decor 'Entities/Helpers/EndianForest/Scrappy/Flybot' 12 $x $y 0
                 }
                 elseif ($obj.name -eq 'squally') {
-                    if ($Zone -eq 1) {
-                        $spawn = $layer.object | Where-Object { $_.name -eq 'spawn' -and $_.properties.property.value -contains 'main' }
-                        if (!$spawn) { throw 'Missing main spawn' }
+                    if ($Zone -ge 1) {
+                        $entrance = if ($Zone -eq 1) { 'main' } else { 'right' }
+                        $spawn = $layer.object | Where-Object { $_.name -eq 'spawn' -and $_.properties.property.value -contains $entrance }
+                        if (!$spawn) { throw "Missing spawn $entrance" }
                         $x = [double]$spawn.x + [double]$spawn.width/2
                         $y = $height - [double]$spawn.y - [double]$spawn.height/2
                         Write-Decor 'Entities/Helpers/EndianForest/Scrappy/Flybot' 12 $x $y 0
@@ -503,13 +528,14 @@ function Write-Zone([int]$Zone) {
                 }
             }
         }
-        if ($stream.Length -ge 33554432) { throw 'Zone exceeds the map staging buffer' }
+        if ($stream.Length -ge 50331648) { throw "Map size $($stream.Length) exceeds staging buffer" }
         [IO.File]::WriteAllBytes((Join-Path $dest "zone-1-$Zone.sqm"),$stream.ToArray())
     } finally { $writer.Dispose(); $stream.Dispose() }
 }
 
 Write-Zone 0
 Write-Zone 1
+Write-Zone 2
 
 foreach ($name in 'squally','dummy') {
     $stream = [IO.MemoryStream]::new()
