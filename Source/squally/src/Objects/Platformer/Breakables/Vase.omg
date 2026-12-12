@@ -20,6 +20,8 @@ public data State {
     elapsed: f32;
     vx: f32;
     vy: f32;
+    flying: bool;
+    remainder: f32;
     shattered: bool;
     rolled: u8;
     claimed: u8;
@@ -93,6 +95,10 @@ machine reset(
     transition id > 0 && id < 4096 {
         true -> {
             v.shattered = false;
+            v.flying = false;
+            v.remainder = 0.0;
+            v.vx = 0.0;
+            v.vy = 0.0;
             v.elapsed = 0.0;
             v.rolled = 0;
             scene.nodes[id].position.x = v.reward.x * 0.5;
@@ -168,6 +174,7 @@ machine smash(
     bonus: u16
 ) {
     v.shattered = true;
+    v.flying = true;
     // CollisionObject clamps the C++ launch (3200, 9600) to these limits.
     v.vx = 600.0;
     v.vy = 720.0;
@@ -180,43 +187,6 @@ machine smash(
                 true -> 255,
                 false -> 0
             };
-        },
-        false -> {}
-    }
-}
-
-machine flight(
-    v: @mutable State,
-    body: @mutable |nodes|::Node,
-    width: f32,
-    gravity: f32,
-    dt: f32
-) {
-    body.sprite = v.broken;
-    let x: f32 = body.position.x * 2.0 + v.vx * dt;
-    let right: f32 = width - 56.5;
-    let floor: f32 = v.reward.y - 80.0 + 46.0;
-    let vy: f32 = v.vy - gravity * dt;
-    v.vy = match vy < -840.0 {
-        true -> -840.0,
-        false -> vy
-    };
-    let y: f32 = body.position.y * 2.0 + v.vy * dt;
-    body.position.x = match x >= right {
-        true -> right * 0.5,
-        false -> x * 0.5
-    };
-    body.position.y = match y <= floor {
-        true -> floor * 0.5,
-        false -> y * 0.5
-    };
-    v.vx = match x >= right || y <= floor {
-        true -> 0.0,
-        false -> v.vx
-    };
-    transition y <= floor {
-        true -> {
-            v.vy = 0.0;
         },
         false -> {}
     }
@@ -241,8 +211,6 @@ machine animate(
     v: @mutable State,
     scene: @mutable |nodes|::NodeArena,
     frames: @[|sprites|::SpriteHandle; 16],
-    width: f32,
-    gravity: f32,
     dt: f32
 )
     terminates?
@@ -250,7 +218,7 @@ machine animate(
     let id: u64 = v.body.index;
     transition id > 0 && id < 4096 && v.shattered && v.elapsed < 3.0 {
         true -> {
-            flight(v, @mutable scene.nodes[id], width, gravity, dt);
+            scene.nodes[id].sprite = v.broken;
             scatter(v, scene, v.elapsed, 0);
             |interactions|::explosion(scene, frames, v.burst, true, v.elapsed);
             v.elapsed = v.elapsed + dt;
@@ -267,8 +235,6 @@ machine update(
     player: |interactions|::Player,
     seed: u64,
     bonus: u16,
-    width: f32,
-    gravity: f32,
     dt: f32
 )
     terminates?
@@ -282,7 +248,7 @@ machine update(
             };
             let dy: f32 = v.reward.y - player.y;
             strike(v, scene, seed, bonus, player.striking, ahead, dy);
-            animate(v, scene, frames, width, gravity, dt);
+            animate(v, scene, frames, dt);
             transition v.rolled != 0 && v.claimed == 0 {
                 true -> {
                     |pickup|::tick(@mutable v.reward, scene, player, dt);
@@ -421,8 +387,6 @@ public machine tick(
     frames: @[|sprites|::SpriteHandle; 16],
     player: |interactions|::Player,
     seed: u64,
-    width: f32,
-    gravity: f32,
     dt: f32
 )
     terminates?
@@ -432,7 +396,7 @@ public machine tick(
         false -> 0.0
     };
     transition {
-        arena.present != 0 -> visit(arena, scene, life, frames, player, seed, width, gravity, dt, 0),
+        arena.present != 0 -> visit(arena, scene, life, frames, player, seed, dt, 0),
         _ -> {}
     }
     machine visit(
@@ -442,8 +406,6 @@ public machine tick(
         frames: @[|sprites|::SpriteHandle; 16],
         player: |interactions|::Player,
         seed: u64,
-        width: f32,
-        gravity: f32,
         dt: f32,
         i: u64
     )
@@ -451,13 +413,12 @@ public machine tick(
     {
         transition {
             i >= 8 -> {},
-            (arena.present & bit(i)) == 0 || (!player.striking && !arena.items[i].shattered) ->
-                visit(arena, scene, life, frames, player, seed, width, gravity, dt, i + 1),
+            (arena.present & bit(i)) == 0 || (!player.striking && !arena.items[i].shattered) -> visit(arena, scene, life, frames, player, seed, dt, i + 1),
             _ -> {
                 let intact: bool = !arena.items[i].shattered;
                 let unclaimed: bool = arena.items[i].claimed == 0;
                 let bonus: u16 = arena.bonus;
-                update(@mutable arena.items[i], scene, life, frames, player, seed, bonus, width, gravity, dt);
+                update(@mutable arena.items[i], scene, life, frames, player, seed, bonus, dt);
                 let rolled: bool = intact && unclaimed && arena.items[i].shattered;
                 let next: u64 = match rolled {
                     true -> |pool|::advance(seed),
@@ -484,10 +445,10 @@ public machine tick(
                             false -> arena.notice
                         };
                         transition {
-                            _ -> visit(arena, scene, life, frames, player, next, width, gravity, dt, i + 1)
+                            _ -> visit(arena, scene, life, frames, player, next, dt, i + 1)
                         }
                     },
-                    false -> visit(arena, scene, life, frames, player, next, width, gravity, dt, i + 1)
+                    false -> visit(arena, scene, life, frames, player, next, dt, i + 1)
                 }
             }
         }
