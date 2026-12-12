@@ -51,31 +51,58 @@ try {
     Remove-Item -LiteralPath $fixture
 }
 
-$game = Start-Process "$directory/omega-program.exe" -WorkingDirectory $directory -WindowStyle Hidden -PassThru
-try {
-    $timer = [Diagnostics.Stopwatch]::StartNew()
-    $window = [IntPtr]::Zero
-    while (!$game.HasExited -and $timer.Elapsed.TotalSeconds -lt 15 -and !$window.ToInt64()) {
-        Start-Sleep -Milliseconds 50
-        $game.Refresh()
-        foreach ($thread in $game.Threads) {
-            $window = [TitleTest]::Find($thread.Id)
-            if ($window.ToInt64()) { break }
+foreach ($trip in 1,2,3) {
+    $game = Start-Process "$directory/omega-program.exe" -WorkingDirectory $directory -WindowStyle Hidden -PassThru
+    try {
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        $window = [IntPtr]::Zero
+        while (!$game.HasExited -and $timer.Elapsed.TotalSeconds -lt 15 -and !$window.ToInt64()) {
+            Start-Sleep -Milliseconds 50
+            $game.Refresh()
+            foreach ($thread in $game.Threads) {
+                $window = [TitleTest]::Find($thread.Id)
+                if ($window.ToInt64()) { break }
+            }
         }
+        if (!$window.ToInt64()) { throw "Title window unavailable, exit code $($game.ExitCode)" }
+        # A press on Story Mode followed by a release on Exit must not exit.
+        Send-TitleMessage $window 512 160 126
+        Send-TitleMessage $window 513 160 126
+        Send-TitleMessage $window 514 160 414
+        Start-Sleep -Milliseconds 800
+        if ($game.HasExited) { throw "Exited on mismatched click, code $($game.ExitCode)" }
+        # Opening the selector must disable the underlying title buttons.
+        # Each trip tests a different activation and return path.
+
+        if ($trip -eq 1) {
+            Send-TitleMessage $window 513 160 126
+            Send-TitleMessage $window 514 160 126
+        } else {
+            $key = if ($trip -eq 2) { 13 } else { 32 }
+            if (![TitleTest]::PostMessage($window, 256, $key, 0)) { throw 'Key event failed' }
+        }
+        Send-TitleMessage $window 513 160 414
+        Send-TitleMessage $window 514 160 414
+        Start-Sleep -Milliseconds 450
+        if ($game.HasExited) { throw "Title controls active behind selector on trip $trip" }
+        if ($trip -eq 1) {
+            Send-TitleMessage $window 513 480 480
+            Send-TitleMessage $window 514 480 480
+        } elseif ($trip -eq 2) {
+            Send-TitleMessage $window 513 770 86
+            Send-TitleMessage $window 514 770 86
+        } elseif (![TitleTest]::PostMessage($window, 256, 27, 0)) {
+            throw 'Escape event failed'
+        }
+        Start-Sleep -Milliseconds 300
+        if ($game.HasExited) { throw "Selector closed the game on trip $trip" }
+        Send-TitleMessage $window 513 160 414
+        Send-TitleMessage $window 514 160 414
+        if (!$game.WaitForExit(10000)) { throw 'Exit button failed to close the window' }
+        if ($game.ExitCode -ne 0) { throw "Squally exited with code $($game.ExitCode)" }
+        Write-Output "Menu trip $trip and Exit click passed"
+    } finally {
+        if (!$game.HasExited) { $game.Kill(); $game.WaitForExit() }
+        $game.Dispose()
     }
-    if (!$window.ToInt64()) { throw "Title window unavailable, exit code $($game.ExitCode)" }
-    # A press on Story Mode followed by a release on Exit must not exit.
-    Send-TitleMessage $window 512 160 126
-    Send-TitleMessage $window 513 160 126
-    Send-TitleMessage $window 514 160 414
-    Start-Sleep -Milliseconds 800
-    if ($game.HasExited) { throw "Exited on mismatched click, code $($game.ExitCode)" }
-    Send-TitleMessage $window 513 160 414
-    Send-TitleMessage $window 514 160 414
-    if (!$game.WaitForExit(10000)) { throw 'Exit button failed to close the window' }
-    if ($game.ExitCode -ne 0) { throw "Squally exited with code $($game.ExitCode)" }
-    Write-Output 'Title window and Exit click passed'
-} finally {
-    if (!$game.HasExited) { $game.Kill(); $game.WaitForExit() }
-    $game.Dispose()
 }
