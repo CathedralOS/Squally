@@ -245,19 +245,30 @@ defeating Sarude. Press V at the portal to return to the entrance.
 
 Outside a match, R returns from any challenge room to Sarude.
 The moon door leads back to the guild stairs. All four lessons use
-fixed deals. Sarude's match, pickpocketing and town access are pending.
+fixed deals. You can challenge Sarude with V after his introduction
+or finish all four lessons first for extra dialogue and match guidance.
 
-The headless match engine in `squally/src/duel.omg` handles Sarude's
-generated deck and Squally's starter equipment. Run
-`omega run --tests squally/build.omg` to exercise the deal, replacements,
-special cards, alternating turns, round cleanup and match results.
-The Windows board still uses the four fixed lessons.
+In Sarude's match, click a card or press 1–8 to replace it. You can
+replace three cards at the start and one in later rounds. Press Space
+to keep the hand. Use the arrows to browse a long hand and Enter to
+select a card. Play up to two cards per turn. For MOV or ADD, choose
+one of your cards on the field and then a different target on either
+side. MOV copies the value. ADD wraps at 16. Escape cancels a selection
+or leaves the match. Press P to pass for the rest of the round and
+Space to advance between rounds. Win two rounds to win the match.
+
+Run `omega run --tests squally/build.omg` to exercise the deck engine
+in `squally/src/duel.omg`, board controls and quest progression.
 
 After the orc fight, saves use SQP3. They preserve the dummy and orc
 victories, the checkpoint in each forest zone and the current map,
 including the guild and gauntlet rooms. Beating Alder upgrades the slot
 to SQP4, which records four Hexus victories and distinguishes the four
-challenge rooms. The loader accepts all four save formats.
+challenge rooms. SQP5 records your first loss or draw against Sarude and quest
+completion after a win or two losses or draws. The loader still accepts
+SQP1 through SQP4. The prison key and MOV reward are represented by
+quest completion. Inventory, prison access, pickpocketing and town
+access are pending.
 Combat takes place at the encounter point. Enemy patrols and loot are pending.
 
 Omega interpolates part positions, scales and shortest-arc rotations
@@ -270,7 +281,7 @@ and SQAW rigs for pacing characters. Idle and Walk share part textures.
 Draw order within a clip stays fixed. Nonlinear curves are pending.
 
 Omega preloads ten map node arenas. Menus, rigs and maps share a
-192 MiB sprite pool. Loading reuses a 32 MiB staging buffer. Movement,
+208 MiB sprite pool. Loading reuses a 32 MiB staging buffer. Movement,
 floor contact and the camera use logical map coordinates.
 Collision supports one continuous floor and sloped ceiling segments.
 The ridge uses a vertical collision edge at the lip of the cliff while
@@ -297,4 +308,5 @@ welcome, quest autosave, Sarude's introduction, the locked and open
 portal, cancelling a Hexus play, defeat and retry, winning with mouse
 and keyboard, drawing and retrying Aster's match, losing to Necron,
 surrendering a round, playing MOV with both input methods, reopening
-all four victory portals after relaunch and returning from each room.
+all four victory portals after relaunch, returning from each room and
+finishing Sarude's quest across launches with and without the lessons.

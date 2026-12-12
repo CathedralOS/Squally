@@ -1,6 +1,9 @@
 # Hexus sprites are packed once into the challenge room. Card faces come
 # from the source deck and are shared by all matching card handles.
+. "$PSScriptRoot/Sarude.ps1"
 function Write-Hexus($Mage) {
+    $duel = $Mage -eq 'Sarude'
+    $kind = if ($duel) { 43 } else { 37 }
     $second = $Mage -eq 'Aster'
     $third = $Mage -eq 'Necron'
     $fourth = $Mage -eq 'Igneus'
@@ -45,7 +48,7 @@ function Write-Hexus($Mage) {
             $g.TextRenderingHint = 'AntiAliasGridFit'
             & $Paint
             $g.Flush()
-            Write-Layer $image 37 0 0 0
+            Write-Layer $image $kind 0 0 0
         } finally { $g.Dispose(); $image.Dispose() }
     }
     try {
@@ -56,7 +59,8 @@ function Write-Hexus($Mage) {
             Draw-Box 12 12 218 516 '#140f1b' 207
             Draw-Rim 12 12 218 516 '#866741'
             Draw-TextBox 'H E X U S' 18 19 206 37 26 $gold
-            Draw-TextBox "GAUNTLET   /   $roomNumber" 18 54 206 22 12 $paper
+            $caption = if ($duel) { 'MAGES GUILD' } else { "GAUNTLET   /   $roomNumber" }
+            Draw-TextBox $caption 18 54 206 22 12 $paper
             foreach ($side in 0,1) {
                 $y = 90+193*$side
                 $label = $Mage,'Squally'
@@ -65,7 +69,7 @@ function Write-Hexus($Mage) {
                 Draw-Rim 26 $y 190 168 '#735842' 1
                 Draw-Picture "$art/Entities/$($face[$side])/Emblem.png" 37 ($y+13) 62 62
                 Draw-TextBox $label[$side] 101 ($y+13) 108 30 20 $paper
-                if ($side -eq 0 -and !$second) { Draw-TextBox 'PASSED' 101 ($y+43) 108 22 12 $blue }
+                if ($side -eq 0 -and !$second -and !$duel) { Draw-TextBox 'PASSED' 101 ($y+43) 108 22 12 $blue }
                 Draw-TextBox 'TOTAL' 35 ($y+91) 80 28 14 $gold
                 Draw-TextBox 'LIVES' 35 ($y+132) 80 24 12 $paper
             }
@@ -82,11 +86,13 @@ function Write-Hexus($Mage) {
             }
             Draw-Box 246 209 468 3 $gold
             Draw-Box 246 422 468 118 '#19131d' 209
+            if ($duel) { return }
             Draw-TextBox 'HAND' 251 448 73 36 15 $gold
             $keys = if ($third) { 'KEY 1' } elseif ($second -or $fourth) { 'KEY 2' } else { '1   2   3' }
             Draw-TextBox $keys 251 479 73 26 13 $paper
         }
-        Write-Hint 0 0 "V   Challenge $Mage" 37
+        Write-Hint 0 0 "V   Challenge $Mage" $kind
+        if ($duel) { Write-SarudePieces; return }
         # 2..9 field faces, 10..12 hand faces
         $suits = 0,0,0,1,1,2,2,2,0,1,2
         $values = 0,8,12,7,11,1,3,13,12,11,13
