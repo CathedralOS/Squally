@@ -1,0 +1,227 @@
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {squally_engine}/src/rendering/sprites.omg;
+use {squally_engine}/src/rendering/renderer.omg;
+use {squally_engine}/src/rendering/camera.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+
+public data Point [copy] {
+    x: f32;
+    y: f32;
+}
+
+public data Level {
+    scene: |nodes|::NodeArena;
+    player: |nodes|::NodeHandle;
+    eye: |nodes|::NodeHandle;
+    width: f32;
+    height: f32;
+    gravity: f32;
+    surface: [Point; 64];
+    count: u64;
+    spawn: Point;
+    position: Point;
+    velocity_y: f32;
+    grounded: bool;
+    left: bool;
+    right: bool;
+    jump: bool;
+    profile: u64;
+}
+
+machine word(bytes: @[u8], at: u64) -> u16
+requires bytes.length >= 2 && at <= bytes.length - 2 {
+    (bytes[at] as u16) | ((bytes[at + 1] as u16) * 256)
+}
+
+machine signed(value: u16) -> f32 {
+    |floats|::F32::from_u16(value) - 32768.0
+}
+
+// SQM1 stores logical world coordinates, with signed values biased by 32768.
+// The surface is a monotone chain extracted from the TMX terrain polygon.
+public machine load(level: @mutable Level, arena: @mutable |sprites|::SpriteArena, pool: @mutable [u32], bytes: @[u8]) -> bool terminates? {
+    transition bytes.length >= 12 && bytes[0] == 83 && bytes[1] == 81 && bytes[2] == 77 && bytes[3] == 49 {
+        true -> {
+            level.width = |floats|::F32::from_u16(word(bytes, 4));
+            level.height = |floats|::F32::from_u16(word(bytes, 6));
+            level.gravity = |floats|::F32::from_u16(word(bytes, 8));
+            level.count = word(bytes, 10) as u64;
+            transition level.count >= 2 && level.count <= 64 && level.width >= 1920.0 && level.height >= 1080.0 && level.gravity > 0.0 {
+                true -> point(level, arena, pool, bytes, 0, -32769.0),
+                false -> false
+            }
+        },
+        false -> false
+    }
+
+    machine point(level: @mutable Level, arena: @mutable |sprites|::SpriteArena, pool: @mutable [u32], bytes: @[u8], i: u64, previous: f32) -> bool terminates? {
+        transition i < 64 && bytes.length >= 16 && 12 + i * 4 <= bytes.length - 2 && 14 + i * 4 <= bytes.length - 2 {
+            true -> {
+                let x: f32 = signed(word(bytes, 12 + i * 4));
+                let y: f32 = |floats|::F32::from_u16(word(bytes, 14 + i * 4));
+                level.surface[i] = Point { x: x, y: y };
+                transition {
+                    x <= previous || (i == 0 && x > 0.0) -> false,
+                    i + 1 < level.count -> point(level, arena, pool, bytes, i + 1, x),
+                    x >= level.width -> record(level, arena, pool, bytes, 16 + i * 4),
+                    _ -> false
+                }
+            },
+            false -> false
+        }
+    }
+
+    machine record(level: @mutable Level, arena: @mutable |sprites|::SpriteArena, pool: @mutable [u32], bytes: @[u8], at: u64) -> bool terminates? {
+        transition {
+            at == bytes.length && level.player.index > 0 -> {
+                mutable eye: |nodes|::Node;
+                let handle: |nodes|::NodeHandle = |nodes|::insert(@mutable level.scene, eye);
+                level.eye = handle;
+                transition { _ -> (handle.index != 0) }
+            },
+            bytes.length >= 14 && at <= bytes.length - 14 && at < 33554432 -> layer(level, arena, pool, bytes, at),
+            _ -> false
+        }
+    }
+
+    machine layer(level: @mutable Level, arena: @mutable |sprites|::SpriteArena, pool: @mutable [u32], bytes: @[u8], at: u64) -> bool terminates?
+    requires bytes.length >= 14 && at <= bytes.length - 14 && at < 33554432 {
+        let kind: u16 = word(bytes, at);
+        let w: u16 = word(bytes, at + 2);
+        let h: u16 = word(bytes, at + 4);
+        let scale: f32 = |floats|::F32::from_u16(word(bytes, at + 6)) / 1024.0;
+        let x: f32 = signed(word(bytes, at + 8));
+        let y: f32 = signed(word(bytes, at + 10));
+        let z: f32 = signed(word(bytes, at + 12));
+        let end: u64 = at + 14 + (w as u64) * (h as u64) * 4;
+        transition scale > 0.0 && end <= bytes.length && end > at + 14 && kind >= 1 && kind <= 4 && ((kind == 1) == (level.scene.count == 0)) {
+            true -> {
+                let sprite: |sprites|::SpriteHandle = |sprites|::upload(arena, pool, w, h, @bytes[at + 14..end]);
+                mutable node: |nodes|::Node;
+                node.sprite = sprite;
+                node.sprite_scale = scale;
+                node.opacity = 255;
+                node.render_at_camera = kind == 1;
+                node.position = |nodes|::Vec3 { x: x * 0.5, y: y * 0.5, z: z * 0.5 };
+                transition sprite.index > 0 && spawn(level, node, kind, |floats|::F32::from_u16(w) * scale) {
+                    true -> record(level, arena, pool, bytes, end),
+                    false -> false
+                }
+            },
+            false -> false
+        }
+    }
+}
+
+machine spawn(level: @mutable Level, node: |nodes|::Node, kind: u16, width: f32) -> bool terminates? {
+    let handle: |nodes|::NodeHandle = |nodes|::insert(@mutable level.scene, node);
+    transition {
+        handle.index == 0 -> false,
+        kind == 3 && level.player.index != 0 -> false,
+        kind == 3 -> {
+            level.player = handle;
+            level.spawn = Point { x: node.position.x * 2.0, y: node.position.y * 2.0 };
+            transition { _ -> true }
+        },
+        kind == 4 -> repeat_layer(level, node, width, 1.0),
+        _ -> true
+    }
+
+    // Reuse a single image for all tiles of the two waterfall layers.
+    machine repeat_layer(level: @mutable Level, node: |nodes|::Node, width: f32, n: f32) -> bool terminates? {
+        mutable left: |nodes|::Node = node;
+        mutable right: |nodes|::Node = node;
+        left.position.x = node.position.x - width * n;
+        right.position.x = node.position.x + width * n;
+        let a: |nodes|::NodeHandle = |nodes|::insert(@mutable level.scene, left);
+        let b: |nodes|::NodeHandle = |nodes|::insert(@mutable level.scene, right);
+        transition {
+            a.index == 0 || b.index == 0 -> false,
+            left.position.x < -1920.0 && right.position.x > level.width * 0.5 + 1920.0 -> true,
+            _ -> repeat_layer(level, node, width, n + 1.0)
+        }
+    }
+}
+
+public machine ground(level: @Level, x: f32) -> f32 terminates? {
+    transition { _ -> segment(level, x, 1) }
+
+    machine segment(level: @Level, x: f32, i: u64) -> f32 terminates? {
+        transition i > 0 && i < level.count && i < 64 {
+            true -> {
+                let a: Point = level.surface[i - 1];
+                let b: Point = level.surface[i];
+                transition x <= b.x {
+                    true -> (a.y + (b.y - a.y) * ((x - a.x) / (b.x - a.x))),
+                    false -> segment(level, x, i + 1)
+                }
+            },
+            false -> 0.0
+        }
+    }
+}
+
+machine clamp(value: f32, low: f32, high: f32) -> f32 {
+    transition { value < low -> low, value > high -> high, _ -> value }
+}
+
+public machine begin(level: @mutable Level, profile: u64) terminates? {
+    level.profile = profile;
+    level.position = level.spawn;
+    level.left = false;
+    level.right = false;
+    level.jump = false;
+    level.velocity_y = 0.0;
+    level.grounded = false;
+    tick(level, 0.0);
+    let player: u64 = level.player.index;
+    transition player > 0 && player < 4096 {
+        true -> { level.scene.nodes[player].flip_x = false; },
+        false -> {}
+    }
+}
+
+// Physics uses full logical pixels. The scene uses half-resolution artwork.
+public machine tick(level: @mutable Level, dt: f32) terminates? {
+    let dx: f32 = match level.left == level.right {
+        true -> 0.0,
+        false -> match level.left { true -> -600.0, false -> 600.0 }
+    };
+    let x: f32 = clamp(level.position.x + dx * dt, 64.0, level.width - 64.0);
+    let floor: f32 = ground(level, x) + 112.0 + 64.0;
+    let launch: bool = level.jump && level.grounded;
+    let vy: f32 = match launch {
+        true -> 720.0,
+        false -> clamp(level.velocity_y - level.gravity * dt, -840.0, 720.0)
+    };
+    let y: f32 = level.position.y + vy * dt;
+    let landed: bool = y <= floor || (level.grounded && !launch);
+    level.position.x = x;
+    level.position.y = match landed { true -> floor, false -> y };
+    level.velocity_y = match landed { true -> 0.0, false -> vy };
+    level.grounded = landed;
+    level.jump = false;
+    sync(level, dx);
+}
+
+machine sync(level: @mutable Level, dx: f32) {
+    let player: u64 = level.player.index;
+    let eye: u64 = level.eye.index;
+    transition player > 0 && player < 4096 && eye > 0 && eye < 4096 {
+        true -> {
+            level.scene.nodes[player].position.x = level.position.x * 0.5;
+            level.scene.nodes[player].position.y = level.position.y * 0.5;
+            let facing: bool = level.scene.nodes[player].flip_x;
+            level.scene.nodes[player].flip_x = match dx == 0.0 { true -> facing, false -> dx < 0.0 };
+            level.scene.nodes[eye].position.x = clamp(level.position.x, 960.0, level.width - 960.0) * 0.5;
+            level.scene.nodes[eye].position.y = clamp(level.position.y + 140.0, 540.0, level.height - 540.0) * 0.5;
+        },
+        false -> {}
+    }
+}
+
+public machine render(level: @Level, pixels: @mutable [u32], arena: @|sprites|::SpriteArena, pool: @[u32]) terminates? {
+    let size: |renderer|::Size = |renderer|::Size { width: 960, height: 540 };
+    let lens: |camera|::Camera = |camera|::perspective(level.eye);
+    |renderer|::render(pixels, size, @level.scene, arena, pool, lens);
+}
