@@ -61,11 +61,17 @@ try {
 # Run real saves only against copies of the packs in a disposable directory.
 New-Item -ItemType Directory -Path $fixture | Out-Null
 try {
-    foreach ($pack in 'title.rgba','save-select.rgba','squally.sqa','dummy.sqa','orc.sqa','troll.sqa','guano.sqa','zone-1-0.sqm','zone-1-1.sqm','zone-1-2.sqm','zone-1-3.sqm','mages-guild.sqm','gauntlet-entrance.sqm','gauntlet-1.sqm','gauntlet-2.sqm','gauntlet-3.sqm','gauntlet-4.sqm','mages-prison.sqm') {
+    foreach ($pack in 'title.rgba','save-select.rgba','squally.sqa','dummy.sqa','orc.sqa','troll.sqa','guano.sqa','zone-1-0.sqm','zone-1-1.sqm','zone-1-2.sqm','zone-1-3.sqm','mages-guild.sqm','gauntlet-entrance.sqm','gauntlet-1.sqm','gauntlet-2.sqm','gauntlet-3.sqm','gauntlet-4.sqm','mages-prison.sqm','elbridge.sqm') {
         Copy-Item -LiteralPath (Join-Path $directory $pack) -Destination $fixture
     }
     $first = Join-Path $fixture 'omega-1.sqp'
-    foreach ($trip in 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81,82,83,84,85) {
+    foreach ($trip in 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81,82,83,84,85,86,87,88,89,90,91) {
+        if ($trip -eq 86) {
+            [IO.File]::WriteAllBytes($first, [byte[]](83,81,80,54,245,19,10,236,251,4,151,104,0,255,246,9))
+        }
+        if ($trip -eq 87) {
+            [IO.File]::WriteAllBytes($first, [byte[]](83,81,80,55,245,19,10,236,251,4,151,104,0,255,246,9,7,248))
+        }
         if ($trip -in 82,83) {
             # X 4480 at Lycan, before and after recruiting Guano.
             $flags = if ($trip -eq 82) { 54 } else { 246 }
@@ -219,6 +225,44 @@ try {
             Send-TitleMessage $window 514 160 414
             Start-Sleep -Milliseconds 450
             if ($game.HasExited) { throw "Title controls active behind selector on trip $trip" }
+            if ($trip -ge 86) {
+                Send-TitleClick $window 480 174
+                Start-Sleep -Milliseconds 450
+                if ($trip -le 89) {
+                    if (![TitleTest]::PostMessage($window,256,86,0)) { throw 'Elbridge door failed' }
+                    Start-Sleep -Milliseconds 550
+                } else {
+                    if (![TitleTest]::PostMessage($window,256,68,0)) { throw 'Walk east failed' }
+                    if ($trip -eq 90) {
+                        $limit = [DateTime]::UtcNow.AddSeconds(9)
+                        do {
+                            Start-Sleep -Milliseconds 100
+                            $auto = [IO.File]::ReadAllBytes($first)
+                        } until ($auto[16] -eq 231 -or [DateTime]::UtcNow -gt $limit)
+                        if ([BitConverter]::ToUInt16($auto,4) -ne 2384) { throw 'Missing Elbridge life stone autosave' }
+                    }
+                    Start-Sleep -Milliseconds 740
+                    if (![TitleTest]::PostMessage($window,257,68,0)) { throw 'Stop walking failed' }
+                    if (![TitleTest]::PostMessage($window,256,82,0)) { throw 'Recall to Elbridge stone failed' }
+                    Start-Sleep -Milliseconds 500
+                }
+                $at = switch ($trip) { 86 { 5109 } 87 { 237 } 88 { 5109 } 89 { 237 } default { 2384 } }
+                $state = switch ($trip) { 87 { 167 } 88 { 39 } 89 { 167 } default { 231 } }
+                $auto = [IO.File]::ReadAllBytes($first)
+                if ($trip -gt 86 -and ($auto[16] -ne $state -or [BitConverter]::ToUInt16($auto,4) -ne $at)) {
+                    throw "Elbridge autosave failed on $trip with $auto"
+                }
+                if (![TitleTest]::PostMessage($window,16,0,0)) { throw 'Close Elbridge failed' }
+                if (!$game.WaitForExit(10000) -or $game.ExitCode -ne 0) { throw 'Elbridge exit failed' }
+                $saved = [IO.File]::ReadAllBytes($first)
+                if ([BitConverter]::ToUInt16($saved,4) -ne $at -or
+                    ($trip -eq 86 -and $saved.Length -ne 16) -or
+                    ($trip -gt 86 -and ($saved.Length -ne 18 -or $saved[3] -ne 56 -or $saved[16] -ne $state -or $saved[17] -ne 255-$state))) {
+                    throw "Unexpected Elbridge save on $trip with $saved"
+                }
+                Write-Output "Elbridge trip $trip passed at X=$at"
+                continue
+            }
             if ($trip -ge 82) {
                 Send-TitleClick $window 480 174
                 Start-Sleep -Milliseconds 450
@@ -993,7 +1037,7 @@ try {
         }
     }
 } finally {
-    foreach ($name in 'title.rgba','save-select.rgba','squally.sqa','dummy.sqa','orc.sqa','troll.sqa','guano.sqa','zone-1-0.sqm','zone-1-1.sqm','zone-1-2.sqm','zone-1-3.sqm','mages-guild.sqm','gauntlet-entrance.sqm','gauntlet-1.sqm','gauntlet-2.sqm','gauntlet-3.sqm','gauntlet-4.sqm','mages-prison.sqm','omega-1.sqp','omega-2.sqp','omega-3.sqp') {
+    foreach ($name in 'title.rgba','save-select.rgba','squally.sqa','dummy.sqa','orc.sqa','troll.sqa','guano.sqa','zone-1-0.sqm','zone-1-1.sqm','zone-1-2.sqm','zone-1-3.sqm','mages-guild.sqm','gauntlet-entrance.sqm','gauntlet-1.sqm','gauntlet-2.sqm','gauntlet-3.sqm','gauntlet-4.sqm','mages-prison.sqm','elbridge.sqm','omega-1.sqp','omega-2.sqp','omega-3.sqp') {
         $path = Join-Path $fixture $name
         if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path }
         if (Test-Path -LiteralPath "$path.tmp") { Remove-Item -LiteralPath "$path.tmp" }

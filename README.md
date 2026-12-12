@@ -73,7 +73,7 @@ The app reads `title.rgba`, `save-select.rgba`, `squally.sqa`, `dummy.sqa`, `orc
 `troll.sqa`, `guano.sqa`,
 `zone-1-0.sqm`, `zone-1-1.sqm`, `zone-1-2.sqm`, `zone-1-3.sqm`, `mages-guild.sqm`,
 `gauntlet-entrance.sqm`, `gauntlet-1.sqm`, `gauntlet-2.sqm`, `gauntlet-3.sqm`,
-`gauntlet-4.sqm` and `mages-prison.sqm` from its working directory.
+`gauntlet-4.sqm`, `mages-prison.sqm` and `elbridge.sqm` from its working directory.
 The packers use Windows System.Drawing to resize the PNG layers and
 bake English labels into menu buttons. The generated
 files stay in the ignored build directory. No game artwork is included.
@@ -102,17 +102,17 @@ Escape shows Save unavailable, check directory permissions and try
 Escape again. Closing the window retries once and exits with code 13
 if the write fails. Forced exits can lose progress since the last save.
 
-The forest packer reads `Zone_1_0.tmx` through `Zone_1_3.tmx` and seven
-guild maps. It extracts the floor and ceiling edges and prepares terrain and decor
+The forest packer reads `Zone_1_0.tmx` through `Zone_1_3.tmx`, seven
+guild maps and the western landing of `Town_Main.tmx`. It extracts the floor and ceiling edges and prepares terrain and decor
 sprites. It also reads Squally's Spriter rig and packs the Idle, Walk,
 Jump and AttackOverworldPunch keyframes with one texture per part. Rebuild
 the SQM3 maps and SQA2/SQA3 motion packs with `Prepare-Forest.ps1`. The packer
 also reads English quest text from `Data/Strings` beside `Resources`.
 
-Regenerate all eleven maps together after updating the packer. SQM3 assigns
+Regenerate all twelve maps together after updating the packer. SQM3 assigns
 a texture ID on first use in zone order. Later layers reference that ID
 and retain their own transform. The loader checks dimensions and an
-eight-byte fingerprint before reusing a sprite handle. Keep the eleven
+eight-byte fingerprint before reusing a sprite handle. Keep the twelve
 maps from the same build together. Profile saves are independent.
 
 The packer uses `tools/SpritePackets.cs` for new sprite definitions.
@@ -318,8 +318,16 @@ alchemy ingredient and one smithing material. Hold I to check the
 rewards. SQP7 saves the pair when Guano reaches Lycan. Each profile
 can collect it once. Earlier SQP1 through SQP6 saves remain readable.
 
-Foreground cells with depth fading, deck editing, general inventory,
-other pickpocket targets and town access are pending.
+With the Town Key, stand at the wooden door east of Lycan and press V
+to enter Elbridge. Press V inside the gate to return. Both crossings
+autosave. Walk right to activate the life stone and press R to recall
+the party. SQP8 keeps the guard roll, visit and checkpoint in 18 bytes.
+The current landing ends at the first wind shaft. The quest to find
+Elriel continues beyond that boundary in the original game.
+
+Wind shafts, depth changes between town streets, foreground cells with
+depth fading, deck editing, general inventory and other pickpocket
+targets are pending.
 Combat takes place at the encounter point. Enemy patrols and loot are pending.
 
 Omega interpolates part positions, scales and shortest-arc rotations
@@ -331,7 +339,7 @@ The guild, prison and gauntlet maps embed SQAI rigs for stationary residents
 and SQAW rigs for pacing characters. Idle and Walk share part textures.
 Draw order within a clip stays fixed. Nonlinear curves are pending.
 
-Omega preloads eleven map node arenas. Menus, rigs and maps share a
+Omega preloads twelve map node arenas. Menus, rigs and maps share a
 232 MiB sprite pool. Loading reuses a 32 MiB staging buffer. Movement,
 floor contact and the camera use logical map coordinates.
 Collision supports one continuous floor and sloped ceiling segments.
@@ -369,4 +377,5 @@ Rescue scenarios interrupt and resume the gate conversation, cancel an
 edit, try a wrong answer, recruit Guano, walk back through the prison
 and cross the guild door in both directions. Guard trips check recruitment,
 Shift and target requirements, dialogue blocking, autosave and repeat
-attempts after reloading.
+attempts after reloading. Elbridge tests cover the lock, both directions
+through the gate and recall to the town stone before and after relaunch.
