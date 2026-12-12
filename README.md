@@ -439,8 +439,15 @@ cross to the high trail. Approaching the Ogre starts a fight with the
 Ogre (20 HP) and an Orc Grunt (11 HP). Use the left and right arrows
 to pick a target and Space to punch. The Grunt starts selected.
 
+The dummy and first Orc award 16 XP each. The prison Troll awards 25,
+bringing Squally past the 48 XP needed for level 2. This refills HP and
+MP and unlocks Pound. In the high trail fight, press F to spend 5 MP on
+a 1.5× unarmed roll. Both attacks add the level 2 damage bonus after
+rounding down. Winning adds 34 XP for a total of 43 / 112 toward level 3.
+The game derives XP from one-time victories, including those in older saves.
+
 Punch the Grunt first. When it throws its flask, press Tab, type DEC
-and press Enter to drain eight health. Once the flask finishes, press
+and press Enter to drain its remaining health. Once the flask finishes, press
 Tab, type SUB and press Enter to turn the Ogre’s +3 Strength bonus into
 a penalty. Strength lasts 12 seconds and the Ogre can cast it again.
 The editor pauses the timer. Surviving enemies take turns responding
@@ -461,9 +468,9 @@ to recall to the last forest stone. The lever and crossings autosave.
 Walking into the potion totem unlocks Quick Potion for this profile.
 Click the flask in the upper left or press P outside combat. The game
 pauses while you choose. Click a row or use Up/Down and Enter to drink.
-Escape or P closes the panel. Health potions restore 9 HP and mana
-potions restore 3 MP, capped at 16 HP and 8 MP. A full stat leaves the
-potion in the bag. Combat does not spend MP yet.
+Escape or P closes the panel. Health potions restore 10 HP and mana
+potions restore 3 MP, capped at 18 HP and 9 MP. A full stat leaves the
+potion in the bag.
 
 Each use autosaves and consumes one copy from the rear chest first,
 then the island chest. Hold I to see what remains. Both chests stay open.
@@ -515,12 +522,14 @@ bits 0–9 and the IOU award in bits 10–12. Bytes 32–33 store their
 complements. Both the bridge and victory flags survive either order of
 completion. Loading restores the exact payout without another roll.
 
-Unlocked Quick Potion profiles use 38-byte SQPJ. Bytes 34–35 hold
-Squally’s HP and MP and bytes 36–37 hold their complements. The chest
+After spending mana or unlocking Quick Potion, profiles use 38-byte SQPK.
+Byte 34 stores HP in its low seven bits and the unlock in its high bit.
+Byte 35 stores MP and bytes 36–37 hold the complements. SQPJ still
+loads with its recorded HP and MP and the menu unlocked. The chest
 flags track remaining potions. A zero trail payout is valid before the
 fight or after a legacy victory. Older profiles unlock the menu on
 contact with the totem. Life stones, respawning and changing maps
-restore both stats. Continuing an interrupted battle resets HP.
+restore both stats. Continuing an interrupted battle resets both stats.
 
 The lower wind tunnel, drops from the upper street, the docks,
 the rest of Sullen Forest, the rest of Elriel’s quest,
@@ -533,7 +542,7 @@ Omega interpolates part positions, scales and shortest-arc rotations
 into a contiguous span of nodes. The title uses a mirrored, half-speed
 Idle with a wooden wand. In the forest, Jump plays while rising. Idle or
 Walk resumes on descent. SQAS adds Swim and SwimVertical to the four
-SQA2 clips and shares their part order. The orc, troll and ogre use
+SQA2 clips and shares their part order. SQAC adds AttackPunch for combat. The orc, troll and ogre use
 SQA3 to change draw order between clips while reusing part textures.
 The guild, prison and gauntlet maps embed SQAI rigs for stationary residents
 and SQAW rigs for pacing characters. Idle and Walk share part textures.
@@ -555,7 +564,7 @@ audio, inventory and other menu destinations are pending.
 
 The Omega tests cover profile selection, map decoding, slopes, jump and
 landing, camera bounds, respawn, save validation, clip changes, looping,
-rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 196 scenarios.
+rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 198 scenarios.
 A nonzero exit identifies the failed trip. Codes 1000–1005 indicate a setup,
 startup probe or cleanup failure. Each run uses
 isolated packs and saves. It exercises menu paths, slot isolation, restoration across launches,
