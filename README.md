@@ -129,19 +129,19 @@ and retain their own transform. The loader checks dimensions and an
 eight-byte fingerprint before reusing a sprite handle. Keep the twelve
 maps from the same build together. Profile saves are independent.
 
-The forest drawing step stages terrain layers and map records in `tools/forest/build`.
+The map reader stages geometry and asset references in `tools/forest/build`.
+Omega draws terrain, water and frost portals from these records.
 Omega loads scenery and effects from their original PNGs. It preserves the
 map scale, rotation, vertical flips and tile period when reducing the art.
 The Omega packer reads quest strings and renders dialogue, objectives,
 door prompts, combat labels, puzzle panels, status indicators, Hexus boards, cards, lessons,
 rewards, Lycan's loot and Guano's puzzle.
 It shares identical overlay textures across rooms, publishes SQM3
-files and removes the staged layers on success. Exit codes 4 through 8
+files and removes the staged records on success. Exit codes 4 through 8
 identify failures for Squally, the dummy, the orc, the troll and Guano
 in that order. Codes 10 through 21 identify the failed map in load order.
-Rerun the drawing step before retrying a failed batch. Run the encoder
-before checking the whole workspace because the raw layers can exceed
-the compiler's source size limit.
+Rerun the map reader before retrying a failed batch.
+
 Bit 14 of the SQM3 record tag marks compressed sprites. The payload starts
 with a 32-bit byte length followed by little-endian 16-bit packet headers.
 The lower 15 bits count pixels. A clear high bit introduces literal RGBA

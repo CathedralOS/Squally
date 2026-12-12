@@ -18,36 +18,16 @@ $dest = Join-Path $PSScriptRoot '../squally/build'
 $staging = Join-Path $PSScriptRoot "forest/build"
 New-Item -ItemType Directory -Force -Path $dest,$staging | Out-Null
 
-# Stage the map records and unique BGRA images for the Omega encoder.
-# References retain their one-based texture ID and eight-byte stamp.
-function Write-Layer([Drawing.Bitmap]$Image, $Kind, $X, $Y, $Z, $Scale = 1) {
-    $bytes = Get-Pixels $Image
-    $digest = $hash.ComputeHash($bytes)
-    $key = "$($Image.Width)x$($Image.Height):" + [Convert]::ToBase64String($digest)
-    $reference = $textures.ContainsKey($key)
-    if ($reference) {
-        $Kind += 32768
-    } else {
-        if ($textures.Count -ge 4095) { throw 'Too many forest sprites' }
-        $textures[$key] = $textures.Count + 1
-    }
-    foreach ($field in $Kind,$Image.Width,$Image.Height,($Scale*1024),($X+32768),($Y+32768),($Z+32768),$textures[$key]) {
+# Geometry records carry local vertices and mark which segments need trim.
+function Write-Surface($Style,$W,$H,$X,$Y,$Z,$Scale=1,$Points=@(),$Edges=@()) {
+    foreach ($field in (4096+$Style),$W,$H,($Scale*1024),($X+32768),($Y+32768),($Z+32768),$Points.Count) {
         $writer.Write([uint16]$field)
     }
-    # Keep the first eight digest bytes so a stale reference cannot silently
-    # resolve to another texture of the same size from a different build.
-    $writer.Write($digest,0,8)
-    if (!$reference) { $writer.Write($bytes) }
-}
-
-function Get-Pixels([Drawing.Bitmap]$Image) {
-    $rect = [Drawing.Rectangle]::new(0,0,$Image.Width,$Image.Height)
-    $bits = $Image.LockBits($rect, 'ReadOnly', 'Format32bppArgb')
-    try {
-        $bytes = [byte[]]::new(4 * $Image.Width * $Image.Height)
-        [Runtime.InteropServices.Marshal]::Copy($bits.Scan0,$bytes,0,$bytes.Length)
-    } finally { $Image.UnlockBits($bits) }
-    return ,$bytes
+    for ($i=0; $i -lt $Points.Count; $i++) {
+        $writer.Write([uint32](([double]$Points[$i].X+32768)*65536))
+        $writer.Write([uint32](([double]$Points[$i].Y+32768)*65536))
+        $writer.Write([byte]($Edges -contains $i))
+    }
 }
 
 function Write-Decor($PathName, $Kind, $X, $Y, $Z, $Rotation = 0, $MapWidth = 0, $MapHeight = 0, $FlipY = $false) {
@@ -134,35 +114,9 @@ function Write-Terrain {
     # unless the eye hits the top clamp. Leave 16 units for rounding.
     $lowest = ($floor.Y | Measure-Object -Minimum).Minimum
     $bottom = 2 * [Math]::Floor(([Math]::Min($lowest-224,$height-1080)-16) / 2)
-    $image = [Drawing.Bitmap]::new(($width/2),(($top-$bottom)/2))
-    $g = [Drawing.Graphics]::FromImage($image)
-    $texture = [Drawing.Image]::FromFile("$art/Textures/BlueGrassTexture.png")
-    $edge = [Drawing.Image]::FromFile("$art/Terrain/BlueGrass/Top.png")
-    $brush = [Drawing.TextureBrush]::new($texture)
-    try {
-        $g.ScaleTransform(0.5,0.5)
-        $g.InterpolationMode = 'HighQualityBicubic'
-        [Drawing.PointF[]]$line = foreach ($p in $outline) { [Drawing.PointF]::new($p.X,($top-$p.Y)) }
-        $polygon = $line + @([Drawing.PointF]::new($width,($top-$bottom)),[Drawing.PointF]::new(0,($top-$bottom)))
-        $g.FillPolygon($brush,[Drawing.PointF[]]$polygon)
-        for ($i=1; $i -lt $line.Count; $i++) {
-            $p = $line[$i-1]
-            $dx = $line[$i].X - $p.X
-            $dy = $line[$i].Y - $p.Y
-            $length = [Math]::Sqrt($dx*$dx+$dy*$dy)
-            $state = $g.Save()
-            $g.TranslateTransform($p.X,$p.Y)
-            $g.RotateTransform(([Math]::Atan2($dy,$dx)*180/[Math]::PI))
-            $copies = [Math]::Ceiling($length/$edge.Width)
-            $span = $length / $copies
-            for ($j=0; $j -lt $copies; $j++) {
-                $g.DrawImage($edge,[Drawing.RectangleF]::new(($j*$span-4),(-$edge.Height/2),($span+8),$edge.Height))
-            }
-            $g.Restore($state)
-        }
-        $g.Flush()
-        Write-Layer $image 2 ($width/2) (($top+$bottom)/2) 0
-    } finally { $brush.Dispose(); $edge.Dispose(); $texture.Dispose(); $g.Dispose(); $image.Dispose() }
+    $line = foreach ($p in $outline) { [Drawing.PointF]::new($p.X,($top-$p.Y)) }
+    $polygon = $line + @([Drawing.PointF]::new($width,($top-$bottom)),[Drawing.PointF]::new(0,($top-$bottom)))
+    Write-Surface 1 ($width/2) (($top-$bottom)/2) ($width/2) (($top+$bottom)/2) 0 1 $polygon (0..($line.Count-2))
 }
 
 # The lower boundary of each overhead polygon is a chain of right-to-left
@@ -178,99 +132,39 @@ function Write-Overhang($Object) {
     $top = ($floor.Y | Measure-Object -Maximum).Maximum + 1360
     $w = [int][Math]::Ceiling(($right-$left)/2)
     $h = [int][Math]::Ceiling(($top-$bottom)/2)
-    $image = [Drawing.Bitmap]::new($w,$h)
-    $g = [Drawing.Graphics]::FromImage($image)
-    $texture = [Drawing.Image]::FromFile("$art/Textures/BlueGrassTexture.png")
-    $brush = [Drawing.TextureBrush]::new($texture)
-    $edge = [Drawing.Image]::FromFile("$art/Terrain/BlueGrass/Bottom.png")
-    try {
-        $g.ScaleTransform(0.5,0.5)
-        [Drawing.PointF[]]$points = foreach ($p in $vertices) { [Drawing.PointF]::new(($p.X-$left),($bottom+2*$h-$p.Y)) }
-        $g.FillPolygon($brush,$points)
-        for ($i=0; $i -lt $vertices.Count; $i++) {
-            $a = $vertices[$i]
-            $b = $vertices[($i+1)%$vertices.Count]
-            if ($b.X -ge $a.X -or $b.X -gt $width -or ($b.Y -gt $top -and $a.Y -gt $top)) { continue }
-            $dx = $a.X-$b.X
-            $dy = $b.Y-$a.Y
-            if ($dx -lt 10) { continue }
-            foreach ($field in 15,$b.X,$b.Y,$a.X,$a.Y,0,0) { $writer.Write([uint16]$field) }
-            $state = $g.Save()
-            $g.TranslateTransform(($b.X-$left),($bottom+2*$h-$b.Y))
-            $g.RotateTransform(([Math]::Atan2($dy,$dx)*180/[Math]::PI))
-            $length = [Math]::Sqrt($dx*$dx+$dy*$dy)
-            $n = [Math]::Ceiling($length/$edge.Width)
-            $span = $length/$n
-            for ($j=0; $j -lt $n; $j++) {
-                $g.DrawImage($edge,[Drawing.RectangleF]::new(($j*$span-2),(-$edge.Height/2),($span+4),$edge.Height))
-            }
-            $g.Restore($state)
-        }
-        $g.Flush()
-        Write-Layer $image 2 ($left+$w) ($bottom+$h) 0
-    } finally { $edge.Dispose(); $brush.Dispose(); $texture.Dispose(); $g.Dispose(); $image.Dispose() }
+    $points = foreach ($p in $vertices) { [Drawing.PointF]::new(($p.X-$left),($bottom+2*$h-$p.Y)) }
+    $edges = @()
+    for ($i=0; $i -lt $vertices.Count; $i++) {
+        $a = $vertices[$i]
+        $b = $vertices[($i+1)%$vertices.Count]
+        if ($a.X-$b.X -lt 10 -or $b.X -gt $width -or ($b.Y -gt $top -and $a.Y -gt $top)) { continue }
+        foreach ($field in 15,$b.X,$b.Y,$a.X,$a.Y,0,0) { $writer.Write([uint16]$field) }
+        $edges += $i
+    }
+    Write-Surface 2 $w $h ($left+$w) ($bottom+$h) 0 1 $points $edges
 }
 
-# One periodic wave tile serves all five decorative water planes. Leave a
-# little transparent space above the crest and fade the body over 192 units.
-function Write-Water($Object, $X, $Y, $Z) {
+function Write-Water($Object,$X,$Y,$Z) {
     if (($Object.properties.property | Where-Object name -eq 'disable-physics').value -ne 'true') {
         throw 'Interactive water needs liquid collision'
     }
-    $h = [int][Math]::Ceiling([double]$Object.height / 2)
-    $image = [Drawing.Bitmap]::new(512,($h+6))
-    $g = [Drawing.Graphics]::FromImage($image)
-    $surface = [Drawing.Color]::FromArgb(212,105,190,206)
-    $body = [Drawing.Color]::FromArgb(64,98,186,209)
-    $brush = [Drawing.Drawing2D.LinearGradientBrush]::new([Drawing.Point]::new(0,6),[Drawing.Point]::new(0,102),$surface,$body)
-    $fill = [Drawing.SolidBrush]::new($body)
-    $line = [Drawing.Pen]::new([Drawing.Color]::FromArgb(220,162,229,236),1.5)
-    try {
-        $g.SmoothingMode = 'AntiAlias'
-        [Drawing.PointF[]]$wave = foreach ($i in -2..514) {
-            $phase = $i * 2 * [Math]::PI / 512
-            [Drawing.PointF]::new($i,(6 + 2.3*[Math]::Sin(3*$phase) + 1.4*[Math]::Sin(7*$phase) + 0.6*[Math]::Sin(13*$phase)))
-        }
-        $g.FillRectangle($fill,0,102,512,($h-96))
-        $poly = $wave + @([Drawing.PointF]::new(514,102),[Drawing.PointF]::new(-2,102))
-        $brush.WrapMode = 'TileFlipY'
-        $g.FillPolygon($brush,[Drawing.PointF[]]$poly)
-        $g.DrawLines($line,$wave)
-        $g.Flush()
-        Write-Layer $image 29 $X ($Y+6) $Z
-    } finally { $line.Dispose(); $fill.Dispose(); $brush.Dispose(); $g.Dispose(); $image.Dispose() }
+    Write-Surface 13 512 ([Math]::Ceiling([double]$Object.height/2)+6) $X ($Y+6) $Z
 }
 
-function Write-BackdropTerrain($Object, $Z) {
+function Write-BackdropTerrain($Object,$Z) {
     $castle = $Object.name -eq 'castle'
-    $style = if ($castle) { 'Castle' } else { 'BlueGrass' }
-    $w = if ($castle) { [int][Math]::Ceiling([double]$Object.width/2) } else { [int][Math]::Ceiling(($width-[double]$Object.x+640)/2) }
-    $h = if ($castle) { [int][Math]::Ceiling([double]$Object.height/2) } else { 180 }
-    $image = [Drawing.Bitmap]::new($w,($h+32))
-    $g = [Drawing.Graphics]::FromImage($image)
-    $texture = [Drawing.Image]::FromFile("$art/Textures/${style}Texture.png")
-    $edge = [Drawing.Image]::FromFile("$art/Terrain/$style/Top.png")
-    $brush = [Drawing.TextureBrush]::new($texture)
-    try {
-        $g.ScaleTransform(0.5,0.5)
-        $g.InterpolationMode = 'HighQualityBicubic'
-        $g.FillRectangle($brush,0,64,($w*2),($h*2))
-        for ($i=0; $i -lt $w*2; $i+=$edge.Width) {
-            $g.DrawImage($edge,$i,[int](64-$edge.Height/2),$edge.Width,$edge.Height)
-        }
-        $g.Flush()
-        Write-Layer $image 2 ([double]$Object.x+$w) ($height-[double]$Object.y-$h+32) $Z
-    } finally { $brush.Dispose(); $edge.Dispose(); $texture.Dispose(); $g.Dispose(); $image.Dispose() }
+    $style = if ($castle) { 4 } else { 3 }
+    $w = if ($castle) { [Math]::Ceiling([double]$Object.width/2) } else { [Math]::Ceiling(($width-[double]$Object.x+640)/2) }
+    $h = if ($castle) { [Math]::Ceiling([double]$Object.height/2) } else { 180 }
+    Write-Surface $style $w ($h+32) ([double]$Object.x+$w) ($height-[double]$Object.y-$h+32) $Z
 }
 
-function Write-PrisonSurface($Object, $X, $Y, $Z) {
-    $style = switch ($Object.name) {
-        'brick-interior' { 'BrickInterior' }
-        'ruins-thick' { 'Ruins' }
-        default { $Object.name }
-    }
+function Write-PrisonSurface($Object,$X,$Y,$Z) {
+    $style = @{marble=6;temple=7;castle=8;'brick-interior'=9;lava=10;'ruins-thick'=11;wood=12}[$Object.name]
+    if (!$style) { throw "Unknown prison material $($Object.name)" }
     $w = [double]$Object.width
     $h = [double]$Object.height
+    $points = @()
     if ($Object.polygon) {
         $points = foreach ($pair in $Object.polygon.points.Split(' ')) {
             $a,$b = $pair.Split(',')
@@ -281,51 +175,14 @@ function Write-PrisonSurface($Object, $X, $Y, $Z) {
         $X += $w/2
         $Y -= $h/2
     }
-    $texture = [Drawing.Image]::FromFile("$art/Textures/${style}Texture.png")
-    $brush = [Drawing.TextureBrush]::new($texture)
     $scale = if ($Z -lt 0) { 2 } else { 1 }
-    $image = [Drawing.Bitmap]::new([int][Math]::Ceiling($w/(2*$scale)),[int][Math]::Ceiling($h/(2*$scale)))
-    $g = [Drawing.Graphics]::FromImage($image)
-    try {
-        $g.ScaleTransform((0.5/$scale),(0.5/$scale))
-        if ($Object.polygon) { $g.FillPolygon($brush,[Drawing.PointF[]]$points) }
-        else { $g.FillRectangle($brush,0,0,($image.Width*2*$scale),($image.Height*2*$scale)) }
-        $g.Flush()
-        Write-Layer $image 2 $X $Y $Z $scale
-    } finally { $g.Dispose(); $image.Dispose(); $brush.Dispose(); $texture.Dispose() }
+    Write-Surface $style ([Math]::Ceiling($w/(2*$scale))) ([Math]::Ceiling($h/(2*$scale))) $X $Y $Z $scale $points
 }
 
-function Write-Marble($Object, $X, $Y, $Z) {
-    # Distant steps project to a fraction of the screen. Reduce them before packing.
+function Write-Marble($Object,$X,$Y,$Z) {
     $scale = if ($Z -le -1024) { 3 } elseif ($Z -le -320) { 2 } else { 1 }
-    $w = [int][Math]::Ceiling([double]$Object.width/(2*$scale))
-    $h = [int][Math]::Ceiling([double]$Object.height/(2*$scale))
-    $image = [Drawing.Bitmap]::new($w,$h)
-    $g = [Drawing.Graphics]::FromImage($image)
-    try {
-        $g.ScaleTransform((0.5/$scale),(0.5/$scale))
-        $g.InterpolationMode = 'HighQualityBicubic'
-        $right = $w*2*$scale
-        $bottom = $h*2*$scale
-        $g.FillRectangle($marbleBrush,0,0,$right,$bottom)
-        foreach ($side in 'Left','Right') {
-            $edge = $marble[$side]
-            $offset = if ($side -eq 'Left') { 0 } else { $right-$edge.Width }
-            for ($i=0; $i -lt $bottom; $i+=$edge.Height) {
-                $g.DrawImage($edge,$offset,$i,$edge.Width,$edge.Height)
-            }
-        }
-        foreach ($side in 'Top','Bottom') {
-            $edge = $marble[$side]
-            $offset = if ($side -eq 'Top') { 0 } else { $bottom-$edge.Height }
-            for ($i=0; $i -lt $right; $i+=$edge.Width) {
-                $g.DrawImage($edge,$i,$offset,$edge.Width,$edge.Height)
-            }
-        }
-        $g.Flush()
-        if (($Object.properties.property | Where-Object name -eq 'flip-y').value -eq 'true') { $image.RotateFlip([Drawing.RotateFlipType]::RotateNoneFlipY) }
-        Write-Layer $image 2 $X $Y $Z $scale
-    } finally { $g.Dispose(); $image.Dispose() }
+    $style = if (($Object.properties.property | Where-Object name -eq 'flip-y').value -eq 'true') { 15 } else { 5 }
+    Write-Surface $style ([Math]::Ceiling([double]$Object.width/(2*$scale))) ([Math]::Ceiling([double]$Object.height/(2*$scale))) $X $Y $Z $scale
 }
 
 function Write-Mage($Object, $X, $Y, $Z) {
@@ -346,7 +203,7 @@ function Write-Mage($Object, $X, $Y, $Z) {
             'pacing' -notin (($props | Where-Object name -eq components).value -split ',')) { throw "Missing $quest quest or pacing" }
         $kind = 33
     }
-    # SQB5 stores a resident's source name and flags. The Omega packer
+    # SQB6 stores a resident's source name and flags. The Omega packer
     # resolves its clips and writes the length-prefixed rig inline.
     $actor = [Text.Encoding]::ASCII.GetBytes($Object.name)
     $pace = 'pacing' -in (($Object.properties.property | Where-Object name -eq components).value -split ',')
@@ -358,36 +215,8 @@ function Write-Mage($Object, $X, $Y, $Z) {
 }
 
 # The source portal clips frost particles to a 96-unit radius and halves X.
-function Write-FrostPortal($X, $Y) {
-    $image = [Drawing.Bitmap]::new(56,104)
-    $g = [Drawing.Graphics]::FromImage($image)
-    $edge = [Drawing.Pen]::new([Drawing.Color]::MidnightBlue,3)
-    $arc = [Drawing.Pen]::new([Drawing.Color]::FromArgb(185,124,231,255),2)
-    $path = [Drawing.Drawing2D.GraphicsPath]::new()
-    $path.AddEllipse(4,4,48,96)
-    $ice = [Drawing.Drawing2D.PathGradientBrush]::new($path)
-    try {
-        $ice.CenterColor = [Drawing.Color]::LightCyan
-        $ice.SurroundColors = [Drawing.Color[]]@([Drawing.Color]::Blue)
-        $g.SmoothingMode = 'AntiAlias'
-        foreach ($frame in 0..15) {
-            $g.Clear([Drawing.Color]::Transparent)
-            $g.FillPath($ice,$path)
-            $g.DrawPath($edge,$path)
-            $g.SetClip($path)
-            for ($i=0; $i -lt 4; $i++) {
-                $g.DrawArc($arc,(7+4*$i),(10+8*$i),(42-8*$i),(84-16*$i),($frame*22.5+$i*105),150)
-            }
-            foreach ($i in 0..31) {
-                $px = ($i*23)%48+4
-                $py = 100-(($i*37+$frame*6)%96)
-                $g.FillEllipse([Drawing.Brushes]::White,$px,$py,2,3)
-            }
-            $g.ResetClip()
-            $g.Flush()
-            Write-Layer $image 35 $X $Y 0
-        }
-    } finally { $ice.Dispose(); $path.Dispose(); $arc.Dispose(); $edge.Dispose(); $g.Dispose(); $image.Dispose() }
+function Write-FrostPortal($X,$Y) {
+    Write-Surface 14 56 104 $X $Y 0
 }
 
 function Write-Door($Object, $X, $Y) {
@@ -503,7 +332,7 @@ function Write-Zone([int]$Zone) {
     $stream = [IO.MemoryStream]::new()
     $writer = [IO.BinaryWriter]::new($stream)
     try {
-        $writer.Write([Text.Encoding]::ASCII.GetBytes('SQB5'))
+        $writer.Write([Text.Encoding]::ASCII.GetBytes('SQB6'))
         $meta = ($map.objectgroup | Where-Object name -eq meta).properties.property
         $gravity = [double]($meta | Where-Object name -eq gravity).value
         foreach ($field in $width,$height,(-$gravity),$floor.Count) { $writer.Write([uint16]$field) }
@@ -584,14 +413,7 @@ function Write-Zone([int]$Zone) {
                 if ($Zone -eq 10 -and ($obj.type -eq 'texture' -or ($obj.type -eq 'terrain' -and $obj.name -ne 'marble'))) {
                     Write-PrisonSurface $obj $x $y $z
                 } elseif ($obj.type -eq 'texture' -and $obj.name -eq 'marble') {
-                    $wall = [Drawing.Bitmap]::new([int]($obj.width/2),[int]($obj.height/2))
-                    $graphics = [Drawing.Graphics]::FromImage($wall)
-                    try {
-                        $graphics.ScaleTransform(0.5,0.5)
-                        $graphics.FillRectangle($marbleBrush,0,0,($wall.Width*2),($wall.Height*2))
-                        $graphics.Flush()
-                        Write-Layer $wall 2 $x $y $z
-                    } finally { $graphics.Dispose(); $wall.Dispose() }
+                    Write-Surface 6 ($obj.width/2) ($obj.height/2) $x $y $z
                 } elseif ($obj.type -eq 'decor') {
                     # The moving gate replaces the fixed bars over Guano's cell.
                     if ($Zone -eq 10 -and $obj.id -eq '1049') { continue }
@@ -699,8 +521,7 @@ function Write-Zone([int]$Zone) {
                         Write-Decor 'Entities/Helpers/EndianForest/Scrappy/Flybot' 12 $x $y 0
                     }
                     # The invisible spawn root owns the animated part span.
-                    $root = [Drawing.Bitmap]::new(1,1)
-                    try { Write-Layer $root 3 $x $y 0 } finally { $root.Dispose() }
+                    Write-Surface 16 1 1 $x $y 0
                 }
             }
         }
@@ -718,34 +539,8 @@ function Write-Zone([int]$Zone) {
             11 { 'elbridge.sqm' }
             default { "zone-1-$Zone.sqm" }
         }
-        [IO.File]::WriteAllBytes((Join-Path $staging "$fileName.bgra"),$stream.ToArray())
+        [IO.File]::WriteAllBytes((Join-Path $staging "$fileName.geometry"),$stream.ToArray())
     } finally { $writer.Dispose(); $stream.Dispose() }
 }
 
-# IDs are local to this ordered set of maps, independent of the runtime
-# sprite handles used by menus and animation rigs.
-$textures = [Collections.Generic.Dictionary[string,int]]::new([StringComparer]::Ordinal)
-$hash = [Security.Cryptography.SHA256]::Create()
-try {
-    Write-Zone 0
-    Write-Zone 1
-    Write-Zone 2
-    Write-Zone 3
-    $marble = @{}
-    try {
-        foreach ($side in 'Top','Bottom','Left','Right') { $marble[$side] = [Drawing.Image]::FromFile("$art/Terrain/Marble/$side.png") }
-        $marble.Texture = [Drawing.Image]::FromFile("$art/Textures/MarbleTexture.png")
-        $marbleBrush = [Drawing.TextureBrush]::new($marble.Texture)
-        Write-Zone 4
-        Write-Zone 5
-        Write-Zone 6
-        Write-Zone 7
-        Write-Zone 8
-        Write-Zone 9
-        Write-Zone 10
-        Write-Zone 11
-    } finally {
-        if ($marbleBrush) { $marbleBrush.Dispose() }
-        foreach ($image in $marble.Values) { $image.Dispose() }
-    }
-} finally { $hash.Dispose() }
+foreach ($zone in 0..11) { Write-Zone $zone }
