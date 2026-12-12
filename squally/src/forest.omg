@@ -32,6 +32,7 @@ public data Level {
     battle: |training|::Battle;
     corridor: |hacking|::Corridor;
     portal: Exit;
+    gate: Exit;
     return_x: u16;
     life: |life_stones|::State;
     recall: bool;
@@ -79,7 +80,7 @@ public data Catalog {
 }
 
 machine image_kind(kind: u16) -> bool {
-    (kind >= 1 && kind <= 13 && kind != 11) || kind == 16 || kind == 20 || kind == 22 || kind == 24
+    (kind >= 1 && kind <= 13 && kind != 11) || kind == 16 || kind == 20 || kind == 22 || kind == 24 || kind == 27
 }
 
 machine define(catalog: @mutable Catalog, arena: @mutable |sprites|::SpriteArena, pool: @mutable [u32],
@@ -192,7 +193,8 @@ public machine load(level: @mutable Level, catalog: @mutable Catalog, arena: @mu
                 level.return_x = w;
                 transition { _ -> record(level, catalog, arena, pool, bytes, at + 14) }
             },
-            kind == 21 && level.battle.x == 0.0 && level.objects.pending == 0 && level.portal.locked -> {
+            ((kind == 21 && level.portal.locked) || (kind == 26 && level.portal.west)) && level.battle.x == 0.0 && level.objects.pending == 0 -> {
+                level.battle.orc = kind == 26;
                 level.battle.left = |floats|::F32::from_u16(w);
                 level.battle.right = |floats|::F32::from_u16(h);
                 level.battle.bottom = |floats|::F32::from_u16(word(bytes, at + 6));
@@ -236,7 +238,7 @@ public machine load(level: @mutable Level, catalog: @mutable Catalog, arena: @mu
                     false -> false
                 }
             },
-            (kind == 14 || kind == 15) && level.objects.pending == 0 -> {
+            (kind == 14 || kind == 15 || kind == 28) && level.objects.pending == 0 -> {
                 let low: Point = Point { x: |floats|::F32::from_u16(w), y: |floats|::F32::from_u16(h) };
                 let high: Point = Point { x: |floats|::F32::from_u16(word(bytes, at + 6)), y: |floats|::F32::from_u16(word(bytes, at + 8)) };
                 let i: u64 = level.ceiling_count;
@@ -248,6 +250,13 @@ public machine load(level: @mutable Level, catalog: @mutable Catalog, arena: @mu
                         level.portal.destination = word(bytes, at + 10);
                         level.portal.locked = (word(bytes, at + 12) & 1) != 0;
                         level.portal.west = (word(bytes, at + 12) & 2) != 0;
+                        transition { _ -> record(level, catalog, arena, pool, bytes, at + 14) }
+                    },
+                    kind == 28 && level.battle.orc && low.y < high.y && level.gate.destination == 0 && word(bytes, at + 10) == 3 -> {
+                        level.gate.low = low;
+                        level.gate.high = high;
+                        level.gate.destination = 3;
+                        level.gate.locked = true;
                         transition { _ -> record(level, catalog, arena, pool, bytes, at + 14) }
                     },
                     kind == 15 && i < 32 -> {
@@ -299,6 +308,13 @@ public machine load(level: @mutable Level, catalog: @mutable Catalog, arena: @mu
 machine spawn(level: @mutable Level, node: |nodes|::Node, kind: u16, width: f32) -> bool terminates? {
     transition {
         kind >= 12 && level.objects.pending != 0 -> false,
+        kind == 27 && level.gate.destination == 3 && level.battle.lanterns < 2 -> {
+            let id: u64 = level.battle.lanterns;
+            let lamp: |nodes|::NodeHandle = |nodes|::insert(@mutable level.scene, node);
+            level.battle.lamps[id] = lamp;
+            level.battle.lanterns = id + 1;
+            transition { _ -> (lamp.index != 0) }
+        },
         kind == 24 -> |swing|::texture(@mutable level.corridor.swings, node.sprite),
         kind == 22 -> |training|::texture(@mutable level.battle, node.sprite),
         kind == 20 -> |hacking|::texture(@mutable level.corridor, node.sprite),
@@ -383,7 +399,8 @@ public machine restore(level: @mutable Level, profile: u64, saved_x: u16, joined
 
 public machine load_profile(level: @mutable Level, profile: u64, saved_x: u16, joined: bool, checkpoint: u64, warned: bool, won: bool) terminates? {
     |training|::reset(@mutable level.battle, won);
-    level.portal.locked = match level.battle.x > 0.0 { true -> !won, false -> level.portal.locked };
+    level.portal.locked = match !level.battle.orc && level.battle.x > 0.0 { true -> !won, false -> level.portal.locked };
+    level.gate.locked = level.battle.orc && !won;
     level.profile = profile;
     level.corridor.warned = warned;
     mutable start: |interactions|::Player;
@@ -405,7 +422,12 @@ public machine tick(level: @mutable Level, dt: f32) terminates? {
     transition {
         level.battle.active -> {
             |training|::tick(@mutable level.battle, dt);
-            level.portal.locked = !level.battle.won;
+            level.portal.locked = !level.battle.orc && !level.battle.won;
+            level.gate.locked = level.battle.orc && !level.battle.won;
+            let damage: u16 = level.battle.damage;
+            let hp: u16 = level.life.health;
+            level.life.health = match hp > damage { true -> hp - damage, false -> 0 };
+            level.battle.active = level.battle.active && level.life.health > 0;
             let id: u64 = level.player.index;
             transition id > 0 && id < 4096 {
                 true -> {
@@ -433,6 +455,8 @@ machine respawn(level: @mutable Level) terminates? {
         false -> level.spawn
     };
     let joined: bool = level.encounter.joined;
+    let cleared: bool = level.battle.won;
+    |training|::reset(@mutable level.battle, cleared);
     place_party(level, target, id, joined);
 }
 
@@ -511,12 +535,17 @@ machine ceiling(level: @Level, x: f32, i: u64) -> f32 terminates? {
 }
 
 public machine crossing(level: @Level) -> u16 {
-    let outward: bool = match level.portal.west { true -> level.left && !level.right, false -> level.right && !level.left };
-    transition outward && !level.portal.locked && !level.encounter.active && !level.battle.active
-        && level.position.x >= level.portal.low.x && level.position.x <= level.portal.high.x
-        && level.position.y >= level.portal.low.y && level.position.y <= level.portal.high.y {
-        true -> level.portal.destination,
-        false -> 0
+    transition {
+        level.encounter.active || level.battle.active || level.left == level.right -> 0,
+        inside(@level.portal, level.position, level.left) -> level.portal.destination,
+        inside(@level.gate, level.position, level.left) -> level.gate.destination,
+        _ -> 0
+    }
+
+    machine inside(edge: @Exit, position: Point, west: bool) -> bool {
+        edge.destination > 0 && !edge.locked && edge.west == west
+            && position.x >= edge.low.x && position.x <= edge.high.x
+            && position.y >= edge.low.y && position.y <= edge.high.y
     }
 }
 

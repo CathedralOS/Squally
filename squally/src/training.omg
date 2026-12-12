@@ -12,7 +12,14 @@ public data Battle {
     top: f32;
     x: f32;
     y: f32;
-    textures: [|sprites|::SpriteHandle; 13];
+    textures: [|sprites|::SpriteHandle; 15];
+    orc: bool;
+    lamps: [|nodes|::NodeHandle; 2];
+    lanterns: u64;
+    counter: f32;
+    damage: u16;
+    turns: u16;
+    facing_left: bool;
     loaded: u64;
     root: |nodes|::NodeHandle;
     effect: |nodes|::NodeHandle;
@@ -34,7 +41,7 @@ public data Battle {
 
 public machine texture(b: @mutable Battle, sprite: |sprites|::SpriteHandle) -> bool {
     let i: u64 = b.loaded;
-    transition i < 13 {
+    transition i < 15 {
         true -> {
             b.textures[i] = sprite;
             b.loaded = i + 1;
@@ -45,7 +52,7 @@ public machine texture(b: @mutable Battle, sprite: |sprites|::SpriteHandle) -> b
 }
 
 public machine complete(b: @Battle) -> bool {
-    (b.loaded == 0 && b.x == 0.0) || (b.loaded == 13 && b.x > b.right && b.right > b.left && b.top > b.bottom)
+    (b.loaded == 0 && b.x == 0.0) || (((!b.orc && b.loaded == 14) || (b.orc && b.loaded == 15 && b.lanterns == 2)) && b.x > b.right && b.right > b.left && b.top > b.bottom)
 }
 
 public machine bind(b: @mutable Battle, scene: @mutable |nodes|::NodeArena, rig: @|animation|::Rig) -> bool terminates? {
@@ -61,22 +68,44 @@ public machine bind(b: @mutable Battle, scene: @mutable |nodes|::NodeArena, rig:
 }
 
 public machine animate(b: @mutable Battle, scene: @mutable |nodes|::NodeArena, rig: @|animation|::Rig, frames: @[|sprites|::SpriteHandle; 23], ms: f32) terminates? {
+    lamp(scene, b.lamps[0].index, b.won);
+    lamp(scene, b.lamps[1].index, b.won);
     let id: u64 = b.root.index;
     let fx: u64 = b.effect.index;
     transition id > 0 && id < 4096 && fx > 0 && fx < 4096 {
         true -> {
-            scene.nodes[id].position.x = match b.won { true -> -2048.0, false -> b.x * 0.5 };
+            let phase: f32 = match b.counter > 0.4 { true -> 0.8 - b.counter, false -> b.counter };
+            let lunge: f32 = match b.facing_left { true -> -170.0 * phase, false -> 170.0 * phase };
+            scene.nodes[id].position.x = match b.won { true -> -2048.0, false -> b.x * 0.5 + lunge };
             let raw: u16 in |numeric|::Saturating = |floats|::U16::from_f32((0.5 - b.timer) * 46.0);
             let frame: u16 = raw as - |numeric|::Saturating;
-            scene.nodes[fx].sprite = frames[(frame as u64) % 23];
-            scene.nodes[fx].opacity = match b.cast && b.pulses > 0 { true -> 255, false -> 0 };
+            let throwing: bool = b.orc && b.cast && b.pulses == 0;
+            let t: f32 = match throwing { true -> (0.95 - b.timer) / 0.95, false -> 0.0 };
+            let side: f32 = match b.facing_left { true -> -1.0, false -> 1.0 };
+            scene.nodes[fx].position.x = b.x * 0.5 + match throwing { true -> side * 50.0 * (1.0 - t), false -> 0.0 };
+            scene.nodes[fx].position.y = b.y * 0.5 + 70.0 + 320.0 * t * (1.0 - t);
+            scene.nodes[fx].rotation_deg = t * 360.0;
+            scene.nodes[fx].sprite = match throwing { true -> b.textures[14], false -> frames[(frame as u64) % 23] };
+            scene.nodes[fx].opacity = match throwing || (b.cast && b.pulses > 0) { true -> 255, false -> 0 };
             scene.nodes[fx].flip_y = b.reversed;
-            let clip: u64 = match { b.hp == 0 -> 3, b.cast -> 2, _ -> 0 };
+            let clip: u64 = match {
+                b.hp == 0 -> 3,
+                b.orc && b.cast && b.pulses == 0 && b.timer > 0.15 -> 1,
+                b.counter > 0.0 || (!b.orc && b.cast) -> 2,
+                _ -> 0
+            };
             transition !b.won && !b.open {
-                true -> |animation|::play(rig, scene, @mutable b.actor, clip, ms, true),
+                true -> |animation|::play(rig, scene, @mutable b.actor, clip, ms, b.facing_left),
                 false -> {}
             }
         },
+        false -> {}
+    }
+}
+
+machine lamp(scene: @mutable |nodes|::NodeArena, id: u64, lit: bool) {
+    transition id > 0 && id < 4096 {
+        true -> { scene.nodes[id].opacity = match lit { true -> 255, false -> 125 }; },
         false -> {}
     }
 }
@@ -86,7 +115,11 @@ public machine reset(b: @mutable Battle, won: bool) {
     b.spotted = false;
     b.notice = 0.0;
     b.active = false;
-    b.hp = 1000;
+    b.hp = match b.orc { true -> 11, false -> 1000 };
+    b.facing_left = true;
+    b.damage = 0;
+    b.turns = 0;
+    b.counter = 0.0;
     b.cast = false;
     b.taught = false;
     b.punch = 0.0;
@@ -98,6 +131,7 @@ public machine reset(b: @mutable Battle, won: bool) {
 }
 
 public machine approach(b: @mutable Battle, x: f32, y: f32, dt: f32, joined: bool, grounded: bool) {
+    b.facing_left = x <= b.x;
     b.notice = match b.notice > dt { true -> b.notice - dt, false -> 0.0 };
     transition {
         b.won || b.x == 0.0 -> {},
@@ -115,7 +149,7 @@ public machine approach(b: @mutable Battle, x: f32, y: f32, dt: f32, joined: boo
 
 public machine input(b: @mutable Battle, key: u64) {
     transition {
-        !b.active || b.hp == 0 || b.reversed -> {},
+        !b.active || b.hp == 0 || b.counter > 0.0 || (b.cast && b.reversed) -> {},
         b.taught && b.cast && (key == 9 || key == 27) -> {
             b.open = !b.open && key == 9;
             b.typed = 0;
@@ -124,14 +158,16 @@ public machine input(b: @mutable Battle, key: u64) {
             b.reversed = true;
             b.open = false;
         },
+        b.open && b.orc -> { b.typed = |hacking|::edit(b.typed, key, 68, 69, 67); },
         b.open -> { b.typed = |hacking|::edit(b.typed, key, 83, 85, 66); },
         !b.cast && b.punch == 0.0 && key == 32 -> { b.punch = 0.45; },
         _ -> {}
     }
 }
 
-// First cast demonstrates regeneration. Pause the second until the edit is applied.
+// The dummy pauses for the second cast. The orc has one timed flask.
 public machine tick(b: @mutable Battle, dt: f32) {
+    b.damage = 0;
     transition {
         !b.active || b.open -> {},
         b.hp == 0 && b.timer <= dt -> {
@@ -141,6 +177,7 @@ public machine tick(b: @mutable Battle, dt: f32) {
         },
         b.hp == 0 -> { b.timer = b.timer - dt; },
         b.punch > dt -> { b.punch = b.punch - dt; },
+        b.orc -> orc_turn(b, dt),
         b.punch > 0.0 -> {
             b.punch = 0.0;
             b.hp = match b.hp > 64 { true -> b.hp - 64, false -> 0 };
@@ -166,14 +203,57 @@ public machine tick(b: @mutable Battle, dt: f32) {
     }
 }
 
+// A first strike provokes the flask. The eight pulses continue unless the
+// editor is open. Surviving enemies take a turn before the next punch.
+machine orc_turn(b: @mutable Battle, dt: f32) {
+    transition {
+        b.punch > 0.0 -> {
+            b.punch = 0.0;
+            b.hp = match b.hp > 3 { true -> b.hp - 3, false -> 0 };
+            transition {
+                b.hp == 0 -> { b.timer = 0.5; },
+                !b.taught -> {
+                    b.taught = true;
+                    b.cast = true;
+                    b.timer = 0.95;
+                },
+                _ -> { b.counter = 0.8; }
+            }
+        },
+        b.cast && b.timer > dt -> { b.timer = b.timer - dt; },
+        b.cast && b.pulses < 8 -> {
+            b.pulses = b.pulses + 1;
+            b.hp = match {
+                b.reversed && b.hp > 0 -> b.hp - 1,
+                !b.reversed && b.hp < 11 -> b.hp + 1,
+                _ -> b.hp
+            };
+            b.timer = match b.hp == 0 { true -> 0.5, false -> b.timer + 0.5 - dt };
+            b.cast = b.hp > 0 && b.pulses < 8;
+            b.counter = match !b.cast && b.hp > 0 { true -> 0.8, false -> 0.0 };
+        },
+        b.counter > dt -> { b.counter = b.counter - dt; },
+        b.counter > 0.0 -> {
+            b.counter = 0.0;
+            b.damage = match b.turns { 0 -> 4, 1 -> 3, _ -> 5 };
+            b.turns = match b.turns < 2 { true -> b.turns + 1, false -> 0 };
+        },
+        _ -> {}
+    }
+}
+
 public machine overlay(b: @Battle, pixels: @mutable [u32], arena: @|sprites|::SpriteArena, pool: @[u32]) terminates? {
     transition {
         b.active -> {
             |hacking|::draw(pixels, arena, pool, b.textures[11], 642, 16);
             bar(b, pixels, arena, pool, 0);
             transition {
-                b.open && b.typed < 5 -> |hacking|::draw(pixels, arena, pool, b.textures[2 + b.typed], 220, 161),
-                b.reversed -> |hacking|::draw(pixels, arena, pool, b.textures[9], 330, 458),
+                b.open && b.typed < 5 -> {
+                    |hacking|::draw(pixels, arena, pool, b.textures[13], 220, 161);
+                    |hacking|::draw(pixels, arena, pool, b.textures[2 + b.typed], 284, 254);
+                },
+                b.counter > 0.0 -> {},
+                b.cast && b.reversed -> |hacking|::draw(pixels, arena, pool, b.textures[9], 330, 458),
                 b.cast && b.taught -> |hacking|::draw(pixels, arena, pool, b.textures[1], 88, 414),
                 b.cast -> |hacking|::draw(pixels, arena, pool, b.textures[8], 330, 458),
                 b.punch == 0.0 -> |hacking|::draw(pixels, arena, pool, b.textures[7], 330, 458),
@@ -186,7 +266,8 @@ public machine overlay(b: @Battle, pixels: @mutable [u32], arena: @|sprites|::Sp
     }
 
     machine bar(b: @Battle, pixels: @mutable [u32], arena: @|sprites|::SpriteArena, pool: @[u32], i: u16) terminates? {
-        transition i < 16 && (i as u32) * 125 < (b.hp as u32) * 2 {
+        let maximum: u32 = match b.orc { true -> 11, false -> 1000 };
+        transition i < 16 && (i as u32) * maximum < (b.hp as u32) * 16 {
             true -> {
                 |hacking|::draw(pixels, arena, pool, b.textures[12], 656 + (i as i32) * 17, 47);
                 transition { _ -> bar(b, pixels, arena, pool, i + 1) }
