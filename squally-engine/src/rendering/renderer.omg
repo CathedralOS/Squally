@@ -1,3 +1,4 @@
+use src/rendering/camera.omg;
 use src/nodes/node_arena.omg as nodes;
 use {omega}/language/core/float/float_operations.omg;
 use {omega}/language/core/numeric/numeric_policy.omg;
@@ -42,48 +43,96 @@ public machine blend(src: u32, dst: u32, opacity: u8) -> u32 {
 data Axis [copy] {
     start: u16;
     end: u16;
-    origin: i32;
+    origin: f32;
+    inverse: f32;
+    skipped: u16;
     extent: u16;
     flip: bool;
 }
 
-machine clamp(value: i64, limit: u16) -> u16 {
-    transition {
-        value < 0 -> 0,
-        value >= (limit as i64) -> limit,
-        _ -> (value as u16)
-    }
+machine bounded(value: f32, limit: u16) -> u16 {
+    let converted: u16 in |numeric_policy|::Saturating = |float_operations|::U16::from_f32(value);
+    let pixel: u16 = converted as - |numeric_policy|::Saturating;
+    match pixel > limit { true -> limit, false -> pixel }
 }
 
-machine clip(origin: i32, extent: u16, limit: u16, flip: bool) -> Axis {
+// Clip the projected edges, retaining the original origin for inverse sampling.
+machine clip(origin: f32, extent: u16, limit: u16, flip: bool, scale: f32) -> Axis {
+    let length: f32 = |float_operations|::F32::from_u16(extent) * scale;
+    // For 1:1 draws, snap the entire sprite once. Its unclipped right
+    // edge tells us how many source texels fell off the left edge.
+    let visible: u16 = bounded(origin + length + 0.5, extent);
+    let skipped: u16 = match visible <= extent {
+        true -> extent - visible,
+        false -> 0
+    };
     Axis {
-        start: clamp(origin as i64, limit),
-        end: clamp((origin as i64) + (extent as i64), limit),
-        origin: origin, extent: extent, flip: flip
+        skipped: skipped,
+        start: bounded(origin + 0.5, limit),
+        end: bounded(origin + length + 0.5, limit),
+        origin: origin, inverse: 1.0 / scale, extent: extent, flip: flip
     }
 }
 
-machine sample(axis: Axis, point: u64) -> u16
-requires point < 65536 {
-    let local: i64 = (point as i64) - (axis.origin as i64);
-    transition axis.flip {
-        true -> clamp((axis.extent as i64) - 1 - local, axis.extent),
-        false -> clamp(local, axis.extent)
+machine texel(axis: Axis, point: u64, last: u16) -> u16 {
+    transition axis.inverse == 1.0 && point >= (axis.start as u64) && point < 65536 {
+        true -> {
+            let index: u64 = (point - (axis.start as u64)) + (axis.skipped as u64);
+            transition index <= (last as u64) {
+                true -> (index as u16),
+                false -> last
+            }
+        },
+        false -> scaled(axis, point, last)
+    }
+}
+
+machine scaled(axis: Axis, point: u64, last: u16) -> u16 {
+    let local: f32 = (|float_operations|::F32::from_u64(point) + 0.5 - axis.origin) * axis.inverse;
+    bounded(local, last)
+}
+
+machine sample(axis: Axis, point: u64) -> u16 {
+    transition axis.extent > 0 {
+        true -> {
+            let last: u16 = axis.extent - 1;
+            let source: u16 = texel(axis, point, last);
+            transition axis.flip && source <= last {
+                true -> (last - source),
+                false -> source
+            }
+        },
+        false -> 0
     }
 }
 
 public machine blit(dst: @mutable [u32], size: Size, arena: @|sprites|::SpriteArena, pool: @[u32], draw: Draw) terminates? {
+    let direct: |camera|::Projection = |camera|::Projection { x: 0.0, y_up: 0.0, scale: 1.0 };
+    raster(dst, size, arena, pool, draw, direct, false);
+}
+
+machine raster(dst: @mutable [u32], size: Size, arena: @|sprites|::SpriteArena, pool: @[u32], draw: Draw, point: |camera|::Projection, centered: bool) terminates? {
     let index: u64 = draw.sprite.index;
-    transition index > 0 && index <= arena.count && index < 4096 && draw.opacity > 0 && (size.width as u64) * (size.height as u64) <= dst.length {
-        true -> prepare(dst, size, arena, pool, draw, index),
+    transition index > 0 && index <= arena.count && index < 4096 && draw.opacity > 0
+        && point.scale >= 0.000001 && |float_operations|::F32::is_finite(point.scale)
+        && (size.width as u64) * (size.height as u64) <= dst.length {
+        true -> prepare(dst, size, arena, pool, draw, index, point, centered),
         false -> {}
     }
 
-    machine prepare(dst: @mutable [u32], size: Size, arena: @|sprites|::SpriteArena, pool: @[u32], draw: Draw, index: u64) terminates?
+    machine prepare(dst: @mutable [u32], size: Size, arena: @|sprites|::SpriteArena, pool: @[u32], draw: Draw, index: u64, point: |camera|::Projection, centered: bool) terminates?
     requires index < 4096 {
         let image: |sprites|::Sprite = arena.sprites[index];
-        let x: Axis = clip(draw.x, image.width, size.width, draw.flip_x);
-        let y: Axis = clip(draw.y, image.height, size.height, draw.flip_y);
+        let left: f32 = match centered {
+            true -> point.x - 0.5 * |float_operations|::F32::from_u16(image.width) * point.scale,
+            false -> |float_operations|::F32::from_i32(draw.x)
+        };
+        let top: f32 = match centered {
+            true -> |float_operations|::F32::from_u16(size.height) - point.y_up - 0.5 * |float_operations|::F32::from_u16(image.height) * point.scale,
+            false -> |float_operations|::F32::from_i32(draw.y)
+        };
+        let x: Axis = clip(left, image.width, size.width, draw.flip_x, point.scale);
+        let y: Axis = clip(top, image.height, size.height, draw.flip_y, point.scale);
         let count: u64 = (image.width as u64) * (image.height as u64);
         transition x.start < x.end && (image.offset as u64) + count <= pool.length {
             true -> rows(dst, size.width, @pool[(image.offset as u64)..(image.offset as u64) + count], image, x, y, y.start as u64, draw.opacity),
@@ -132,51 +181,42 @@ requires base < 4294967296 && offset < 4294967296 {
     }
 }
 
-// Screen-space pass for unscaled nodes. Translation is accumulated before
-// snapping to pixels so fractional parent offsets are preserved.
-machine snap(value: f32) -> i32 {
-    let rounded: f32 = match value < 0.0 {
-        true -> value - 0.5,
-        false -> value + 0.5
-    };
-    let pixel: i32 in |numeric_policy|::Saturating = |float_operations|::I32::from_f32(rounded);
-    pixel as - |numeric_policy|::Saturating
-}
+public machine render(dst: @mutable [u32], size: Size, scene: @|nodes|::NodeArena, arena: @|sprites|::SpriteArena, pool: @[u32], active: |camera|::Camera) terminates? {
+    let view: |camera|::View = |camera|::resolve(scene, active, size.width, size.height);
+    transition { _ -> visit(dst, size, scene, arena, pool, view, 0) }
 
-public machine render(dst: @mutable [u32], size: Size, scene: @|nodes|::NodeArena, arena: @|sprites|::SpriteArena, pool: @[u32]) terminates? {
-    transition { _ -> visit(dst, size, scene, arena, pool, 0) }
-
-    machine visit(dst: @mutable [u32], size: Size, scene: @|nodes|::NodeArena, arena: @|sprites|::SpriteArena, pool: @[u32], i: u64) terminates? {
+    machine visit(dst: @mutable [u32], size: Size, scene: @|nodes|::NodeArena, arena: @|sprites|::SpriteArena, pool: @[u32], view: |camera|::View, i: u64) terminates? {
         transition i < scene.count && i < 4096 {
-            true -> draw_node(dst, size, scene, arena, pool, i),
+            true -> draw_node(dst, size, scene, arena, pool, view, i),
             false -> {}
         }
     }
 
-    machine draw_node(dst: @mutable [u32], size: Size, scene: @|nodes|::NodeArena, arena: @|sprites|::SpriteArena, pool: @[u32], i: u64) terminates?
+    machine draw_node(dst: @mutable [u32], size: Size, scene: @|nodes|::NodeArena, arena: @|sprites|::SpriteArena, pool: @[u32], view: |camera|::View, i: u64) terminates?
     requires i < 4096 {
         let handle: |nodes|::NodeHandle = scene.draw_order[i];
         transition handle.index > 0 && handle.index <= scene.count && handle.index < 4096 {
             true -> {
                 let node: |nodes|::Node = scene.nodes[handle.index];
-                paint(dst, size, scene, arena, pool, handle, node);
-                transition { _ -> visit(dst, size, scene, arena, pool, i + 1) }
+                paint(dst, size, scene, arena, pool, view, handle, node);
+                transition { _ -> visit(dst, size, scene, arena, pool, view, i + 1) }
             },
-            false -> visit(dst, size, scene, arena, pool, i + 1)
+            false -> visit(dst, size, scene, arena, pool, view, i + 1)
         }
     }
 }
 
-machine paint(dst: @mutable [u32], size: Size, scene: @|nodes|::NodeArena, arena: @|sprites|::SpriteArena, pool: @[u32], handle: |nodes|::NodeHandle, node: |nodes|::Node) terminates? {
+machine paint(dst: @mutable [u32], size: Size, scene: @|nodes|::NodeArena, arena: @|sprites|::SpriteArena, pool: @[u32], view: |camera|::View, handle: |nodes|::NodeHandle, node: |nodes|::Node) terminates? {
     transition node.sprite.index != 0 && node.opacity > 0 {
         true -> {
             let position: |nodes|::Vec3 = |nodes|::world_position(scene, handle);
             let draw: Draw = Draw {
                 sprite: node.sprite, opacity: node.opacity,
-                x: snap(position.x), y: snap(position.y),
+                x: 0, y: 0,
                 flip_x: node.flip_x, flip_y: node.flip_y
             };
-            blit(dst, size, arena, pool, draw);
+            let point: |camera|::Projection = |camera|::project(view, position, node.render_at_camera);
+            raster(dst, size, arena, pool, draw, point, true);
         },
         false -> {}
     }
