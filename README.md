@@ -593,8 +593,15 @@ seven pulses, half a second apart. After casting, the riders counter
 with slashes for 3–5 damage. The pair awards 40 XP at level 3 or 50
 at level 2, plus materials and IOUs. Press V at the west end of the upper
 stairs to visit the sky dock. Walk left to return to the stairs.
-The distant ship is visible before travel unlocks. Boarding, Dudly,
-the skull gate quest and the eastern addition puzzle are still pending.
+The distant ship is visible before travel unlocks. Boarding, Dudly
+and the skull gate quest are still pending.
+
+At the east end of the upper stairs, press Tab by the yellow stone door.
+Use 0–9 to change the addend in `add zcx, 2`. The editor previews the
+result for inputs 0 through 3. Enter runs the four rune checks over
+12 seconds. Tab or Esc cancels the draft. Matching all four targets
+opens the door and autosaves the unlock. The passage to Zone_2_4 is
+still pending.
 
 Walking into the potion totem unlocks Quick Potion for this profile.
 Click the flask in the upper left or press P outside combat. The game
@@ -708,7 +715,8 @@ platform in room 9, bit 2 preserves the Water Spellbook and bit 3 selects
 the upper shelf in room 7 or the stairs in room 8. Bit 4 records two Copper and bit 5 records
 two Copper plus one Quartz. Both bits clear means unopened, including
 in older saves. Both set is invalid. Bit 6 selects the sky dock in room 8
-and cannot be combined with either upper platform flag. Byte 49 holds the complement. The platform
+and cannot be combined with either upper platform flag. Bit 7 records the
+unlocked addition door. Byte 49 holds the complement. The platform
 flags clear when Squally leaves the ledge. Without them, the same
 horizontal position loads on the lower route. Room 5 covers the island
 and the eastern ridge in Zone 2-0.
@@ -795,7 +803,7 @@ audio, inventory and other menu destinations are pending.
 
 The Omega tests cover profile selection, map decoding, slopes, jump and
 landing, camera bounds, respawn, save validation, clip changes, looping,
-rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 261 scenarios.
+rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 263 scenarios.
 A nonzero exit identifies the failed trip. Codes 1000–1005 indicate a setup,
 startup probe or cleanup failure. Each run uses
 isolated packs and saves. It exercises menu paths, slot isolation, restoration across launches,
@@ -888,6 +896,8 @@ unchanged save timestamp after a second interaction on reload.
 Trips 257–258 reverse both Siphon Life casts, defeat the riders and
 cross the cleared floor after a restart with the same drop roll.
 Trips 259–261 enter the sky dock, resume on its floor and walk back to the upper stairs.
+Trips 262–263 cancel a draft, solve the addition door, wait for its autosave
+and verify that the unlocked door no longer captures Tab after a restart.
 Temple road trips test dialogue movement locks, stone activation, autosave
 and local recall after a restart. The rear passage trips check both
 bridge endpoints, the IOU autosave, reloading and recall across layers.
