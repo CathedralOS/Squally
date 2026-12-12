@@ -95,7 +95,7 @@ The app reads `title.rgba`, `save-select.rgba`, `squally.sqa`, `dummy.sqa`, `orc
 `gauntlet-4.sqm`, `mages-prison.sqm`, `elbridge.sqm`, `gramps.sqm`,
 `elbridge-rear.sqm`, `liana-entrance.sqm`, `liana.sqm`, `elbridge-upper.sqm`,
 `elbridge-east.sqm`, `zone-2-0.sqm`, `zone-2-0-chest.sqm`, `zone-2-0-trail.sqm`,
-`zone-2-1.sqm`, `zone-2-1-temple.sqm` and `zone-2-2.sqm`
+`zone-2-1.sqm`, `zone-2-1-temple.sqm`, `zone-2-2.sqm` and `zone-2-3.sqm`
 from its working directory. Game exit codes 30 through 53 identify a
 map decoding failure in the order listed above. Codes 60 through 65
 identify animation decoding failures for Squally, the dummy, Orc Grunt,
@@ -147,7 +147,7 @@ ordered object references and fixed-point decimal attributes. Rebuild the
 maps and motion packs together with the forest commands above. The packer
 also reads English quest text from `Data/Strings` beside `Resources`.
 
-Regenerate all 24 maps together after updating the packer. SQM3 assigns
+Regenerate all 25 maps together after updating the packer. SQM3 assigns
 a texture ID on first use in zone order. Later layers reference that ID
 and retain their own transform. The loader checks dimensions and an
 eight-byte fingerprint before reusing a sprite handle. Keep the 21
@@ -539,9 +539,20 @@ or press R to recall to the last active stone. Walking through the edge
 portal preserves HP and MP in both directions. Saves use room 9 for
 the waterfall bank.
 
+Keep diving at the bottom of the shaft to enter Merlin’s sanctum in
+Zone 2-3. Walk right and press V to speak to Merlin. Advance all four
+lines with Space or Enter to receive the Water Spellbook. Talking to
+Merlin again repeats his last hint.
+
+Press B to edit the swim hack. Set the return value to 1 and press
+Enter, then immediately hold W under the middle of the arch to return
+to the waterfall. Esc cancels the edit. The spell works outside combat
+across the forest. Each cast grants one second of swimming in air,
+followed by a two-second cooldown. Use A and D to steer and S to dive.
+
 The upper crossing, upper temple, Chiron’s card match and pickpocket
-interaction are pending. Zone 2-2 still needs access to the high ledge with the cow and second Hexus shrine, and the
-underwater crossing to Zone 2-3.
+interaction are pending. Zone 2-2 still needs the cow and second Hexus
+shrine on the high ledge.
 
 Walking into the potion totem unlocks Quick Potion for this profile.
 Click the flask in the upper left or press P outside combat. The game
@@ -572,7 +583,7 @@ street, on the hill or after receiving directions or finishing the audience.
 Byte 18 stores the room in the low four bits (1 for the upper street,
 2 for the slope, 3 for Sullen Forest, 4 for its rear path, 5 for the island,
 6 for the high trail, 7 for the temple road, 8 for the temple passage,
-9 for the waterfall bank, 11–15 for town and zero elsewhere).
+9 for the waterfall bank, 10 for Merlin’s sanctum, 11–15 for town and zero elsewhere).
 Bit 5 records directions until the
 audience replaces it with bit 4. Bits 6–7 store the forest checkpoint
 (0 for none, 1 for the first stone, 2 for the island). Byte 19 is the complement.
@@ -643,6 +654,11 @@ Byte 42 can be zero if the shrine is still unsolved. The three forest
 victories determine level 3 independently of the order of completion.
 Loading an earlier record leaves the waterfall encounter available.
 
+Room 10 identifies Merlin’s sanctum. The permanent Water Spellbook
+unlock changes the 48-byte record tag to SQPS. Its waterfall loot
+field can be zero if the party skipped the fight. The editor, active
+swim time and cooldown reset on profile load.
+
 The lower wind tunnel, drops from the upper street, the docks,
 the rest of Sullen Forest, the rest of Elriel’s quest,
 the palace’s other exits, wind editing, foreground cells with
@@ -664,7 +680,7 @@ The horse’s SQAP rig also preserves the different draw order of each clip.
 The high trail lever uses an SQAL rig with Idle, PullBack and Reset clips.
 Draw order within a clip stays fixed. Nonlinear curves are pending.
 
-Omega preloads 24 map node arenas. Menus, rigs and maps share a
+Omega preloads 25 map node arenas. Menus, rigs and maps share a
 416 MiB sprite pool. Loading reuses a 32 MiB staging buffer. Movement,
 floor contact and the camera use logical map coordinates.
 Collision supports a continuous floor, sloped ceilings and a second
@@ -679,7 +695,7 @@ audio, inventory and other menu destinations are pending.
 
 The Omega tests cover profile selection, map decoding, slopes, jump and
 landing, camera bounds, respawn, save validation, clip changes, looping,
-rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 232 scenarios.
+rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 235 scenarios.
 A nonzero exit identifies the failed trip. Codes 1000–1005 indicate a setup,
 startup probe or cleanup failure. Each run uses
 isolated packs and saves. It exercises menu paths, slot isolation, restoration across launches,
@@ -751,7 +767,9 @@ a ten-IOU wallet. Channel trips cover diving east, reloading underwater,
 climbing the ridge, swimming back and recalling across the map boundary.
 Waterfall trips verify the crossing in both directions, both enemy buffs,
 flask reversal, the level 3 refill and the exact saved reward after a
-return to the shaft and recall to the temple stone.
+return to the shaft and recall to the temple stone. Trips 233–235 dive into
+the sanctum, save the spellbook, reload, revisit Merlin, cancel an edit
+and activate the swim hack to return through the arch.
 Temple road trips test dialogue movement locks, stone activation, autosave
 and local recall after a restart. The rear passage trips check both
 bridge endpoints, the IOU autosave, reloading and recall across layers.
