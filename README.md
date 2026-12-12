@@ -71,7 +71,8 @@ omega squally/build.omg
 omega tools/menus/build.omg
 ./tools/menus/build/omega-program.exe
 ./tools/Prepare-Forest.ps1
-./tools/Test-Title.ps1
+omega tools/smoke/build.omg
+./tools/smoke/build/omega-program.exe
 Start-Process ./squally/build/omega-program.exe -WorkingDirectory ./squally/build
 ```
 
@@ -360,7 +361,9 @@ audio, inventory and other menu destinations are pending.
 
 The Omega tests cover profile selection, map decoding, slopes, jump and
 landing, camera bounds, respawn, save validation, clip changes, looping,
-rotated pixels and tutorial interactions. The Windows smoke test runs with
+rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 91 scenarios.
+A nonzero exit identifies the failed trip. Codes 100–105 indicate a setup,
+startup probe or cleanup failure. Each run uses
 isolated packs and saves. It exercises menu paths, slot isolation, restoration across launches,
 write failure and retry, damaged saves, deletion, slot reuse, recruitment,
 zone transitions, automatic checkpoint saves, recall after relaunch,
