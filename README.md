@@ -458,7 +458,15 @@ the lever by the far wall. Once the three sections rise, walk left to
 Bridge C and press V to cross to the eastern bank. Press V there to
 return, walk off the bank to the left to drop into the shaft, or press R
 to recall to the last forest stone. The lever and crossings autosave.
-The totem displays the original hint. The quick-potion menu is pending.
+Walking into the potion totem unlocks Quick Potion for this profile.
+Click the flask in the upper left or press P outside combat. The game
+pauses while you choose. Click a row or use Up/Down and Enter to drink.
+Escape or P closes the panel. Health potions restore 9 HP and mana
+potions restore 3 MP, capped at 16 HP and 8 MP. A full stat leaves the
+potion in the bag. Combat does not spend MP yet.
+
+Each use autosaves and consumes one copy from the rear chest first,
+then the island chest. Hold I to see what remains. Both chests stay open.
 
 Saves retain horizontal position and distinguish the island from the
 tunnel below it. Reloading underwater places Squally on the cavern floor.
@@ -502,10 +510,17 @@ are optional. Older profiles start with the bridge lowered.
 
 Older SQPH profiles store victory in bit 2 of byte 24. They keep the
 encounter cleared and retain their original inventory. New victories
-write 34-byte SQPI records. Bytes 30–31 store the ten material flags in
+write 34-byte SQPI records until Quick Potion unlocks. Bytes 30–31 store the ten material flags in
 bits 0–9 and the IOU award in bits 10–12. Bytes 32–33 store their
 complements. Both the bridge and victory flags survive either order of
 completion. Loading restores the exact payout without another roll.
+
+Unlocked Quick Potion profiles use 38-byte SQPJ. Bytes 34–35 hold
+Squally’s HP and MP and bytes 36–37 hold their complements. The chest
+flags track remaining potions. A zero trail payout is valid before the
+fight or after a legacy victory. Older profiles unlock the menu on
+contact with the totem. Life stones, respawning and changing maps
+restore both stats. Continuing an interrupted battle resets HP.
 
 The lower wind tunnel, drops from the upper street, the docks,
 the rest of Sullen Forest, the rest of Elriel’s quest,
@@ -526,7 +541,7 @@ The high trail lever uses an SQAL rig with Idle, PullBack and Reset clips.
 Draw order within a clip stays fixed. Nonlinear curves are pending.
 
 Omega preloads 21 map node arenas. Menus, rigs and maps share a
-320 MiB sprite pool. Loading reuses a 32 MiB staging buffer. Movement,
+336 MiB sprite pool. Loading reuses a 32 MiB staging buffer. Movement,
 floor contact and the camera use logical map coordinates.
 Collision supports a continuous floor, sloped ceilings and a second
 walkable surface over the tunnel. The eastern lip extends 43 logical
@@ -540,7 +555,7 @@ audio, inventory and other menu destinations are pending.
 
 The Omega tests cover profile selection, map decoding, slopes, jump and
 landing, camera bounds, respawn, save validation, clip changes, looping,
-rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 191 scenarios.
+rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 196 scenarios.
 A nonzero exit identifies the failed trip. Codes 1000–1005 indicate a setup,
 startup probe or cleanup failure. Each run uses
 isolated packs and saves. It exercises menu paths, slot isolation, restoration across launches,
@@ -599,4 +614,6 @@ reload, the eastern bank boundary and recall to the island. The group
 fight trips check defeat, mid-fight reload, both hacks, victory autosave,
 walking past the cleared encounter and raising the bridge afterward.
 They compare the payout across reloads and check both a legacy victory
-and a new victory with two chests and the cavern IOU.
+and a new victory with two chests and the cavern IOU. Quick Potion
+trips check totem unlock, paused movement and recall, both input paths,
+potion consumption across reloads and refusal at full HP or MP.

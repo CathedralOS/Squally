@@ -1,0 +1,150 @@
+use {squally_engine}/src/rendering/sprites.omg;
+use src/hacker_mode.omg as ui;
+
+public data Hud {
+    images: [|sprites|::SpriteHandle; 8];
+    loaded: u64;
+    x: f32;
+    y: f32;
+}
+
+public data State {
+    unlocked: bool;
+    open: bool;
+    hover: bool;
+    mana: bool;
+    used: bool;
+    pending: bool;
+}
+
+// Each chest can supply one of each potion. Keep the opened marker and
+// every other item intact when consuming one copy.
+public data Stock [copy] {
+    rear: u16;
+    island: u16;
+    hp: u16;
+    mp: u16;
+}
+
+public machine attach(hud: @mutable Hud, sprite: |sprites|::SpriteHandle, x: f32, y: f32) -> bool {
+    let i: u64 = hud.loaded;
+    transition i < 8 && sprite.index > 0 {
+        true -> {
+            hud.images[i] = sprite;
+            hud.loaded = i + 1;
+            hud.x = x;
+            hud.y = y;
+            transition { _ -> true }
+        },
+        false -> false
+    }
+}
+
+public machine contact(s: @mutable State, hud: @Hud, x: f32, y: f32) {
+    transition !s.unlocked && hud.loaded == 8 && x >= hud.x - 188.0 && x <= hud.x + 188.0
+        && y >= hud.y - 236.0 && y <= hud.y + 236.0 {
+        true -> { s.unlocked = true; s.pending = true; },
+        false -> {}
+    }
+}
+
+public machine icon(x: u64, y: u64) -> bool {
+    x >= 16 && x < 72 && y >= 84 && y < 140
+}
+
+public machine count(stock: Stock, mana: bool) -> u64 {
+    let bit: u16 = match mana { true -> 2048, false -> 1024 };
+    let a: u64 = match (stock.rear & bit) != 0 { true -> 1, false -> 0 };
+    match (stock.island & bit) != 0 { true -> 1 + a, false -> a }
+}
+
+machine message(stock: Stock, mana: bool) -> u64 {
+    match {
+        count(stock,mana) == 0 -> 5,
+        (mana && stock.mp >= 8) || (!mana && stock.hp >= 16) -> 6,
+        _ -> 4
+    }
+}
+
+machine drink(s: @mutable State, stock: Stock) -> Stock {
+    let bit: u16 = match s.mana { true -> 2048, false -> 1024 };
+    mutable result: Stock = stock;
+    transition s.open && s.unlocked && stock.hp > 0 && message(stock,s.mana) == 4 {
+        true -> {
+            let rear: bool = (stock.rear & bit) != 0;
+            result.rear = match rear { true -> stock.rear & (65535 - bit), false -> stock.rear };
+            result.island = match rear { true -> stock.island, false -> stock.island & (65535 - bit) };
+            result.hp = match { s.mana -> stock.hp, stock.hp < 7 -> stock.hp + 9, _ -> 16 };
+            result.mp = match { !s.mana -> stock.mp, stock.mp < 5 -> stock.mp + 3, _ -> 8 };
+            s.pending = true;
+            s.used = true;
+            transition { _ -> result }
+        },
+        false -> { s.used = false; transition { _ -> stock } }
+    }
+}
+
+public machine input(s: @mutable State, stock: Stock, key: u64) -> Stock {
+    transition {
+        !s.unlocked || stock.hp == 0 -> stock,
+        key == 80 || key == 27 -> {
+            s.open = !s.open && key == 80;
+            s.used = false;
+            s.mana = false;
+            transition { _ -> stock }
+        },
+        s.open && (key == 38 || key == 40 || key == 87 || key == 83) -> {
+            s.mana = !s.mana;
+            s.used = false;
+            transition { _ -> stock }
+        },
+        s.open && (key == 13 || key == 32) -> drink(s,stock),
+        _ -> stock
+    }
+}
+
+public machine pointer(s: @mutable State, stock: Stock, x: u64, y: u64, click: bool) -> Stock {
+    s.hover = icon(x,y);
+    transition {
+        s.hover && click -> input(s,stock,80),
+        s.open && click && x >= 570 && x < 690 && y >= 140 && y < 194 -> input(s,stock,27),
+        s.open && x >= 290 && x < 670 && ((y >= 200 && y < 266) || (y >= 276 && y < 342)) -> {
+            let mana: bool = y >= 276;
+            s.used = s.used && s.mana == mana;
+            s.mana = mana;
+            transition click { true -> drink(s,stock), false -> stock }
+        },
+        _ -> stock
+    }
+}
+
+public machine draw(s: @State, hud: @Hud, stock: Stock, digits: @[|sprites|::SpriteHandle; 26],
+    pixels: @mutable [u32], arena: @|sprites|::SpriteArena, pool: @[u32]) terminates? {
+    let button: u64 = match s.hover || s.open { true -> 1, false -> 0 };
+    |ui|::draw(pixels,arena,pool,hud.images[button],16,84);
+    transition s.open && stock.hp <= 16 && stock.mp <= 8 {
+        true -> {
+            let selected: i32 = match s.mana { true -> 276, false -> 200 };
+            let status: u64 = match s.used { true -> 7, false -> message(stock,s.mana) };
+            |ui|::draw(pixels,arena,pool,hud.images[2],270,140);
+            |ui|::draw(pixels,arena,pool,hud.images[3],290,selected);
+            digit(digits,pixels,arena,pool,(stock.hp % 10) as u64,521,214);
+            digit(digits,pixels,arena,pool,stock.mp as u64,521,290);
+            digit(digits,pixels,arena,pool,count(stock,false),637,214);
+            digit(digits,pixels,arena,pool,count(stock,true),637,290);
+            digit(digits,pixels,arena,pool,match stock.hp >= 10 { true -> 1, false -> 10 },504,214);
+            transition status < 8 {
+                true -> |ui|::draw(pixels,arena,pool,hud.images[status],290,354),
+                false -> {}
+            }
+        },
+        false -> {}
+    }
+
+    machine digit(images: @[|sprites|::SpriteHandle; 26], dst: @mutable [u32], sprites: @|sprites|::SpriteArena, data_pool: @[u32], n: u64, x: i32, y: i32) terminates? {
+        transition n < 10 {
+            true -> |ui|::draw(dst,sprites,data_pool,images[8 + n],x,y),
+            false -> {}
+        }
+    }
+}
