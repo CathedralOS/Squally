@@ -416,6 +416,13 @@ autosaves at the destination spawn. On the slope, R recalls the party
 to the activated town stone. In the forest, walk past the first life
 stone to activate it and use R to recall the party there.
 
+Walk off the first ledge to enter the flooded cavern. Hold S or Down to
+dive under the overhang. Hold W or Up to surface and steer left to
+jump back onto the bank. Use Tab to set the ceiling blades to 90 and
+the flails to 270 before swimming east. The passage opens into a second
+shaft beyond the traps. Saves retain horizontal position and place
+Squally on the cavern floor when reloading underwater.
+
 Press V near the first ledge to cross to the rear path. Walk left up
 the slope and press V beside the chest. Hold I to review its contents.
 The chest draws three to five times from a combined tier-one pool of
@@ -437,7 +444,7 @@ their complements. Loading restores the chest and its rewards without
 rerolling them.
 
 The lower wind tunnel, drops from the upper street, the docks,
-the rest of Sullen Forest beyond the first ledge, the rest of Elriel’s quest,
+the rest of Sullen Forest beyond the flooded cavern, the rest of Elriel’s quest,
 the palace’s other exits, wind editing, foreground cells with
 depth fading, deck editing, general inventory and other pickpocket
 targets are pending.
@@ -446,7 +453,8 @@ Combat takes place at the encounter point. Enemy patrols and loot are pending.
 Omega interpolates part positions, scales and shortest-arc rotations
 into a contiguous span of nodes. The title uses a mirrored, half-speed
 Idle with a wooden wand. In the forest, Jump plays while rising. Idle or
-Walk resumes on descent. SQA2 clips share one part order. The orc and troll use
+Walk resumes on descent. SQAS adds Swim and SwimVertical to the four
+SQA2 clips and shares their part order. The orc and troll use
 SQA3 to change draw order between clips while reusing part textures.
 The guild, prison and gauntlet maps embed SQAI rigs for stationary residents
 and SQAW rigs for pacing characters. Idle and Walk share part textures.
@@ -465,7 +473,7 @@ audio, inventory and other menu destinations are pending.
 
 The Omega tests cover profile selection, map decoding, slopes, jump and
 landing, camera bounds, respawn, save validation, clip changes, looping,
-rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 145 scenarios.
+rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 150 scenarios.
 A nonzero exit identifies the failed trip. Codes 1000–1005 indicate a setup,
 startup probe or cleanup failure. Each run uses
 isolated packs and saves. It exercises menu paths, slot isolation, restoration across launches,
@@ -509,3 +517,5 @@ Eastern trips cover the uphill crossing, Chiron’s warning, both gate
 directions and independent life stones on either side of the gate.
 Chest trips cover the crossing, climbing the slope, interaction range,
 autosaving and retaining the same items after reloading and recall.
+Cavern trips check the overhang, crossing after editing both trap groups,
+the submerged cliff, swimming back onto the ledge and recalling from the far shaft.
