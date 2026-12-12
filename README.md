@@ -610,6 +610,12 @@ Walk right past the lower life stone and cross the first vent without
 stopping. Step on the stone button on the lower floor to slide the
 trapdoor open. The button stays down after you leave or reload.
 
+The first vent passes between three pairs of spiked logs. Press Tab near
+the shaft and use Left or Right to select one log. Press 0–9 to set its
+frame, N to hold it, D to reverse or I to restore normal rotation. Enter
+applies the edit for 16 seconds. Esc cancels it. Frames 0, 4, 5 and 6
+retract the spikes. Contact follows the frame before the increment.
+
 Return to the first vent, ride it up and step right onto the middle
 landing. The second vent lifts you to the eastern ledge. Jump right
 into the third vent and stay on its right side to clear the hatch.
@@ -618,7 +624,7 @@ to recall to the last stone activated in this hall. Jump across the
 gap to the west and up the stairs to reach the upper door.
 
 The left edge of the lower hall returns you to the upper temple stairs.
-The upper exit, spiked logs, enemies and treasure passage are pending.
+The upper exit, enemies and treasure passage are pending.
 
 Walking into the potion totem unlocks Quick Potion for this profile.
 Click the flask in the upper left or press P outside combat. The game
@@ -828,7 +834,7 @@ audio, inventory and other menu destinations are pending.
 
 The Omega tests cover profile selection, map decoding, slopes, jump and
 landing, camera bounds, respawn, save validation, clip changes, looping,
-rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 275 scenarios.
+rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 276 scenarios.
 A nonzero exit identifies the failed trip. Codes 1000–1005 indicate a setup,
 startup probe or cleanup failure. Each run uses
 isolated packs and saves. It exercises menu paths, slot isolation, restoration across launches,
@@ -927,6 +933,7 @@ Trips 264–270 enter the wind hall, activate and recall to its stone, return
 to the stairs, ride the first vent and resume on the middle landing.
 Trips 271–275 load an earlier SQPZ record, depress the button, ascend all
 three vents through the hatch and recall to the upper stone after restart.
+Trip 276 edits the lower right log and rides the shaft to the middle landing.
 Temple road trips test dialogue movement locks, stone activation, autosave
 and local recall after a restart. The rear passage trips check both
 bridge endpoints, the IOU autosave, reloading and recall across layers.

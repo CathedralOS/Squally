@@ -1,0 +1,310 @@
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {squally_engine}/src/rendering/sprites.omg;
+
+public data Log {
+    sprite: |nodes|::NodeHandle;
+    x: f32;
+    y: f32;
+    frame: u64;
+    contact: u64;
+    instruction: u64;
+    remaining: f32;
+}
+
+public data Field {
+    items: [Log; 6];
+    count: u64;
+    images: [|sprites|::SpriteHandle; 45];
+    loaded: u64;
+    nearby: bool;
+    selected: u64;
+    draft: u64;
+    elapsed: f32;
+}
+
+public machine texture(
+    field: @mutable Field,
+    sprite: |sprites|::SpriteHandle
+) -> bool {
+    let i: u64 = field.loaded;
+    transition i < 45 {
+        true -> {
+            field.images[i] = sprite;
+            field.loaded = i + 1;
+            transition {
+                _ -> true
+            }
+        },
+        false -> false
+    }
+}
+
+public machine add(
+    field: @mutable Field,
+    scene: @mutable |nodes|::NodeArena,
+    beam: |nodes|::Node
+) -> bool {
+    let i: u64 = field.count;
+    transition i < 6 && field.loaded == 45 && scene.count <= 4093 {
+        true -> {
+            let support: |nodes|::NodeHandle = |nodes|::insert(scene, beam);
+            mutable part: |nodes|::Node = beam;
+            part.sprite = field.images[1];
+            field.items[i].sprite = |nodes|::insert(scene, part);
+            field.items[i].x = beam.position.x * 2.0;
+            field.items[i].y = beam.position.y * 2.0;
+            field.items[i].frame = 1;
+            field.items[i].instruction = 12;
+            field.count = i + 1;
+            transition {
+                _ -> (support.index > 0 && field.items[i].sprite.index > 0)
+            }
+        },
+        false -> false
+    }
+}
+
+public machine reset(
+    field: @mutable Field,
+    scene: @mutable |nodes|::NodeArena,
+    i: u64
+)
+    terminates?
+{
+    transition {
+        i < 6 && i < field.count -> {
+            field.items[i].frame = 1;
+            field.items[i].contact = 0;
+            field.items[i].instruction = 12;
+            field.items[i].remaining = 0.0;
+            let id: u64 = field.items[i].sprite.index;
+            transition {
+                id > 0 && id < 4096 -> {
+                    scene.nodes[id].sprite = field.images[1];
+                    transition {
+                        _ -> reset(field, scene, i + 1)
+                    }
+                },
+                _ -> {
+                }
+            }
+        },
+        _ -> {
+            field.elapsed = 0.0;
+            field.selected = 0;
+            field.nearby = false;
+        }
+    }
+}
+
+// Instructions 0..9 write a constant, followed by nop, dec and the original inc.
+public machine edit(
+    field: @mutable Field,
+    key: u64,
+    open: bool
+) -> bool {
+    let i: u64 = field.selected % 6;
+    transition {
+        key == 27 || (open && key == 9) -> false,
+        !open && key == 9 && field.nearby -> {
+            field.draft = field.items[i].instruction;
+            transition {
+                _ -> true
+            }
+        },
+        !open -> false,
+        key == 37 || key == 39 -> {
+            let next: u64 = match key == 37 {
+                true -> (i + 5) % 6,
+                false -> (i + 1) % 6
+            };
+            field.selected = next;
+            field.draft = field.items[next % 6].instruction;
+            transition {
+                _ -> true
+            }
+        },
+        key == 13 -> {
+            field.items[i].instruction = field.draft;
+            field.items[i].remaining = match field.draft == 12 {
+                true -> 0.0,
+                false -> 16.0
+            };
+            transition {
+                _ -> false
+            }
+        },
+        _ -> {
+            field.draft = match {
+                key >= 48 && key <= 57 -> key - 48,
+                key >= 96 && key <= 105 -> key - 96,
+                key == 78 -> 10,
+                key == 68 -> 11,
+                key == 73 -> 12,
+                _ -> field.draft
+            };
+            transition {
+                _ -> true
+            }
+        }
+    }
+}
+
+public machine step(
+    item: @mutable Log
+) {
+    // The animation callback samples the spikes before running inc zcx.
+    let frame: u64 = item.frame % 10;
+    item.contact = frame;
+    item.frame = match {
+        item.instruction < 10 -> item.instruction,
+        item.instruction == 10 -> frame,
+        item.instruction == 11 -> (frame + 9) % 10,
+        _ -> (frame + 1) % 10
+    };
+}
+
+public machine hit(
+    item: @Log,
+    x: f32,
+    y: f32
+) -> bool {
+    let offset: f32 = match item.contact {
+        1 -> 32.0,
+        2 -> 96.0,
+        3 -> 72.0,
+        7 -> -72.0,
+        8 -> -96.0,
+        9 -> -32.0,
+        _ -> 0.0
+    };
+    let dx: f32 = x - item.x - offset;
+    let dy: f32 = y - item.y;
+    offset != 0.0 && dx > - 48.0 && dx < 48.0 && dy > - 352.0 && dy < 352.0
+}
+
+public machine tick(
+    field: @mutable Field,
+    scene: @mutable |nodes|::NodeArena,
+    x: f32,
+    y: f32,
+    dt: f32
+) -> bool
+    terminates?
+{
+    let elapsed: f32 = field.elapsed + dt;
+    field.elapsed = match elapsed >= 0.05 {
+        true -> elapsed - 0.05,
+        false -> elapsed
+    };
+    field.nearby = false;
+    transition {
+        _ -> visit(field, scene, x, y, dt, elapsed >= 0.05, 0, false)
+    }
+
+    machine visit(
+        field: @mutable Field,
+        scene: @mutable |nodes|::NodeArena,
+        x: f32,
+        y: f32,
+        dt: f32,
+        advance: bool,
+        i: u64,
+        touched: bool
+    ) -> bool
+        terminates?
+    {
+        transition i < 6 && i < field.count {
+            true -> {
+                let dx: f32 = x - field.items[i].x;
+                let dy: f32 = y - field.items[i].y;
+                field.nearby = field.nearby || (dx > - 640.0 && dx < 640.0 && dy > - 800.0 && dy < 800.0);
+                let id: u64 = field.items[i].sprite.index;
+                update(@mutable field.items[i], dt, advance);
+                let frame: u64 = field.items[i].frame % 10;
+                let contact: bool = dt > 0.0 && hit(@field.items[i], x, y);
+                transition {
+                    id > 0 && id < 4096 -> {
+                        scene.nodes[id].sprite = field.images[frame];
+                        transition {
+                            _ -> visit(field, scene, x, y, dt, advance, i + 1, touched || contact)
+                        }
+                    },
+                    _ -> false
+                }
+            },
+            false -> touched
+        }
+    }
+}
+
+machine update(
+    item: @mutable Log,
+    dt: f32,
+    advance: bool
+) {
+    item.remaining = match item.remaining > dt {
+        true -> item.remaining - dt,
+        false -> 0.0
+    };
+    item.instruction = match item.remaining == 0.0 {
+        true -> 12,
+        false -> item.instruction
+    };
+    transition advance {
+        true -> step(item),
+        false -> {
+        }
+    }
+}
+
+public machine side(
+    field: @Field,
+    before: f32,
+    next: f32,
+    y: f32,
+    i: u64
+) -> f32
+    terminates?
+{
+    transition i < field.count && i < 6 {
+        true -> {
+            let x: f32 = field.items[i].x;
+            let dy: f32 = y - field.items[i].y;
+            transition {
+                dy > - 256.0 && dy < 256.0 && before <= x - 96.0 && next > x - 96.0 -> (x - 96.0),
+                dy > - 256.0 && dy < 256.0 && before >= x + 96.0 && next < x + 96.0 -> (x + 96.0),
+                _ -> side(field, before, next, y, i + 1)
+            }
+        },
+        false -> next
+    }
+}
+
+public machine vertical(
+    field: @Field,
+    x: f32,
+    y: f32,
+    limit: f32,
+    roof: bool,
+    i: u64
+) -> f32
+    terminates?
+{
+    transition i < field.count && i < 6 {
+        true -> {
+            let dx: f32 = x - field.items[i].x;
+            let center: f32 = field.items[i].y;
+            let next: f32 = match {
+                dx <= -96.0 || dx >= 96.0 -> limit,
+                roof && y < center - 256.0 && limit > center - 368.0 -> center - 368.0,
+                !roof && y >= center + 384.0 && limit < center + 432.0 -> center + 432.0,
+                _ -> limit
+            };
+            transition {
+                _ -> vertical(field, x, y, next, roof, i + 1)
+            }
+        },
+        false -> limit
+    }
+}
