@@ -604,11 +604,19 @@ result for inputs 0 through 3. Enter runs the four rune checks over
 opens the door and autosaves the unlock. Once the door finishes lifting,
 press V in the opening to enter the wind hall (Zone_2_4).
 
-Walk right past the lower life stone and stand over the first vent.
-Ride the wind until you clear the middle landing, then step right.
-Press R to recall to the lower stone once activated. Walking off the
-left edge of the lower hall returns you to the upper temple stairs.
-The upper route, traps, switch, enemies and treasure passage are pending.
+Walk right past the lower life stone and cross the first vent without
+stopping. Step on the stone button on the lower floor to slide the
+trapdoor open. The button stays down after you leave or reload.
+
+Return to the first vent, ride it up and step right onto the middle
+landing. The second vent lifts you to the eastern ledge. Jump right
+into the third vent and stay on its right side to clear the hatch.
+Move left onto the upper gallery to activate its life stone. Press R
+to recall to the last stone activated in this hall. Jump across the
+gap to the west and up the stairs to reach the upper door.
+
+The left edge of the lower hall returns you to the upper temple stairs.
+The upper exit, spiked logs, enemies and treasure passage are pending.
 
 Walking into the potion totem unlocks Quick Potion for this profile.
 Click the flask in the upper left or press P outside combat. The game
@@ -755,9 +763,11 @@ be zero if the chest was skipped. Bytes 72–73 store the forest drop
 roll, and bytes 74–75 hold its complement. Reloading restores the
 reward and keeps the upper floor clear.
 
-Entering the wind hall or activating its lower life stone writes SQPZ
-(78 bytes). Byte 76 stores the stone in bit 0, presence in the hall in
-bit 1 and the middle landing in bit 2. Byte 77 holds its complement.
+Entering the wind hall or saving its switch or either stone writes SQPZ
+(78 bytes). Byte 76 uses bits 0 and 3 for the lower and upper stones.
+Only one can be active. Bit 1 marks the current hall, bit 2 selects a
+raised floor, bit 4 selects the gallery above the middle floor and bit 5
+remembers the stone button. Byte 77 holds the complement.
 The hall uses room 10 with bit 1 set. Room 10 without that bit still
 loads the spellbook chamber. The rider roll may be zero in SQPZ.
 
@@ -816,7 +826,7 @@ audio, inventory and other menu destinations are pending.
 
 The Omega tests cover profile selection, map decoding, slopes, jump and
 landing, camera bounds, respawn, save validation, clip changes, looping,
-rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 270 scenarios.
+rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 275 scenarios.
 A nonzero exit identifies the failed trip. Codes 1000–1005 indicate a setup,
 startup probe or cleanup failure. Each run uses
 isolated packs and saves. It exercises menu paths, slot isolation, restoration across launches,
@@ -913,6 +923,8 @@ Trips 262–263 cancel a draft, solve the addition door, wait for its autosave
 and verify that the unlocked door no longer captures Tab after a restart.
 Trips 264–270 enter the wind hall, activate and recall to its stone, return
 to the stairs, ride the first vent and resume on the middle landing.
+Trips 271–275 load an earlier SQPZ record, depress the button, ascend all
+three vents through the hatch and recall to the upper stone after restart.
 Temple road trips test dialogue movement locks, stone activation, autosave
 and local recall after a restart. The rear passage trips check both
 bridge endpoints, the IOU autosave, reloading and recall across layers.

@@ -6,6 +6,7 @@ use src/Objects/Platformer/Interactables/Lights/Torch.omg as torch;
 use src/Objects/Platformer/Physics/Wind/Wind.omg as wind;
 use src/Scenes/Platformer/Inventory/Items/Consumables/ThrowPotion.omg as potion;
 use src/guano.omg;
+use src/Objects/Platformer/Switches/StoneButton/StoneButton.omg as button;
 use src/Objects/Platformer/Interactables/Doors/PuzzleDoors/AddDoor/AddDoor.omg as addition;
 use src/Scenes/Platformer/Quests/EndianForest/FindElriel/TownArrival.omg as arrival;
 use src/Scenes/Platformer/Quests/EndianForest/FindElriel/TownExitBlocked.omg as exit_guard;
@@ -121,6 +122,10 @@ public data Level {
     recall: bool;
     defeated: f32;
     ceilings: [Edge; 32];
+    switch_link: |button|::Link;
+    gallery: [Edge; 16];
+    gallery_count: u64;
+    on_gallery: bool;
     platforms: [Edge; 24];
     platform_count: u64;
     on_platform: bool;
@@ -190,7 +195,7 @@ machine image_kind(
         || kind == 34 || kind == 35 || kind == 36 || kind == 37 || kind == 42 || kind == 43 || kind == 44 || kind == 45 || kind == 47 || kind == 48
         || kind == 50 || kind == 53 || kind == 54 || kind == 56 || kind == 60 || kind == 61 || (kind >= 64 && kind <= 67) || kind == 69 || (kind >= 71
         && kind <= 75) || kind == 77 || kind == 79 || (kind >= 81 && kind <= 92) || (kind >= 95 && kind <= 100) || kind == 103 || kind == 105
-        || kind == 106
+        || kind == 106 || kind == 109 || kind == 110
 }
 
 machine define(
@@ -553,7 +558,7 @@ public machine load(
                     false -> false
                 }
             },
-            (kind == 14 || kind == 15 || kind == 28 || kind == 30 || kind == 62 || kind == 59 || kind == 70 || kind == 80 || kind == 94 || kind == 102) && level.objects.pending == 0 -> {
+            (kind == 14 || kind == 15 || kind == 28 || kind == 30 || kind == 62 || kind == 59 || kind == 70 || kind == 80 || kind == 94 || kind == 102 || kind == 108) && level.objects.pending == 0 -> {
                 let low: Point = Point { x: |floats|::F32::from_u16(w), y: |floats|::F32::from_u16(h) };
                 let high: Point = Point {
                     x: |floats|::F32::from_u16(word(bytes, at + 6)),
@@ -626,6 +631,14 @@ public machine load(
                         level.doors[level.door_count].high = high;
                         level.doors[level.door_count].destination = word(bytes, at + 10);
                         level.door_count = level.door_count + 1;
+                        transition {
+                            _ -> record(level, catalog, arena, pool, bytes, at + 14)
+                        }
+                    },
+                    kind == 108 && level.gallery_count < 16 && high.x <= level.width && low.y > 0.0 && high.y > 0.0 && low.y <= level.height && high.y <= level.height -> {
+                        level.gallery[level.gallery_count].a = low;
+                        level.gallery[level.gallery_count].b = high;
+                        level.gallery_count = level.gallery_count + 1;
                         transition {
                             _ -> record(level, catalog, arena, pool, bytes, at + 14)
                         }
@@ -814,6 +827,23 @@ machine spawn(
                 _ -> true
             }
         },
+        kind == 109 && level.switch_link.plate.index == 0 -> {
+            level.switch_link.x = node.position.x * 2.0;
+            level.switch_link.y = node.position.y * 2.0;
+            level.switch_link.plate = |nodes|::insert(@mutable level.scene, node);
+            transition {
+                _ -> (level.switch_link.plate.index > 0)
+            }
+        },
+        kind == 110 && level.switch_link.hatch.index == 0 -> {
+            level.switch_link.door_x = node.position.x * 2.0;
+            level.switch_link.door_y = node.position.y * 2.0;
+            level.switch_link.hatch = |nodes|::insert(@mutable level.scene, node);
+            transition {
+                _ -> (level.switch_link.hatch.index > 0)
+            }
+        },
+        kind == 109 || kind == 110 -> false,
         kind == 106 && level.addition.gate.index == 0 -> {
             level.addition.x = node.position.x * 2.0;
             level.addition.y = node.position.y * 2.0 - 32.0;
@@ -1277,7 +1307,8 @@ machine respawn(
     let joined: bool = level.encounter.joined;
     let cleared: bool = level.battle.won;
     |training|::reset(@mutable level.battle, cleared);
-    let upper: bool = platform (level, target.x, 0) > 0.0 && target.y > level.waterline;
+    level.on_gallery = level.gallery_count > 0 && id == 2;
+    let upper: bool = level.on_gallery || (platform (level, target.x, 0) > 0.0 && target.y > level.waterline);
     place_party(level, target, id, joined, upper);
 }
 
@@ -1290,7 +1321,11 @@ machine place_party(
 )
     terminates?
 {
-    let deck: f32 = platform (level, target.x, 0);
+    level.on_gallery = upper && level.on_gallery;
+    let deck: f32 = match level.on_gallery {
+        true -> gallery(level, target.x, 0),
+        false -> platform (level, target.x, 0)
+    };
     let surface: f32 = match upper && deck > 0.0 {
         true -> deck,
         false -> ground(level, target.x)
@@ -1478,6 +1513,26 @@ machine platform(
     }
 }
 
+machine gallery(
+    level: @Level,
+    x: f32,
+    i: u64
+) -> f32
+    terminates?
+{
+    transition i < level.gallery_count && i < 16 {
+        true -> {
+            let a: Point = level.gallery[i].a;
+            let b: Point = level.gallery[i].b;
+            transition x >= a.x && x <= b.x && b.x > a.x {
+                true -> (a.y + (b.y - a.y) * ((x - a.x) / (b.x - a.x))),
+                false -> gallery(level, x, i + 1)
+            }
+        },
+        false -> 0.0
+    }
+}
+
 public machine has_platform(
     level: @Level,
     x: f32
@@ -1544,13 +1599,19 @@ machine move_player(
         false -> level.bank
     };
     let limit: f32 = match {
+        level.switch_link.hatch.index > 0 && level.position.y > level.switch_link.door_y - 1280.0 -> level.switch_link.door_x + 100.0,
         level.bank > 128.0 && (level.bank_end == 0.0 || bank_x <= level.bank_end) && level.position.y < platform (level, bank_x, 0) -> level.bank,
         level.shaft_wall > 128.0 && level.shaft_wall < level.width -> level.shaft_wall,
         _ -> level.width
     };
     let wanted: f32 = clamp(level.position.x + dx * dt, 64.0, limit - 64.0);
     let next: f32 = |exit_guard|::contact(@mutable level.guard, level.position.x, wanted, level.position.y, dt);
-    let deck: f32 = platform (level, next, 0);
+    let high: f32 = gallery(level, next, 0);
+    let above: bool = high > 0.0 && level.position.y >= high + 128.0;
+    let deck: f32 = match above {
+        true -> high,
+        false -> platform (level, next, 0)
+    };
     // Allow a 48-unit step up from the feet, as on the main floor.
     let upper: bool = deck > 0.0 && level.position.y >= deck + 128.0;
     let surface: f32 = match upper {
@@ -1563,7 +1624,7 @@ machine move_player(
     // Jump onto a higher shelf instead of stepping through its side.
     let wall: bool = level.bank > 0.0 && next >= level.bank && (level.bank_end == 0.0 || next <= level.bank_end) && deck > 0.0 && !upper;
     // Keep the lower tread underfoot until a jump clears the next riser.
-    let riser: bool = level.on_platform && deck > 0.0 && !upper;
+    let riser: bool = (level.on_gallery && high > 0.0 && !above) || (level.on_platform && deck > 0.0 && !upper);
     let blocked: bool = dt > 0.0 && (wall || riser || surface > level.position.y + 48.0 || lintel);
     let x: f32 = match blocked {
         true -> level.position.x,
@@ -1574,7 +1635,10 @@ machine move_player(
         false -> upper
     };
     let floor: f32 = match {
+        !on_top && level.switch_link.plate.index > 0 && x >= level.switch_link.x - 112.0 && x <= level.switch_link.x + 112.0 ->
+            level.switch_link.y + 72.0 - level.switch_link.depth + 176.0,
         !blocked -> surface,
+        level.on_gallery -> gallery(level, x, 0) + 176.0,
         on_top -> platform (level, x, 0) + 176.0,
         _ -> ground(level, x) + 176.0
     };
@@ -1587,12 +1651,17 @@ machine move_player(
         _ -> clamp(level.velocity_y + (gust - level.gravity) * dt, -840.0, 720.0)
     };
     let y: f32 = level.position.y + vy * dt;
-    let roof: f32 = match on_top {
+    let limit_y: f32 = match on_top {
         true -> level.height - 112.0,
         false -> ceiling(level, x, 0) - 112.0
     };
+    let roof: f32 = |button|::roof(@level.switch_link, x, level.position.y, limit_y);
     let landed: bool = y <= floor || (level.grounded && !launch && vy <= 0.0 && level.position.y <= floor + 48.0);
     let wet: bool = level.position.y <= level.waterline + 112.0;
+    level.on_gallery = match blocked {
+        true -> level.on_gallery,
+        false -> above
+    };
     level.on_platform = on_top;
     level.position.x = x;
     level.position.y = match landed {
@@ -1609,6 +1678,7 @@ machine move_player(
     sync(level, dx);
     interact(level, dt);
     level.life.health = |hacking|::tick(@mutable level.corridor, @mutable level.scene, x, level.position.y, dt, level.encounter.joined, level.life.health);
+    |button|::tick(@mutable level.switch_link, @mutable level.scene, x, level.position.y, dt);
     |life_stones|::tick(@mutable level.life, @mutable level.scene, x, level.position.y, dt, level.encounter.joined);
     |training|::approach(@mutable level.battle, x, level.position.y, dt, level.encounter.joined, landed);
     |arrival|::enter(@mutable level.arrival, x, level.position.y, level.encounter.joined);
