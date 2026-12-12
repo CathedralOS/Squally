@@ -94,6 +94,8 @@ public data Level {
     corridor: |hacking|::Corridor;
     portal: Exit;
     gate: Exit;
+    ridge: Exit;
+    ridge_spawn: u16;
     vertical: Exit;
     return_y: f32;
     air_swim: bool;
@@ -116,7 +118,7 @@ public data Level {
     recall: bool;
     defeated: f32;
     ceilings: [Edge; 32];
-    platforms: [Edge; 16];
+    platforms: [Edge; 24];
     platform_count: u64;
     on_platform: bool;
     ceiling_count: u64;
@@ -141,6 +143,7 @@ public data Level {
     lake: |water|::Lake;
     waterline: f32;
     bank: f32;
+    bank_end: f32;
     shaft_wall: f32;
     bridge: |bridges|::State;
     rise: bool;
@@ -386,6 +389,7 @@ public machine load(
             },
             kind == 68 && level.waterline == 0.0 && w > 0 && |floats|::F32::from_u16(w) < level.height -> {
                 level.bank = |floats|::F32::from_u16(h);
+                level.bank_end = |floats|::F32::from_u16(word(bytes, at + 12));
                 level.shaft_wall = |floats|::F32::from_u16(word(bytes, at + 6));
                 level.waterline = |floats|::F32::from_u16(w);
                 let span: u16 = word(bytes, at + 8);
@@ -538,7 +542,7 @@ public machine load(
                     false -> false
                 }
             },
-            (kind == 14 || kind == 15 || kind == 28 || kind == 30 || kind == 62 || kind == 59 || kind == 70 || kind == 80 || kind == 94) && level.objects.pending == 0 -> {
+            (kind == 14 || kind == 15 || kind == 28 || kind == 30 || kind == 62 || kind == 59 || kind == 70 || kind == 80 || kind == 94 || kind == 102) && level.objects.pending == 0 -> {
                 let low: Point = Point { x: |floats|::F32::from_u16(w), y: |floats|::F32::from_u16(h) };
                 let high: Point = Point {
                     x: |floats|::F32::from_u16(word(bytes, at + 6)),
@@ -553,6 +557,16 @@ public machine load(
                         level.portal.destination = word(bytes, at + 10);
                         level.portal.locked = (word(bytes, at + 12) & 1) != 0;
                         level.portal.west = (word(bytes, at + 12) & 2) != 0;
+                        transition {
+                            _ -> record(level, catalog, arena, pool, bytes, at + 14)
+                        }
+                    },
+                    kind == 102 && low.y < high.y && high.y <= level.height && high.x <= level.width && level.ridge.destination == 0 && (word(bytes, at + 10) == 18 || word(bytes, at + 10) == 21) && word(bytes, at + 12) >= 64 && |floats|::F32::from_u16(word(bytes, at + 12)) <= level.width - 64.0 -> {
+                        level.ridge.low = low;
+                        level.ridge.high = high;
+                        level.ridge.destination = word(bytes, at + 10);
+                        level.ridge.west = level.ridge.destination == 18;
+                        level.ridge_spawn = word(bytes, at + 12);
                         transition {
                             _ -> record(level, catalog, arena, pool, bytes, at + 14)
                         }
@@ -605,7 +619,7 @@ public machine load(
                             _ -> record(level, catalog, arena, pool, bytes, at + 14)
                         }
                     },
-                    kind == 70 && level.platform_count < 16 && high.x <= level.width && low.y > 0.0 && high.y > 0.0 && low.y <= level.height && high.y <= level.height -> {
+                    kind == 70 && level.platform_count < 24 && high.x <= level.width && low.y > 0.0 && high.y > 0.0 && low.y <= level.height && high.y <= level.height -> {
                         level.platforms[level.platform_count].a = low;
                         level.platforms[level.platform_count].b = high;
                         level.platform_count = level.platform_count + 1;
@@ -1419,7 +1433,7 @@ machine platform(
 ) -> f32
     terminates?
 {
-    transition i < level.platform_count && i < 16 {
+    transition i < level.platform_count && i < 24 {
         true -> {
             let a: Point = level.platforms[i].a;
             let b: Point = level.platforms[i].b;
@@ -1498,7 +1512,7 @@ machine move_player(
         false -> level.bank
     };
     let limit: f32 = match {
-        level.bank > 128.0 && level.position.y < platform (level, bank_x, 0) -> level.bank,
+        level.bank > 128.0 && (level.bank_end == 0.0 || bank_x <= level.bank_end) && level.position.y < platform (level, bank_x, 0) -> level.bank,
         level.shaft_wall > 128.0 && level.shaft_wall < level.width -> level.shaft_wall,
         _ -> level.width
     };
@@ -1515,7 +1529,7 @@ machine move_player(
     let lintel: bool = !upper && level.waterline > 0.0 && ceiling(level, next, 0) < level.position.y + 112.0 - 48.0;
     // East of the shaft the bank and the ledges form a solid surface.
     // Jump onto a higher shelf instead of stepping through its side.
-    let wall: bool = level.bank > 0.0 && next >= level.bank && deck > 0.0 && !upper;
+    let wall: bool = level.bank > 0.0 && next >= level.bank && (level.bank_end == 0.0 || next <= level.bank_end) && deck > 0.0 && !upper;
     let blocked: bool = dt > 0.0 && (wall || surface > level.position.y + 48.0 || lintel);
     let x: f32 = match blocked {
         true -> level.position.x,
@@ -1810,6 +1824,7 @@ public machine crossing(
         level.rise != level.dive && level.position.x >= level.vertical.low.x && level.position.x <= level.vertical.high.x && level.position.y - 112.0 <= level.vertical.high.y && level.position.y + 112.0 >= level.vertical.low.y && ((level.dive && level.vertical.destination == 24) || (level.rise && level.vertical.destination == 23)) ->
             level.vertical.destination,
         level.left == level.right -> 0,
+        inside(@level.ridge, level.position, level.left) -> level.ridge.destination,
         inside(@level.portal, level.position, level.left) -> level.portal.destination,
         inside(@level.gate, level.position, level.left) -> level.gate.destination,
         _ -> 0
