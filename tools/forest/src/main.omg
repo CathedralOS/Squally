@@ -1,6 +1,7 @@
 use src/packets.omg;
 use src/drawing.omg;
 use src/overlays.omg;
+use src/hexus.omg;
 use {omega}/language/core/authority/presentation_authority.omg as presentation;
 use {omega}/language/core/authority/filesystem_authority.omg as fs;
 use {omega}/language/core/authority/native_execution_authority.omg as native_exec;
@@ -18,10 +19,19 @@ data Workspace {
     canvas: |drawing|::Canvas;
     ids: [u16; 4096];
     textures: u16;
+    atlas: [Entry; 512];
+    entries: u64;
     encoder: |packets|::Encoder;
     source: [u8; 33554432];
     bytes: [u8; 33554432];
     used: u64;
+}
+
+data Entry {
+    width: u64;
+    height: u64;
+    digest: [u8; 32];
+    id: u16;
 }
 
 public machine entry_start() reaches
@@ -250,15 +260,21 @@ machine remap(w: @mutable Workspace, start: u64, reference: bool) -> bool {
 machine overlays(w: @mutable Workspace, zone: u64, i: u64) -> bool
 reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead terminates? {
     transition {
-        (zone == 3 && i < 16) || (zone == 10 && i < 45) -> {
-            let kind: u16 = match zone { 3 -> 56, _ -> 54 };
+        (zone == 3 && i < 16) || (zone == 10 && i < 45) || (zone == 5 && i < 125)
+        || (zone == 6 && i < 57) || (zone >= 7 && zone <= 9 && i < 64) -> {
+            let kind: u16 = match {
+                zone == 3 -> 56, zone == 10 -> 54,
+                zone == 5 && i == 123 -> 47, zone == 5 && i == 124 -> 48,
+                zone == 5 -> 43, _ -> 37
+            };
             let painted: bool = match zone {
                 3 -> |overlays|::pocket(@mutable w.canvas, i),
-                _ -> |overlays|::prison(@mutable w.canvas, i)
+                10 -> |overlays|::prison(@mutable w.canvas, i),
+                _ -> |hexus|::paint(@mutable w.canvas, zone, i)
             };
             let closed: bool = |drawing|::finish(@mutable w.canvas);
             transition {
-                painted && closed && emit(w, kind) -> overlays(w, zone, i + 1),
+                i < 125 && painted && closed && emit(w, kind) -> overlays(w, zone, i + 1),
                 _ -> false
             }
         },
@@ -277,9 +293,10 @@ machine sized(w: @mutable Workspace, kind: u16, width: u64, height: u64) -> bool
     transition width > 0 && height > 0 && width <= 2048 && height <= 2048 && w.textures < 4095 {
         true -> {
             let size: u64 = 4 * width * height;
-            w.textures = w.textures + 1;
-            let id: u16 = w.textures;
-            |packets|::put(@mutable w.source[..], 0, kind);
+            let found: u16 = lookup(w,width,height,0);
+            let id: u16 = match found { 0 -> w.textures + 1, _ -> found };
+            let tag: u16 = match found { 0 -> kind, _ -> kind | 32768 };
+            |packets|::put(@mutable w.source[..], 0, tag);
             |packets|::put(@mutable w.source[..], 2, width as u16);
             |packets|::put(@mutable w.source[..], 4, height as u16);
             |packets|::put(@mutable w.source[..], 6, 1024);
@@ -287,9 +304,30 @@ machine sized(w: @mutable Workspace, kind: u16, width: u64, height: u64) -> bool
             |packets|::put(@mutable w.source[..], 10, 32768);
             |packets|::put(@mutable w.source[..], 12, 32768);
             |packets|::put(@mutable w.source[..], 14, id);
-            transition { _ -> payload(w, size) }
+            let slot: u64 = w.entries;
+            transition {
+                found != 0 -> (transfer(@mutable w.source[16..24], @w.canvas.digest[0..8], 0) && copy(w,0,24)),
+                slot < 512 -> {
+                    w.textures = id;
+                    w.atlas[slot].width = width;
+                    w.atlas[slot].height = height;
+                    w.atlas[slot].id = id;
+                    w.entries = slot + 1;
+                    transition { _ -> (transfer(@mutable w.atlas[slot].digest[..], @w.canvas.digest[..], 0) && payload(w,size)) }
+                },
+                _ -> false
+            }
         },
         false -> false
+    }
+}
+
+machine lookup(w: @Workspace, width: u64, height: u64, i: u64) -> u16 terminates? {
+    transition {
+        i >= w.entries -> 0,
+        i < 512 && w.atlas[i].width == width && w.atlas[i].height == height && @w.atlas[i].digest[..] == @w.canvas.digest[..] -> w.atlas[i].id,
+        i < 512 -> lookup(w,width,height,i + 1),
+        _ -> 0
     }
 }
 
