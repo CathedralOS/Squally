@@ -51,74 +51,128 @@ try {
     Remove-Item -LiteralPath $fixture
 }
 
-foreach ($trip in 1,2,3) {
-    $game = Start-Process "$directory/omega-program.exe" -WorkingDirectory $directory -WindowStyle Hidden -PassThru
-    try {
-        $timer = [Diagnostics.Stopwatch]::StartNew()
-        $window = [IntPtr]::Zero
-        while (!$game.HasExited -and $timer.Elapsed.TotalSeconds -lt 15 -and !$window.ToInt64()) {
-            Start-Sleep -Milliseconds 50
-            $game.Refresh()
-            foreach ($thread in $game.Threads) {
-                $window = [TitleTest]::Find($thread.Id)
-                if ($window.ToInt64()) { break }
-            }
-        }
-        if (!$window.ToInt64()) { throw "Title window unavailable, exit code $($game.ExitCode)" }
-        # A press on Story Mode followed by a release on Exit must not exit.
-        Send-TitleMessage $window 512 160 126
-        Send-TitleMessage $window 513 160 126
-        Send-TitleMessage $window 514 160 414
-        Start-Sleep -Milliseconds 800
-        if ($game.HasExited) { throw "Exited on mismatched click, code $($game.ExitCode)" }
-        # Opening the selector must disable the underlying title buttons.
-        # Each trip tests a different activation and return path.
-
-        if ($trip -eq 1) {
-            Send-TitleMessage $window 513 160 126
-            Send-TitleMessage $window 514 160 126
-        } else {
-            $key = if ($trip -eq 2) { 13 } else { 32 }
-            if (![TitleTest]::PostMessage($window, 256, $key, 0)) { throw 'Key event failed' }
-        }
-        Send-TitleMessage $window 513 160 414
-        Send-TitleMessage $window 514 160 414
-        Start-Sleep -Milliseconds 450
-        if ($game.HasExited) { throw "Title controls active behind selector on trip $trip" }
-        # Each slot enters the level. Escape must return to the selector,
-        # where the title Exit button must still be inactive.
-        $y = 174 + 96 * ($trip - 1)
-        Send-TitleMessage $window 513 480 $y
-        Send-TitleMessage $window 514 480 $y
-        Start-Sleep -Milliseconds 240
-        if (![TitleTest]::PostMessage($window, 256, 68, 0)) { throw 'Right key failed' }
-        Start-Sleep -Milliseconds 300
-        if (![TitleTest]::PostMessage($window, 256, 32, 0)) { throw 'Jump failed' }
-        Start-Sleep -Milliseconds 250
-        if (![TitleTest]::PostMessage($window, 257, 68, 0)) { throw 'Right release failed' }
-        if (![TitleTest]::PostMessage($window, 256, 27, 0)) { throw 'Map Escape failed' }
-        Send-TitleMessage $window 513 160 414
-        Send-TitleMessage $window 514 160 414
-        Start-Sleep -Milliseconds 400
-        if ($game.HasExited) { throw "Map round trip failed for slot $trip" }
-        if ($trip -eq 1) {
-            Send-TitleMessage $window 513 480 480
-            Send-TitleMessage $window 514 480 480
-        } elseif ($trip -eq 2) {
-            Send-TitleMessage $window 513 770 86
-            Send-TitleMessage $window 514 770 86
-        } elseif (![TitleTest]::PostMessage($window, 256, 27, 0)) {
-            throw 'Escape event failed'
-        }
-        Start-Sleep -Milliseconds 300
-        if ($game.HasExited) { throw "Selector closed the game on trip $trip" }
-        Send-TitleMessage $window 513 160 414
-        Send-TitleMessage $window 514 160 414
-        if (!$game.WaitForExit(10000)) { throw 'Exit button failed to close the window' }
-        if ($game.ExitCode -ne 0) { throw "Squally exited with code $($game.ExitCode)" }
-        Write-Output "Menu trip $trip and Exit click passed"
-    } finally {
-        if (!$game.HasExited) { $game.Kill(); $game.WaitForExit() }
-        $game.Dispose()
+# Run real saves only against copies of the packs in a disposable directory.
+New-Item -ItemType Directory -Path $fixture | Out-Null
+try {
+    foreach ($pack in 'title.rgba','save-select.rgba','squally.sqa','zone-1-0.sqm') {
+        Copy-Item -LiteralPath (Join-Path $directory $pack) -Destination $fixture
     }
+    $first = Join-Path $fixture 'omega-1.sqp'
+    foreach ($trip in 1,2,3,4,5) {
+        if ($trip -eq 5) {
+            $badSlot = Join-Path $fixture 'omega-2.sqp'
+            [IO.File]::WriteAllBytes($badSlot, [byte[]](83,81,80,49,128,0,1,2))
+        }
+        $game = Start-Process "$directory/omega-program.exe" -WorkingDirectory $fixture -WindowStyle Hidden -PassThru
+        try {
+            $timer = [Diagnostics.Stopwatch]::StartNew()
+            $window = [IntPtr]::Zero
+            while (!$game.HasExited -and $timer.Elapsed.TotalSeconds -lt 15 -and !$window.ToInt64()) {
+                Start-Sleep -Milliseconds 50
+                $game.Refresh()
+                foreach ($thread in $game.Threads) {
+                    $window = [TitleTest]::Find($thread.Id)
+                    if ($window.ToInt64()) { break }
+                }
+            }
+            if (!$window.ToInt64()) { throw "Title window unavailable, exit code $($game.ExitCode)" }
+            # A press on Story Mode followed by a release on Exit must not exit.
+            Send-TitleMessage $window 512 160 126
+            Send-TitleMessage $window 513 160 126
+            Send-TitleMessage $window 514 160 414
+            Start-Sleep -Milliseconds 800
+            if ($game.HasExited) { throw "Exited on mismatched click, code $($game.ExitCode)" }
+            # Opening the selector must disable the underlying title buttons.
+            # Each trip tests a different activation and return path.
+
+            if ($trip -eq 1) {
+                Send-TitleMessage $window 513 160 126
+                Send-TitleMessage $window 514 160 126
+            } else {
+                $key = if ($trip -eq 2) { 13 } else { 32 }
+                if (![TitleTest]::PostMessage($window, 256, $key, 0)) { throw 'Key event failed' }
+            }
+            Send-TitleMessage $window 513 160 414
+            Send-TitleMessage $window 514 160 414
+            Start-Sleep -Milliseconds 450
+            if ($game.HasExited) { throw "Title controls active behind selector on trip $trip" }
+            # Each slot enters the level. Escape must return to the selector,
+            # where the title Exit button must still be inactive.
+            $y = 174 + 96 * (($trip - 1) % 3)
+            Send-TitleMessage $window 513 480 $y
+            Send-TitleMessage $window 514 480 $y
+            Start-Sleep -Milliseconds 240
+            if ($trip -eq 5) {
+                if (![TitleTest]::PostMessage($window, 16, 0, 0)) { throw 'Close failed' }
+                if (!$game.WaitForExit(10000) -or $game.ExitCode -ne 0) { throw 'Bad slot exit failed' }
+                if (([IO.File]::ReadAllBytes($badSlot) -join ',') -ne '83,81,80,49,128,0,1,2') {
+                    throw 'Corrupt save overwritten'
+                }
+                Write-Output 'Damaged save preserved'
+                continue
+            }
+            if ($trip -eq 4) {
+                # Deny replacement once. Escape should leave the level active
+                # for a retry and preserve the existing file.
+                $lock = [IO.File]::OpenRead($first)
+                try {
+                    if (![TitleTest]::PostMessage($window, 256, 27, 0)) { throw 'Escape failed' }
+                    Start-Sleep -Milliseconds 500
+                    if ($game.HasExited -or !(Test-Path -LiteralPath "$first.tmp") -or
+                        [IO.File]::GetLastWriteTimeUtc($first).Year -ne 2000) { throw 'Failed save was unsafe' }
+                } finally { $lock.Dispose() }
+                # A fresh process must restore the seeded coordinate and save
+                # it unchanged on WM_CLOSE, including when no input was sent.
+                if (![TitleTest]::PostMessage($window, 16, 0, 0)) { throw 'Close failed' }
+                if (!$game.WaitForExit(10000) -or $game.ExitCode -ne 0) { throw 'Save on close failed' }
+                if (([IO.File]::ReadAllBytes($first) -join ',') -ne '83,81,80,49,128,0,127,255' -or
+                    [IO.File]::GetLastWriteTimeUtc($first).Year -eq 2000) { throw 'Restore failed' }
+                Write-Output 'Profile restored across launches and saved on close'
+                continue
+            }
+            if (![TitleTest]::PostMessage($window, 256, 68, 0)) { throw 'Right key failed' }
+            Start-Sleep -Milliseconds 300
+            if (![TitleTest]::PostMessage($window, 256, 32, 0)) { throw 'Jump failed' }
+            Start-Sleep -Milliseconds 250
+            if (![TitleTest]::PostMessage($window, 257, 68, 0)) { throw 'Right release failed' }
+            if (![TitleTest]::PostMessage($window, 256, 27, 0)) { throw 'Map Escape failed' }
+            Send-TitleMessage $window 513 160 414
+            Send-TitleMessage $window 514 160 414
+            Start-Sleep -Milliseconds 400
+            if ($game.HasExited) { throw "Map round trip failed for slot $trip" }
+            if ($trip -eq 1) {
+                Send-TitleMessage $window 513 480 480
+                Send-TitleMessage $window 514 480 480
+            } elseif ($trip -eq 2) {
+                Send-TitleMessage $window 513 770 86
+                Send-TitleMessage $window 514 770 86
+            } elseif (![TitleTest]::PostMessage($window, 256, 27, 0)) {
+                throw 'Escape event failed'
+            }
+            Start-Sleep -Milliseconds 300
+            if ($game.HasExited) { throw "Selector closed the game on trip $trip" }
+            Send-TitleMessage $window 513 160 414
+            Send-TitleMessage $window 514 160 414
+            if (!$game.WaitForExit(10000)) { throw 'Exit button failed to close the window' }
+            if ($game.ExitCode -ne 0) { throw "Squally exited with code $($game.ExitCode)" }
+            $bytes = [IO.File]::ReadAllBytes((Join-Path $fixture "omega-$trip.sqp"))
+            if ($bytes.Length -ne 8 -or ($bytes[0..3] -join ',') -ne '83,81,80,49' -or
+                $bytes[4]+$bytes[6] -ne 255 -or $bytes[5]+$bytes[7] -ne 255) { throw "Bad slot $trip" }
+            if ($trip -eq 1) {
+                [IO.File]::WriteAllBytes($first, [byte[]](83,81,80,49,128,0,127,255))
+                [IO.File]::SetLastWriteTimeUtc($first, [datetime]'2000-01-01')
+            } elseif ([IO.File]::GetLastWriteTimeUtc($first).Year -ne 2000) { throw 'Inactive slot changed' }
+            Write-Output "Menu trip $trip and Exit click passed"
+        } finally {
+            if (!$game.HasExited) { $game.Kill(); $game.WaitForExit() }
+            $game.Dispose()
+        }
+    }
+} finally {
+    foreach ($name in 'title.rgba','save-select.rgba','squally.sqa','zone-1-0.sqm','omega-1.sqp','omega-2.sqp','omega-3.sqp') {
+        $path = Join-Path $fixture $name
+        if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path }
+        if (Test-Path -LiteralPath "$path.tmp") { Remove-Item -LiteralPath "$path.tmp" }
+    }
+    Remove-Item -LiteralPath $fixture
 }
