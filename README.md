@@ -103,8 +103,14 @@ The forest packer reads `Zone_1_0.tmx` through `Zone_1_2.tmx`, extracts the
 floor and ceiling edges, and prepares textured terrain and individual decor
 sprites. It also reads Squally's Spriter rig and packs the Idle, Walk,
 Jump and AttackOverworldPunch keyframes with one texture per part. Rebuild
-the SQM2 maps and SQA2 motion packs with `Prepare-Forest.ps1`. The packer
+the SQM3 maps and SQA2 motion packs with `Prepare-Forest.ps1`. The packer
 also reads English quest text from `Data/Strings` beside `Resources`.
+
+Regenerate all three maps together when upgrading from SQM2. SQM3 assigns
+a texture ID on first use in zone order. Later layers reference that ID
+and retain their own transform. The loader checks dimensions and an
+eight-byte fingerprint before reusing a sprite handle. Keep the three
+maps from the same build together. Profile saves are independent.
 
 The tutorial totem displays a hint on approach. Face the cage just to
 its right and press Space at close range. The punch lasts 450 ms and
@@ -167,8 +173,9 @@ Idle with a wooden wand. In the forest, Jump plays while rising. Idle or
 Walk resumes on descent. These clips share one part order. The packer
 does not support arbitrary timeline swaps or nonlinear curves yet.
 
-Omega preloads three forest node arenas with a shared sprite pool and
-updates movement, floor contact and the camera in logical map coordinates.
+Omega preloads three forest node arenas. Menus, rigs and maps share a
+112 MiB sprite pool. Loading reuses a 32 MiB staging buffer. Movement,
+floor contact and the camera use logical map coordinates.
 Collision supports one continuous floor and sloped ceiling segments.
 The ridge uses a vertical collision edge at the lip of the cliff while
 the renderer follows the original overhang. General polygon collision
