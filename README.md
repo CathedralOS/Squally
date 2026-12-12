@@ -130,8 +130,9 @@ eight-byte fingerprint before reusing a sprite handle. Keep the twelve
 maps from the same build together. Profile saves are independent.
 
 The forest drawing step stages BGRA layers in `tools/forest/build`.
-The Omega packer renders the five Hexus boards, cards, lessons and
-rewards, along with Lycan's loot, Guano's puzzle and their dialogue.
+The Omega packer reads quest strings and renders dialogue, objectives,
+door prompts, status indicators, the five Hexus boards, cards, lessons,
+rewards, Lycan's loot and Guano's puzzle.
 It shares identical overlay textures across rooms, publishes SQM3
 files and removes the staged layers on success. Exit codes 4 through 8
 identify failures for Squally, the dummy, the orc, the troll and Guano

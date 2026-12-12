@@ -80,56 +80,11 @@ function Write-Decor($PathName, $Kind, $X, $Y, $Z, $Rotation = 0, $MapWidth = 0,
     } finally { $g.Dispose(); $image.Dispose(); $source.Dispose() }
 }
 
-function Write-Hint($X, $Y, $Label = 'Press Space to attack.', $Kind = 6) {
-    $image = [Drawing.Bitmap]::new(208,48)
-    $g = [Drawing.Graphics]::FromImage($image)
-    $font = [Drawing.Font]::new('Segoe UI',16,[Drawing.FontStyle]::Bold,[Drawing.GraphicsUnit]::Pixel)
-    $brush = [Drawing.SolidBrush]::new([Drawing.Color]::FromArgb(225,29,22,44))
-    $format = [Drawing.StringFormat]::new()
-    try {
-        $g.SmoothingMode = 'AntiAlias'
-        $g.TextRenderingHint = 'AntiAliasGridFit'
-        $g.FillRectangle($brush,0,0,208,39)
-        $g.FillPolygon($brush,[Drawing.Point[]]@([Drawing.Point]::new(95,39),[Drawing.Point]::new(113,39),[Drawing.Point]::new(104,48)))
-        $format.Alignment = 'Center'
-        $format.LineAlignment = 'Center'
-        $g.DrawString($Label, $font, [Drawing.Brushes]::White, [Drawing.PointF]::new(104,19), $format)
-        $g.Flush()
-        Write-Layer $image $Kind $X $Y 0
-    } finally { $format.Dispose(); $brush.Dispose(); $font.Dispose(); $g.Dispose(); $image.Dispose() }
-}
-
-# Overlay pages use a fixed screen-space rectangle. Text comes from the
-# same localized quest strings as the C++ intro.
-function Write-Dialogue([string]$Speaker, [string]$Line, [string]$Portrait, [string]$Foot, [int]$Kind = 13) {
-    $panelHeight = if ($Kind -in 34,43) { 148 } else { 108 }
-    $image = [Drawing.Bitmap]::new(784,$panelHeight)
-    $g = [Drawing.Graphics]::FromImage($image)
-    $face = [Drawing.Image]::FromFile("$art/Entities/$Portrait/Emblem.png")
-    $bodySize = if ($Kind -eq 54) { 16 } else { 18 }
-    $font = [Drawing.Font]::new('Segoe UI',$bodySize,[Drawing.FontStyle]::Regular,[Drawing.GraphicsUnit]::Pixel)
-    $nameFont = [Drawing.Font]::new('Segoe UI',16,[Drawing.FontStyle]::Bold,[Drawing.GraphicsUnit]::Pixel)
-    $small = [Drawing.Font]::new('Segoe UI',13,[Drawing.FontStyle]::Regular,[Drawing.GraphicsUnit]::Pixel)
-    try {
-        $g.Clear([Drawing.Color]::FromArgb(236,24,19,40))
-        $g.InterpolationMode = 'HighQualityBicubic'
-        $g.TextRenderingHint = 'AntiAliasGridFit'
-        $g.FillRectangle([Drawing.Brushes]::Goldenrod,0,0,784,2)
-        $g.DrawImage($face,14,14,80,80)
-        $g.DrawString($Speaker,$nameFont,[Drawing.Brushes]::Gold,108,12)
-        if ($Kind -in 34,43) {
-            $box = [Drawing.RectangleF]::new(108,38,660,78)
-            if ($g.MeasureString($Line,$font,660).Height -gt $box.Height) { throw "Guild dialogue overflows: $Line" }
-            $g.DrawString($Line,$font,[Drawing.Brushes]::White,$box)
-        } elseif ($Kind -eq 54) {
-            $box = [Drawing.RectangleF]::new(108,32,660,46)
-            if ($g.MeasureString($Line,$font,660).Height -gt $box.Height) { throw "Guano dialogue overflows: $Line" }
-            $g.DrawString($Line,$font,[Drawing.Brushes]::White,$box)
-        } else { $g.DrawString($Line,$font,[Drawing.Brushes]::White,108,38) }
-        $g.DrawString($Foot,$small,[Drawing.Brushes]::LightSteelBlue,108,($panelHeight-33))
-        $g.Flush()
-        Write-Layer $image $Kind 0 0 0
-    } finally { $small.Dispose(); $nameFont.Dispose(); $font.Dispose(); $face.Dispose(); $g.Dispose(); $image.Dispose() }
+# Bit 14 requests an Omega-rendered sequence at this place in the map.
+function Write-Prompts($Kind, $Variant = 0, $X = 0, $Y = 0) {
+    foreach ($field in ($Kind+16384),$Variant,0,1024,($X+32768),($Y+32768),32768) {
+        $writer.Write([uint16]$field)
+    }
 }
 
 function Write-PuzzlePanel([string]$InputText, [string]$Hint, [int]$Kind = 20, [string]$Group = '') {
@@ -182,14 +137,8 @@ function Write-Battle([bool]$Orc, [bool]$Troll = $false) {
     foreach ($field in $tag,$trigger.x,([double]$trigger.x+[double]$trigger.width),($top-[double]$trigger.height),$top,([double]$enemy.x+[double]$enemy.width/2),$anchor) {
         $writer.Write([uint16][double]$field)
     }
-    $intro = "$Resources/../Data/Strings/Platformer/Quests/EndianForest/Intro"
-    $page = if ($Orc) { 'V_OrcGruntSpotted' } else { 'N_TrainingDummySpotted' }
-    $line = (Get-Content "$intro/$page.json" -Raw -Encoding UTF8 | ConvertFrom-Json).en
-    if ($Troll) { $line = 'The troll has Fortitude. Try changing how much damage it takes.' }
-    Write-Dialogue 'Scrappy' $line 'Helpers/EndianForest/Scrappy' 'Move closer to begin.' 22
-    $line = (Get-Content "$intro/Z_HackerModeCombat.json" -Raw -Encoding UTF8 | ConvertFrom-Json).en.Replace('%s1','Tab')
-    $split = $line.LastIndexOf('Press')
-    Write-Dialogue 'Scrappy' $line.Substring(0,$split) 'Helpers/EndianForest/Scrappy' $line.Substring($split) 22
+    $battle = if ($Troll) { 2 } elseif ($Orc) { 1 } else { 0 }
+    Write-Prompts 22 $battle
     # Only the short editable line changes between keystrokes.
     $words = if ($Orc) { 'inc','d_','de_','dec','Retry' } else { 'add','s_','su_','sub','Retry' }
     Write-BattleWords $words
@@ -255,13 +204,12 @@ function Write-Corridor {
     Write-Decor 'Objects/Traps/DartLauncher/CANON' 20 0 0 0
     Write-Decor 'Objects/Traps/DartLauncher/WHEEL' 20 0 0 0
     Write-Decor 'Objects/Traps/DartTripodLauncher/DART' 20 0 0 0
-    $line = (Get-Content "$Resources/../Data/Strings/Platformer/Quests/EndianForest/Intro/J_TrapAhead.json" -Raw -Encoding UTF8 | ConvertFrom-Json).en
-    Write-Dialogue 'Scrappy' $line 'Helpers/EndianForest/Scrappy' 'Tab   Open hacker mode' 20
+    Write-Prompts 20
     foreach ($text in '_','n_','no_','nop') {
         Write-PuzzlePanel $text 'Type nop to make each timer do nothing.'
     }
     Write-PuzzlePanel '_' 'Try again. Type N, O, P in order, then press Enter.'
-    Write-Status 20
+    Write-Prompts 20 1
 }
 
 function Write-Swings {
@@ -284,28 +232,7 @@ function Write-Swings {
             Write-Layer $image 24 0 0 0
         } finally { $font.Dispose(); $g.Dispose(); $image.Dispose() }
     }
-    Write-Status 24
-}
-
-function Write-Status([int]$Kind) {
-    Write-Dialogue 'Squally' 'Returning to the last checkpoint...' 'Squally' 'Health depleted' $Kind
-    $modes = if ($Kind -eq 24) { 'Health','Ceiling angle','Floor angle' } else { 'Health','Timers paused' }
-    foreach ($mode in $modes) {
-        $image = [Drawing.Bitmap]::new(226,44)
-        $g = [Drawing.Graphics]::FromImage($image)
-        $font = [Drawing.Font]::new('Segoe UI',13,[Drawing.FontStyle]::Bold,[Drawing.GraphicsUnit]::Pixel)
-        try {
-            $g.Clear([Drawing.Color]::FromArgb(230,10,26,32))
-            $g.DrawString($mode,$font,[Drawing.Brushes]::White,10,3)
-            Write-Layer $image $Kind 0 0 0
-        } finally { $font.Dispose(); $g.Dispose(); $image.Dispose() }
-    }
-    foreach ($color in [Drawing.Color]::Coral,[Drawing.Color]::SpringGreen) {
-        $image = [Drawing.Bitmap]::new(11,10)
-        $g = [Drawing.Graphics]::FromImage($image)
-        try { $g.Clear($color); Write-Layer $image $Kind 0 0 0 }
-        finally { $g.Dispose(); $image.Dispose() }
-    }
+    Write-Prompts 24
 }
 
 function Write-Encounter {
@@ -318,16 +245,7 @@ function Write-Encounter {
         ([double]$stop.x+[double]$stop.width/2), ($height-[double]$stop.y-[double]$stop.height/2)) {
         $writer.Write([uint16][double]$field)
     }
-    $strings = "$Resources/../Data/Strings/Platformer/Quests/EndianForest/Intro"
-    foreach ($key in 'A_YoureAlive','B_DistressBeacon','C_WhoYouAre','Ellipsis','D_GetYouPatched') {
-        if ($key -eq 'Ellipsis') {
-            Write-Dialogue 'Squally' '...' 'Squally' 'Space or Enter to continue'
-        } else {
-            $text = (Get-Content "$strings/$key.json" -Raw -Encoding UTF8 | ConvertFrom-Json).en
-            Write-Dialogue 'Scrappy' $text 'Helpers/EndianForest/Scrappy' 'Space or Enter to continue'
-        }
-    }
-    Write-Dialogue 'Party' 'Scrappy joined the party!' 'Helpers/EndianForest/Scrappy' 'New objective   /   Head to town'
+    Write-Prompts 13
 }
 
 function Write-Terrain {
@@ -531,62 +449,6 @@ function Write-Marble($Object, $X, $Y, $Z) {
     } finally { $g.Dispose(); $image.Dispose() }
 }
 
-function Read-GuildString($Key) {
-    $base = "$Resources/../Data/Strings/Platformer"
-    $line = (Get-Content "$base/$Key.json" -Raw -Encoding UTF8 | ConvertFrom-Json).en
-    if (!$line) { throw "Missing English text for $Key" }
-    return $line
-}
-
-function Write-Welcome($Actor) {
-    $speaker = Read-GuildString 'Entities/Names/Npcs/EndianForest/Marcel'
-    $scrappy = Read-GuildString 'Entities/Names/Helpers/EndianForest/Scrappy'
-    $sarude = Read-GuildString 'Entities/Names/Npcs/DataMines/Sarude'
-    $folder = 'Quests/EndianForest/HexusGauntlet/Marcel'
-    $lines = @(
-        (Read-GuildString "$folder/A_WelcomeToMagesGuild")
-        (Read-GuildString "$folder/B_BroadcastedAndSent").Replace('%s1',$scrappy)
-        (Read-GuildString "$folder/C_SpeakToSarude").Replace('%s1',$sarude)
-    )
-    $objective = (Read-GuildString 'Objectives/EndianForest/EF_TalkToSarude').Replace('%s1',$sarude)
-    if ($Actor -eq 'sarude') {
-        $speaker = $sarude
-        $hexus = Read-GuildString '../Hexus/Hexus'
-        $folder = 'Quests/EndianForest/HexusGauntlet/Sarude'
-        # TalkToSarude omits the unused C_ShipAttacked line.
-        $lines = foreach ($key in 'A_CallForHelp','Ellipses','B_DoYouRemember','D_OnlyYou','E_YouNeedTraining',
-            'F_ToBeginYouMustLearnHexus','G_HexusIsAGameWhere','H_WhoeverMastersHexus','I_PortalToGauntlet') {
-            if ($key -eq 'Ellipses') { Read-GuildString $key }
-            else { (Read-GuildString "$folder/$key").Replace('%s1',$hexus) }
-        }
-        $objective = (Read-GuildString 'Objectives/EndianForest/EF_BeatGauntlet').Replace('%s1',$sarude).Replace('%s2',$hexus)
-    }
-    Write-Hint 0 0 "V   Talk to $speaker" 34
-    for ($i=0; $i -lt $lines.Count; $i++) {
-        $reply = $Actor -eq 'sarude' -and $i -eq 1
-        $name = if ($reply) { 'Squally' } else { $speaker }
-        $portrait = if ($reply) { 'Squally' } else { "Npcs/Mages/$Actor" }
-        Write-Dialogue $name $lines[$i] $portrait "$($i+1) / $($lines.Count)     Space or Enter to continue" 34
-    }
-    Write-Objective $objective 34
-}
-
-function Write-Objective($objective, $kind) {
-    $image = [Drawing.Bitmap]::new(340,78)
-    $g = [Drawing.Graphics]::FromImage($image)
-    $font = [Drawing.Font]::new('Segoe UI',15,[Drawing.FontStyle]::Regular,[Drawing.GraphicsUnit]::Pixel)
-    $label = [Drawing.Font]::new('Segoe UI',13,[Drawing.FontStyle]::Bold,[Drawing.GraphicsUnit]::Pixel)
-    try {
-        $g.Clear([Drawing.Color]::FromArgb(226,24,19,40))
-        $g.TextRenderingHint = 'AntiAliasGridFit'
-        $g.FillRectangle([Drawing.Brushes]::Goldenrod,0,0,3,78)
-        $g.DrawString('OBJECTIVE',$label,[Drawing.Brushes]::Gold,14,7)
-        $g.DrawString($objective,$font,[Drawing.Brushes]::White,[Drawing.RectangleF]::new(13,26,316,48))
-        $g.Flush()
-        Write-Layer $image $kind 0 0 0
-    } finally { $label.Dispose(); $font.Dispose(); $g.Dispose(); $image.Dispose() }
-}
-
 function Write-Mage($Object, $X, $Y, $Z) {
     $inverted = ($Object.properties.property | Where-Object name -eq 'flip-y').value -eq 'true'
     $scale = if ($Object.name -in 'igneus','sarude') { 538 } else { 512 }
@@ -605,7 +467,7 @@ function Write-Mage($Object, $X, $Y, $Z) {
             'pacing' -notin (($props | Where-Object name -eq components).value -split ',')) { throw "Missing $quest quest or pacing" }
         $kind = 33
     }
-    # SQB2 stores a resident's source name and flags. The Omega packer
+    # SQB3 stores a resident's source name and flags. The Omega packer
     # resolves its clips and writes the length-prefixed rig inline.
     $actor = [Text.Encoding]::ASCII.GetBytes($Object.name)
     $pace = 'pacing' -in (($Object.properties.property | Where-Object name -eq components).value -split ',')
@@ -613,7 +475,7 @@ function Write-Mage($Object, $X, $Y, $Z) {
     if ($pace -or ($Zone -eq 10 -and $Object.name -eq 'merlin')) { $flags += 2 }
     foreach ($field in $kind,$actor.Length,$flags,$scale,($X+32768),($Y+$offset+32768),($Z+32768)) { $writer.Write([uint16]$field) }
     $writer.Write($actor)
-    if ($kind -eq 33) { Write-Welcome $Object.name }
+    if ($kind -eq 33) { Write-Prompts 34 $Zone }
 }
 
 # The source portal clips frost particles to a 96-unit radius and halves X.
@@ -654,51 +516,40 @@ function Write-Door($Object, $X, $Y) {
     $transition = ($Object.properties.property | Where-Object name -eq transition).value
     if ($Zone -eq 3 -and $target -eq 'MagesGuild/Mages_Guild' -and $transition -eq 'main') {
         $to = 4
-        $hint = 'V   Enter Mages Guild'
     } elseif ($Zone -eq 3 -and $target -eq 'EndianForest/Town_Main' -and $transition -eq 'main') {
         if (($Object.properties.property | Where-Object name -eq 'item-required').value -ne 'town-key') { throw 'Unexpected town lock' }
         $to = 11
-        $hint = 'V   Enter Elbridge'
-        Write-Hint $X $Y 'Town Key required' 44
+        Write-Prompts 44 $to $X $Y
     } elseif ($Zone -eq 11 -and $target -eq 'EndianForest/Zone_1_3' -and $transition -eq 'town') {
         $to = 3
-        $hint = 'V   Return to the forest'
     } elseif ($Zone -eq 4 -and $target -eq 'EndianForest/Zone_1_3' -and $transition -eq 'mages') {
         $to = 3
-        $hint = 'V   Return to the forest'
     } elseif ($Zone -eq 4 -and $target -eq 'MagesGuild/Mages_Gauntlet_Entrance' -and $transition -eq 'main') {
         $to = 5
-        $hint = 'V   Ascend the stairs'
     } elseif ($Zone -eq 4 -and $target -eq 'MagesGuild/Mages_Prison' -and $transition -eq 'main') {
         if (($Object.properties.property | Where-Object name -eq 'item-required').value -ne 'mages-guild-prison-key') { throw 'Unknown prison key' }
         $to = 10
-        $hint = 'V   Enter the prison'
-        Write-Hint $X $Y 'Prison key required' 44
-        Write-Hint $X $Y 'V   Use the prison key' 45
+        Write-Prompts 44 $to $X $Y
+        Write-Prompts 45 $to $X $Y
     } elseif ($Zone -eq 10 -and $target -eq 'MagesGuild/Mages_Guild' -and $transition -eq 'prison') {
         $to = 4
-        $hint = 'V   Return to the hall'
     } elseif ($Zone -eq 5 -and $target -eq 'MagesGuild/Mages_Guild' -and $transition -eq 'gauntlet') {
         $to = 4
-        $hint = 'V   Return to the hall'
     } elseif ($Zone -eq 5 -and $target -eq 'MagesGuild/Mages_Gauntlet_1' -and $transition -eq 'main') {
         $to = 6
-        $hint = 'V   Enter the gauntlet'
         Write-FrostPortal $X $Y
     } elseif ($Zone -in 6,7,8 -and $target -eq "MagesGuild/Mages_Gauntlet_$($Zone-4)" -and $transition -eq 'main') {
         $to = $Zone+1
-        $hint = 'V   Next challenge'
         Write-FrostPortal $X $Y
     } elseif ($Zone -eq 9 -and $target -eq 'MagesGuild/Mages_Gauntlet_Entrance' -and $transition -eq 'gauntlet') {
         $to = 5
-        $hint = 'V   Return to Sarude'
         Write-FrostPortal $X $Y
     } else { return }
     $top = $height-[double]$Object.y
     foreach ($field in 30,$Object.x,($top-[double]$Object.height),([double]$Object.x+[double]$Object.width),$top,$to,0) {
         $writer.Write([uint16][double]$field)
     }
-    Write-Hint $X $Y $hint 31
+    Write-Prompts 31 ($Zone*16+$to) $X $Y
 }
 
 function Write-Zone([int]$Zone) {
@@ -773,7 +624,7 @@ function Write-Zone([int]$Zone) {
     $stream = [IO.MemoryStream]::new()
     $writer = [IO.BinaryWriter]::new($stream)
     try {
-        $writer.Write([Text.Encoding]::ASCII.GetBytes('SQB2'))
+        $writer.Write([Text.Encoding]::ASCII.GetBytes('SQB3'))
         $meta = ($map.objectgroup | Where-Object name -eq meta).properties.property
         $gravity = [double]($meta | Where-Object name -eq gravity).value
         foreach ($field in $width,$height,(-$gravity),$floor.Count) { $writer.Write([uint16]$field) }
@@ -896,8 +747,7 @@ function Write-Zone([int]$Zone) {
                             [double]$point.x+[double]$point.width/2
                         }
                         foreach ($field in 49,$markers[0],$markers[1],0,0,0,0) { $writer.Write([uint16]$field) }
-                        $warning = Read-GuildString 'Quests/EndianForest/RescueGuano/Alder/A_TrollInTheDungeon'
-                        Write-Dialogue 'Merlin' $warning 'Npcs/Mages/Merlin' '' 50
+                        Write-Prompts 50
                     }
                     if ($Zone -ne 10 -or $obj.name -eq 'merlin') { Write-Mage $obj $x $y $z }
                 }
@@ -917,7 +767,7 @@ function Write-Zone([int]$Zone) {
                 }
                 elseif ($obj.name -eq 'help-totem-hacking') {
                     Write-Decor 'Objects/Interactive/Help/HelpTotem' 5 $x $y 0
-                    Write-Hint $x ($y+208) 'Tab for hacker mode'
+                    Write-Prompts 6 1 $x ($y+208)
                 }
                 elseif ($obj.name -in 'pendulum-blade','mechanical-flail') {
                     $up = $obj.name -eq 'mechanical-flail'
@@ -949,7 +799,7 @@ function Write-Zone([int]$Zone) {
                 }
                 elseif ($obj.name -eq 'help-totem-attacking') {
                     Write-Decor 'Objects/Interactive/Help/HelpTotem' 5 $x $y 0
-                    Write-Hint $x ($y+208)
+                    Write-Prompts 6 0 $x ($y+208)
                 }
                 elseif ($obj.name -eq 'breakable-cage') {
                     Write-Decor 'Objects/Breakables/CageBottom' 7 $x ($y-48) 0
@@ -975,16 +825,8 @@ function Write-Zone([int]$Zone) {
                 }
             }
         }
-        if ($Zone -eq 11) {
-            $elriel = Read-GuildString 'Entities/Names/Npcs/EndianForest/Elriel'
-            Write-Objective (Read-GuildString 'Objectives/EndianForest/EF_FindElriel').Replace('%s1',$elriel) 42
-        }
-        if ($Zone -eq 9) {
-            $sarude = Read-GuildString 'Entities/Names/Npcs/DataMines/Sarude'
-            $hexus = Read-GuildString '../Hexus/Hexus'
-            Write-Objective (Read-GuildString 'Objectives/EndianForest/EF_BeatSarude').Replace('%s1',$sarude).Replace('%s2',$hexus) 42
-        }
-        if ($Zone -in 6,7,8,9) { Write-Hint 0 0 'R   Return to Sarude' 36 }
+        if ($Zone -in 9,11) { Write-Prompts 42 $Zone }
+        if ($Zone -in 6,7,8,9) { Write-Prompts 36 }
         if ($stream.Length -ge 33554432) { throw "Map size $($stream.Length) exceeds staging buffer" }
         $fileName = switch ($Zone) {
             4 { 'mages-guild.sqm' }
