@@ -505,7 +505,15 @@ Press V on the wooden bridge just east of Chiron to cross to the lower
 temple passage. Walk right under the torches for an IOU. Return over
 the same bridge or press R to recall to the active stone.
 
-The upper crossing, upper temple, shrine, vase, Chiron’s card match
+Punch the tan vase by the east wall with Space. The forest pool shuffles
+a 50% mana orb roll and a 35% IOU roll and awards the first success.
+A miss increases the next attempt’s chances. Touch or punch the drop
+to collect it. Mana orbs restore 30% of maximum MP, rounded up.
+The two PNGs in `Resources/Public/Particles/Objects` used for this
+effect are the embedded textures from ManaOrb.plist and VaseBreak.plist.
+Crossing the temple bridge preserves HP and MP.
+
+The upper crossing, upper temple, shrine, Chiron’s card match
 and pickpocket interaction, and the exit to Zone 2-2 are pending.
 
 Walking into the potion totem unlocks Quick Potion for this profile.
@@ -589,7 +597,10 @@ The temple stone writes SQPN. Bit 4 of byte 24 records its activation
 independently of both Zone 2-0 checkpoints. SQPN retains the 42-byte
 layout and allows an uncollected ledge IOU. The temple passage uses room
 8. Collecting its IOU writes SQPO with bit 5 of byte 24 set independently
-of the stone and the other two IOUs.
+of the stone and the other two IOUs. Collecting a vase reward writes
+SQPP. Byte 24 uses bit 6 for mana or bit 7 for an IOU. The loader rejects
+records with both bits set. The vase reappears on a new visit, but a claimed reward
+cannot be collected twice.
 
 The lower wind tunnel, drops from the upper street, the docks,
 the rest of Sullen Forest, the rest of Elriel’s quest,
@@ -627,7 +638,7 @@ audio, inventory and other menu destinations are pending.
 
 The Omega tests cover profile selection, map decoding, slopes, jump and
 landing, camera bounds, respawn, save validation, clip changes, looping,
-rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 220 scenarios.
+rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 224 scenarios.
 A nonzero exit identifies the failed trip. Codes 1000–1005 indicate a setup,
 startup probe or cleanup failure. Each run uses
 isolated packs and saves. It exercises menu paths, slot isolation, restoration across launches,
@@ -700,3 +711,5 @@ climbing the ridge, swimming back and recalling across the map boundary.
 Temple road trips test dialogue movement locks, stone activation, autosave
 and local recall after a restart. The rear passage trips check both
 bridge endpoints, the IOU autosave, reloading and recall across layers.
+Vase trips check random drops, previously claimed mana and IOUs, and
+mana preservation when crossing back to the road.
