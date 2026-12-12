@@ -112,6 +112,9 @@ public data Level {
     left: bool;
     right: bool;
     jump: bool;
+    waterline: f32;
+    rise: bool;
+    dive: bool;
     profile: u64;
     objects: |interactions|::Arena;
     encounter: |scrappy|::Encounter;
@@ -270,6 +273,10 @@ public machine load(level: @mutable Level, catalog: @mutable Catalog, arena: @mu
                     },
                     false -> false
                 }
+            },
+            kind == 68 && level.waterline == 0.0 && w > 0 && |floats|::F32::from_u16(w) < level.height -> {
+                level.waterline = |floats|::F32::from_u16(w);
+                transition { _ -> record(level, catalog, arena, pool, bytes, at + 14) }
             },
             kind == 25 && level.objects.pending == 0 && word(bytes, at + 8) <= 1 -> {
                 let up: bool = word(bytes, at + 8) == 1;
@@ -724,6 +731,8 @@ public machine tick(level: @mutable Level, dt: f32) terminates? {
         level.guard.speaking || level.arrival.speaking || level.pocket.page != 0 || |guano|::busy(@level.cell) || |prison|::hijacked(@level.warning) -> {
             level.left = false;
             level.right = false;
+            level.rise = false;
+            level.dive = false;
             level.jump = false;
             level.punch = false;
             level.requested = 0;
@@ -784,6 +793,8 @@ machine place_party(level: @mutable Level, target: Point, checkpoint: u64, joine
     level.attack_time = 0.0;
     level.left = false;
     level.right = false;
+    level.rise = false;
+    level.dive = false;
     |hacking|::reset(@mutable level.corridor, @mutable level.scene);
     |life_stones|::reset(@mutable level.life, checkpoint);
     |scrappy|::reset(@mutable level.encounter, joined, target.x, floor);
@@ -854,6 +865,22 @@ machine waves(level: @mutable Level, dt: f32, i: u64) terminates? {
     }
 }
 
+machine immersed(level: @Level) -> bool {
+    level.waterline > 0.0 && level.position.y <= level.waterline + 112.0
+}
+
+machine stroke(level: @Level, dt: f32) -> f32 {
+    // A held upward stroke at the surface carries Squally over the bank.
+    transition {
+        level.rise && !level.dive && level.position.y + 420.0 * dt >= level.waterline + 112.0 -> 720.0,
+        level.rise != level.dive -> {
+            let thrust: f32 = match level.rise { true -> 420.0, false -> -420.0 };
+            transition { _ -> clamp(level.velocity_y + thrust * dt, -420.0, 420.0) }
+        },
+        _ -> (clamp(level.velocity_y,-420.0,420.0) * clamp(1.0 - 6.0 * dt,0.0,1.0))
+    }
+}
+
 machine move_player(level: @mutable Level, dt: f32) terminates? {
     waves(level, dt, 0);
     let dx: f32 = match level.encounter.active || level.left == level.right {
@@ -865,15 +892,18 @@ machine move_player(level: @mutable Level, dt: f32) terminates? {
     let wanted: f32 = clamp(level.position.x + dx * dt, 64.0, level.width - 64.0);
     let next: f32 = |exit_guard|::contact(@mutable level.guard,level.position.x,wanted,level.position.y,dt);
     let surface: f32 = ground(level, next) + 176.0;
-    let blocked: bool = dt > 0.0 && surface > level.position.y + 48.0;
+    // Allow small changes along the tunnel roof but never snap through its side.
+    let lintel: bool = level.waterline > 0.0 && ceiling(level,next,0) < level.position.y + 112.0 - 48.0;
+    let blocked: bool = dt > 0.0 && (surface > level.position.y + 48.0 || lintel);
     let x: f32 = match blocked { true -> level.position.x, false -> next };
     let floor: f32 = match blocked { true -> ground(level, x) + 176.0, false -> surface };
     let launch: bool = level.jump && level.grounded && !level.encounter.active;
     |wind|::advance(@mutable level.wind,dt);
     let gust: f32 = |wind|::acceleration(@level.wind,x,level.position.y,0);
-    let vy: f32 = match launch {
-        true -> 720.0,
-        false -> clamp(level.velocity_y + (gust - level.gravity) * dt, -840.0, 720.0)
+    let vy: f32 = match {
+        immersed(level) -> stroke(level,dt),
+        launch -> 720.0,
+        _ -> clamp(level.velocity_y + (gust - level.gravity) * dt, -840.0, 720.0)
     };
     let y: f32 = level.position.y + vy * dt;
     let roof: f32 = ceiling(level, x, 0) - 112.0;
@@ -893,6 +923,8 @@ machine move_player(level: @mutable Level, dt: f32) terminates? {
         true -> {
             level.left = false;
             level.right = false;
+            level.rise = false;
+            level.dive = false;
             level.attacking = false;
             level.corridor.paused = 0.0;
         },
@@ -987,6 +1019,8 @@ public machine use_action(level: @mutable Level) terminates? {
         near_sarude(level) -> {
             level.left = false;
             level.right = false;
+            level.rise = false;
+            level.dive = false;
             level.jump = false;
             level.punch = false;
             level.attacking = false;
@@ -996,6 +1030,8 @@ public machine use_action(level: @mutable Level) terminates? {
         near_challenger(level) -> {
             level.left = false;
             level.right = false;
+            level.rise = false;
+            level.dive = false;
             level.jump = false;
             level.punch = false;
             level.attacking = false;
@@ -1014,6 +1050,8 @@ public machine use_action(level: @mutable Level) terminates? {
             level.residents[i].patrol.walking = false;
             level.left = false;
             level.right = false;
+            level.rise = false;
+            level.dive = false;
             level.jump = false;
             level.punch = false;
             level.attacking = false;
@@ -1172,6 +1210,8 @@ public machine motion_clip(level: @Level) -> u64 {
     transition {
         level.encounter.active -> 0,
         level.attacking || level.battle.punch > 0.0 -> 3,
+        immersed(level) && level.left != level.right -> 4,
+        immersed(level) -> 5,
         !level.grounded && level.velocity_y > 0.01 -> 2,
         level.left != level.right -> 1,
         _ -> 0
