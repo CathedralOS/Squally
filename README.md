@@ -129,7 +129,9 @@ and retain their own transform. The loader checks dimensions and an
 eight-byte fingerprint before reusing a sprite handle. Keep the twelve
 maps from the same build together. Profile saves are independent.
 
-The forest drawing step stages BGRA layers in `tools/forest/build`.
+The forest drawing step stages terrain layers and map records in `tools/forest/build`.
+Omega loads scenery and effects from their original PNGs. It preserves the
+map scale, rotation, vertical flips and tile period when reducing the art.
 The Omega packer reads quest strings and renders dialogue, objectives,
 door prompts, combat labels, puzzle panels, status indicators, Hexus boards, cards, lessons,
 rewards, Lycan's loot and Guano's puzzle.
