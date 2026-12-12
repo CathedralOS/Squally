@@ -48,7 +48,7 @@ function Write-Rgba([byte[]]$bytes) {
     $writer.Write($bytes)
 }
 
-function Write-Decor($PathName, $Kind, $X, $Y, $Z, $Rotation = 0, $MapWidth = 0, $MapHeight = 0) {
+function Write-Decor($PathName, $Kind, $X, $Y, $Z, $Rotation = 0, $MapWidth = 0, $MapHeight = 0, $FlipY = $false) {
     $source = [Drawing.Image]::FromFile("$art/$PathName.png")
     $w = [int][Math]::Ceiling($source.Width / 2)
     $h = [int][Math]::Ceiling($source.Height / 2)
@@ -73,6 +73,7 @@ function Write-Decor($PathName, $Kind, $X, $Y, $Z, $Rotation = 0, $MapWidth = 0,
             $sx = if ($Kind -eq 4) { 1 } else { $MapWidth / $source.Width }
             $scale = [Math]::Max([double]$sx, [double]($MapHeight / $source.Height))
         }
+        if ($FlipY) { $image.RotateFlip([Drawing.RotateFlipType]::RotateNoneFlipY) }
         Write-Layer $image $Kind $X $Y $Z $scale
     } finally { $g.Dispose(); $image.Dispose(); $source.Dispose() }
 }
@@ -127,13 +128,13 @@ function Get-Parts($Clip, $Pose) {
     }
 }
 
-function Write-Motion([string]$Actor, $Mage = $false, $Inverted = $false) {
+function Write-Motion([string]$Actor, $Mage = $false, $Inverted = $false, $Pacing = $false) {
     $Enemy = $Actor -ne 'squally'
     $dir = if ($Enemy) { "$art/Entities/Misc/EndianForest/TrainingDummy" } else { "$art/Entities/Squally" }
     $names = if ($Enemy) { 'Idle','Walk','AttackCast','Death' } else { 'Idle','Walk','Jump','AttackOverworldPunch' }
     if ($Mage) {
         $dir = "$art/Entities/Npcs/Mages/$Actor"
-        $names = if ($Actor -eq 'marcel') { 'Idle','Walk' } else { 'Idle' }
+        $names = if ($Pacing) { 'Idle','Walk' } else { 'Idle' }
     }
     if ($Actor -eq 'orc') {
         $dir = "$art/Entities/Enemies/EndianForest/OrcGrunt"
@@ -208,7 +209,8 @@ function Write-Hint($X, $Y, $Label = 'Press Space to attack.', $Kind = 6) {
 # Overlay pages use a fixed screen-space rectangle. Text comes from the
 # same localized quest strings as the C++ intro.
 function Write-Dialogue([string]$Speaker, [string]$Line, [string]$Portrait, [string]$Foot, [int]$Kind = 13) {
-    $image = [Drawing.Bitmap]::new(784,108)
+    $panelHeight = if ($Kind -eq 34) { 148 } else { 108 }
+    $image = [Drawing.Bitmap]::new(784,$panelHeight)
     $g = [Drawing.Graphics]::FromImage($image)
     $face = [Drawing.Image]::FromFile("$art/Entities/$Portrait/Emblem.png")
     $font = [Drawing.Font]::new('Segoe UI',18,[Drawing.FontStyle]::Regular,[Drawing.GraphicsUnit]::Pixel)
@@ -221,8 +223,12 @@ function Write-Dialogue([string]$Speaker, [string]$Line, [string]$Portrait, [str
         $g.FillRectangle([Drawing.Brushes]::Goldenrod,0,0,784,2)
         $g.DrawImage($face,14,14,80,80)
         $g.DrawString($Speaker,$nameFont,[Drawing.Brushes]::Gold,108,12)
-        $g.DrawString($Line,$font,[Drawing.Brushes]::White,108,38)
-        $g.DrawString($Foot,$small,[Drawing.Brushes]::LightSteelBlue,108,75)
+        if ($Kind -eq 34) {
+            $box = [Drawing.RectangleF]::new(108,38,660,78)
+            if ($g.MeasureString($Line,$font,660).Height -gt $box.Height) { throw "Guild dialogue overflows: $Line" }
+            $g.DrawString($Line,$font,[Drawing.Brushes]::White,$box)
+        } else { $g.DrawString($Line,$font,[Drawing.Brushes]::White,108,38) }
+        $g.DrawString($Foot,$small,[Drawing.Brushes]::LightSteelBlue,108,($panelHeight-33))
         $g.Flush()
         Write-Layer $image $Kind 0 0 0
     } finally { $small.Dispose(); $nameFont.Dispose(); $font.Dispose(); $face.Dispose(); $g.Dispose(); $image.Dispose() }
@@ -553,11 +559,12 @@ function Write-Marble($Object, $X, $Y, $Z) {
             }
         }
         $g.Flush()
+        if (($Object.properties.property | Where-Object name -eq 'flip-y').value -eq 'true') { $image.RotateFlip([Drawing.RotateFlipType]::RotateNoneFlipY) }
         Write-Layer $image 2 $X $Y $Z $scale
     } finally { $g.Dispose(); $image.Dispose() }
 }
 
-function Write-Welcome {
+function Write-Welcome($Actor) {
     $base = "$Resources/../Data/Strings/Platformer"
     function Read-GuildString($Key) {
         $line = (Get-Content "$base/$Key.json" -Raw -Encoding UTF8 | ConvertFrom-Json).en
@@ -567,27 +574,42 @@ function Write-Welcome {
     $speaker = Read-GuildString 'Entities/Names/Npcs/EndianForest/Marcel'
     $scrappy = Read-GuildString 'Entities/Names/Helpers/EndianForest/Scrappy'
     $sarude = Read-GuildString 'Entities/Names/Npcs/DataMines/Sarude'
-    Write-Hint 0 0 "V   Talk to $speaker" 34
     $folder = 'Quests/EndianForest/HexusGauntlet/Marcel'
     $lines = @(
         (Read-GuildString "$folder/A_WelcomeToMagesGuild")
         (Read-GuildString "$folder/B_BroadcastedAndSent").Replace('%s1',$scrappy)
         (Read-GuildString "$folder/C_SpeakToSarude").Replace('%s1',$sarude)
     )
-    for ($i=0; $i -lt $lines.Count; $i++) {
-        Write-Dialogue $speaker $lines[$i] 'Npcs/Mages/Marcel' "$($i+1) / 3     Space or Enter to continue" 34
-    }
     $objective = (Read-GuildString 'Objectives/EndianForest/EF_TalkToSarude').Replace('%s1',$sarude)
-    $image = [Drawing.Bitmap]::new(340,58)
+    if ($Actor -eq 'sarude') {
+        $speaker = $sarude
+        $hexus = Read-GuildString '../Hexus/Hexus'
+        $folder = 'Quests/EndianForest/HexusGauntlet/Sarude'
+        # TalkToSarude omits the unused C_ShipAttacked line.
+        $lines = foreach ($key in 'A_CallForHelp','Ellipses','B_DoYouRemember','D_OnlyYou','E_YouNeedTraining',
+            'F_ToBeginYouMustLearnHexus','G_HexusIsAGameWhere','H_WhoeverMastersHexus','I_PortalToGauntlet') {
+            if ($key -eq 'Ellipses') { Read-GuildString $key }
+            else { (Read-GuildString "$folder/$key").Replace('%s1',$hexus) }
+        }
+        $objective = (Read-GuildString 'Objectives/EndianForest/EF_BeatGauntlet').Replace('%s1',$sarude).Replace('%s2',$hexus)
+    }
+    Write-Hint 0 0 "V   Talk to $speaker" 34
+    for ($i=0; $i -lt $lines.Count; $i++) {
+        $reply = $Actor -eq 'sarude' -and $i -eq 1
+        $name = if ($reply) { 'Squally' } else { $speaker }
+        $portrait = if ($reply) { 'Squally' } else { "Npcs/Mages/$Actor" }
+        Write-Dialogue $name $lines[$i] $portrait "$($i+1) / $($lines.Count)     Space or Enter to continue" 34
+    }
+    $image = [Drawing.Bitmap]::new(340,78)
     $g = [Drawing.Graphics]::FromImage($image)
     $font = [Drawing.Font]::new('Segoe UI',15,[Drawing.FontStyle]::Regular,[Drawing.GraphicsUnit]::Pixel)
     $label = [Drawing.Font]::new('Segoe UI',13,[Drawing.FontStyle]::Bold,[Drawing.GraphicsUnit]::Pixel)
     try {
         $g.Clear([Drawing.Color]::FromArgb(226,24,19,40))
         $g.TextRenderingHint = 'AntiAliasGridFit'
-        $g.FillRectangle([Drawing.Brushes]::Goldenrod,0,0,3,58)
+        $g.FillRectangle([Drawing.Brushes]::Goldenrod,0,0,3,78)
         $g.DrawString('OBJECTIVE',$label,[Drawing.Brushes]::Gold,14,7)
-        $g.DrawString($objective,$font,[Drawing.Brushes]::White,13,26)
+        $g.DrawString($objective,$font,[Drawing.Brushes]::White,[Drawing.RectangleF]::new(13,26,316,48))
         $g.Flush()
         Write-Layer $image 34 0 0 0
     } finally { $label.Dispose(); $font.Dispose(); $g.Dispose(); $image.Dispose() }
@@ -595,24 +617,59 @@ function Write-Welcome {
 
 function Write-Mage($Object, $X, $Y, $Z) {
     $inverted = ($Object.properties.property | Where-Object name -eq 'flip-y').value -eq 'true'
-    $scale = if ($Object.name -eq 'igneus') { 538 } else { 512 }
+    $scale = if ($Object.name -in 'igneus','sarude') { 538 } else { 512 }
     if (($Object.properties.property | Where-Object name -eq 'flip-x').value -eq 'true') { $scale += 32768 }
     $offset = if ($inverted) { 64 } else { -64 }
     $start = $stream.Position
     $kind = 32
-    if ($Object.name -eq 'marcel') {
+    if ($Object.name -in 'marcel','sarude') {
+        $quest = if ($Object.name -eq 'sarude') { 'talk-to-sarude' } else { 'mages-guild' }
         $props = $Object.properties.property
-        if ('mages-guild' -notin (($props | Where-Object name -eq quest).value -split ',') -or
-            'pacing' -notin (($props | Where-Object name -eq components).value -split ',')) { throw 'Missing Marcel quest or pacing' }
+        if ($quest -notin (($props | Where-Object name -eq quest).value -split ',') -or
+            'pacing' -notin (($props | Where-Object name -eq components).value -split ',')) { throw "Missing $quest quest or pacing" }
         $kind = 33
     }
     foreach ($field in $kind,0,0,$scale,($X+32768),($Y+$offset+32768),($Z+32768)) { $writer.Write([uint16]$field) }
-    Write-Motion $Object.name $true $inverted
+    $pace = 'pacing' -in (($Object.properties.property | Where-Object name -eq components).value -split ',')
+    Write-Motion $Object.name $true $inverted $pace
     $end = $stream.Position
     $stream.Position = $start+2
     $writer.Write([uint32]($end-$start-14))
     $stream.Position = $end
-    if ($kind -eq 33) { Write-Welcome }
+    if ($kind -eq 33) { Write-Welcome $Object.name }
+}
+
+# The source portal clips frost particles to a 96-unit radius and halves X.
+function Write-FrostPortal($X, $Y) {
+    $image = [Drawing.Bitmap]::new(56,104)
+    $g = [Drawing.Graphics]::FromImage($image)
+    $edge = [Drawing.Pen]::new([Drawing.Color]::MidnightBlue,3)
+    $arc = [Drawing.Pen]::new([Drawing.Color]::FromArgb(185,124,231,255),2)
+    $path = [Drawing.Drawing2D.GraphicsPath]::new()
+    $path.AddEllipse(4,4,48,96)
+    $ice = [Drawing.Drawing2D.PathGradientBrush]::new($path)
+    try {
+        $ice.CenterColor = [Drawing.Color]::LightCyan
+        $ice.SurroundColors = [Drawing.Color[]]@([Drawing.Color]::Blue)
+        $g.SmoothingMode = 'AntiAlias'
+        foreach ($frame in 0..15) {
+            $g.Clear([Drawing.Color]::Transparent)
+            $g.FillPath($ice,$path)
+            $g.DrawPath($edge,$path)
+            $g.SetClip($path)
+            for ($i=0; $i -lt 4; $i++) {
+                $g.DrawArc($arc,(7+4*$i),(10+8*$i),(42-8*$i),(84-16*$i),($frame*22.5+$i*105),150)
+            }
+            foreach ($i in 0..31) {
+                $px = ($i*23)%48+4
+                $py = 100-(($i*37+$frame*6)%96)
+                $g.FillEllipse([Drawing.Brushes]::White,$px,$py,2,3)
+            }
+            $g.ResetClip()
+            $g.Flush()
+            Write-Layer $image 35 $X $Y 0
+        }
+    } finally { $ice.Dispose(); $path.Dispose(); $arc.Dispose(); $edge.Dispose(); $g.Dispose(); $image.Dispose() }
 }
 
 function Write-Door($Object, $X, $Y) {
@@ -624,6 +681,16 @@ function Write-Door($Object, $X, $Y) {
     } elseif ($Zone -eq 4 -and $target -eq 'EndianForest/Zone_1_3' -and $transition -eq 'mages') {
         $to = 3
         $hint = 'V   Return to the forest'
+    } elseif ($Zone -eq 4 -and $target -eq 'MagesGuild/Mages_Gauntlet_Entrance' -and $transition -eq 'main') {
+        $to = 5
+        $hint = 'V   Ascend the stairs'
+    } elseif ($Zone -eq 5 -and $target -eq 'MagesGuild/Mages_Guild' -and $transition -eq 'gauntlet') {
+        $to = 4
+        $hint = 'V   Return to the hall'
+    } elseif ($Zone -eq 5 -and $target -eq 'MagesGuild/Mages_Gauntlet_1' -and $transition -eq 'main') {
+        $to = 6
+        $hint = 'V   Enter the gauntlet'
+        Write-FrostPortal $X $Y
     } else { return }
     $top = $height-[double]$Object.y
     foreach ($field in 30,$Object.x,($top-[double]$Object.height),([double]$Object.x+[double]$Object.width),$top,$to,0) {
@@ -633,7 +700,12 @@ function Write-Door($Object, $X, $Y) {
 }
 
 function Write-Zone([int]$Zone) {
-    $name = if ($Zone -eq 4) { 'MagesGuild/Mages_Guild' } else { "EndianForest/Zone_1_${Zone}" }
+    $name = switch ($Zone) {
+        4 { 'MagesGuild/Mages_Guild' }
+        5 { 'MagesGuild/Mages_Gauntlet_Entrance' }
+        6 { 'MagesGuild/Mages_Gauntlet_1' }
+        default { "EndianForest/Zone_1_${Zone}" }
+    }
     [xml]$tmx = Get-Content "$Resources/Public/Platformer/Maps/$name.tmx" -Raw
     $map = $tmx.map
     $width = [int]$map.width * [int]$map.tilewidth
@@ -647,8 +719,9 @@ function Write-Zone([int]$Zone) {
         }
     } else {
         $y = $height-[double]$terrain.y
-        [Drawing.PointF]::new([double]$terrain.x,$y)
-        [Drawing.PointF]::new(([double]$terrain.x+[double]$terrain.width),$y)
+        if ([double]$terrain.x -gt 64 -or [double]$terrain.x+[double]$terrain.width -lt $width-64) { throw 'Floor does not cover walkable bounds' }
+        [Drawing.PointF]::new(0,$y)
+        [Drawing.PointF]::new($width,$y)
     }
     $floor = @()
     if ($points.Count -eq 2) { $floor = $points }
@@ -716,8 +789,8 @@ function Write-Zone([int]$Zone) {
             Write-Corridor
             Write-Battle $false
         }
-        if ($Zone -in 1,2,3) {
-            $back = if ($Zone -eq 3) { 'mages' } else { 'left' }
+        if ($Zone -in 1,2,3,4,5) {
+            $back = if ($Zone -ge 4) { 'gauntlet' } elseif ($Zone -eq 3) { 'mages' } else { 'left' }
             $return = $map.objectgroup.object | Where-Object { $_.name -eq 'spawn' -and $_.properties.property.value -contains $back }
             if (!$return) { throw 'Missing return spawn' }
             foreach ($field in 23,([double]$return.x+[double]$return.width/2),0,0,0,0,0) { $writer.Write([uint16]$field) }
@@ -733,18 +806,28 @@ function Write-Zone([int]$Zone) {
             foreach ($obj in $layer.object) {
                 $x = [double]$obj.x + [double]$obj.width/2
                 $y = $height - [double]$obj.y - [double]$obj.height/2
-                if ($obj.type -eq 'decor') {
+                if ($obj.type -eq 'texture' -and $obj.name -eq 'marble') {
+                    $wall = [Drawing.Bitmap]::new([int]($obj.width/2),[int]($obj.height/2))
+                    $graphics = [Drawing.Graphics]::FromImage($wall)
+                    try {
+                        $graphics.ScaleTransform(0.5,0.5)
+                        $graphics.FillRectangle($marbleBrush,0,0,($wall.Width*2),($wall.Height*2))
+                        $graphics.Flush()
+                        Write-Layer $wall 2 $x $y $z
+                    } finally { $graphics.Dispose(); $wall.Dispose() }
+                } elseif ($obj.type -eq 'decor') {
                     $repeat = ($obj.properties.property | Where-Object name -eq 'repeat-x').value
                     $kind = if ($repeat -eq 'true') { 4 } else { 2 }
-                    Write-Decor "Decor/$($obj.name)" $kind $x $y $z ([double]$obj.rotation) ([double]$obj.width) ([double]$obj.height)
+                    $flipY = ($obj.properties.property | Where-Object name -eq 'flip-y').value -eq 'true'
+                    Write-Decor "Decor/$($obj.name)" $kind $x $y $z ([double]$obj.rotation) ([double]$obj.width) ([double]$obj.height) $flipY
                 } elseif ($obj.type -eq 'terrain') {
                     if ($obj.name -eq 'marble') { Write-Marble $obj $x $y $z }
                     elseif ($obj.id -eq $terrain.id) { Write-Terrain }
                     elseif ($Zone -eq 3) { Write-BackdropTerrain $obj $z }
                     else { Write-Overhang $obj }
                 }
-                elseif ($obj.name -eq 'portal') { Write-Door $obj $x $y }
-                elseif ($Zone -eq 4 -and $obj.type -eq 'entity' -and $obj.name -ne 'squally') { Write-Mage $obj $x $y $z }
+                elseif ($obj.name -in 'portal','mage-portal') { Write-Door $obj $x $y }
+                elseif ($Zone -ge 4 -and $obj.type -eq 'entity' -and $obj.name -ne 'squally') { Write-Mage $obj $x $y $z }
                 elseif ($obj.name -eq 'water') { Write-Water $obj $x $y $z }
                 elseif ($obj.name -eq 'edge-lantern-gate' -and $Zone -eq 3) {
                     Write-Decor 'Objects/Doors/LanternGate/LanternLeft' 2 ($x+56) ($y+24) 0
@@ -805,7 +888,7 @@ function Write-Zone([int]$Zone) {
                 }
                 elseif ($obj.name -eq 'squally') {
                     if ($Zone -ge 1) {
-                        $entrance = if ($Zone -in 1,4) { 'main' } else { 'right' }
+                        $entrance = if ($Zone -in 1,4,5,6) { 'main' } else { 'right' }
                         $spawn = $layer.object | Where-Object { $_.name -eq 'spawn' -and $_.properties.property.value -contains $entrance }
                         if (!$spawn) { throw "Missing spawn $entrance" }
                         $x = [double]$spawn.x + [double]$spawn.width/2
@@ -819,7 +902,13 @@ function Write-Zone([int]$Zone) {
             }
         }
         if ($stream.Length -ge 33554432) { throw "Map size $($stream.Length) exceeds staging buffer" }
-        $fileName = if ($Zone -eq 4) { 'mages-guild.sqm' } else { "zone-1-$Zone.sqm" }
+        if ($Zone -eq 6) { Write-Hint 0 0 'R   Return to Sarude' 36 }
+        $fileName = switch ($Zone) {
+            4 { 'mages-guild.sqm' }
+            5 { 'gauntlet-entrance.sqm' }
+            6 { 'gauntlet-1.sqm' }
+            default { "zone-1-$Zone.sqm" }
+        }
         [IO.File]::WriteAllBytes((Join-Path $dest $fileName),$stream.ToArray())
     } finally { $writer.Dispose(); $stream.Dispose() }
 }
@@ -839,6 +928,8 @@ try {
         $marble.Texture = [Drawing.Image]::FromFile("$art/Textures/MarbleTexture.png")
         $marbleBrush = [Drawing.TextureBrush]::new($marble.Texture)
         Write-Zone 4
+        Write-Zone 5
+        Write-Zone 6
     } finally {
         if ($marbleBrush) { $marbleBrush.Dispose() }
         foreach ($image in $marble.Values) { $image.Dispose() }
