@@ -137,6 +137,8 @@ function Write-Motion([string]$Actor, $Mage = $false, $Inverted = $false, $Pacin
     if ($Mage) {
         $group = if ($Actor -eq 'luna') { 'BallmerPeaks' } else { 'Mages' }
         $dir = "$art/Entities/Npcs/$group/$Actor"
+        if ($Actor -eq 'troll') { $dir = "$art/Entities/Enemies/EndianForest/Troll" }
+        if ($Actor -eq 'guano') { $dir = "$art/Entities/Helpers/EndianForest/Guano" }
         $names = if ($Pacing) { 'Idle','Walk' } else { 'Idle' }
     }
     if ($Actor -eq 'orc') {
@@ -534,6 +536,38 @@ function Write-BackdropTerrain($Object, $Z) {
     } finally { $brush.Dispose(); $edge.Dispose(); $texture.Dispose(); $g.Dispose(); $image.Dispose() }
 }
 
+function Write-PrisonSurface($Object, $X, $Y, $Z) {
+    $style = switch ($Object.name) {
+        'brick-interior' { 'BrickInterior' }
+        'ruins-thick' { 'Ruins' }
+        default { $Object.name }
+    }
+    $w = [double]$Object.width
+    $h = [double]$Object.height
+    if ($Object.polygon) {
+        $points = foreach ($pair in $Object.polygon.points.Split(' ')) {
+            $a,$b = $pair.Split(',')
+            [Drawing.PointF]::new([double]$a,[double]$b)
+        }
+        $w = ($points.X | Measure-Object -Maximum).Maximum
+        $h = ($points.Y | Measure-Object -Maximum).Maximum
+        $X += $w/2
+        $Y -= $h/2
+    }
+    $texture = [Drawing.Image]::FromFile("$art/Textures/${style}Texture.png")
+    $brush = [Drawing.TextureBrush]::new($texture)
+    $scale = if ($Z -lt 0) { 2 } else { 1 }
+    $image = [Drawing.Bitmap]::new([int][Math]::Ceiling($w/(2*$scale)),[int][Math]::Ceiling($h/(2*$scale)))
+    $g = [Drawing.Graphics]::FromImage($image)
+    try {
+        $g.ScaleTransform((0.5/$scale),(0.5/$scale))
+        if ($Object.polygon) { $g.FillPolygon($brush,[Drawing.PointF[]]$points) }
+        else { $g.FillRectangle($brush,0,0,($image.Width*2*$scale),($image.Height*2*$scale)) }
+        $g.Flush()
+        Write-Layer $image 2 $X $Y $Z $scale
+    } finally { $g.Dispose(); $image.Dispose(); $brush.Dispose(); $texture.Dispose() }
+}
+
 function Write-Marble($Object, $X, $Y, $Z) {
     # Distant steps project to a fraction of the screen. Reduce them before packing.
     $scale = if ($Z -le -1024) { 3 } elseif ($Z -le -320) { 2 } else { 1 }
@@ -696,6 +730,15 @@ function Write-Door($Object, $X, $Y) {
     } elseif ($Zone -eq 4 -and $target -eq 'MagesGuild/Mages_Gauntlet_Entrance' -and $transition -eq 'main') {
         $to = 5
         $hint = 'V   Ascend the stairs'
+    } elseif ($Zone -eq 4 -and $target -eq 'MagesGuild/Mages_Prison' -and $transition -eq 'main') {
+        if (($Object.properties.property | Where-Object name -eq 'item-required').value -ne 'mages-guild-prison-key') { throw 'Unknown prison key' }
+        $to = 10
+        $hint = 'V   Enter the prison'
+        Write-Hint $X $Y 'Prison key required' 44
+        Write-Hint $X $Y 'V   Use the prison key' 45
+    } elseif ($Zone -eq 10 -and $target -eq 'MagesGuild/Mages_Guild' -and $transition -eq 'prison') {
+        $to = 4
+        $hint = 'V   Return to the hall'
     } elseif ($Zone -eq 5 -and $target -eq 'MagesGuild/Mages_Guild' -and $transition -eq 'gauntlet') {
         $to = 4
         $hint = 'V   Return to the hall'
@@ -727,6 +770,7 @@ function Write-Zone([int]$Zone) {
         7 { 'MagesGuild/Mages_Gauntlet_2' }
         8 { 'MagesGuild/Mages_Gauntlet_3' }
         9 { 'MagesGuild/Mages_Gauntlet_4' }
+        10 { 'MagesGuild/Mages_Prison' }
         default { "EndianForest/Zone_1_${Zone}" }
     }
     [xml]$tmx = Get-Content "$Resources/Public/Platformer/Maps/$name.tmx" -Raw
@@ -735,6 +779,10 @@ function Write-Zone([int]$Zone) {
     $height = [int]$map.height * [int]$map.tileheight
     # Extract the left-to-right walkable chain from the ground's polygon.
     $terrain = @(($map.objectgroup | Where-Object name -eq terrain).object)[0]
+    if ($Zone -eq 10) {
+        $terrain = $map.objectgroup.object | Where-Object id -eq '962'
+        if ($terrain.name -ne 'marble') { throw 'Missing prison floor' }
+    }
     $points = if ($terrain.polygon) {
         foreach ($pair in $terrain.polygon.points.Split(' ')) {
             $a,$b = $pair.Split(',')
@@ -742,7 +790,14 @@ function Write-Zone([int]$Zone) {
         }
     } else {
         $y = $height-[double]$terrain.y
-        if ([double]$terrain.x -gt 64 -or [double]$terrain.x+[double]$terrain.width -lt $width-64) { throw 'Floor does not cover walkable bounds' }
+        $right = $width-64
+        if ($Zone -eq 10) {
+            # The marble floor ends inside the right wall.
+            $wall = $map.objectgroup.object | Where-Object id -eq '1076'
+            if (!$wall -or [double]$wall.x+[double]$wall.width -lt $right) { throw 'Missing prison wall' }
+            $right = [double]$wall.x
+        }
+        if ([double]$terrain.x -gt 64 -or [double]$terrain.x+[double]$terrain.width -lt $right) { throw 'Floor does not cover walkable bounds' }
         [Drawing.PointF]::new(0,$y)
         [Drawing.PointF]::new($width,$y)
     }
@@ -818,6 +873,11 @@ function Write-Zone([int]$Zone) {
             if (!$return) { throw 'Missing return spawn' }
             foreach ($field in 23,([double]$return.x+[double]$return.width/2),0,0,0,0,0) { $writer.Write([uint16]$field) }
         }
+        if ($Zone -eq 4) {
+            $entry = $map.objectgroup.object | Where-Object { $_.name -eq 'spawn' -and $_.properties.property.value -contains 'prison' }
+            if (!$entry) { throw 'Missing prison return spawn' }
+            foreach ($field in 46,([double]$entry.x+[double]$entry.width/2),0,0,0,0,0) { $writer.Write([uint16]$field) }
+        }
         if ($Zone -eq 2) { Write-Swings; Write-Battle $true }
         if ($Zone -in 1,2,3) {
             $heal = @(Get-ChildItem "$art/FX/Heal/Heal_*.png" | Sort-Object Name)
@@ -826,10 +886,14 @@ function Write-Zone([int]$Zone) {
         }
         foreach ($layer in $map.objectgroup) {
             $z = [double]($layer.properties.property | Where-Object name -eq depth).value
+            # Foreground cells need the source z-fade component before they can cover the player.
+            if ($Zone -eq 10 -and $z -gt 0) { continue }
             foreach ($obj in $layer.object) {
                 $x = [double]$obj.x + [double]$obj.width/2
                 $y = $height - [double]$obj.y - [double]$obj.height/2
-                if ($obj.type -eq 'texture' -and $obj.name -eq 'marble') {
+                if ($Zone -eq 10 -and ($obj.type -eq 'texture' -or ($obj.type -eq 'terrain' -and $obj.name -ne 'marble'))) {
+                    Write-PrisonSurface $obj $x $y $z
+                } elseif ($obj.type -eq 'texture' -and $obj.name -eq 'marble') {
                     $wall = [Drawing.Bitmap]::new([int]($obj.width/2),[int]($obj.height/2))
                     $graphics = [Drawing.Graphics]::FromImage($wall)
                     try {
@@ -850,7 +914,9 @@ function Write-Zone([int]$Zone) {
                     else { Write-Overhang $obj }
                 }
                 elseif ($obj.name -in 'portal','mage-portal') { Write-Door $obj $x $y }
-                elseif ($Zone -ge 4 -and $obj.type -eq 'entity' -and $obj.name -ne 'squally') { Write-Mage $obj $x $y $z }
+                elseif ($Zone -ge 4 -and $obj.type -eq 'entity' -and $obj.name -ne 'squally') {
+                    if ($Zone -ne 10 -or $obj.name -in 'merlin','guano','troll') { Write-Mage $obj $x $y $z }
+                }
                 elseif ($obj.name -eq 'water') { Write-Water $obj $x $y $z }
                 elseif ($obj.name -eq 'edge-lantern-gate' -and $Zone -eq 3) {
                     Write-Decor 'Objects/Doors/LanternGate/LanternLeft' 2 ($x+56) ($y+24) 0
@@ -911,7 +977,7 @@ function Write-Zone([int]$Zone) {
                 }
                 elseif ($obj.name -eq 'squally') {
                     if ($Zone -ge 1) {
-                        $entrance = if ($Zone -in 1,4,5,6,7,8,9) { 'main' } else { 'right' }
+                        $entrance = if ($Zone -in 1,4,5,6,7,8,9,10) { 'main' } else { 'right' }
                         $spawn = $layer.object | Where-Object { $_.name -eq 'spawn' -and $_.properties.property.value -contains $entrance }
                         if (!$spawn) { throw "Missing spawn $entrance" }
                         $x = [double]$spawn.x + [double]$spawn.width/2
@@ -943,6 +1009,7 @@ function Write-Zone([int]$Zone) {
             7 { 'gauntlet-2.sqm' }
             8 { 'gauntlet-3.sqm' }
             9 { 'gauntlet-4.sqm' }
+            10 { 'mages-prison.sqm' }
             default { "zone-1-$Zone.sqm" }
         }
         [IO.File]::WriteAllBytes((Join-Path $dest $fileName),$stream.ToArray())
@@ -969,6 +1036,7 @@ try {
         Write-Zone 7
         Write-Zone 8
         Write-Zone 9
+        Write-Zone 10
     } finally {
         if ($marbleBrush) { $marbleBrush.Dispose() }
         foreach ($image in $marble.Values) { $image.Dispose() }

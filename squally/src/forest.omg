@@ -1,3 +1,4 @@
+use src/inventory.omg;
 use src/hexus.omg;
 use src/sarude.omg;
 use src/swing.omg;
@@ -63,6 +64,13 @@ public data Level {
     door_count: u64;
     requested: u16;
     return_x: u16;
+    prison_return: u16;
+    prison_open: bool;
+    unlock_pending: bool;
+    key_required: |sprites|::SpriteHandle;
+    key_prompt: |sprites|::SpriteHandle;
+    rewards: |inventory|::Bag;
+    reward_panels: [|sprites|::SpriteHandle; 2];
     life: |life_stones|::State;
     recall: bool;
     defeated: f32;
@@ -109,7 +117,7 @@ public data Catalog {
 }
 
 machine image_kind(kind: u16) -> bool {
-    (kind >= 1 && kind <= 13 && kind != 11) || kind == 16 || kind == 20 || kind == 22 || kind == 24 || kind == 27 || kind == 29 || kind == 31 || kind == 34 || kind == 35 || kind == 36 || kind == 37 || kind == 42 || kind == 43
+    (kind >= 1 && kind <= 13 && kind != 11) || kind == 16 || kind == 20 || kind == 22 || kind == 24 || kind == 27 || kind == 29 || kind == 31 || kind == 34 || kind == 35 || kind == 36 || kind == 37 || kind == 42 || kind == 43 || kind == 44 || kind == 45 || kind == 47 || kind == 48
 }
 
 machine define(catalog: @mutable Catalog, arena: @mutable |sprites|::SpriteArena, pool: @mutable [u32],
@@ -244,6 +252,10 @@ public machine load(level: @mutable Level, catalog: @mutable Catalog, arena: @mu
                     false -> false
                 }
             },
+            kind == 46 && level.prison_return == 0 && w >= 64 && |floats|::F32::from_u16(w) <= level.width - 64.0 -> {
+                level.prison_return = w;
+                transition { _ -> record(level, catalog, arena, pool, bytes, at + 14) }
+            },
             kind == 23 && level.return_x == 0 && w >= 64 && |floats|::F32::from_u16(w) <= level.width - 64.0 -> {
                 level.return_x = w;
                 transition { _ -> record(level, catalog, arena, pool, bytes, at + 14) }
@@ -315,7 +327,7 @@ public machine load(level: @mutable Level, catalog: @mutable Catalog, arena: @mu
                         transition { _ -> record(level, catalog, arena, pool, bytes, at + 14) }
                     },
                     kind == 30 && low.y < high.y && high.x <= level.width && high.y <= level.height
-                        && level.door_count < 8 && doors_ready(level) && word(bytes, at + 10) > 0 && word(bytes, at + 10) < 10 -> {
+                        && level.door_count < 8 && doors_ready(level) && word(bytes, at + 10) > 0 && word(bytes, at + 10) < 11 -> {
                         level.doors[level.door_count].low = low;
                         level.doors[level.door_count].high = high;
                         level.doors[level.door_count].destination = word(bytes, at + 10);
@@ -384,6 +396,19 @@ machine spawn(level: @mutable Level, node: |nodes|::Node, kind: u16, width: f32)
         kind >= 12 && level.objects.pending != 0 -> false,
         kind == 42 && level.next_objective.index == 0 -> {
             level.next_objective = node.sprite;
+            transition { _ -> true }
+        },
+        kind == 47 || kind == 48 -> {
+            let i: u64 = match kind == 47 { true -> 0, false -> 1 };
+            level.reward_panels[i] = node.sprite;
+            transition { _ -> true }
+        },
+        kind == 44 && level.key_required.index == 0 -> {
+            level.key_required = node.sprite;
+            transition { _ -> true }
+        },
+        kind == 45 && level.key_prompt.index == 0 -> {
+            level.key_prompt = node.sprite;
             transition { _ -> true }
         },
         kind == 43 -> |sarude|::texture(@mutable level.table, node.sprite),
@@ -823,7 +848,15 @@ public machine use_action(level: @mutable Level) terminates? {
 
 public machine enter_door(level: @mutable Level) terminates? {
     let i: u64 = nearby(level, 0);
-    level.requested = match i < 8 { true -> level.doors[i].destination, false -> 0 };
+    let to: u16 = match i < 8 { true -> level.doors[i].destination, false -> 0 };
+    transition to == 10 && !level.prison_open {
+        true -> {
+            level.requested = 0;
+            level.prison_open = |inventory|::contains(@level.rewards, level.rewards.prison_key, 1);
+            level.unlock_pending = level.prison_open;
+        },
+        false -> { level.requested = to; }
+    }
 }
 
 public machine crossing(level: @Level) -> u16 {
@@ -913,7 +946,11 @@ public machine render(level: @Level, pixels: @mutable [u32], arena: @|sprites|::
         can_talk(level) -> |hacking|::draw(pixels, arena, pool, level.greeting.images[0], 376, 36),
         door < 8 -> {
             mutable hint: |renderer|::Draw;
-            hint.sprite = level.prompts[door];
+            hint.sprite = match {
+                level.doors[door].destination != 10 || level.prison_open -> level.prompts[door],
+                |inventory|::contains(@level.rewards, level.rewards.prison_key, 1) -> level.key_prompt,
+                _ -> level.key_required
+            };
             hint.x = 376;
             hint.y = 36;
             hint.opacity = 255;
