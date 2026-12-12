@@ -94,8 +94,8 @@ The app reads `title.rgba`, `save-select.rgba`, `squally.sqa`, `dummy.sqa`, `orc
 `gauntlet-entrance.sqm`, `gauntlet-1.sqm`, `gauntlet-2.sqm`, `gauntlet-3.sqm`,
 `gauntlet-4.sqm`, `mages-prison.sqm`, `elbridge.sqm`, `gramps.sqm`,
 `elbridge-rear.sqm`, `liana-entrance.sqm`, `liana.sqm`, `elbridge-upper.sqm`,
-`elbridge-east.sqm`, `zone-2-0.sqm` and `zone-2-0-chest.sqm`
-from its working directory. Game exit codes 30 through 49 identify a
+`elbridge-east.sqm`, `zone-2-0.sqm`, `zone-2-0-chest.sqm` and `zone-2-0-trail.sqm`
+from its working directory. Game exit codes 30 through 50 identify a
 map decoding failure in the order listed above.
 The Omega menu packer uses Windows GDI+ to resize PNG layers and draw
 English labels. It publishes each pack from a temporary file. Exit codes
@@ -135,16 +135,17 @@ floor and ceiling edges and prepares terrain and decor sprites. It reads
 Spriter `Animations.scml` files for all five
 standalone characters and the residents embedded in the maps. It resolves
 bone transforms and pivots one pose at a time, sharing part textures across
-clips. Squally uses Idle, Walk, Jump and AttackOverworldPunch. The importer
+clips. Squally uses Idle, Walk, Jump, AttackOverworldPunch, Swim and SwimVertical.
+The importer
 expects the current Spriter export format with contiguous timeline IDs,
 ordered object references and fixed-point decimal attributes. Rebuild the
 maps and motion packs together with the forest commands above. The packer
 also reads English quest text from `Data/Strings` beside `Resources`.
 
-Regenerate all twenty maps together after updating the packer. SQM3 assigns
+Regenerate all 21 maps together after updating the packer. SQM3 assigns
 a texture ID on first use in zone order. Later layers reference that ID
 and retain their own transform. The loader checks dimensions and an
-eight-byte fingerprint before reusing a sprite handle. Keep the twenty
+eight-byte fingerprint before reusing a sprite handle. Keep the 21
 maps from the same build together. Profile saves are independent.
 
 The Omega packer reads Tiled object groups directly from the source TMX
@@ -156,7 +157,7 @@ and the Hexus boards, cards and lessons.
 
 Each pack is published from a temporary file. Exit codes 4 through 8
 identify failures for Squally, the dummy, the orc, the troll and Guano
-in that order. Codes 10 through 29 identify the failed map in load order.
+in that order. Codes 10 through 30 identify the failed map in load order.
 After correcting the source assets, rerun the forest packer to regenerate the full set.
 
 Bit 14 of the SQM3 record tag marks compressed sprites. The payload starts
@@ -431,6 +432,12 @@ the island chest and press V beside it. R recalls the party to the last
 stone touched, including from the rear path. Walk off either end to
 drop back into the water.
 
+Press V at the wooden bridge between the island chest and life stone to
+cross to the high trail. Walk east past the potion totem to the far wall.
+Return at the same bridge or press R to recall to the last forest stone.
+Crossing either way autosaves. The totem displays the original hint.
+The quick-potion menu, ogre encounter and lever for Bridge C are pending.
+
 Saves retain horizontal position and distinguish the island from the
 tunnel below it. Reloading underwater places Squally on the cavern floor.
 
@@ -448,7 +455,7 @@ SQPC extends the town record to 20 bytes in the palace, on the upper
 street, on the hill or after receiving directions or finishing the audience.
 Byte 18 stores the room in the low four bits (1 for the upper street,
 2 for the slope, 3 for Sullen Forest, 4 for its rear path, 5 for the island,
-11–15 for town and zero elsewhere). Bit 5 records directions until the
+6 for the high trail, 11–15 for town and zero elsewhere). Bit 5 records directions until the
 audience replaces it with bit 4. Bits 6–7 store the forest checkpoint
 (0 for none, 1 for the first stone, 2 for the island). Byte 19 is the complement.
 
@@ -468,7 +475,7 @@ This format preserves both chest rolls independently and allows the
 earlier chest and IOU fields to be empty.
 
 The lower wind tunnel, drops from the upper street, the docks,
-the island bridge, the rest of Sullen Forest, the rest of Elriel’s quest,
+the rest of Sullen Forest, the rest of Elriel’s quest,
 the palace’s other exits, wind editing, foreground cells with
 depth fading, deck editing, general inventory and other pickpocket
 targets are pending.
@@ -484,7 +491,7 @@ The guild, prison and gauntlet maps embed SQAI rigs for stationary residents
 and SQAW rigs for pacing characters. Idle and Walk share part textures.
 Draw order within a clip stays fixed. Nonlinear curves are pending.
 
-Omega preloads twenty map node arenas. Menus, rigs and maps share a
+Omega preloads 21 map node arenas. Menus, rigs and maps share a
 320 MiB sprite pool. Loading reuses a 32 MiB staging buffer. Movement,
 floor contact and the camera use logical map coordinates.
 Collision supports a continuous floor, sloped ceilings and a second
@@ -499,7 +506,7 @@ audio, inventory and other menu destinations are pending.
 
 The Omega tests cover profile selection, map decoding, slopes, jump and
 landing, camera bounds, respawn, save validation, clip changes, looping,
-rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 164 scenarios.
+rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 175 scenarios.
 A nonzero exit identifies the failed trip. Codes 1000–1005 indicate a setup,
 startup probe or cleanup failure. Each run uses
 isolated packs and saves. It exercises menu paths, slot isolation, restoration across launches,
@@ -550,3 +557,6 @@ Island trips climb out of the eastern shaft, verify the second stone
 autosave, reload on top, drop off both sides and recall from the rear path.
 Island chest trips check range, opening with and without earlier rewards,
 keeping the exact roll on relaunch and recalling to the second stone.
+High trail trips check both directions of Bridge B, the tunnel below,
+the trail boundaries, recall with either or neither stone active and a
+round trip that preserves both chest rewards and the IOU.
