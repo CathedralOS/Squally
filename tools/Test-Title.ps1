@@ -85,6 +85,22 @@ foreach ($trip in 1,2,3) {
         Send-TitleMessage $window 514 160 414
         Start-Sleep -Milliseconds 450
         if ($game.HasExited) { throw "Title controls active behind selector on trip $trip" }
+        # Each slot enters the level. Escape must return to the selector,
+        # where the title Exit button must still be inactive.
+        $y = 174 + 96 * ($trip - 1)
+        Send-TitleMessage $window 513 480 $y
+        Send-TitleMessage $window 514 480 $y
+        Start-Sleep -Milliseconds 240
+        if (![TitleTest]::PostMessage($window, 256, 68, 0)) { throw 'Right key failed' }
+        Start-Sleep -Milliseconds 300
+        if (![TitleTest]::PostMessage($window, 256, 32, 0)) { throw 'Jump failed' }
+        Start-Sleep -Milliseconds 250
+        if (![TitleTest]::PostMessage($window, 257, 68, 0)) { throw 'Right release failed' }
+        if (![TitleTest]::PostMessage($window, 256, 27, 0)) { throw 'Map Escape failed' }
+        Send-TitleMessage $window 513 160 414
+        Send-TitleMessage $window 514 160 414
+        Start-Sleep -Milliseconds 400
+        if ($game.HasExited) { throw "Map round trip failed for slot $trip" }
         if ($trip -eq 1) {
             Send-TitleMessage $window 513 480 480
             Send-TitleMessage $window 514 480 480

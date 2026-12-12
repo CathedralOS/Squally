@@ -10,7 +10,7 @@ The engine follows the Rust port's arena and handle design.
   Move spans in draw order to change layers without moving nodes.
 - `squally-tests` exercises the engine in a headless application.
   A failed expectation traps.
-- squally is the Windows x86-64 application. It opens the title menu.
+- `squally` is the Windows x86-64 application. It opens the title menu.
 
 ## Build and test
 
@@ -27,7 +27,7 @@ omega squally-tests/build.omg
 
 The initial arena holds 4,095 live nodes. It uses fixed inline storage until
 the engine has a page allocator. World positions sum local translations for
-up to 256 ancestors including the node itself. Per-node rotation and scale are pending.
+up to 256 ancestors including the node itself. Sprite scale is uniform and does not affect children. Node rotation is pending.
 
 ## Software rendering
 
@@ -52,34 +52,44 @@ the eye's Z plane and falls to half that value one focal length behind it.
 The renderer clips to the viewport and samples scaled sprites with nearest
 neighbors. It snaps unit-scale sprites as a whole to preserve every texel.
 
-## Run the menus on Windows
+## Play the first zone on Windows
 
-From the repository root, build with the development compiler and prepare
-the local assets. The packer defaults to the sibling C++ checkout. Pass
-`-Resources` to select another checkout's `Resources/Private` directory.
+Run these commands from the repository root with a development compiler.
+Both packers default to the sibling C++ checkout. To use another copy,
+pass `-Resources` with its `Resources/Private` path to the title packer
+and its `Resources` path to the forest packer.
 
 ```powershell
 omega run --tests squally/build.omg
 omega squally/build.omg
 ./tools/Prepare-Title.ps1
+./tools/Prepare-Forest.ps1
 ./tools/Test-Title.ps1
 Start-Process ./squally/build/omega-program.exe -WorkingDirectory ./squally/build
 ```
 
-The app reads `title.rgba` and `save-select.rgba` from its working directory. The packer uses
-Windows System.Drawing to resize individual PNG layers and bake English
-labels and icons into the button states. The generated packs stay in the
-ignored build directory. No game artwork is included in this repository.
+The app reads `title.rgba`, `save-select.rgba` and `zone-1-0.sqm` from
+its working directory. The packers use Windows System.Drawing to resize
+the PNG layers and bake English labels into menu buttons. The generated
+files stay in the ignored build directory. No game artwork is included.
 
-Omega loads the sprites into page-backed storage, draws a 960x540 frame
-and presents it through the Windows GUI host. Click Story Mode or press
-Enter or Space to open the save selector. Click Return, the red X, or press
-Escape to return to the title. Exit or Escape on the title closes the game.
+Click Story Mode or press Enter or Space. Choose any New Game slot to
+enter Endian Forest. Move with A/D or the left/right arrows. Jump with
+Space, W or the up arrow. Escape takes you back one screen and closes the
+game from the title. Each entry starts at the TMX spawn. The profile ID
+is held in memory and existing save files are untouched.
 
-The selector shows three empty slots. Clicking one requests a zero-based
-profile ID. Existing saves are untouched. Profile persistence, map loading,
-other menu destinations, animation and audio are still pending.
+The forest packer reads `Zone_1_0.tmx`, extracts the upper chain of its
+blue-grass polygon, and prepares textured terrain and individual decor
+sprites. It resolves the first Idle pose from the Squally Spriter rig.
+Omega loads the scene into a node arena, tiles the waterfall layers and
+updates movement, floor contact and the camera in logical map coordinates.
+The current collision model handles one continuous floor. It does not
+implement arbitrary polygons, obstacles, triggers or portals yet.
 
-The Omega menu tests check the slot IDs and hover sprites with a small
-in-memory pack. The Windows smoke test checks startup errors, mismatched
-clicks, and all three ways into and out of the selector.
+This is an exploration build. The ship intro, NPCs, combat, animation,
+audio, save persistence and other menu destinations are pending.
+
+The Omega tests cover profile selection, map decoding, slopes, jump and
+landing, camera bounds and respawn. The Windows smoke test launches the
+game three times and exercises each menu path, slot and return route.
