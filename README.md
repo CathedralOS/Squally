@@ -581,9 +581,10 @@ and sometimes one Quartz. Hold I to review the haul.
 
 Inside the temple, head left from the wooden bridge to the low end of
 the stairs. Cast the swim hack and hold W to rise through the stone.
-Jump right with W and D to climb the steps. Walk off the left edge
-to drop back into the passage. The upper chest, goblin encounter and
-doors are still pending.
+Jump right with W and D and press V beside the chest on the second
+step. Hold I to see its remaining materials and potions. Walk off the
+left edge to drop back into the passage. The goblin encounter and
+upper doors are still pending.
 
 Walking into the potion totem unlocks Quick Potion for this profile.
 Click the flask in the upper left or press P outside combat. The game
@@ -594,7 +595,8 @@ potions restore 3 MP, capped at 18 HP and 9 MP at level 2 or 20 HP and
 potion in the bag.
 
 Each use autosaves and consumes one copy from the rear chest first,
-then the island chest. Hold I to see what remains. Both chests stay open.
+then the island chest and finally the temple chest. Hold I to see what
+remains. Empty chests stay open.
 
 Saves retain horizontal position and distinguish the island from the
 tunnel below it. Reloading underwater places Squally on the cavern floor.
@@ -716,6 +718,12 @@ has never picked his pocket. Byte 54 holds the first-win prize. Bytes
 that stop at 65535. Bytes 61–67 hold the complements of bytes 54–60.
 Earlier profiles start with no matches played.
 
+Opening the temple chest writes SQPX (72 bytes). Bytes 54–67 retain
+Chiron’s record, with zero counters and prize if no match was played.
+Bytes 68–69 store the remaining chest items and the opened flag in
+the same format as the island chest. Bytes 70–71 hold their complements.
+Older profiles start with the temple chest closed.
+
 The lower wind tunnel, drops from the upper street, the docks,
 the rest of Sullen Forest, the rest of Elriel’s quest,
 the palace’s other exits, wind editing, foreground cells with
@@ -769,7 +777,7 @@ audio, inventory and other menu destinations are pending.
 
 The Omega tests cover profile selection, map decoding, slopes, jump and
 landing, camera bounds, respawn, save validation, clip changes, looping,
-rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 254 scenarios.
+rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 256 scenarios.
 A nonzero exit identifies the failed trip. Codes 1000–1005 indicate a setup,
 startup probe or cleanup failure. Each run uses
 isolated packs and saves. It exercises menu paths, slot isolation, restoration across launches,
@@ -857,6 +865,8 @@ Trips 250–251 open the metal chest and verify that trying again after a
 restart leaves the save unchanged.
 Trips 252–254 swim onto the temple stairs, reload and jump up a step,
 then reload again and drop back to the lower passage.
+Trips 255–256 open the temple chest and verify its saved contents and
+unchanged save timestamp after a second interaction on reload.
 Temple road trips test dialogue movement locks, stone activation, autosave
 and local recall after a restart. The rear passage trips check both
 bridge endpoints, the IOU autosave, reloading and recall across layers.
