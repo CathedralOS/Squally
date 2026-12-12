@@ -12,35 +12,37 @@ public data Slot [copy] {
     won: bool;
     orc: bool;
     guild: bool;
+    welcomed: bool;
 }
 
 // SQP1 identifies the first forest map. Zero is reserved for an empty slot.
 // Store whole logical pixels and a one's complement to detect damaged records.
-public machine encode(position: f32, joined: bool, zone: u64, checkpoint: u64, warned: bool, won: bool, ridge: bool, orc: bool, guild: bool, bytes: @mutable [u8; 12]) -> u16 {
+public machine encode(position: f32, progress: Slot, bytes: @mutable [u8; 12]) -> u16 {
     let rounded: u16 in |numeric|::Saturating = |floats|::U16::from_f32(position + 0.5);
     let x: u16 = rounded as - |numeric|::Saturating;
     bytes[0] = 83;
     bytes[1] = 81;
     bytes[2] = 80;
     // SQP3 appends a second event byte and complement after the orc fight.
-    bytes[3] = match { orc -> 51, joined || zone > 0 -> 50, _ -> 49 };
-    // The second byte tracks the orc, the approach, its stone and the interior.
-    let area: u8 = match { zone == 4 -> 10, zone == 3 -> 2, _ -> 0 };
-    let recall: u8 = match guild { true -> 4, false -> 0 };
-    bytes[10] = match orc { true -> 1 | area | recall, false -> 0 };
+    bytes[3] = match { progress.orc -> 51, progress.joined || progress.zone > 0 -> 50, _ -> 49 };
+    // The second byte tracks the orc, the guild location, its stone and Marcel's welcome.
+    let area: u8 = match { progress.zone == 4 -> 10, progress.zone == 3 -> 2, _ -> 0 };
+    let recall: u8 = match progress.guild { true -> 4, false -> 0 };
+    let quest: u8 = match progress.welcomed { true -> 16, false -> 0 };
+    bytes[10] = match progress.orc { true -> 1 | area | recall | quest, false -> 0 };
     bytes[11] = 255 - bytes[10];
     // Bit zero is Scrappy, bit one is Zone 1-1, bits two and three
     // identify its last life stone. Unvisited profiles retain their layout.
-    let flags: u8 = match zone > 0 { true -> match joined { true -> 3, false -> 2 }, false -> 1 };
-    let stone: u8 = match { checkpoint == 1 -> 4, checkpoint == 2 -> 8, _ -> 0 };
+    let flags: u8 = match progress.zone > 0 { true -> match progress.joined { true -> 3, false -> 2 }, false -> 1 };
+    let stone: u8 = match { progress.checkpoint == 1 -> 4, progress.checkpoint == 2 -> 8, _ -> 0 };
     // Bit four records Scrappy's warning, independent of the temporary timer pause.
-    let tutorial: u8 = match warned && joined { true -> 16, false -> 0 };
-    let victory: u8 = match won { true -> 32, false -> 0 };
+    let tutorial: u8 = match progress.warned && progress.joined { true -> 16, false -> 0 };
+    let victory: u8 = match progress.won { true -> 32, false -> 0 };
     // Keep earlier zones' checkpoint selections across return trips. The two
     // upper bits require the victory that opened the way to Zone 1-2.
-    let location: u8 = match zone >= 2 { true -> 64, false -> 0 };
-    let activated: u8 = match ridge { true -> 128, false -> 0 };
-    bytes[8] = match zone > 0 { true -> flags | stone | tutorial | victory | location | activated, false -> flags };
+    let location: u8 = match progress.zone >= 2 { true -> 64, false -> 0 };
+    let activated: u8 = match progress.ridge { true -> 128, false -> 0 };
+    bytes[8] = match progress.zone > 0 { true -> flags | stone | tutorial | victory | location | activated, false -> flags };
     bytes[9] = 255 - bytes[8];
     bytes[4] = (x % 256) as u8;
     bytes[5] = (x / 256) as u8;
@@ -59,11 +61,11 @@ public machine decode(bytes: @[u8], width: f32, next_width: f32, ridge_width: f3
             let zone: u64 = match { (extra & 8) != 0 -> 4, (extra & 2) != 0 -> 3, (flags & 64) != 0 -> 2, (flags & 2) != 0 -> 1, _ -> 0 };
             let bound: f32 = match { zone == 4 -> hall_width, zone == 3 -> guild_width, zone == 2 -> ridge_width, zone == 1 -> next_width, _ -> width };
             transition x >= 64 && |floats|::F32::from_u16(x) <= bound - 64.0 {
-                true -> Slot { x: x, unavailable: false, joined: flags % 2 == 1, zone: zone, ridge: (flags & 128) != 0, checkpoint: ((flags / 4) % 4) as u64, warned: (flags & 16) != 0, won: (flags & 32) != 0, orc: bytes.length == 12, guild: (extra & 4) != 0 },
-                false -> Slot { x: 0, unavailable: true, joined: false, zone: 0, checkpoint: 0, ridge: false, warned: false, won: false, orc: false, guild: false }
+                true -> Slot { x: x, unavailable: false, joined: flags % 2 == 1, zone: zone, ridge: (flags & 128) != 0, checkpoint: ((flags / 4) % 4) as u64, warned: (flags & 16) != 0, won: (flags & 32) != 0, orc: bytes.length == 12, guild: (extra & 4) != 0, welcomed: (extra & 16) != 0 },
+                false -> Slot { x: 0, unavailable: true, joined: false, zone: 0, checkpoint: 0, ridge: false, warned: false, won: false, orc: false, guild: false, welcomed: false }
             }
         },
-        false -> Slot { x: 0, unavailable: true, joined: false, zone: 0, checkpoint: 0, ridge: false, warned: false, won: false, orc: false, guild: false }
+        false -> Slot { x: 0, unavailable: true, joined: false, zone: 0, checkpoint: 0, ridge: false, warned: false, won: false, orc: false, guild: false, welcomed: false }
     }
 }
 
@@ -73,7 +75,7 @@ machine valid_header(bytes: @[u8]) -> bool {
             bytes.length == 8 -> bytes[3] == 49,
             bytes.length == 10 -> bytes[3] == 50 && valid_flags(bytes[8]) && bytes[9] == 255 - bytes[8],
             bytes.length == 12 -> bytes[3] == 51 && valid_flags(bytes[8]) && bytes[9] == 255 - bytes[8]
-                && bytes[10] <= 15 && ((bytes[10] & 8) == 0 || (bytes[10] & 2) != 0)
+                && bytes[10] <= 31 && ((bytes[10] & 8) == 0 || (bytes[10] & 2) != 0)
                 && (bytes[10] & 1) != 0 && bytes[11] == 255 - bytes[10]
                 && (bytes[8] & 32) != 0 && ((bytes[10] & 2) == 0 || (bytes[8] & 64) != 0),
             _ -> false
