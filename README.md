@@ -62,8 +62,7 @@ occupy the low 24 bits. The fourth byte is ignored.
 
 Run these commands from the repository root with a development compiler.
 Both packers default to the sibling C++ checkout. To use another copy,
-set `SQUALLY_RESOURCES` to its `Resources` directory for the Omega menu
-packer and pass the same directory to the forest packer's `-Resources` option.
+set `SQUALLY_RESOURCES` to its `Resources` directory before running either packer.
 
 ```powershell
 omega run --tests squally/build.omg
@@ -127,7 +126,8 @@ eight-byte fingerprint before reusing a sprite handle. Keep the twelve
 maps from the same build together. Profile saves are independent.
 
 The forest drawing step stages BGRA layers in `tools/forest/build`.
-The Omega encoder publishes SQM3 files and removes the staged layers
+The Omega packer renders Lycan's dialogue, hints and loot directly from
+source assets, publishes SQM3 files and removes the staged layers
 on success. Exit codes 10 through 21 identify the failed map in load order.
 Rerun the drawing step before retrying a failed batch. Run the encoder
 before checking the whole workspace because the raw layers can exceed
