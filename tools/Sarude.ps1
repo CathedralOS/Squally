@@ -79,13 +79,30 @@ function Write-SarudePieces {
         $text = (Read-GuildString "$folder/$key").Replace('%s1','Scrappy')
         Write-Dialogue 'Sarude' $text 'Npcs/Mages/Sarude' 'Space or Enter to continue' 43
     }
-    Write-Dialogue 'Rewards' 'Mages Guild prison key and one MOV card received.' 'Npcs/Mages/Sarude' 'Space or Enter to return' 43
+    Write-Dialogue 'Rewards' 'Mages Guild prison key and one MOV card received. Hold I to inspect your rewards.' 'Npcs/Mages/Sarude' 'Space or Enter to return' 43
     Write-Dialogue 'Sarude' (Read-GuildString '../Hexus/Tutorials/Sarude/RealMatch') 'Npcs/Mages/Sarude' 'Space or Enter to deal' 43
     Write-Action 'Need two cards' 'Operations need a source on your field and a different target. Play a number first or pass.' 'Select another card' 'P    Pass'
     foreach ($arrow in '‹','›') {
         Write-Piece 25 64 {
             Draw-Box 0 0 25 64 '#38271d'
             Draw-TextBox $arrow 0 0 25 64 24 $gold
+        }
+    }
+    # The two reward panels use distinct map records outside the board atlas.
+    foreach ($kind in 47,48) {
+        $status = if ($kind -eq 47) { 'Use at the guild prison door' } else { 'Prison door unlocked' }
+        Write-Piece 340 204 {
+            Draw-Box 0 0 340 204 '#181328' 244
+            Draw-Box 0 0 3 204 '#daa520'
+            Draw-TextBox 'GUILD REWARDS' 6 7 330 25 15 $gold
+            Draw-Box 16 38 308 1 '#71583c'
+            Draw-Picture "$art/Items/Keys/KEY 2.png" 18 47 58 58
+            Draw-TextBox 'Mages Guild prison key' 82 48 242 28 17 $paper
+            Draw-TextBox $status 82 77 242 22 14 $green 'Regular'
+            Draw-Box 16 115 308 1 '#71583c'
+            Draw-Picture "$deck/Special/Mov.png" 26 126 42 66
+            Draw-TextBox 'MOV    × 1' 82 130 242 24 17 $paper
+            Draw-TextBox 'Copy a card''s value' 82 157 242 24 14 $blue 'Regular'
         }
     }
 }

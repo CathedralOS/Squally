@@ -71,10 +71,10 @@ Start-Process ./squally/build/omega-program.exe -WorkingDirectory ./squally/buil
 
 The app reads `title.rgba`, `save-select.rgba`, `squally.sqa`, `dummy.sqa`, `orc.sqa`,
 `zone-1-0.sqm`, `zone-1-1.sqm`, `zone-1-2.sqm`, `zone-1-3.sqm`, `mages-guild.sqm`,
-`gauntlet-entrance.sqm`, `gauntlet-1.sqm`, `gauntlet-2.sqm`, `gauntlet-3.sqm`
-and `gauntlet-4.sqm` from
-its working directory. The packers use Windows System.Drawing to resize
-the PNG layers and bake English labels into menu buttons. The generated
+`gauntlet-entrance.sqm`, `gauntlet-1.sqm`, `gauntlet-2.sqm`, `gauntlet-3.sqm`,
+`gauntlet-4.sqm` and `mages-prison.sqm` from its working directory.
+The packers use Windows System.Drawing to resize the PNG layers and
+bake English labels into menu buttons. The generated
 files stay in the ignored build directory. No game artwork is included.
 
 Click Story Mode or press Enter or Space. Choose any New Game slot to
@@ -108,10 +108,10 @@ Jump and AttackOverworldPunch keyframes with one texture per part. Rebuild
 the SQM3 maps and SQA2/SQA3 motion packs with `Prepare-Forest.ps1`. The packer
 also reads English quest text from `Data/Strings` beside `Resources`.
 
-Regenerate all ten maps together after updating the packer. SQM3 assigns
+Regenerate all eleven maps together after updating the packer. SQM3 assigns
 a texture ID on first use in zone order. Later layers reference that ID
 and retain their own transform. The loader checks dimensions and an
-eight-byte fingerprint before reusing a sprite handle. Keep the ten
+eight-byte fingerprint before reusing a sprite handle. Keep the eleven
 maps from the same build together. Profile saves are independent.
 
 The tutorial totem displays a hint on approach. Face the cage just to
@@ -265,10 +265,18 @@ victories, the checkpoint in each forest zone and the current map,
 including the guild and gauntlet rooms. Beating Alder upgrades the slot
 to SQP4, which records four Hexus victories and distinguishes the four
 challenge rooms. SQP5 records your first loss or draw against Sarude and quest
-completion after a win or two losses or draws. The loader still accepts
-SQP1 through SQP4. The prison key and MOV reward are represented by
-quest completion. Inventory, prison access, pickpocketing and town
-access are pending.
+completion after a win or two losses or draws.
+
+After completing Sarude's quest, hold I to view the prison key and MOV
+card. Return to the guild hall and walk right past the stairs. Press V
+to present the key at the prison door. This autosaves the unlock in SQP6.
+Press V again to enter. Use the door at the left end of the prison to
+return to the same doorway in the hall. SQP1 through SQP5 remain readable.
+Completed SQP5 saves receive both rewards when loaded.
+
+The prison corridor includes Merlin, the troll and Guano. The rescue
+quest, troll battle, foreground cells with depth fading, deck editing,
+general inventory, pickpocketing and town access are pending.
 Combat takes place at the encounter point. Enemy patrols and loot are pending.
 
 Omega interpolates part positions, scales and shortest-arc rotations
@@ -276,12 +284,12 @@ into a contiguous span of nodes. The title uses a mirrored, half-speed
 Idle with a wooden wand. In the forest, Jump plays while rising. Idle or
 Walk resumes on descent. SQA2 clips share one part order. The orc uses
 SQA3 to change draw order between clips while reusing part textures.
-The guild and gauntlet maps embed SQAI rigs for stationary residents
+The guild, prison and gauntlet maps embed SQAI rigs for stationary residents
 and SQAW rigs for pacing characters. Idle and Walk share part textures.
 Draw order within a clip stays fixed. Nonlinear curves are pending.
 
-Omega preloads ten map node arenas. Menus, rigs and maps share a
-208 MiB sprite pool. Loading reuses a 32 MiB staging buffer. Movement,
+Omega preloads eleven map node arenas. Menus, rigs and maps share a
+232 MiB sprite pool. Loading reuses a 32 MiB staging buffer. Movement,
 floor contact and the camera use logical map coordinates.
 Collision supports one continuous floor and sloped ceiling segments.
 The ridge uses a vertical collision edge at the lip of the cliff while
@@ -310,3 +318,5 @@ and keyboard, drawing and retrying Aster's match, losing to Necron,
 surrendering a round, playing MOV with both input methods, reopening
 all four victory portals after relaunch, returning from each room and
 finishing Sarude's quest across launches with and without the lessons.
+The prison trips check key requirements, unlock autosave, held-key repeat
+suppression, entry, return and re-entry across launches.

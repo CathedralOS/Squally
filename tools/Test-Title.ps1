@@ -61,11 +61,16 @@ try {
 # Run real saves only against copies of the packs in a disposable directory.
 New-Item -ItemType Directory -Path $fixture | Out-Null
 try {
-    foreach ($pack in 'title.rgba','save-select.rgba','squally.sqa','dummy.sqa','orc.sqa','zone-1-0.sqm','zone-1-1.sqm','zone-1-2.sqm','zone-1-3.sqm','mages-guild.sqm','gauntlet-entrance.sqm','gauntlet-1.sqm','gauntlet-2.sqm','gauntlet-3.sqm','gauntlet-4.sqm') {
+    foreach ($pack in 'title.rgba','save-select.rgba','squally.sqa','dummy.sqa','orc.sqa','zone-1-0.sqm','zone-1-1.sqm','zone-1-2.sqm','zone-1-3.sqm','mages-guild.sqm','gauntlet-entrance.sqm','gauntlet-1.sqm','gauntlet-2.sqm','gauntlet-3.sqm','gauntlet-4.sqm','mages-prison.sqm') {
         Copy-Item -LiteralPath (Join-Path $directory $pack) -Destination $fixture
     }
     $first = Join-Path $fixture 'omega-1.sqp'
-    foreach ($trip in 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65) {
+    foreach ($trip in 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71) {
+        if ($trip -in 66,67,71) {
+            # Guild prison door at X 3762. Exercise both SQP5 award paths.
+            $result = switch ($trip) { 66 { 1 } 67 { 2 } 71 { 3 } }
+            [IO.File]::WriteAllBytes($first, [byte[]](83,81,80,53,178,14,77,241,251,4,159,96,0,255,$result,(255-$result)))
+        }
         if ($trip -eq 62) {
             # Sarude after his introduction, without any fixed lessons.
             [IO.File]::WriteAllBytes($first, [byte[]](83,81,80,51,64,6,191,249,251,4,191,64))
@@ -201,6 +206,35 @@ try {
             Send-TitleMessage $window 514 160 414
             Start-Sleep -Milliseconds 450
             if ($game.HasExited) { throw "Title controls active behind selector on trip $trip" }
+            if ($trip -ge 66) {
+                Send-TitleClick $window 480 174
+                Start-Sleep -Milliseconds 400
+                if (![TitleTest]::PostMessage($window,256,73,0)) { throw 'Inspect guild rewards failed' }
+                Start-Sleep -Milliseconds 120
+                if (![TitleTest]::PostMessage($window,257,73,0)) { throw 'Hide guild rewards failed' }
+                if (![TitleTest]::PostMessage($window,256,86,0)) { throw 'Prison door input failed' }
+                Start-Sleep -Milliseconds 350
+                if ($trip -in 67,71) {
+                    $auto = [IO.File]::ReadAllBytes($first)
+                    if ($auto.Length -ne 16 -or $auto[3] -ne 54 -or $auto[14] -ne (4+$result)) { throw "Key presentation failed on trip $trip" }
+                    if (![TitleTest]::PostMessage($window,256,86,1073741824)) { throw 'Repeat V failed' }
+                    Start-Sleep -Milliseconds 200
+                    if ($trip -eq 71) {
+                        if (![TitleTest]::PostMessage($window,256,86,0)) { throw 'Prison entry failed' }
+                        Start-Sleep -Milliseconds 400
+                    }
+                }
+                if (![TitleTest]::PostMessage($window,16,0,0)) { throw 'Close prison failed' }
+                if (!$game.WaitForExit(10000) -or $game.ExitCode -ne 0) { throw 'Prison exit failed' }
+                $saved = [IO.File]::ReadAllBytes($first)
+                $expected = switch ($trip) { 66 { 1 } 67 { 6 } 68 { 14 } 69 { 6 } 70 { 14 } 71 { 15 } }
+                $at = $saved[4]+256*$saved[5]
+                $spawn = if ($expected -ge 14) { 275 } else { 3762 }
+                if ($saved.Length -ne 16 -or $saved[14] -ne $expected -or $saved[15] -ne 255-$expected -or
+                    $saved[10] -ne 159 -or $at -ne $spawn) { throw "Prison trip $trip failed at X=$at, flags $($saved[14])" }
+                Write-Output "Prison trip $trip passed at X=$at"
+                continue
+            }
             if ($trip -ge 62) {
                 Send-TitleClick $window 480 174
                 Start-Sleep -Milliseconds 400
@@ -799,7 +833,7 @@ try {
         }
     }
 } finally {
-    foreach ($name in 'title.rgba','save-select.rgba','squally.sqa','dummy.sqa','orc.sqa','zone-1-0.sqm','zone-1-1.sqm','zone-1-2.sqm','zone-1-3.sqm','mages-guild.sqm','gauntlet-entrance.sqm','gauntlet-1.sqm','gauntlet-2.sqm','gauntlet-3.sqm','gauntlet-4.sqm','omega-1.sqp','omega-2.sqp','omega-3.sqp') {
+    foreach ($name in 'title.rgba','save-select.rgba','squally.sqa','dummy.sqa','orc.sqa','zone-1-0.sqm','zone-1-1.sqm','zone-1-2.sqm','zone-1-3.sqm','mages-guild.sqm','gauntlet-entrance.sqm','gauntlet-1.sqm','gauntlet-2.sqm','gauntlet-3.sqm','gauntlet-4.sqm','mages-prison.sqm','omega-1.sqp','omega-2.sqp','omega-3.sqp') {
         $path = Join-Path $fixture $name
         if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path }
         if (Test-Path -LiteralPath "$path.tmp") { Remove-Item -LiteralPath "$path.tmp" }
