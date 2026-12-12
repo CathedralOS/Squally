@@ -63,7 +63,15 @@ try {
         Copy-Item -LiteralPath (Join-Path $directory $pack) -Destination $fixture
     }
     $first = Join-Path $fixture 'omega-1.sqp'
-    foreach ($trip in 1,2,3,4,5,6,7,8,9,10) {
+    foreach ($trip in 1,2,3,4,5,6,7,8,9,10,11,12,13) {
+        if ($trip -eq 11) {
+            # X 960 is just outside the first life stone.
+            [IO.File]::WriteAllBytes($first, [byte[]](83,81,80,50,192,3,63,252,3,252))
+        }
+        if ($trip -eq 13) {
+            # X 8000 is inside the second stone with the first checkpoint set.
+            [IO.File]::WriteAllBytes($first, [byte[]](83,81,80,50,64,31,191,224,7,248))
+        }
         if ($trip -eq 9) {
             # Recruited Scrappy, X 7920, immediately before the east edge.
             [IO.File]::WriteAllBytes($first, [byte[]](83,81,80,50,240,30,15,225,1,254))
@@ -109,6 +117,43 @@ try {
             Send-TitleMessage $window 514 160 414
             Start-Sleep -Milliseconds 450
             if ($game.HasExited) { throw "Title controls active behind selector on trip $trip" }
+            if ($trip -ge 11) {
+                Send-TitleClick $window 480 174
+                Start-Sleep -Milliseconds 300
+                if ($trip -eq 11) {
+                    if (![TitleTest]::PostMessage($window, 256, 68, 0)) { throw 'Move failed' }
+                    Start-Sleep -Milliseconds 350
+                    if (![TitleTest]::PostMessage($window, 257, 68, 0)) { throw 'Stop failed' }
+                }
+                if ($trip -ne 12) {
+                    Start-Sleep -Milliseconds 250
+                    $saved = [IO.File]::ReadAllBytes($first)
+                    $expected = if ($trip -eq 11) { 1182 } else { 8066 }
+                    $flags = if ($trip -eq 11) { 7 } else { 11 }
+                    if ([BitConverter]::ToUInt16($saved,4) -ne $expected -or $saved[8] -ne $flags -or $saved[9] -ne 255-$flags) {
+                        throw "Checkpoint $expected missing before window close"
+                    }
+                    $stamp = [IO.File]::GetLastWriteTimeUtc($first)
+                    Start-Sleep -Milliseconds 300
+                    if ([IO.File]::GetLastWriteTimeUtc($first) -ne $stamp) { throw 'Repeated life stone save' }
+                }
+                if ($trip -eq 11) {
+                    if (![TitleTest]::PostMessage($window, 256, 68, 0)) { throw 'Leave failed' }
+                    Start-Sleep -Milliseconds 700
+                } else {
+                    if (![TitleTest]::PostMessage($window, 256, 82, 0)) { throw 'Recall failed' }
+                    Start-Sleep -Milliseconds 250
+                }
+                if (![TitleTest]::PostMessage($window, 16, 0, 0)) { throw 'Close failed' }
+                if (!$game.WaitForExit(10000) -or $game.ExitCode -ne 0) { throw 'Life stone exit failed' }
+                $after = [IO.File]::ReadAllBytes($first)
+                $x = [BitConverter]::ToUInt16($after,4)
+                if ($trip -eq 11 -and $x -le 1341) { throw 'Normal exit lost walking position' }
+                if ($trip -eq 12 -and $x -ne 1182) { throw 'First checkpoint did not survive launch' }
+                if ($trip -eq 13 -and $x -ne 8066) { throw 'Second checkpoint did not replace first' }
+                Write-Output "Life stone trip $trip passed at X=$x"
+                continue
+            }
             if ($trip -ge 7) {
                 Send-TitleClick $window 480 174
                 Start-Sleep -Milliseconds 350

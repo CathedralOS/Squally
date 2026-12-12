@@ -335,6 +335,11 @@ function Write-Zone([int]$Zone) {
             if ($frames.Count -ne 16) { throw 'Expected 16 cage explosion frames' }
             foreach ($frame in $frames) { Write-Decor "FX/ExplosionNormal/$($frame.BaseName)" 10 0 0 0 }
         }
+        if ($Zone -eq 1) {
+            $heal = @(Get-ChildItem "$art/FX/Heal/Heal_*.png" | Sort-Object Name)
+            if ($heal.Count -ne 23) { throw 'Expected 23 life stone frames' }
+            foreach ($frame in $heal) { Write-Decor "FX/Heal/$($frame.BaseName)" 16 0 0 0 }
+        }
         foreach ($layer in $map.objectgroup) {
             $z = [double]($layer.properties.property | Where-Object name -eq depth).value
             foreach ($obj in $layer.object) {
@@ -348,7 +353,20 @@ function Write-Zone([int]$Zone) {
                     if ($obj.id -eq $terrain.id) { Write-Terrain } else { Write-Overhang $obj }
                 }
                 elseif ($obj.name -eq 'life-stone') {
-                    Write-Decor 'Objects/Interactive/LifeStone' 2 $x $y 0
+                    $key = ($obj.properties.property | Where-Object name -eq 'transition').value
+                    $id = switch ($key) {
+                        'lifestone-spawn' { 1 }
+                        'lifestone-spawn-2' { 2 }
+                        default { throw "Unknown life stone transition $key" }
+                    }
+                    $spawn = @($map.objectgroup.object | Where-Object {
+                        $_.name -eq 'spawn' -and ($_.properties.property | Where-Object name -eq 'transition').value -eq $key
+                    })
+                    if ($spawn.Count -ne 1) { throw "Missing or ambiguous life stone spawn $key" }
+                    $sx = [double]$spawn[0].x + [double]$spawn[0].width/2
+                    $sy = $height - [double]$spawn[0].y - [double]$spawn[0].height/2
+                    foreach ($field in 17,$id,$x,$y,$sx,$sy,0) { $writer.Write([uint16]$field) }
+                    Write-Decor 'Objects/Interactive/LifeStone' 2 $x ($y-12) 0
                 }
                 elseif ($obj.name -eq 'help-totem-attacking') {
                     Write-Decor 'Objects/Interactive/Help/HelpTotem' 5 $x $y 0

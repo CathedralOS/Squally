@@ -1,3 +1,4 @@
+use src/life_stones.omg;
 use src/scrappy.omg;
 use src/interactions.omg;
 use {squally_engine}/src/nodes/node_arena.omg as nodes;
@@ -25,6 +26,9 @@ public data Exit {
 
 public data Level {
     portal: Exit;
+    life: |life_stones|::State;
+    recall: bool;
+    defeated: f32;
     ceilings: [Ceiling; 32];
     ceiling_count: u64;
     scene: |nodes|::NodeArena;
@@ -95,7 +99,7 @@ public machine load(level: @mutable Level, arena: @mutable |sprites|::SpriteAren
 
     machine record(level: @mutable Level, arena: @mutable |sprites|::SpriteArena, pool: @mutable [u32], bytes: @[u8], at: u64) -> bool terminates? {
         transition {
-            at == bytes.length && level.player.index > 0 && level.objects.pending == 0 && complete(@level.encounter) -> {
+            at == bytes.length && level.player.index > 0 && level.objects.pending == 0 && complete(@level.encounter) && |life_stones|::bind(@mutable level.life, @mutable level.scene) -> {
                 mutable eye: |nodes|::Node;
                 let handle: |nodes|::NodeHandle = |nodes|::insert(@mutable level.scene, eye);
                 level.eye = handle;
@@ -122,6 +126,19 @@ public machine load(level: @mutable Level, arena: @mutable |sprites|::SpriteAren
         let z: f32 = signed(word(bytes, at + 12));
         let end: u64 = at + 14 + (w as u64) * (h as u64) * 4;
         transition {
+            kind == 17 && level.objects.pending == 0 -> {
+                let stone: |life_stones|::Stone = |life_stones|::Stone {
+                    x: |floats|::F32::from_u16(h),
+                    y: |floats|::F32::from_u16(word(bytes, at + 6)),
+                    spawn_x: |floats|::F32::from_u16(word(bytes, at + 8)),
+                    spawn_y: |floats|::F32::from_u16(word(bytes, at + 10))
+                };
+                transition stone.spawn_x <= level.width - 64.0 && stone.spawn_y <= level.height
+                    && |life_stones|::add(@mutable level.life, w as u64, stone) {
+                    true -> record(level, arena, pool, bytes, at + 14),
+                    false -> false
+                }
+            },
             (kind == 14 || kind == 15) && level.objects.pending == 0 -> {
                 let low: Point = Point { x: |floats|::F32::from_u16(w), y: |floats|::F32::from_u16(h) };
                 let high: Point = Point { x: |floats|::F32::from_u16(word(bytes, at + 6)), y: |floats|::F32::from_u16(word(bytes, at + 8)) };
@@ -153,7 +170,7 @@ public machine load(level: @mutable Level, arena: @mutable |sprites|::SpriteAren
                 level.encounter.marker_y = |floats|::F32::from_u16(word(bytes, at + 12));
                 transition { _ -> record(level, arena, pool, bytes, at + 14) }
             },
-            scale > 0.0 && end <= bytes.length && end > at + 14 && kind >= 1 && kind <= 13 && kind != 11 && ((kind == 1) == (level.scene.count == 0)) -> {
+            scale > 0.0 && end <= bytes.length && end > at + 14 && ((kind >= 1 && kind <= 13 && kind != 11) || kind == 16) && ((kind == 1) == (level.scene.count == 0)) -> {
                 let sprite: |sprites|::SpriteHandle = |sprites|::upload(arena, pool, w, h, @bytes[at + 14..end]);
                 mutable node: |nodes|::Node;
                 node.sprite = sprite;
@@ -174,6 +191,7 @@ public machine load(level: @mutable Level, arena: @mutable |sprites|::SpriteAren
 machine spawn(level: @mutable Level, node: |nodes|::Node, kind: u16, width: f32) -> bool terminates? {
     transition {
         kind >= 12 && level.objects.pending != 0 -> false,
+        kind == 16 -> |life_stones|::texture(@mutable level.life, node.sprite),
         kind == 13 -> |scrappy|::add_page(@mutable level.encounter, node.sprite),
         kind == 12 && level.encounter.actor.index == 0 -> {
             level.encounter.actor = |nodes|::insert(@mutable level.scene, node);
@@ -249,24 +267,18 @@ public machine resume(level: @mutable Level, profile: u64, saved_x: u16) termina
 }
 
 public machine restore(level: @mutable Level, profile: u64, saved_x: u16, joined: bool) terminates? {
+    load_profile(level, profile, saved_x, joined, 0);
+}
+
+public machine load_profile(level: @mutable Level, profile: u64, saved_x: u16, joined: bool, checkpoint: u64) terminates? {
     level.profile = profile;
-    level.punch = false;
-    level.attacking = false;
-    level.attack_time = 0.0;
     mutable start: |interactions|::Player;
     |interactions|::update(@mutable level.objects, @mutable level.scene, start, 0.0, true);
-    level.position = match saved_x == 0 {
+    let target: Point = match saved_x == 0 {
         true -> level.spawn,
         false -> Point { x: |floats|::F32::from_u16(saved_x), y: 0.0 }
     };
-    level.left = false;
-    level.right = false;
-    level.jump = false;
-    level.velocity_y = 0.0;
-    level.grounded = false;
-    let floor: f32 = ground(level, level.position.x) + 176.0;
-    |scrappy|::reset(@mutable level.encounter, joined, level.position.x, floor);
-    tick(level, 0.0);
+    place_party(level, target, checkpoint, joined);
     let player: u64 = level.player.index;
     transition player > 0 && player < 4096 {
         true -> { level.scene.nodes[player].flip_x = false; },
@@ -276,6 +288,42 @@ public machine restore(level: @mutable Level, profile: u64, saved_x: u16, joined
 
 // Physics uses full logical pixels. The scene uses half-resolution artwork.
 public machine tick(level: @mutable Level, dt: f32) terminates? {
+    transition {
+        level.life.health == 0 && level.defeated + dt < 1.5 -> { level.defeated = level.defeated + dt; },
+        level.life.health == 0 || level.recall -> respawn(level),
+        _ -> move_player(level, dt)
+    }
+}
+
+machine respawn(level: @mutable Level) terminates? {
+    let id: u64 = level.life.checkpoint;
+    let target: Point = match id > 0 && id < 3 && level.life.stones[id].spawn_x > 0.0 {
+        true -> Point { x: level.life.stones[id].spawn_x, y: level.life.stones[id].spawn_y },
+        false -> level.spawn
+    };
+    let joined: bool = level.encounter.joined;
+    place_party(level, target, id, joined);
+}
+
+machine place_party(level: @mutable Level, target: Point, checkpoint: u64, joined: bool) terminates? {
+    let floor: f32 = ground(level, target.x) + 176.0;
+    level.position = target;
+    level.recall = false;
+    level.defeated = 0.0;
+    level.grounded = false;
+    level.velocity_y = 0.0;
+    level.jump = false;
+    level.punch = false;
+    level.attacking = false;
+    level.attack_time = 0.0;
+    level.left = false;
+    level.right = false;
+    |life_stones|::reset(@mutable level.life, checkpoint);
+    |scrappy|::reset(@mutable level.encounter, joined, target.x, floor);
+    move_player(level, 0.0);
+}
+
+machine move_player(level: @mutable Level, dt: f32) terminates? {
     let dx: f32 = match level.encounter.active || level.left == level.right {
         true -> 0.0,
         false -> match level.left { true -> -600.0, false -> 600.0 }
@@ -297,6 +345,7 @@ public machine tick(level: @mutable Level, dt: f32) terminates? {
     level.jump = false;
     sync(level, dx);
     interact(level, dt);
+    |life_stones|::tick(@mutable level.life, @mutable level.scene, x, level.position.y, dt, level.encounter.joined);
 }
 
 machine ceiling(level: @Level, x: f32, i: u64) -> f32 terminates? {

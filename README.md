@@ -115,17 +115,24 @@ resets on map entry.
 Continue right to meet Scrappy. Movement pauses during the encounter.
 Lines advance automatically, or press Enter or Space to advance a line.
 After joining, Scrappy follows Squally and the party notice points toward
-town. Leaving during the scene restarts
-it on return. Escape and window close save recruitment and zone progress.
+town. Leaving during the scene restarts it on return.
+Escape and window close save recruitment and zone progress.
 Existing SQP1 saves load without Scrappy and upgrade to SQP2 on the first
 save after recruitment or crossing into Zone 1-1. If an older save starts beyond the trigger, walk
 back toward the center of the map to meet Scrappy.
 
 Walk right through the east edge of Zone 1-0 to reach the main spawn
 of Zone 1-1. This is a one-way transition. The second zone includes the
-terrain, waterfall layers, foreground trees and life stone artwork.
-Life stone interactions, the hacking tutorial and training battle are
-pending. The exit to Zone 1-2 remains locked.
+terrain, waterfall layers, foreground trees and two life stones. The
+hacking tutorial and training battle are pending. The exit to Zone 1-2
+remains locked.
+
+Walking into a life stone restores party health, loops the healing effect
+and saves its linked spawn immediately. The next stone replaces the
+checkpoint. Normal saves keep the checkpoint and update the position
+used by Continue. Press R to return to the last stone in this build.
+The automatic 1.5-second respawn delay is tested at zero health.
+The current playable zones do not yet inflict damage.
 
 Omega interpolates part positions, scales and shortest-arc rotations
 into a contiguous span of nodes. The title uses a mirrored, half-speed
@@ -146,4 +153,4 @@ landing, camera bounds, respawn, save validation, clip changes, looping,
 rotated pixels and tutorial interactions. The Windows smoke test runs with
 isolated packs and saves. It exercises menu paths, slot isolation, restoration across launches,
 write failure and retry, damaged saves, deletion, slot reuse, recruitment
-and zone transitions.
+zone transitions, automatic checkpoint saves and recall after relaunch.
