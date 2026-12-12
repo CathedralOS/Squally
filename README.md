@@ -247,6 +247,12 @@ Outside a match, R returns from any challenge room to Sarude.
 The moon door leads back to the guild stairs. All four lessons use
 fixed deals. Sarude's match, pickpocketing and town access are pending.
 
+The headless match engine in `squally/src/duel.omg` handles Sarude's
+generated deck and Squally's starter equipment. Run
+`omega run --tests squally/build.omg` to exercise the deal, replacements,
+special cards, alternating turns, round cleanup and match results.
+The Windows board still uses the four fixed lessons.
+
 After the orc fight, saves use SQP3. They preserve the dummy and orc
 victories, the checkpoint in each forest zone and the current map,
 including the guild and gauntlet rooms. Beating Alder upgrades the slot
