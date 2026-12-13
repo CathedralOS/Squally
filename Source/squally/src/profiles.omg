@@ -56,6 +56,7 @@ public data Slot [copy] {
     water_spell: bool;
     cow: bool;
     high_ledge: bool;
+    shaman_loot: u16;
     chamber_drops: u8;
     hall_vase_mana: u8;
     hall_vase_coins: u8;
@@ -80,14 +81,15 @@ use src/Objects/Platformer/ItemPools/PocketPools/EndianForest/PocketPoolEFGeneri
 // SQP1 identifies the first forest map. Zero is reserved for an empty slot.
 // Store whole logical pixels and a one's complement to detect damaged records.
 // SQPK separates the totem unlock from the presence of saved vitals.
-// Any three of the four forest parties put Squally over 160 XP.
+// Any three early parties or the shamans and one earlier party grant rank 3.
 machine third_rank(
     trail: bool,
     bank: bool,
     falls: bool,
-    riders: bool
+    riders: bool,
+    shamans: bool
 ) -> bool {
-    (trail && bank && (falls || riders)) || (falls && riders && (trail || bank))
+    (shamans && (trail || bank || falls || riders)) || (trail && bank && (falls || riders)) || (falls && riders && (trail || bank))
 }
 
 machine within_caps(
@@ -104,6 +106,7 @@ machine extended_size(
     progress: Slot
 ) -> u64 {
     match {
+        progress.shaman_loot != 0 -> 92,
         progress.zone == 27 || progress.chamber_drops != 0 -> 88,
         progress.hall_vase_mana != 0 || progress.hall_vase_coins != 0 -> 86,
         progress.hall_puzzle != 0 -> 82,
@@ -284,7 +287,7 @@ public machine encode(
     bytes[7] = 255 - bytes[5];
     // SQPC adds the current town room (zero outside town) and TalkToQueen.
     transition {
-        vitals(progress) && (progress.vase > 2 || !progress.queen || !progress.troll || !within_caps(progress.hp, progress.mp, third_rank(progress.trail_cleared, progress.bank_loot != 0, progress.waterfall_loot != 0, progress.riders != 0))) -> {
+        vitals(progress) && (progress.vase > 2 || !progress.queen || !progress.troll || !within_caps(progress.hp, progress.mp, third_rank(progress.trail_cleared, progress.bank_loot != 0, progress.waterfall_loot != 0, progress.riders != 0, progress.shaman_loot != 0))) -> {
             write_tag(bytes, "----");
             transition {
                 _ -> 0
@@ -738,7 +741,7 @@ machine hall_record(
     let coins: u8 = progress.hall_vase_coins;
     write_tag(bytes, "----");
     transition {
-        size > bytes.length || (progress.chamber_drops & (progress.chamber_drops / 16)) != 0 || progress.hall_ious > 7 || (mana & coins) != 0 || (progress.hall_puzzle != 0 && !|puzzle_pool|::valid(progress.hall_puzzle)) ->
+        size > bytes.length || (progress.shaman_loot != 0 && !|drops|::valid(progress.shaman_loot)) || (progress.chamber_drops & (progress.chamber_drops / 16)) != 0 || progress.hall_ious > 7 || (mana & coins) != 0 || (progress.hall_puzzle != 0 && !|puzzle_pool|::valid(progress.hall_puzzle)) ->
             0,
         _ -> {
             bytes[76] = flags;
@@ -776,12 +779,26 @@ machine hall_record(
                                     bytes[84] = 255 - mana;
                                     bytes[85] = 255 - coins;
                                     transition {
-                                        size == 88 && bytes.length >= 88 -> {
+                                        size >= 88 && bytes.length >= 88 -> {
                                             bytes[86] = progress.chamber_drops;
                                             bytes[87] = 255 - bytes[86];
-                                            write_tag(bytes, "SQH4");
                                             transition {
-                                                _ -> x
+                                                size == 92 && bytes.length >= 92 -> {
+                                                    bytes[88] = (progress.shaman_loot % 256) as u8;
+                                                    bytes[89] = (progress.shaman_loot / 256) as u8;
+                                                    bytes[90] = 255 - bytes[88];
+                                                    bytes[91] = 255 - bytes[89];
+                                                    write_tag(bytes, "SQH5");
+                                                    transition {
+                                                        _ -> x
+                                                    }
+                                                },
+                                                _ -> {
+                                                    write_tag(bytes, "SQH4");
+                                                    transition {
+                                                        _ -> x
+                                                    }
+                                                }
                                             }
                                         },
                                         _ -> {
@@ -832,6 +849,7 @@ public machine record_size(
         tag == "SQPZ" -> 78,
         tag == "SQH1" -> 80,
         tag == "SQH2" -> 82,
+        tag == "SQH5" -> 92,
         tag == "SQH4" -> 88,
         tag == "SQH3" -> 86,
         _ -> 0
@@ -962,7 +980,11 @@ public machine decode(
                             32 -> 3,
                             _ -> 0
                         },
-                        chamber_drops: match bytes.length == 88 {
+                        shaman_loot: match bytes.length == 92 {
+                            true -> shaman_mask(bytes),
+                            false -> 0
+                        },
+                        chamber_drops: match bytes.length >= 88 {
                             true -> bytes[86],
                             false -> 0
                         },
@@ -1101,6 +1123,7 @@ public machine decode(
                         high_ledge: false,
                         falls_puzzle: 0,
                         chiron: 0,
+                        shaman_loot: 0,
                         chamber_drops: 0,
                         hall_vase_mana: 0,
                         hall_vase_coins: 0,
@@ -1169,6 +1192,7 @@ public machine decode(
                 high_ledge: false,
                 falls_puzzle: 0,
                 chiron: 0,
+                shaman_loot: 0,
                 chamber_drops: 0,
                 hall_vase_mana: 0,
                 hall_vase_coins: 0,
@@ -1209,7 +1233,10 @@ machine valid_progress(
         || @bytes[0..4] == "SQPJ" || @bytes[0..4] == "SQPK" || @bytes[0..4] == "SQPL" || @bytes[0..4] == "SQPM" || @bytes[0..4] == "SQPN" || @bytes[0..4] == "SQPO"
         || @bytes[0..4] == "SQPP" || @bytes[0..4] == "SQPQ" || @bytes[0..4] == "SQPR" || @bytes[0..4] == "SQPS" || @bytes[0..4] == "SQPT" || @bytes[0..4] == "SQPU"
         || @bytes[0..4] == "SQPV" || @bytes[0..4] == "SQPW" || @bytes[0..4] == "SQPX" || @bytes[0..4] == "SQPY" || @bytes[0..4] == "SQPZ" || @bytes[0..4] == "SQH1"
-        || @bytes[0..4] == "SQH2" || @bytes[0..4] == "SQH3" || @bytes[0..4] == "SQH4") && (rooms == 0 || valid_challenges(rooms, (bytes[10] & 64) != 0))
+        || @bytes[0..4] == "SQH2" || @bytes[0..4] == "SQH3" || @bytes[0..4] == "SQH4" || @bytes[0..4] == "SQH5") && (rooms == 0 || valid_challenges(
+        rooms,
+        (bytes[10] & 64) != 0
+    ))
 }
 
 machine valid_header(
@@ -1283,6 +1310,14 @@ machine temple_mask(
     (bytes[68] as u16) | ((bytes[69] as u16) * 256)
 }
 
+machine shaman_mask(
+    bytes: @[u8]
+) -> u16
+    requires bytes.length >= 92
+{
+    (bytes[88] as u16) | ((bytes[89] as u16) * 256)
+}
+
 machine rider_mask(
     bytes: @[u8]
 ) -> u16
@@ -1317,8 +1352,13 @@ machine hall_record_valid(
                 bytes.length >= 86 ->
                     (bytes[80] == 0 || |puzzle_pool|::valid(bytes[80])) && bytes[81] == 255 - bytes[80] && (bytes[82] & bytes[83]) == 0 && bytes[84] == 255 - bytes[82]
                         && bytes[85] == 255 - bytes[83] && match {
-                        bytes.length == 88 ->
-                            @bytes[0..4] == "SQH4" && (bytes[86] != 0 || (flags & 64) != 0) && (bytes[86] & (bytes[86] / 16)) == 0 && bytes[87] == 255 - bytes[86],
+                        bytes.length >= 88 ->
+                            (bytes[86] & (bytes[86] / 16)) == 0 && bytes[87] == 255 - bytes[86] && match {
+                                bytes.length == 92 ->
+                                    @bytes[0..4] == "SQH5" && |drops|::valid(shaman_mask(bytes)) && bytes[90] == 255 - bytes[88] && bytes[91] == 255 - bytes[89],
+                                bytes.length == 88 -> @bytes[0..4] == "SQH4" && (bytes[86] != 0 || (flags & 64) != 0),
+                                _ -> false
+                            },
                         bytes.length == 86 -> @bytes[0..4] == "SQH3" && (bytes[82] != 0 || bytes[83] != 0),
                         _ -> false
                     },
@@ -1327,7 +1367,7 @@ machine hall_record_valid(
             },
         _ -> false
     };
-    payload && (bytes.length == 88 || flags < 64) && bytes[77] == 255 - flags && (bytes[48] & 128) != 0
+    payload && (bytes.length >= 88 || flags < 64) && bytes[77] == 255 - flags && (bytes[48] & 128) != 0
 }
 
 machine valid_temple(
@@ -1404,7 +1444,8 @@ machine valid_rewards(
                                     (bytes[24] & 4) != 0,
                                     bank_mask(bytes) != 0,
                                     waterfall_mask(bytes) != 0,
-                                    bytes.length >= 76 && rider_mask(bytes) != 0
+                                    bytes.length >= 76 && rider_mask(bytes) != 0,
+                                    bytes.length == 92
                                 )
                             ) && bytes[36] == 255 - bytes[34] && bytes[37] == 255 - bytes[35] && bytes[40] == 255 - bytes[38] && bytes[41] == 255 - bytes[39],
                         bytes.length == 38 ->

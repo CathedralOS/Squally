@@ -89,7 +89,7 @@ Start-Process ./Source/squally/build/omega-program.exe -WorkingDirectory ./Sourc
 ```
 
 The app reads `title.rgba`, `save-select.rgba`, `squally.sqa`, `dummy.sqa`, `orc.sqa`,
-`troll.sqa`, `guano.sqa`, `ogre.sqa`, `warrior.sqa`, `goblin.sqa`,
+`troll.sqa`, `guano.sqa`, `ogre.sqa`, `warrior.sqa`, `goblin.sqa`, `shaman.sqa`,
 `zone-1-0.sqm`, `zone-1-1.sqm`, `zone-1-2.sqm`, `zone-1-3.sqm`, `mages-guild.sqm`,
 `gauntlet-entrance.sqm`, `gauntlet-1.sqm`, `gauntlet-2.sqm`, `gauntlet-3.sqm`,
 `gauntlet-4.sqm`, `mages-prison.sqm`, `elbridge.sqm`, `gramps.sqm`,
@@ -648,11 +648,23 @@ the down arrow to return to the gallery. Both crossings preserve HP
 and MP. The clay and gray vases on the lower floor use the same drop
 pool as the wind hall.
 
-Punch the empty cage between the two doors to break it. It contains no
-animal and resets when you reenter. The shamans, chest and access to
-the higher ledge are pending.
-The up-arrow door stays closed until the shaman encounter is implemented.
-The wind hall enemies and treasure passage are also pending.
+Walk east to fight the two Goblin Shamans. Each has 17 HP and 37 MP.
+Choose a target with Left or Right. Press Space to punch or F to use
+Pound. The shamans take turns responding. Curse of Tongues costs 6 MP
+and stops Squally’s turn for six seconds. Press Tab, type NOP and press
+Enter to skip the speed penalty for the rest of that cast. The timer
+pauses while the editor is open.
+
+While the curse is still active, including after an edit, the shamans
+can spend 9 MP on Shadow Bolt for 4–6 damage. Let the curse expire
+before attacking again to encourage another curse instead. A shaman
+without enough mana can slash for 3–5 damage. Victory awards 75 XP
+at level 2 or 60 at level 3, plus a single forest loot roll.
+
+After the fight the up-arrow door opens. Travel beyond it, the chest
+and access to the higher ledge are pending. Punch the empty cage between
+the doors to break it. It resets on reentry. The wind hall enemies and
+treasure passage are also pending.
 
 Walking into the potion totem unlocks Quick Potion for this profile.
 Click the flask in the upper left or press P outside combat. The game
@@ -751,8 +763,9 @@ The completed shrine allows replays without another award.
 
 Winning the waterfall battle writes a 48-byte SQPR record. Bytes
 44–45 hold the little-endian drop roll and bytes 46–47 its complement.
-Byte 42 can be zero if the shrine is still unsolved. Any three of the four forest
-party victories give Squally enough XP for level 3.
+Byte 42 can be zero if the shrine is still unsolved. Any three of the four
+earlier forest party victories give Squally enough XP for level 3, as does
+beating the shamans and one earlier party.
 Loading an earlier record leaves the waterfall encounter available.
 
 Room 10 identifies Merlin’s sanctum. The permanent Water Spellbook
@@ -830,6 +843,11 @@ record mana and the high four record IOUs for objects 902, 903, 910 and
 911 in that order. Byte 87 holds the complement. Returning without a
 drop restores the shortest compatible record for existing progress.
 
+Defeating both shamans writes SQH5 (92 bytes). Bytes 88–89 hold the
+little-endian forest reward roll and bytes 90–91 its complement.
+The roll restores the open door and the party’s materials and IOUs.
+Earlier profiles start with the shamans undefeated.
+
 The lower wind tunnel, drops from the upper street, the docks,
 the rest of Sullen Forest, the rest of Elriel’s quest,
 the palace’s other exits, wind editing, foreground cells with
@@ -842,7 +860,7 @@ into a contiguous span of nodes. The title uses a mirrored, half-speed
 Idle with a wooden wand. In the forest, Jump plays while rising. Idle or
 Walk resumes on descent. SQAS adds Swim and SwimVertical to the four
 SQA2 clips and shares their part order. SQAC adds AttackPunch for combat.
-SQAT extends that rig with ThrowItem. The orc, troll, ogre and mounted
+SQAT extends that rig with ThrowItem. The orc, troll, ogre, shaman and mounted
 goblin use SQA3 to change draw order between clips while reusing part
 textures. The importer resolves each SCML file ID within its folder
 before assigning a shared texture index to the rider and mount.
@@ -885,7 +903,7 @@ audio, inventory and other menu destinations are pending.
 
 The Omega tests cover profile selection, map decoding, slopes, jump and
 landing, camera bounds, respawn, save validation, clip changes, looping,
-rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 292 scenarios.
+rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 294 scenarios.
 A nonzero exit identifies the failed trip. Codes 1000–1005 indicate a setup,
 startup probe or cleanup failure. Each run uses
 isolated packs and saves. It exercises menu paths, slot isolation, restoration across launches,
@@ -993,6 +1011,8 @@ Trips 285–288 smash the upper pair, reload the profile and verify that
 mixed mana and IOU claims survive another punch and recall.
 Trips 289–292 enter the shaman chamber, restart, return to the gallery,
 reenter and punch a vase with a saved IOU claim.
+Trips 293–294 edit Curse of Tongues, defeat both shamans, check the
+autosave and walk past the encounter after a restart with the same loot.
 Temple road trips test dialogue movement locks, stone activation, autosave
 and local recall after a restart. The rear passage trips check both
 bridge endpoints, the IOU autosave, reloading and recall across layers.
