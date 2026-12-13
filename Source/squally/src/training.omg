@@ -6,6 +6,8 @@ use src/Scenes/Platformer/Level/Combat/Attacks/Debuffs/SiphonLife/SiphonLife.omg
 use src/Scenes/Platformer/Level/Combat/Attacks/Debuffs/CurseOfTongues/CurseOfTongues.omg as tongues;
 use src/Objects/Platformer/Combat/Projectiles/ShadowBolt/ShadowBolt.omg as shadow_bolt;
 use src/Scenes/Platformer/Level/Combat/Attacks/Buffs/Haste/Haste.omg as haste;
+use src/Scenes/Platformer/Level/Combat/Attacks/Debuffs/HotPotato/HotPotato.omg as hot;
+use src/Scenes/Platformer/Components/Entities/Enemies/Combat/EndianForest/OrcSwordsmanCombatBehavior.omg as swords;
 use src/hacker_mode.omg as hacking;
 use {squally_engine}/src/rendering/sprites.omg;
 use {squally_engine}/src/nodes/node_arena.omg as nodes;
@@ -27,6 +29,8 @@ public data Battle {
     goblins: bool;
     shamans: bool;
     sentries: bool;
+    swordsmen: bool;
+    patrol: |swords|::Patrol;
     casting_haste: bool;
     bolt: bool;
     flight: |shadow_bolt|::Flight;
@@ -119,7 +123,7 @@ public machine complete(
         b.orc -> b.loaded == 15 && b.lanterns == 2,
         _ -> b.loaded == 14
     };
-    (b.loaded == 0 && b.x == 0.0) || (ready && b.x > b.right && b.right > b.left && b.top > b.bottom)
+    (b.loaded == 0 && b.x == 0.0) || (ready && ((b.swordsmen && b.x < b.left) || (!b.swordsmen && b.x > b.right)) && b.right > b.left && b.top > b.bottom)
 }
 
 public machine bind(
@@ -240,7 +244,8 @@ public machine animate_ally(
         true -> {
             let speed: f32 = match {
                 b.shamans && (b.ally.attacking || (b.cast && b.ally_cast && !airborne(b))) -> 1.25,
-                ((b.waterfall || (b.sentries && !b.axe)) && b.ally.attacking) || (b.goblins && (b.ally.attacking || (b.cast && b.ally_cast))) -> 1.15,
+                ((b.swordsmen || b.waterfall || (b.sentries && !b.axe)) && b.ally.attacking) || (b.goblins && (b.ally.attacking || (b.cast && b.ally_cast))) ->
+                    1.15,
                 _ -> 1.0
             };
             let remaining: f32 = b.counter * speed;
@@ -264,7 +269,7 @@ public machine animate_ally(
                 b.ally.hp == 0 -> 3,
                 b.sentries && b.axe -> 1,
                 b.sentries && b.cast && !b.casting_haste && b.ally.selected && b.pulses == 0 -> 4,
-                (((b.goblins || b.shamans) && b.ally_cast) || (!b.goblins && !b.shamans && !b.sentries && b.ally.selected)) && b.cast && !airborne(b) && b.pulses == 0 ->
+                (((b.swordsmen || b.goblins || b.shamans) && b.ally_cast) || (!b.swordsmen && !b.goblins && !b.shamans && !b.sentries && b.ally.selected)) && b.cast && !airborne(b) && b.pulses == 0 ->
                     1,
                 b.ally.attacking -> 2,
                 b.fortitude > 15.0 -> 1,
@@ -300,7 +305,7 @@ public machine animate(
             let remaining: f32 = match {
                 b.ally.attacking || b.axe -> 0.0,
                 b.sentries -> b.counter * |haste|::speed(b.buff_time, b.weakened),
-                b.warrior || b.goblins -> b.counter * 1.15,
+                b.swordsmen || b.warrior || b.goblins -> b.counter * 1.15,
                 b.party -> b.counter * 1.25,
                 b.troll -> b.counter * 1.15,
                 _ -> b.counter
@@ -319,7 +324,7 @@ public machine animate(
             };
             let raw: u16 in |numeric|::Saturating = |floats|::U16::from_f32((0.5 - b.timer) * 46.0);
             let frame: u16 = raw as - |numeric|::Saturating;
-            let throwing: bool = !b.casting_haste && !b.shamans && !b.goblins && (b.orc || b.troll || b.party) && b.cast && b.pulses == 0;
+            let throwing: bool = !b.swordsmen && !b.casting_haste && !b.shamans && !b.goblins && (b.orc || b.troll || b.party) && b.cast && b.pulses == 0;
             let t: f32 = match throwing {
                 true -> (0.95 - b.timer) / 0.95,
                 false -> 0.0
@@ -353,7 +358,7 @@ public machine animate(
             projectile(b, scene, fx);
             let clip: u64 = match {
                 b.hp == 0 -> 3,
-                (b.goblins || b.shamans) && b.cast && !b.ally_cast && !airborne(b) && b.pulses == 0 -> 1,
+                (b.swordsmen || b.goblins || b.shamans) && b.cast && !b.ally_cast && !airborne(b) && b.pulses == 0 -> 1,
                 b.sentries && b.casting_haste -> 1,
                 b.axe && !b.sentries -> 1,
                 (b.warrior || b.sentries) && !b.ally.selected && throwing && b.timer > 0.15 -> 4,
@@ -367,7 +372,7 @@ public machine animate(
                 b.sentries && remaining > 0.0 -> |haste|::speed(b.buff_time, b.weakened),
                 b.sentries && b.casting_haste -> 1.15,
                 b.axe -> 1.5,
-                b.goblins || (b.warrior && remaining > 0.0) -> 1.15,
+                b.swordsmen || b.goblins || (b.warrior && remaining > 0.0) -> 1.15,
                 b.party && remaining > 0.0 -> 1.25,
                 _ -> 1.0
             };
@@ -539,6 +544,8 @@ public machine reset(
     b: @mutable Battle,
     won: bool
 ) {
+    mutable patrol: |swords|::Patrol;
+    b.patrol = patrol;
     b.won = won;
     b.loot = match won {
         true -> b.loot,
@@ -602,6 +609,7 @@ machine ally_limit(
     ensures result > 0
 {
     match {
+        b.swordsmen -> 18,
         b.sentries -> 23,
         b.goblins || b.shamans -> 17,
         b.warrior || b.waterfall -> 38,
@@ -616,6 +624,7 @@ machine maximum(
 {
     match {
         b.goblins || b.shamans -> 17,
+        b.swordsmen -> 18,
         b.sentries -> 16,
         b.warrior -> 23,
         b.party -> 20,
@@ -648,7 +657,7 @@ public machine approach(
                 false -> 0.0
             };
             b.buff_time = match {
-                b.goblins || b.shamans || b.sentries -> 0.0,
+                b.swordsmen || b.goblins || b.shamans || b.sentries -> 0.0,
                 b.warrior -> 16.0,
                 b.party -> 12.0,
                 b.troll -> 16.0,
@@ -737,6 +746,17 @@ public machine input(
     };
     transition {
         !b.active || b.item.remaining > 0.0 || (b.hp == 0 && b.ally.hp == 0) || b.counter > 0.0 || (b.cast && b.reversed) -> {},
+        b.swordsmen && b.open && key == 13 && b.typed == 3 -> {
+            b.patrol.player.reversed = true;
+            b.open = false;
+        },
+        b.swordsmen && b.open && key != 9 && key != 27 -> {
+            b.typed = |hacking|::edit(b.typed, key, 73, 78, 67);
+        },
+        b.swordsmen && (key == 9 || key == 27) -> {
+            b.open = !b.open && key == 9 && !b.cast && b.punch == 0.0 && b.patrol.player.remaining > 0 && !b.patrol.player.reversed;
+            b.typed = 0;
+        },
         (b.troll || b.party) && editable && !b.cast && b.punch == 0.0 && (key == 9 || key == 27) -> {
             b.open = !b.open && key == 9;
             b.typed = 0;
@@ -798,6 +818,7 @@ public machine tick(
         _ -> 0.0
     };
     b.item.impact = false;
+    tick_patrol(b, dt);
     b.fortitude = match {
         !b.active || b.open -> b.fortitude,
         b.fortitude > dt -> b.fortitude - dt,
@@ -883,6 +904,7 @@ machine respond(
         b.hp == 0 && b.ally.hp == 0 -> {
             b.timer = 0.6;
         },
+        b.swordsmen -> patrol_response(b),
         b.sentries && b.hp > 0 && b.leader_mp >= 8 -> {
             b.leader_mp = b.leader_mp - 8;
             b.casting_haste = true;
@@ -1032,6 +1054,7 @@ machine party_turn(
         b.punch > 0.0 -> {
             b.punch = 0.0;
             let hit: u16 = ally_hit(b);
+            pass_to_target(b);
             b.ally.hp = match {
                 !b.ally.selected -> b.ally.hp,
                 b.ally.hp > hit -> b.ally.hp - hit,
@@ -1047,6 +1070,11 @@ machine party_turn(
         },
         b.cast && b.timer > dt -> {
             b.timer = b.timer - dt;
+        },
+        b.swordsmen && b.cast -> {
+            b.cast = false;
+            b.timer = 0.0;
+            |hot|::apply(@mutable b.patrol.player);
         },
         b.casting_haste -> {
             b.cast = false;
@@ -1088,6 +1116,19 @@ machine party_turn(
         },
         b.counter > dt -> {
             b.counter = b.counter - dt;
+        },
+        b.swordsmen && b.counter > 0.0 -> {
+            b.counter = 0.0;
+            let strike: u16 = |swords|::slash(@mutable b.patrol);
+            b.damage = match {
+                b.healing > 0 && strike > 0 -> strike - 1,
+                b.damage == 1 && strike < 65535 -> strike + 1,
+                _ -> strike
+            };
+            b.healing = 0;
+            b.patrol.weave = 0.1;
+            pass_to_player(b);
+            b.ally.attacking = false;
         },
         b.counter > 0.0 -> {
             b.counter = 0.0;
@@ -1222,6 +1263,7 @@ public machine overlay(
                 },
                 b.counter > 0.0 || b.item.remaining > 0.0 -> {},
                 cursed(b) -> |hacking|::draw(pixels, arena, pool, b.textures[1], 88, 414),
+                b.swordsmen && b.cast -> |hacking|::draw(pixels, arena, pool, b.textures[1], 88, 414),
                 b.casting_haste || (b.shamans && b.cast) -> {},
                 b.cast && b.reversed -> |hacking|::draw(pixels, arena, pool, b.textures[9], 330, 458),
                 b.cast && b.taught -> |hacking|::draw(pixels, arena, pool, b.textures[1], 88, 414),
@@ -1303,6 +1345,7 @@ public machine overlay(
         terminates?
     {
         ally_status(b, pixels, arena, pool);
+        patrol_status(b, pixels, arena, pool);
         transition b.troll || b.party {
             true -> {
                 |hacking|::draw(pixels, arena, pool, b.textures[24], 18, 16);
@@ -1317,6 +1360,34 @@ public machine overlay(
                         let raw: u16 in |numeric|::Saturating = |floats|::U16::from_f32(b.buff_time + 0.999);
                         let seconds: u16 = raw as - |numeric|::Saturating;
                         pips(b.textures[26], pixels, arena, pool, seconds as u32, 0, 656, 94);
+                    },
+                    false -> {}
+                }
+            },
+            false -> {}
+        }
+    }
+
+    machine patrol_status(
+        b: @Battle,
+        pixels: @mutable [u32],
+        arena: @|sprites|::SpriteArena,
+        pool: @[u32]
+    )
+        terminates?
+    {
+        transition b.swordsmen {
+            true -> {
+                pips(b.textures[26], pixels, arena, pool, b.patrol.leader.remaining as u32, 0, 656, 65);
+                pips(b.textures[26], pixels, arena, pool, b.patrol.ally.remaining as u32, 0, 656, 160);
+                transition b.patrol.player.remaining > 0 {
+                    true -> {
+                        let icon: |sprites|::SpriteHandle = match b.patrol.player.reversed {
+                            true -> b.textures[22],
+                            false -> b.textures[21]
+                        };
+                        |hacking|::draw(pixels, arena, pool, icon, 330, 74);
+                        pips(b.textures[26], pixels, arena, pool, b.patrol.player.remaining as u32, 0, 344, 105);
                     },
                     false -> {}
                 }
@@ -1478,6 +1549,92 @@ machine resolve_bolt(
             b.turns = (b.turns % 3 + 1) % 3;
             b.bolt = false;
             b.cast = false;
+        },
+        false -> {}
+    }
+}
+
+machine patrol_response(
+    b: @mutable Battle
+) {
+    let ally: bool = b.ally.hp > 0 && (b.hp == 0 || b.ally.next_turn);
+    let mana: u16 = match ally {
+        true -> b.ally_mp,
+        false -> b.leader_mp
+    };
+    b.ally.next_turn = !ally;
+    transition mana >= 5 && |swords|::can_cast(@b.patrol, mana) {
+        true -> {
+            b.cast = true;
+            b.ally_cast = ally;
+            b.timer = |swords|::cast_time();
+            transition ally {
+                true -> {
+                    b.ally_mp = mana - 5;
+                },
+                false -> {
+                    b.leader_mp = mana - 5;
+                }
+            }
+        },
+        false -> {
+            b.ally.attacking = ally;
+            b.counter = |swords|::slash_time();
+        }
+    }
+}
+
+machine pass_to_target(
+    b: @mutable Battle
+) {
+    transition {
+        !b.swordsmen -> {},
+        b.ally.selected -> |hot|::transfer(@mutable b.patrol.player, @mutable b.patrol.ally),
+        _ -> |hot|::transfer(@mutable b.patrol.player, @mutable b.patrol.leader)
+    }
+}
+
+machine pass_to_player(
+    b: @mutable Battle
+) {
+    transition b.ally.attacking {
+        true -> |hot|::transfer(@mutable b.patrol.ally, @mutable b.patrol.player),
+        false -> |hot|::transfer(@mutable b.patrol.leader, @mutable b.patrol.player)
+    }
+}
+
+machine tick_patrol(
+    b: @mutable Battle,
+    dt: f32
+) {
+    b.patrol.helper_damage = 0;
+    transition b.active && b.swordsmen && !b.open {
+        true -> {
+            |swords|::follow_up(@mutable b.patrol, dt);
+            b.hp = |hot|::drain(@mutable b.patrol.leader, b.hp, dt);
+            b.ally.hp = |hot|::drain(@mutable b.patrol.ally, b.ally.hp, dt);
+            b.ally.selected = b.ally.hp > 0 && (b.ally.selected || b.hp == 0);
+            transition {
+                (b.hp == 0 && !b.ally_cast || b.ally.hp == 0 && b.ally_cast) && b.cast -> {
+                    b.cast = false;
+                    b.timer = 0.0;
+                },
+                (b.hp == 0 && !b.ally.attacking || b.ally.hp == 0 && b.ally.attacking) && b.counter > 0.0 -> {
+                    b.counter = 0.0;
+                    b.ally.attacking = false;
+                },
+                |hot|::pulse(@mutable b.patrol.player, dt) -> {
+                    transition b.patrol.player.reversed {
+                        true -> {
+                            b.healing = 1;
+                        },
+                        false -> {
+                            b.damage = 1;
+                        }
+                    }
+                },
+                _ -> {}
+            }
         },
         false -> {}
     }
