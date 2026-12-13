@@ -96,10 +96,10 @@ The app reads `title.rgba`, `save-select.rgba`, `squally.sqa`, `dummy.sqa`, `orc
 `elbridge-rear.sqm`, `liana-entrance.sqm`, `liana.sqm`, `elbridge-upper.sqm`,
 `elbridge-east.sqm`, `zone-2-0.sqm`, `zone-2-0-chest.sqm`, `zone-2-0-trail.sqm`,
 `zone-2-1.sqm`, `zone-2-1-temple.sqm`, `zone-2-2.sqm`, `zone-2-3.sqm`, `zone-2-8.sqm`,
-`zone-2-4.sqm`, `zone-2-5.sqm`, `zone-2-6.sqm`, `zone-2-6-rear.sqm`, `zone-2-7.sqm` and `sky-dock-1.sqm`
+`zone-2-4.sqm`, `zone-2-5.sqm`, `zone-2-6.sqm`, `zone-2-6-rear.sqm`, `zone-2-7.sqm`, `sky-dock-1.sqm` and `mages-warp.sqm`
 from its working directory. Game exit codes 30 through 59 identify a
 map decoding failure for the first 30 maps in order. Code 70 identifies
-Zone 2-7 and code 71 identifies SkyDock_1. Codes 60 through 69
+Zone 2-7, code 71 identifies SkyDock_1 and code 72 identifies Mages_Warp. Codes 60 through 69
 identify animation decoding failures in the order of the ten rig files.
 The Omega menu packer uses Windows GDI+ to resize PNG layers and draw
 English labels. It publishes each pack from a temporary file. Exit codes
@@ -148,7 +148,7 @@ ordered object references and fixed-point decimal attributes. Rebuild the
 maps and motion packs together with the forest commands above. The packer
 also reads English quest text from `Data/Strings` beside `Resources`.
 
-Regenerate all 32 maps together after updating the packer. SQM4 assigns
+Regenerate all 33 maps together after updating the packer. SQM4 assigns
 a texture ID on first use in zone order. Later layers reference that ID
 and retain their own transform. The loader checks dimensions and an
 eight-byte fingerprint before reusing a sprite handle. Keep all
@@ -163,7 +163,7 @@ and the Hexus boards, cards and lessons.
 
 Each pack is published from a temporary file. Exit codes 4 through 9
 identify failures for Squally, the dummy, the orc, the troll, Guano and the ogre
-in that order. Codes 10 through 34, 36 through 38 and 41 through 44
+in that order. Codes 10 through 34, 36 through 38 and 41 through 45
 identify the failed map in load order. Code 31 also covers the Orc
 Warrior rig. Codes 35, 39 and 40 cover the Goblin Warrior Pig,
 Goblin Shaman and Goblin Grunt Boar rigs.
@@ -438,6 +438,14 @@ edit shows the active values. The override affects the current map’s
 columns and clears when the map reloads. The game keeps the spellbook
 in your save. The two displayed instructions control the simulation
 through these fixed values.
+
+The Wind Spellbook also unlocks quick warp. Click the tornado below
+the potion icon or press T. Click Warp or press Enter to confirm.
+Escape or Cancel keeps you on the current map. From outside the guild
+you arrive in the warp shrine. Press V beside Fraya to ask about the
+shrine. The western gate connects to the guild hall. From any guild
+map, quick warp returns you to the previous map at its default spawn.
+If there is no saved return map, you arrive in Elbridge.
 
 Press V at the next crossing east of the Bard to reach the uphill road.
 Chiron stops you at the gate until you speak with Queen Liana. Space
@@ -1053,8 +1061,14 @@ but no spellbook resume Marcel’s warning. Byte 133 complements byte 132. In SQ
 Elriel’s rescue. Existing SQHF records with this bit clear keep her
 in the cage. Earlier formats start with Grogg alive.
 
+SQHG (136 bytes) extends SQHF when a return map is saved or the player
+is in the warp shrine. Byte 134 stores the previous non-guild map in
+bits 0–4. Zero selects the town fallback. Bit 7 distinguishes the shrine
+from the guild hall. Byte 135 complements byte 134. The spellbook is
+required for this record.
+
 The lower wind tunnel, drops from the upper street, the seagull puzzle,
-the rest of Sullen Forest, the northern gate, quick warp to the guild,
+the rest of Sullen Forest, the northern gate, other shrine destinations,
 the palace’s other exits, foreground cells with
 depth fading, deck editing, general inventory and other pickpocket
 targets are pending.
@@ -1089,7 +1103,7 @@ The horse’s SQAP rig also preserves the different draw order of each clip.
 The high trail lever uses an SQAL rig with Idle, PullBack and Reset clips.
 Draw order within a clip stays fixed. Nonlinear curves are pending.
 
-Omega preloads 32 map node arenas. Menus, rigs and maps share a
+Omega preloads 33 map node arenas. Menus, rigs and maps share a
 512 MiB sprite pool. Loading reuses a 32 MiB staging buffer. Movement,
 floor contact and the camera use logical map coordinates.
 
@@ -1128,7 +1142,7 @@ audio, inventory and other menu destinations are pending.
 
 The Omega tests cover profile selection, map decoding, slopes, jump and
 landing, camera bounds, respawn, save validation, clip changes, looping,
-rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 350 scenarios.
+rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 355 scenarios.
 A nonzero exit identifies the failed trip. Codes 1000–1005 indicate a setup,
 startup probe or cleanup failure. Each run uses
 isolated packs and saves. It exercises menu paths, slot isolation, restoration across launches,
@@ -1270,7 +1284,9 @@ hat and starts Marcel’s warning. The runner interrupts the last line,
 then finishes the conversation after another restart and checks that
 the spellbook persists and movement resumes. Trips 349–350 redirect a
 town downdraft east, reload the same spot and cancel a second edit.
-Only the first trip should move Squally sideways.
+Only the first trip should move Squally sideways. Trips 351–355 cancel
+a quick warp, reach the shrine by keyboard, cross the Endian Forest
+gate in both directions, then use the tornado icon to return to town.
 Temple road trips test dialogue movement locks, stone activation, autosave
 and local recall after a restart. The rear passage trips check both
 bridge endpoints, the IOU autosave, reloading and recall across layers.

@@ -7,6 +7,7 @@ use {omega}/language/core/numeric/numeric_policy.omg as numeric;
 use src/Objects/Platformer/ItemPools/ChestPools/EndianForest/ChestPoolEFGeneric.omg as chest_pool;
 
 use src/Entities/Platformer/StatsTables/StatsTables.omg as stats;
+use src/Scenes/Platformer/Level/Huds/Components/QuickWarp.omg as tornado;
 use src/Objects/Platformer/ItemPools/RewardPools/EndianForest/RewardPoolLiana.omg as liana_pool;
 use src/Objects/Platformer/ItemPools/DropPools/EndianForest/DropPoolEFGrogg.omg as boss_pool;
 use src/Objects/Platformer/ItemPools/DropPools/EndianForest/DropPoolEFGeneric.omg as drops;
@@ -73,6 +74,7 @@ public data Slot [copy] {
     grogg_loot: u8;
     liana_hat: u8;
     wind_book: bool;
+    warp_origin: u64;
     gallery_chest: u16;
     lycan_gift: u8;
     lycan_loot: u8;
@@ -144,6 +146,7 @@ machine extended_size(
     progress: Slot
 ) -> u64 {
     match {
+        progress.zone == 32 || progress.warp_origin != 0 -> 136,
         progress.grogg_loot != 0 || progress.elriel_rescued || progress.liana_hat != 0 || progress.wind_book -> 134,
         progress.zone == 30 || progress.grogg_spoken || progress.throne_drops != 0 -> 132,
         progress.summit_puzzle != 0 -> 130,
@@ -269,7 +272,7 @@ public machine encode(
     // Bits 0, 2, 4 and 7 track the orc, stone and two conversations.
     let area: u8 = match {
         progress.zone >= 11 && progress.zone <= 31 -> 2,
-        progress.zone == 10 -> 10,
+        progress.zone == 10 || progress.zone == 32 -> 10,
         progress.zone >= 6 -> 74,
         progress.zone == 5 -> 42,
         progress.zone == 4 -> 10,
@@ -788,6 +791,7 @@ machine landing_record(
 {
     landing_fields(progress, bytes, size);
     let tag: @[u8] = match size {
+        136 -> "SQHG",
         134 -> "SQHF",
         132 -> "SQHE",
         130 -> "SQHD",
@@ -912,10 +916,11 @@ machine gallery_fields(
                                                     };
                                                     bytes[130] = rescue | speech | here | progress.throne_drops;
                                                     bytes[131] = 255 - bytes[130];
-                                                    transition size == 134 && bytes.length >= 134 {
+                                                    transition size >= 134 && bytes.length >= 134 {
                                                         true -> {
                                                             bytes[132] = progress.grogg_loot | hat_bits(progress.liana_hat, progress.wind_book);
                                                             bytes[133] = 255 - bytes[132];
+                                                            save_warp(progress, bytes);
                                                         },
                                                         false -> {}
                                                     }
@@ -954,8 +959,9 @@ machine hall_record(
     let coins: u8 = progress.hall_vase_coins;
     write_tag(bytes, "----");
     transition {
-        size == 134 && progress.wind_book && progress.liana_hat == 0 -> 0,
-        size == 134 && (!|liana_pool|::valid(progress.liana_hat, progress.elriel_rescued) || !progress.grogg_spoken || !|boss_pool|::valid(progress.grogg_loot)) ->
+        size == 136 && (!progress.wind_book || (progress.warp_origin != 0 && !|tornado|::valid_origin(progress.warp_origin))) -> 0,
+        size >= 134 && progress.wind_book && progress.liana_hat == 0 -> 0,
+        size >= 134 && (!|liana_pool|::valid(progress.liana_hat, progress.elriel_rescued) || !progress.grogg_spoken || !|boss_pool|::valid(progress.grogg_loot)) ->
             0,
         size >= 132 && !valid_landing_drops(progress.throne_drops) -> 0,
         size >= 130 && progress.summit_puzzle != 0 && !|puzzle_pool|::valid(progress.summit_puzzle) -> 0,
@@ -1070,6 +1076,7 @@ public machine record_size(
         tag == "SQPZ" -> 78,
         tag == "SQH1" -> 80,
         tag == "SQH2" -> 82,
+        tag == "SQHG" -> 136,
         tag == "SQHF" -> 134,
         tag == "SQHE" -> 132,
         tag == "SQHD" -> 130,
@@ -1094,6 +1101,55 @@ machine boss_rewards(
     match bytes.length >= 134 {
         true -> bytes[132],
         false -> 0
+    }
+}
+
+// SQHG extends the guild location. The low five bits remember the
+// previous non-guild map. Bit 7 distinguishes the shrine from the hall.
+machine save_warp(
+    progress: Slot,
+    bytes: @mutable [u8]
+) {
+    transition bytes.length >= 136 && progress.warp_origin <= 31 {
+        true -> {
+            let shrine: u8 = match progress.zone == 32 {
+                true -> 128,
+                false -> 0
+            };
+            bytes[134] = shrine | (progress.warp_origin as u8);
+            bytes[135] = 255 - bytes[134];
+        },
+        false -> {}
+    }
+}
+
+machine warp_flags(
+    bytes: @[u8]
+) -> u8 {
+    match bytes.length == 136 {
+        true -> bytes[134],
+        false -> 0
+    }
+}
+
+machine guild_room(
+    bytes: @[u8]
+) -> u64 {
+    match warp_flags(bytes) >= 128 {
+        true -> 32,
+        false -> 4
+    }
+}
+
+machine valid_warp(
+    bytes: @[u8]
+) -> bool {
+    transition {
+        bytes.length == 134 -> @bytes[0..4] == "SQHF",
+        bytes.length == 136 ->
+            (@bytes[0..4] == "SQHG" && bytes[132] >= 128 && bytes[135] == 255 - bytes[134] && (bytes[134] & 96) == 0 && (bytes[134] == 128 || |tornado|::valid_origin((bytes[134] & 31) as u64))
+                && (bytes[134] < 128 || ((bytes[10] & 106) == 10 && (bytes[14] & 8) == 0 && bytes[16] < 128 && (bytes[18] & 15) == 0))),
+        _ -> false
     }
 }
 
@@ -1203,7 +1259,7 @@ public machine decode(
                 (challenges & 2) != 0 -> 7,
                 (extra & 64) != 0 -> 6,
                 (extra & 32) != 0 -> 5,
-                (extra & 8) != 0 -> 4,
+                (extra & 8) != 0 -> guild_room(bytes),
                 (extra & 2) != 0 -> 3,
                 (flags & 64) != 0 -> 2,
                 (flags & 2) != 0 -> 1,
@@ -1268,6 +1324,7 @@ public machine decode(
                         grogg_loot: boss_rewards(bytes) & 31,
                         liana_hat: (boss_rewards(bytes) / 32) & 3,
                         wind_book: boss_rewards(bytes) >= 128,
+                        warp_origin: (warp_flags(bytes) & 31) as u64,
                         temple_summit: bytes.length >= 128 && (bytes[126] & 4) != 0,
                         summit_stone: bytes.length >= 128 && (bytes[126] & 8) != 0,
                         summit_vase: match bytes.length >= 128 {
@@ -1456,6 +1513,7 @@ public machine decode(
                         grogg_loot: 0,
                         liana_hat: 0,
                         wind_book: false,
+                        warp_origin: 0,
                         gallery_chest: 0,
                         lycan_gift: 0,
                         lycan_loot: 0,
@@ -1546,6 +1604,7 @@ public machine decode(
                 grogg_loot: 0,
                 liana_hat: 0,
                 wind_book: false,
+                warp_origin: 0,
                 gallery_chest: 0,
                 lycan_gift: 0,
                 lycan_loot: 0,
@@ -1650,7 +1709,7 @@ machine valid_summit_record(
         bytes.length == 128 -> @bytes[0..4] == "SQHC" && bytes[126] > 0,
         bytes.length == 130 -> @bytes[0..4] == "SQHD" && |puzzle_pool|::valid(bytes[128]) && bytes[129] == 255 - bytes[128],
         bytes.length >= 132 ->
-            (((bytes.length == 132 && bytes[130] < 64 && @bytes[0..4] == "SQHE") || (bytes.length == 134 && @bytes[0..4] == "SQHF" && (bytes[130] & 32) != 0
+            (((bytes.length == 132 && bytes[130] < 64 && @bytes[0..4] == "SQHE") || (bytes.length >= 134 && valid_warp(bytes) && (bytes[130] & 32) != 0
                 && |boss_pool|::valid(bytes[132] & 31) && valid_audience(bytes[132], bytes[130]) && bytes[133] == 255 - bytes[132])) && (bytes[128] == 0
                 || |puzzle_pool|::valid(bytes[128])) && bytes[129] == 255 - bytes[128] && bytes[130] > 0 && bytes[130] < 128 && bytes[131] == 255 - bytes[130]
                 && valid_landing_drops(bytes[130] & 15) && ((bytes[130] & 16) == 0 || ((bytes[76] & 64) != 0 && (bytes[92] & 96) == 0 && (bytes[98] & 4) == 0))),
