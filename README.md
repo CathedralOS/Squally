@@ -96,8 +96,8 @@ The app reads `title.rgba`, `save-select.rgba`, `squally.sqa`, `dummy.sqa`, `orc
 `elbridge-rear.sqm`, `liana-entrance.sqm`, `liana.sqm`, `elbridge-upper.sqm`,
 `elbridge-east.sqm`, `zone-2-0.sqm`, `zone-2-0-chest.sqm`, `zone-2-0-trail.sqm`,
 `zone-2-1.sqm`, `zone-2-1-temple.sqm`, `zone-2-2.sqm`, `zone-2-3.sqm`, `zone-2-8.sqm`,
-`zone-2-4.sqm` and `zone-2-5.sqm`
-from its working directory. Game exit codes 30 through 56 identify a
+`zone-2-4.sqm`, `zone-2-5.sqm` and `zone-2-6.sqm`
+from its working directory. Game exit codes 30 through 58 identify a
 map decoding failure in the order listed above. Codes 60 through 65
 identify animation decoding failures for Squally, the dummy, Orc Grunt,
 Troll, Guano and Ogre respectively.
@@ -148,7 +148,7 @@ ordered object references and fixed-point decimal attributes. Rebuild the
 maps and motion packs together with the forest commands above. The packer
 also reads English quest text from `Data/Strings` beside `Resources`.
 
-Regenerate all 28 maps together after updating the packer. SQM4 assigns
+Regenerate all 29 maps together after updating the packer. SQM4 assigns
 a texture ID on first use in zone order. Later layers reference that ID
 and retain their own transform. The loader checks dimensions and an
 eight-byte fingerprint before reusing a sprite handle. Keep the 27
@@ -663,10 +663,17 @@ before attacking again to encourage another curse instead. A shaman
 without enough mana can slash for 3–5 damage. Victory awards 75 XP
 at level 2 or 60 at level 3, plus a single forest loot roll.
 
-After the fight the up-arrow door opens. Travel beyond it, the chest
-and access to the higher ledge are pending. Punch the empty cage between
-the doors to break it. It resets on reentry. The wind hall enemies and
-treasure passage are also pending.
+After the fight press V at the up-arrow door to enter the lower
+landing in Zone 2-6. V at the landing door returns to the shaman
+chamber. HP and MP carry across both ways. The empty cage between the
+chamber doors breaks on a punch and resets on reentry. Both warps to
+the chest ledge have the disabled-portal component in the source map.
+
+Walk right from the landing door to activate the life stone. Press R
+to recall to it. There is one vase west of the door and another below
+the stairs. Jump up the six treads to explore the end of this section.
+The rest of Zone 2-6, the chamber chest, the wind hall enemies and
+the treasure passage are pending.
 
 Walking into the potion totem unlocks Quick Potion for this profile.
 Click the flask in the upper left or press P outside combat. The game
@@ -850,6 +857,12 @@ little-endian forest reward roll and bytes 90–91 its complement.
 The roll restores the open door and the party’s materials and IOUs.
 Earlier profiles start with the shamans undefeated.
 
+SQH6 (94 bytes) adds the lower landing. Byte 92 stores the two vase
+mana claims in bits 0–1, IOUs in bits 2–3, the life stone in bit 4,
+the current room in bit 5 and the stair position in bit 6. Byte 93
+is its complement. A return trip with no new claims or checkpoint
+uses SQH5 again. A vase cannot grant both mana and an IOU.
+
 The lower wind tunnel, drops from the upper street, the docks,
 the rest of Sullen Forest, the rest of Elriel’s quest,
 the palace’s other exits, wind editing, foreground cells with
@@ -878,7 +891,7 @@ The horse’s SQAP rig also preserves the different draw order of each clip.
 The high trail lever uses an SQAL rig with Idle, PullBack and Reset clips.
 Draw order within a clip stays fixed. Nonlinear curves are pending.
 
-Omega preloads 28 map node arenas. Menus, rigs and maps share a
+Omega preloads 29 map node arenas. Menus, rigs and maps share a
 512 MiB sprite pool. Loading reuses a 32 MiB staging buffer. Movement,
 floor contact and the camera use logical map coordinates.
 
@@ -905,7 +918,7 @@ audio, inventory and other menu destinations are pending.
 
 The Omega tests cover profile selection, map decoding, slopes, jump and
 landing, camera bounds, respawn, save validation, clip changes, looping,
-rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 294 scenarios.
+rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 299 scenarios.
 A nonzero exit identifies the failed trip. Codes 1000–1005 indicate a setup,
 startup probe or cleanup failure. Each run uses
 isolated packs and saves. It exercises menu paths, slot isolation, restoration across launches,
@@ -1015,6 +1028,8 @@ Trips 289–292 enter the shaman chamber, restart, return to the gallery,
 reenter and punch a vase with a saved IOU claim.
 Trips 293–294 edit Curse of Tongues, defeat both shamans, check the
 autosave and walk past the encounter after a restart with the same loot.
+Trips 295–299 load an SQH5 victory, cross to the landing, return,
+reenter, activate the life stone and recall after a restart.
 Temple road trips test dialogue movement locks, stone activation, autosave
 and local recall after a restart. The rear passage trips check both
 bridge endpoints, the IOU autosave, reloading and recall across layers.
