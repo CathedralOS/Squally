@@ -12,6 +12,8 @@ use src/Objects/Platformer/ItemPools/RewardPools/EndianForest/RewardPoolLiana.om
 use src/Objects/Platformer/ItemPools/DropPools/EndianForest/DropPoolEFGrogg.omg as boss_pool;
 use src/Objects/Platformer/ItemPools/DropPools/EndianForest/DropPoolEFGeneric.omg as drops;
 
+const REPAIR_NOT_STARTED: u8 = 255;
+
 public data Slot [copy] {
     x: u16;
     unavailable: bool;
@@ -68,6 +70,8 @@ public data Slot [copy] {
     summit_stone: bool;
     summit_vase: u8;
     summit_puzzle: u8;
+    ogre_puzzle: u8;
+    cyclops_puzzle: u8;
     throne_drops: u8;
     grogg_spoken: bool;
     elriel_rescued: bool;
@@ -166,6 +170,7 @@ machine extended_size(
     progress: Slot
 ) -> u64 {
     match {
+        progress.ogre_puzzle != 0 || progress.cyclops_puzzle != 0 -> 176,
         progress.repair_started || progress.installed_wheels != 0 -> 172,
         progress.mages_spoken || upper_fields_bits(progress) != 0 || progress.flooded_chest || progress.tunnel_stone || progress.siege_stone -> 170,
         progress.island_loot != 0 -> 168,
@@ -823,6 +828,7 @@ machine landing_record(
 {
     landing_fields(progress, bytes, size);
     let tag: @[u8] = match size {
+        176 -> "SQHQ",
         172 -> "SQHP",
         170 -> "SQHO",
         168 -> "SQHN",
@@ -961,7 +967,7 @@ machine gallery_fields(
                                                         true -> {
                                                             bytes[132] = progress.grogg_loot | hat_bits(progress.liana_hat, progress.wind_book);
                                                             bytes[133] = 255 - bytes[132];
-                                                            save_warp(progress, bytes);
+                                                            save_warp(progress, bytes, size);
                                                         },
                                                         false -> {}
                                                     }
@@ -1000,6 +1006,8 @@ machine hall_record(
     let coins: u8 = progress.hall_vase_coins;
     write_tag(bytes, "----");
     transition {
+        progress.ogre_puzzle != 0 && !|puzzle_pool|::valid(progress.ogre_puzzle) -> 0,
+        progress.cyclops_puzzle != 0 && !|puzzle_pool|::valid(progress.cyclops_puzzle) -> 0,
         progress.installed_wheels > wheels(progress.flooded_chest, progress.grotto_chest, progress.clearing_chest) -> 0,
         progress.fields_stone > 2 -> 0,
         size >= 168 && (size == 168 || progress.island_loot != 0) && !|drops|::valid(progress.island_loot) -> 0,
@@ -1125,6 +1133,7 @@ public machine record_size(
         tag == "SQPZ" -> 78,
         tag == "SQH1" -> 80,
         tag == "SQH2" -> 82,
+        tag == "SQHQ" -> 176,
         tag == "SQHP" -> 172,
         tag == "SQHO" -> 170,
         tag == "SQHN" -> 168,
@@ -1167,7 +1176,8 @@ machine boss_rewards(
 // Bit 7 distinguishes the shrine from the hall.
 machine save_warp(
     progress: Slot,
-    bytes: @mutable [u8]
+    bytes: @mutable [u8],
+    size: u64
 ) {
     transition bytes.length >= 136 && progress.warp_origin <= 42 {
         true -> {
@@ -1181,7 +1191,7 @@ machine save_warp(
                 false -> 0
             };
             // SQHH separates the return map from the location flags.
-            let extended: bool = extended_size(progress) >= 138;
+            let extended: bool = size >= 138;
             let escaped: u8 = match progress.escaped_perceptron {
                 true -> 4,
                 false -> 0
@@ -1209,9 +1219,7 @@ machine save_warp(
                         false -> 0
                     };
                     bytes[137] = 255 - bytes[136];
-                    transition bytes.length >= 142 && (progress.patrol_loot != 0 || progress.lake_chest != 0 || progress.matu != 0 || |forest_duel|::played(progress.matu_match)
-                            || progress.island_loot != 0 || progress.mages_spoken || upper_fields_bits(progress) != 0 || progress.flooded_chest
-                            || progress.tunnel_stone || progress.siege_stone) {
+                    transition bytes.length >= 142 && size >= 142 {
                         true -> {
                             bytes[138] = (progress.patrol_loot % 256) as u8;
                             bytes[139] = (progress.patrol_loot / 256) as u8;
@@ -1221,9 +1229,7 @@ machine save_warp(
                                 true -> {
                                     bytes[142] = progress.torches;
                                     bytes[143] = 255 - progress.torches;
-                                    transition bytes.length >= 148 && (progress.lake_chest != 0 || progress.matu != 0 || |forest_duel|::played(progress.matu_match)
-                                            || progress.island_loot != 0 || progress.mages_spoken || upper_fields_bits(progress) != 0 || progress.flooded_chest
-                                            || progress.tunnel_stone || progress.siege_stone) {
+                                    transition bytes.length >= 148 && size >= 148 {
                                         true -> {
                                             bytes[144] = (progress.lake_chest % 256) as u8;
                                             bytes[145] = (progress.lake_chest / 256) as u8;
@@ -1258,13 +1264,7 @@ machine save_warp(
                                                                         false -> 0
                                                                     };
                                                                     bytes[169] = 255 - bytes[168];
-                                                                    match bytes.length >= 172 {
-                                                                        true -> {
-                                                                            bytes[170] = progress.installed_wheels;
-                                                                            bytes[171] = 255 - bytes[170];
-                                                                        },
-                                                                        false -> {}
-                                                                    };
+                                                                    save_repairs(progress, bytes, size);
                                                                 },
                                                                 false -> {}
                                                             }
@@ -1283,6 +1283,33 @@ machine save_warp(
                         },
                         false -> {}
                     }
+                },
+                false -> {}
+            }
+        },
+        false -> {}
+    }
+}
+
+machine save_repairs(
+    progress: Slot,
+    bytes: @mutable [u8],
+    size: u64
+) {
+    transition size >= 172 && bytes.length >= 172 {
+        true -> {
+            // SQHP implied a started repair. SQHQ can also be written before meeting the mechanic.
+            bytes[170] = match !progress.repair_started && progress.installed_wheels == 0 {
+                true -> REPAIR_NOT_STARTED,
+                false -> progress.installed_wheels
+            };
+            bytes[171] = 255 - bytes[170];
+            transition size >= 176 && bytes.length >= 176 {
+                true -> {
+                    bytes[172] = progress.ogre_puzzle;
+                    bytes[173] = 255 - bytes[172];
+                    bytes[174] = progress.cyclops_puzzle;
+                    bytes[175] = 255 - bytes[174];
                 },
                 false -> {}
             }
@@ -1364,7 +1391,7 @@ public machine wheels(
 machine installed(
     bytes: @[u8]
 ) -> u8 {
-    match bytes.length == 172 {
+    match bytes.length >= 172 && bytes[170] != REPAIR_NOT_STARTED {
         true -> bytes[170],
         false -> 0
     }
@@ -1373,14 +1400,19 @@ machine installed(
 machine valid_repair(
     bytes: @[u8]
 ) -> bool {
-    match {
-        bytes.length == 170 -> @bytes[0..4] == "SQHO",
-        bytes.length == 172 ->
-            @bytes[0..4] == "SQHP" && bytes[171] == 255 - bytes[170] && bytes[170] <= wheels(
-                siege_progress(bytes, 8),
-                siege_progress(bytes, 16),
-                siege_progress(bytes, 64)
-            ),
+    transition {
+        bytes.length == 170 -> (@bytes[0..4] == "SQHO"),
+        bytes.length >= 172 && bytes[171] == 255 - bytes[170] -> {
+            let available: u8 = wheels(siege_progress(bytes, 8), siege_progress(bytes, 16), siege_progress(bytes, 64));
+            transition {
+                bytes.length == 172 -> (@bytes[0..4] == "SQHP" && bytes[170] <= available),
+                bytes.length == 176 ->
+                    (@bytes[0..4] == "SQHQ" && (bytes[170] == REPAIR_NOT_STARTED || bytes[170] <= available) && bytes[173] == 255 - bytes[172]
+                        && bytes[175] == 255 - bytes[174] && (bytes[172] != 0 || bytes[174] != 0) && (bytes[172] == 0 || |puzzle_pool|::valid(bytes[172]))
+                        && (bytes[174] == 0 || |puzzle_pool|::valid(bytes[174]))),
+                _ -> false
+            }
+        },
         _ -> false
     }
 }
@@ -1530,7 +1562,7 @@ machine fields_record(
                 || warp_flags(bytes) == 136 || warp_flags(bytes) == 56 || warp_flags(bytes) == 40 || tunnel_flags(warp_flags(bytes)) || siege_flags(warp_flags(bytes))
                 || lake_flags(warp_flags(bytes)) || lake_checkpoint(bytes) || (bytes[136] >= 33 && bytes[136] <= 42) || fields_stone(bytes) != 0
                 || (bytes[134] & 4) != 0)),
-        bytes.length == 148 || bytes.length == 150 || bytes.length == 164 || bytes.length == 168 || bytes.length == 170 || bytes.length == 172 ->
+        bytes.length == 148 || bytes.length == 150 || bytes.length == 164 || bytes.length == 168 || bytes.length == 170 || bytes.length == 172 || bytes.length == 176 ->
             ((valid_matu_match(bytes) || (bytes.length == 148 && @bytes[0..4] == "SQHK") || (bytes.length == 150 && @bytes[0..4] == "SQHL" && |pockets|::valid(bytes[148])
                 && bytes[149] == 255 - bytes[148])) && bytes[146] == 255 - bytes[144] && bytes[147] == 255 - bytes[145] && ((bytes.length >= 150
                 && lake_reward(bytes) == 0) || |chest_pool|::valid(lake_reward(bytes))) && bytes[143] == 255 - bytes[142] && (bytes[142] == 0
@@ -1730,6 +1762,14 @@ public machine decode(
                             false -> 0
                         },
                         summit_puzzle: summit_prize(bytes),
+                        ogre_puzzle: match bytes.length >= 176 {
+                            true -> bytes[172],
+                            false -> 0
+                        },
+                        cyclops_puzzle: match bytes.length >= 176 {
+                            true -> bytes[174],
+                            false -> 0
+                        },
                         throne_drops: throne_flags(bytes) & 15,
                         grogg_spoken: (throne_flags(bytes) & 32) != 0,
                         elriel_rescued: (throne_flags(bytes) & 64) != 0,
@@ -1742,7 +1782,7 @@ public machine decode(
                         clearing_chest: siege_progress(bytes, 64),
                         arcane_hint: siege_progress(bytes, 128),
                         installed_wheels: installed(bytes),
-                        repair_started: bytes.length == 172,
+                        repair_started: bytes.length >= 172 && bytes[170] != REPAIR_NOT_STARTED,
                         flooded_chest: siege_progress(bytes, 8),
                         tunnel_stone: siege_progress(bytes, 4),
                         siege_stone: siege_progress(bytes, 2),
@@ -1936,6 +1976,8 @@ public machine decode(
                         summit_stone: false,
                         summit_vase: 0,
                         summit_puzzle: 0,
+                        ogre_puzzle: 0,
+                        cyclops_puzzle: 0,
                         throne_drops: 0,
                         grogg_spoken: false,
                         elriel_rescued: false,
@@ -2045,6 +2087,8 @@ public machine decode(
                 summit_stone: false,
                 summit_vase: 0,
                 summit_puzzle: 0,
+                ogre_puzzle: 0,
+                cyclops_puzzle: 0,
                 throne_drops: 0,
                 grogg_spoken: false,
                 elriel_rescued: false,
@@ -2570,7 +2614,7 @@ machine valid_matu_match(
 ) -> bool {
     bytes.length >= 164 && ((bytes.length == 164 && @bytes[0..4] == "SQHM" && |forest_duel|::played(matu_record(bytes))) || (bytes.length >= 168
         && bytes[166] == 255 - bytes[164] && bytes[167] == 255 - bytes[165] && ((bytes.length == 168 && @bytes[0..4] == "SQHN" && |drops|::valid(island_reward(bytes)))
-        || (bytes.length >= 170 && valid_repair(bytes) && (bytes.length == 172 || bytes[168] > 0) && ((bytes[168] & 32) == 0 || warp_flags(bytes) == 56)
+        || (bytes.length >= 170 && valid_repair(bytes) && (bytes.length >= 172 || bytes[168] > 0) && ((bytes[168] & 32) == 0 || warp_flags(bytes) == 56)
         && bytes[169] == 255 - bytes[168] && (island_reward(bytes) == 0 || |drops|::valid(island_reward(bytes))))))) && (bytes[148] == 0 || |pockets|::valid(bytes[148]))
         && bytes[149] == 255 - bytes[148] && |forest_duel|::intact(@bytes[150..164])
 }
