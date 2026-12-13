@@ -142,6 +142,8 @@ public data Level {
     upper_spawn: u16;
     lower_spawn: u16;
     vertical: Exit;
+    air_routes: [Exit; 2];
+    air_y: [f32; 2];
     return_y: f32;
     air_swim: bool;
     doors: [Exit; 8];
@@ -488,6 +490,14 @@ public machine load(
                     false -> false
                 }
             },
+            kind == 169 && word(bytes, at + 6) < 2 && w >= 64 && |floats|::F32::from_u16(w) <= level.width - 64.0 && h > 0 && |floats|::F32::from_u16(h) <= level.height -> {
+                let route: u64 = (word(bytes, at + 6) as u64) % 2;
+                level.air_routes[route].entry_x = w;
+                level.air_y[route] = |floats|::F32::from_u16(h);
+                transition {
+                    _ -> record(level, catalog, arena, pool, bytes, at + 14)
+                }
+            },
             kind == 68 && level.waterline == 0.0 && w > 0 && (|floats|::F32::from_u16(w) < level.height || (level.vertical.destination == 39 && word(bytes, at + 8) > 0)) -> {
                 level.bank = |floats|::F32::from_u16(h);
                 level.bank_end = |floats|::F32::from_u16(word(bytes, at + 12));
@@ -798,7 +808,7 @@ public machine load(
                     false -> false
                 }
             },
-            (kind == 14 || kind == 15 || kind == 28 || kind == 30 || kind == 62 || kind == 59 || kind == 70 || kind == 80 || kind == 94 || kind == 102 || kind == 108 || kind == 120 || kind == 164 || kind == 165) && level.objects.pending == 0 -> {
+            (kind == 14 || kind == 15 || kind == 28 || kind == 30 || kind == 62 || kind == 59 || kind == 70 || kind == 80 || kind == 94 || kind == 102 || kind == 108 || kind == 120 || kind == 164 || kind == 165 || kind == 167 || kind == 168) && level.objects.pending == 0 -> {
                 let low: Point = Point { x: |floats|::F32::from_u16(w), y: |floats|::F32::from_u16(h) };
                 let high: Point = Point {
                     x: |floats|::F32::from_u16(word(bytes, at + 6)),
@@ -807,6 +817,19 @@ public machine load(
                 let i: u64 = level.ceiling_count;
                 transition {
                     low.x >= high.x -> false,
+                    (kind == 167 || kind == 168) && low.y < high.y && high.y <= level.height && (word(bytes, at + 10) == 39 || word(bytes, at + 10) == 41) -> {
+                        let side: u64 = match kind == 167 {
+                            true -> 0,
+                            false -> 1
+                        };
+                        level.air_routes[side].low = low;
+                        level.air_routes[side].high = high;
+                        level.air_routes[side].destination = word(bytes, at + 10);
+                        level.shaft_wall = |floats|::F32::from_u16(word(bytes, at + 12));
+                        transition {
+                            _ -> record(level, catalog, arena, pool, bytes, at + 14)
+                        }
+                    },
                     // Tiled permits edge rectangles to extend beyond the playable area.
                     (kind == 164 || kind == 165) && low.y < high.y && low.x < level.width && high.y <= level.height && (word(bytes, at + 10) == 38 || word(bytes, at + 10) == 39) && word(bytes, at + 12) >= 64 && |floats|::F32::from_u16(word(bytes, at + 12)) <= level.width - 64.0 -> {
                         let to: u16 = word(bytes, at + 10);
@@ -1498,9 +1521,11 @@ public machine load_profile(
         false ->
             Point {
                 x: |floats|::F32::from_u16(saved_x),
-                y: match saved_x == level.return_x {
-                    true -> level.return_y,
-                    false -> 0.0
+                y: match {
+                    saved_x == level.return_x -> level.return_y,
+                    saved_x == level.air_routes[0].entry_x -> level.air_y[0],
+                    saved_x == level.air_routes[1].entry_x -> level.air_y[1],
+                    _ -> 0.0
                 }
             }
     };
@@ -2112,7 +2137,7 @@ machine move_player(
         false -> ground(level, next) + 176.0
     };
     // Allow small changes along the tunnel roof but never snap through its side.
-    let lintel: bool = !upper && level.waterline > 0.0 && ceiling(level, next, 0) < level.position.y + 112.0 - 48.0;
+    let lintel: bool = !upper && (level.waterline > 0.0 || (level.air_routes[0].destination > 0 && deck > 0.0)) && ceiling(level, next, 0) < level.position.y + 112.0 - 48.0;
     // East of the shaft the bank and the ledges form a solid surface.
     // Jump onto a higher shelf instead of stepping through its side.
     let wall: bool = level.bank > 0.0 && next >= level.bank && (level.bank_end == 0.0 || next <= level.bank_end) && deck > 0.0 && !upper;
@@ -2573,12 +2598,42 @@ public machine enter_door(
     }
 }
 
+public machine air_links(
+    level: @Level,
+    to: u16
+) -> bool {
+    level.air_routes[0].destination == to && level.air_routes[1].destination == to && level.air_routes[0].entry_x > 0 && level.air_routes[1].entry_x > level.air_routes[0].entry_x
+        && level.air_y[0] > 0.0 && level.air_y[1] > 0.0
+}
+
+public machine air_route(
+    level: @Level,
+    side: u64
+) -> bool {
+    transition side < 2 {
+        true -> {
+            let p: Point = level.position;
+            let lo: Point = level.air_routes[side].low;
+            let hi: Point = level.air_routes[side].high;
+            let to: u16 = level.air_routes[side].destination;
+            transition {
+                _ ->
+                    (level.rise != level.dive && ((to == 39 && level.dive) || (to == 41 && level.rise)) && p.x >= lo.x && p.x <= hi.x && p.y + 112.0 >= lo.y
+                        && p.y - 112.0 <= hi.y)
+            }
+        },
+        false -> false
+    }
+}
+
 public machine crossing(
     level: @Level
 ) -> u16 {
     transition {
         level.guard.speaking || level.arrival.speaking || level.greeting.page != 0 || level.encounter.active || level.battle.active -> 0,
         level.requested != 0 -> level.requested,
+        air_route(level, 0) -> level.air_routes[0].destination,
+        air_route(level, 1) -> level.air_routes[1].destination,
         level.rise != level.dive && level.position.x >= level.vertical.low.x && level.position.x <= level.vertical.high.x && level.position.y - 112.0 <= level.vertical.high.y && level.position.y + 112.0 >= level.vertical.low.y && ((level.dive && (level.vertical.destination == 24 || level.vertical.destination == 40)) || (level.rise && (level.vertical.destination == 23 || level.vertical.destination == 39))) ->
             level.vertical.destination,
         level.left == level.right -> 0,

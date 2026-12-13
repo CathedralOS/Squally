@@ -96,11 +96,11 @@ The app reads `title.rgba`, `save-select.rgba`, `squally.sqa`, `dummy.sqa`, `orc
 `elbridge-rear.sqm`, `liana-entrance.sqm`, `liana.sqm`, `elbridge-upper.sqm`,
 `elbridge-east.sqm`, `zone-2-0.sqm`, `zone-2-0-chest.sqm`, `zone-2-0-trail.sqm`,
 `zone-2-1.sqm`, `zone-2-1-temple.sqm`, `zone-2-2.sqm`, `zone-2-3.sqm`, `zone-2-8.sqm`,
-`zone-2-4.sqm`, `zone-2-5.sqm`, `zone-2-6.sqm`, `zone-2-6-rear.sqm`, `zone-2-7.sqm`, `sky-dock-1.sqm`, `mages-warp.sqm`, `zone-3-0.sqm`, `zone-3-1.sqm`, `zone-3-0-rear.sqm`, `zone-3-2.sqm`, `home-hut.sqm`, `zone-3-3.sqm`, `zone-3-4.sqm` and `zone-3-5.sqm`
+`zone-2-4.sqm`, `zone-2-5.sqm`, `zone-2-6.sqm`, `zone-2-6-rear.sqm`, `zone-2-7.sqm`, `sky-dock-1.sqm`, `mages-warp.sqm`, `zone-3-0.sqm`, `zone-3-1.sqm`, `zone-3-0-rear.sqm`, `zone-3-2.sqm`, `home-hut.sqm`, `zone-3-3.sqm`, `zone-3-4.sqm`, `zone-3-5.sqm` and `zone-3-6.sqm`
 from its working directory. Game exit codes 30 through 59 identify a
 map decoding failure for the first 30 maps in order. Code 70 identifies
 Zone 2-7, code 71 identifies SkyDock_1 and code 72 identifies Mages_Warp.
-Codes 73–80 identify the Fields, cavern, rear Fields, lake, hut, siege approach, wind tunnels and flooded chamber in that order. Codes 60 through 69
+Codes 73–81 identify the Fields, cavern, rear Fields, lake, hut, siege approach, wind tunnels, flooded chamber and upper grotto in that order. Codes 60 through 69
 identify animation decoding failures in the order of the ten rig files.
 The Omega menu packer uses Windows GDI+ to resize PNG layers and draw
 English labels. It publishes each pack from a temporary file. Exit codes
@@ -149,7 +149,7 @@ ordered object references and fixed-point decimal attributes. Rebuild the
 maps and motion packs together with the forest commands above. The packer
 also reads English quest text from `Data/Strings` beside `Resources`.
 
-Regenerate all 41 maps together after updating the packer. SQM4 assigns
+Regenerate all 42 maps together after updating the packer. SQM4 assigns
 a texture ID on first use in zone order. Later layers reference that ID
 and retain their own transform. The loader checks dimensions and an
 eight-byte fingerprint before reusing a sprite handle. Keep all
@@ -538,8 +538,15 @@ to the chest and press V to claim one Ram Wheel. The second rewards
 page shows the item after the notice fades. Hold W in the opening
 between the two ceiling ledges to swim back to the shaft.
 
-The spike hazards, quest machinery, Gorgon encounter, army, mage
-portal and exits to Zones 3-6 and 3-7 are still pending.
+To reach Zone 3-6, start at the tunnel life stone. Move right into
+the gap between the overhangs and hold W to jump into the updraft.
+Let the next column lift you above the west floor. Move left across
+the room and ride the far western column to the top. Walk east along
+the ledge to find another chest with a Ram Wheel. Walk off the right
+edge and hold S to return to the eastern shaft in Zone 3-4.
+
+The grotto enemies, spike hazards, quest machinery, Gorgon encounter,
+army, mage portal and exit to Zone 3-7 are still pending.
 
 The Wind Spellbook also unlocks quick warp. Click the tornado below
 the potion icon or press T. Click Warp or press Enter to confirm.
@@ -1184,7 +1191,8 @@ the rear Fields layer. Bits 6 and 3 together mark the lake. Bits 4 and 3 mark th
 Bits 6 and 4 mark the siege approach. Bits 6, 4 and 3 mark the wind
 tunnels. Bit 5 selects the upper road, cavern walkway, lake island,
 ledge above the shield or upper tunnel route. The combination of bits
-5 and 3 identifies the flooded chamber, which has no upper path.
+5 and 3 identifies the flooded chamber. Bits 5, 4 and 3 together
+identify the grotto. Its upper ledge uses a separate flag in SQHO.
 Bit 2 remembers a completed Perceptron encounter in SQHH and later.
 The low two bits store the active Fields stone (0, 1 or 2). In SQHG,
 the low five bits still belong to the return map. In SQHH and later,
@@ -1223,7 +1231,8 @@ empty. Swimming under the island leaves the encounter available.
 
 SQHO (170 bytes) adds the mage briefing and the Zone 3-3 life stone
 in bits 0 and 1 of byte 168. Bit 2 marks the Zone 3-4 stone.
-Bit 3 records the Zone 3-5 chest and its guaranteed Ram Wheel.
+Bits 3 and 4 record the Zone 3-5 and 3-6 chests and their guaranteed
+Ram Wheels. Bit 5 selects the upper ledge while in Zone 3-6.
 Byte 169 holds the complement. These flags are independent. The island reward may be zero in this format.
 
 The lower wind tunnel, drops from the upper street, the seagull puzzle,
@@ -1303,7 +1312,7 @@ audio, inventory and other menu destinations are pending.
 
 The Omega tests cover profile selection, map decoding, slopes, jump and
 landing, camera bounds, respawn, save validation, clip changes, looping,
-rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 441 scenarios.
+rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 447 scenarios.
 A nonzero exit identifies the failed trip. Codes 1000–1005 indicate a setup,
 startup probe or cleanup failure. Each run uses
 isolated packs and saves. It exercises menu paths, slot isolation, restoration across launches,
@@ -1479,6 +1488,8 @@ Trips 429–436 follow both paths into the wind tunnels and back,
 activate the lower stone and verify recall under the overhang.
 Trips 437–441 dive into the flooded chamber, open the chest, swim
 back and repeat the crossing with the item already claimed.
+Trips 442–447 ride the updrafts to the grotto chest, reload on its
+ledge, claim the second reward and take the eastern drop back.
 Temple road trips test dialogue movement locks, stone activation, autosave
 and local recall after a restart. The rear passage trips check both
 bridge endpoints, the IOU autosave, reloading and recall across layers.
