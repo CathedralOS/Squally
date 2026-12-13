@@ -685,8 +685,14 @@ stairs or return to the terrace. Jump up the stairs to the west.
 Ride the updraft to reach the green vase. R recalls the party to the
 landing life stone if it has been activated.
 
-The upper bridge in Zone 2-6, the chamber chest, the wind hall enemies and
-the treasure passage are pending.
+Continue west past the green vase to the second bridge. Press V to
+cross to the gallery. Two tan vases and the vent are west of the
+bridge. Jump east across the gap and climb six steps to the long
+shelf. There are two IOUs and two gray vases along the way. Press V
+beside the chest at the east end to open it.
+
+Lycan, the floor above the vent, the chamber chest, the wind hall
+enemies and the treasure passage are pending.
 
 Walking into the potion totem unlocks Quick Potion for this profile.
 Click the flask in the upper left or press P outside combat. The game
@@ -697,8 +703,9 @@ potions restore 3 MP, capped at 18 HP and 9 MP at level 2 or 20 HP and
 potion in the bag.
 
 Each use autosaves and consumes one copy from the rear chest first,
-then the island chest and finally the temple chest. Hold I to see what
-remains. Empty chests stay open.
+then the island, temple and gallery chests in order. Hold I and press
+Right to inspect the remaining contents of all opened chests. Press
+Left to return to the rewards view. Empty chests stay open.
 
 Saves retain horizontal position and distinguish the island from the
 tunnel below it. Reloading underwater places Squally on the cavern floor.
@@ -884,6 +891,14 @@ SQH8 (100 bytes) adds the rear stairs. Byte 98 stores a mana claim
 in bit 0 or an IOU in bit 1 and the rear position in bit 2. Byte 99
 is its complement. Returning without a claim uses the earlier format.
 
+SQH9 (108 bytes) stores both gallery IOUs in bits 0–1 of byte 100
+and the gallery position in bit 2. The position requires both the
+landing and raised floor flags in byte 92. Byte 101 holds four mana
+bits and four IOU bits for the gallery vases. Bytes 102–103 are the
+complements. Bytes 104–105 hold the gallery chest mask in little-endian
+order and bytes 106–107 hold its complements. Earlier formats still
+load and remain in use until a gallery field is needed.
+
 The lower wind tunnel, drops from the upper street, the docks,
 the rest of Sullen Forest, the rest of Elriel’s quest,
 the palace’s other exits, wind editing, foreground cells with
@@ -951,7 +966,7 @@ audio, inventory and other menu destinations are pending.
 
 The Omega tests cover profile selection, map decoding, slopes, jump and
 landing, camera bounds, respawn, save validation, clip changes, looping,
-rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 306 scenarios.
+rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 313 scenarios.
 A nonzero exit identifies the failed trip. Codes 1000–1005 indicate a setup,
 startup probe or cleanup failure. Each run uses
 isolated packs and saves. It exercises menu paths, slot isolation, restoration across launches,
@@ -1066,7 +1081,10 @@ reenter, activate the life stone and recall after a restart.
 Trips 300–301 win the terrace fight, reload the victory and walk
 past the guards while checking that the original loot roll survives.
 Trips 302–306 cross the bridge in both directions, reload on the rear
-stairs, smash the vase and recall to the landing.
+stairs, smash the vase and recall to the landing. Trips 307–313
+cross the upper bridge in both directions, jump to the first IOU,
+recall and verify that reopening the gallery chest after a restart
+keeps the same roll. They also exercise the chest inventory page.
 Temple road trips test dialogue movement locks, stone activation, autosave
 and local recall after a restart. The rear passage trips check both
 bridge endpoints, the IOU autosave, reloading and recall across layers.
