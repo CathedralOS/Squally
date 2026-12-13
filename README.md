@@ -439,6 +439,11 @@ columns and clears when the map reloads. The game keeps the spellbook
 in your save. The two displayed instructions control the simulation
 through these fixed values.
 
+In Elbridge, stand in the west downdraft at the foot of the cliff.
+Press G, 0, Up and Enter. Ride the reversed wind to the top, then move
+left onto the street by the smithy. Follow it west to the north gate.
+The street survives a restart. The gate does not yet lead out of town.
+
 The Wind Spellbook also unlocks quick warp. Click the tornado below
 the potion icon or press T. Click Warp or press Enter to confirm.
 Escape or Cancel keeps you on the current map. From outside the guild
@@ -1062,8 +1067,9 @@ Elriel’s rescue. Existing SQHF records with this bit clear keep her
 in the cage. Earlier formats start with Grogg alive.
 
 SQHG (136 bytes) extends SQHF when a return map is saved or the player
-is in the warp shrine. Byte 134 stores the previous non-guild map in
-bits 0–4. Zero selects the town fallback. Bit 7 distinguishes the shrine
+is in the warp shrine or on the north street in Elbridge. Byte 134 stores the previous non-guild map in
+bits 0–4. Zero selects the town fallback. Bit 5 marks the north street.
+Bit 7 distinguishes the shrine
 from the guild hall. Byte 135 complements byte 134. The spellbook is
 required for this record.
 
@@ -1142,7 +1148,7 @@ audio, inventory and other menu destinations are pending.
 
 The Omega tests cover profile selection, map decoding, slopes, jump and
 landing, camera bounds, respawn, save validation, clip changes, looping,
-rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 355 scenarios.
+rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 357 scenarios.
 A nonzero exit identifies the failed trip. Codes 1000–1005 indicate a setup,
 startup probe or cleanup failure. Each run uses
 isolated packs and saves. It exercises menu paths, slot isolation, restoration across launches,
@@ -1287,6 +1293,8 @@ town downdraft east, reload the same spot and cancel a second edit.
 Only the first trip should move Squally sideways. Trips 351–355 cancel
 a quick warp, reach the shrine by keyboard, cross the Endian Forest
 gate in both directions, then use the tornado icon to return to town.
+Trips 356–357 reverse the wind, climb onto the north street, restart
+and walk west to the gate.
 Temple road trips test dialogue movement locks, stone activation, autosave
 and local recall after a restart. The rear passage trips check both
 bridge endpoints, the IOU autosave, reloading and recall across layers.
