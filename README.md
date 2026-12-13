@@ -96,7 +96,7 @@ The app reads `title.rgba`, `save-select.rgba`, `squally.sqa`, `dummy.sqa`, `orc
 `elbridge-rear.sqm`, `liana-entrance.sqm`, `liana.sqm`, `elbridge-upper.sqm`,
 `elbridge-east.sqm`, `zone-2-0.sqm`, `zone-2-0-chest.sqm`, `zone-2-0-trail.sqm`,
 `zone-2-1.sqm`, `zone-2-1-temple.sqm`, `zone-2-2.sqm`, `zone-2-3.sqm`, `zone-2-8.sqm`,
-`zone-2-4.sqm`, `zone-2-5.sqm`, `zone-2-6.sqm`, `zone-2-6-rear.sqm`, `zone-2-7.sqm`, `sky-dock-1.sqm`, `mages-warp.sqm` and `zone-3-0.sqm`
+`zone-2-4.sqm`, `zone-2-5.sqm`, `zone-2-6.sqm`, `zone-2-6-rear.sqm`, `zone-2-7.sqm`, `sky-dock-1.sqm`, `mages-warp.sqm`, `zone-3-0.sqm` and `zone-3-1.sqm`
 from its working directory. Game exit codes 30 through 59 identify a
 map decoding failure for the first 30 maps in order. Code 70 identifies
 Zone 2-7, code 71 identifies SkyDock_1 and code 72 identifies Mages_Warp. Codes 60 through 69
@@ -148,7 +148,7 @@ ordered object references and fixed-point decimal attributes. Rebuild the
 maps and motion packs together with the forest commands above. The packer
 also reads English quest text from `Data/Strings` beside `Resources`.
 
-Regenerate all 34 maps together after updating the packer. SQM4 assigns
+Regenerate all 35 maps together after updating the packer. SQM4 assigns
 a texture ID on first use in zone order. Later layers reference that ID
 and retain their own transform. The loader checks dimensions and an
 eight-byte fingerprint before reusing a sprite handle. Keep all
@@ -464,6 +464,10 @@ Left and Right select an opponent. Space punches and F spends 5 MP
 on Pound. Double Slash hits Squally and then Guano 100 ms later.
 The patrol awards 48 base XP plus a level adjustment. Its IOUs and
 materials are saved once, and the patrol stays defeated on return.
+
+Continue west past the patrol and press V at the wooden door to enter
+the cavern. Press V at the same doorway inside to return to the Fields.
+Both crossings autosave. The torch puzzle, lift and far exit are pending.
 
 The Wind Spellbook also unlocks quick warp. Click the tornado below
 the potion icon or press T. Click Warp or press Enter to confirm.
@@ -1097,7 +1101,8 @@ required for this record.
 SQHH (138 bytes) separates the quick warp return map from the location
 flags when visiting the Fields, remembering a return to the Fields or
 saving an active Fields stone. Byte 134 keeps the north street and shrine
-bits, adds bit 6 for the Fields and bit 0 for the first stone. Byte 136
+bits, adds bit 6 for the Fields, bit 4 for the cavern and bit 0 for the
+first stone. In SQHG, bit 4 still belongs to the return map. Byte 136
 stores the full return map ID. Each is followed by its complement.
 
 SQHI (142 bytes) extends SQHH after the Fields patrol is defeated.
@@ -1180,7 +1185,7 @@ audio, inventory and other menu destinations are pending.
 
 The Omega tests cover profile selection, map decoding, slopes, jump and
 landing, camera bounds, respawn, save validation, clip changes, looping,
-rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 366 scenarios.
+rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 369 scenarios.
 A nonzero exit identifies the failed trip. Codes 1000–1005 indicate a setup,
 startup probe or cleanup failure. Each run uses
 isolated packs and saves. It exercises menu paths, slot isolation, restoration across launches,
@@ -1331,6 +1336,7 @@ the shrine and back, revisit Elbridge, then stop the crosswind and
 check life stone recall across a restart. Trips 365–366 ride the second
 shaft, edit Hot Potato, defeat both swordsmen and walk through the
 cleared encounter after restarting with the original loot roll.
+Trips 367–369 walk west, enter the cavern and return after a restart.
 Temple road trips test dialogue movement locks, stone activation, autosave
 and local recall after a restart. The rear passage trips check both
 bridge endpoints, the IOU autosave, reloading and recall across layers.
