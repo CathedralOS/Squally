@@ -98,9 +98,8 @@ The app reads `title.rgba`, `save-select.rgba`, `squally.sqa`, `dummy.sqa`, `orc
 `zone-2-1.sqm`, `zone-2-1-temple.sqm`, `zone-2-2.sqm`, `zone-2-3.sqm`, `zone-2-8.sqm`,
 `zone-2-4.sqm`, `zone-2-5.sqm` and `zone-2-6.sqm`
 from its working directory. Game exit codes 30 through 58 identify a
-map decoding failure in the order listed above. Codes 60 through 65
-identify animation decoding failures for Squally, the dummy, Orc Grunt,
-Troll, Guano and Ogre respectively.
+map decoding failure in the order listed above. Codes 60 through 68
+identify animation decoding failures in the order of the nine rig files.
 The Omega menu packer uses Windows GDI+ to resize PNG layers and draw
 English labels. It publishes each pack from a temporary file. Exit codes
 4 and 6 indicate a rendering or input error for the title and selector
@@ -151,7 +150,7 @@ also reads English quest text from `Data/Strings` beside `Resources`.
 Regenerate all 29 maps together after updating the packer. SQM4 assigns
 a texture ID on first use in zone order. Later layers reference that ID
 and retain their own transform. The loader checks dimensions and an
-eight-byte fingerprint before reusing a sprite handle. Keep the 27
+eight-byte fingerprint before reusing a sprite handle. Keep all
 maps from the same build together. Profile saves are independent.
 
 The Omega packer reads Tiled object groups directly from the source TMX
@@ -894,6 +893,18 @@ Draw order within a clip stays fixed. Nonlinear curves are pending.
 Omega preloads 29 map node arenas. Menus, rigs and maps share a
 512 MiB sprite pool. Loading reuses a 32 MiB staging buffer. Movement,
 floor contact and the camera use logical map coordinates.
+
+After decoding a map texture at least 128 pixels wide with at least
+16,384 pixels, the loader looks for repeated horizontal spans of up to
+128 pixels. A 256 KiB index finds candidates across maps. The loader
+compares every premultiplied pixel before sharing storage. A compact
+sprite points to a table of offsets in the pool. The renderer follows
+these offsets for clipped, scaled, flipped and rotated draws. Unscaled
+opaque draws can still copy contiguous runs up to each span boundary.
+
+The loader needs space for one fully decoded sprite before compacting it.
+If the temporary offset table would exceed the pool, the sprite stays
+flat. Sprite handles, SQM4 files and save formats are unchanged.
 
 Swimmable water in Zones 2-0, 2-1 and 2-2 uses one spring per 16 logical
 units. The simulation runs at 60 Hz and interpolates between columns.

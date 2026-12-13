@@ -7,6 +7,9 @@ public data Sprite [copy] {
     width: u16;
     height: u16;
     opaque: bool;
+    // Zero for a flat sprite, otherwise offset points to a row-major
+    // directory of 128-pixel spans in the same arena.
+    columns: u16;
 }
 
 // The caller supplies the contiguous pixel pool so scenes can size it
@@ -17,55 +20,109 @@ public data SpriteArena {
     used: u64;
 }
 
-public machine scale(value: u8, alpha: u8) -> u8 {
+public machine scale(
+    value: u8,
+    alpha: u8
+) -> u8 {
     (((value as u32) * (alpha as u32) + 127) / 255) as u8
 }
 
-public machine upload(arena: @mutable SpriteArena, pool: @mutable [u32], width: u16, height: u16, rgba: @[u8]) -> SpriteHandle terminates? {
+public machine upload(
+    arena: @mutable SpriteArena,
+    pool: @mutable [u32],
+    width: u16,
+    height: u16,
+    rgba: @[u8]
+) -> SpriteHandle
+    terminates?
+{
     let size: u64 = (width as u64) * (height as u64);
     transition size > 0 && size * 4 == rgba.length && arena.count < 4095 && arena.used < 4294967296 && arena.used <= pool.length && size <= pool.length - arena.used {
         true -> store(arena, pool, width, height, rgba, size),
         false -> SpriteHandle { index: 0 }
     }
 
-    machine store(arena: @mutable SpriteArena, pool: @mutable [u32], width: u16, height: u16, rgba: @[u8], size: u64) -> SpriteHandle terminates?
-    requires arena.count < 4095
-    requires arena.used < 4294967296
-    requires arena.used <= pool.length
-    requires size <= pool.length - arena.used {
+    machine store(
+        arena: @mutable SpriteArena,
+        pool: @mutable [u32],
+        width: u16,
+        height: u16,
+        rgba: @[u8],
+        size: u64
+    ) -> SpriteHandle
+        terminates?
+        requires arena.count < 4095
+        requires arena.used < 4294967296
+        requires arena.used <= pool.length
+        requires size <= pool.length - arena.used
+    {
         let next: u64 = arena.count + 1;
         let opaque: bool = convert(pool, arena.used, rgba, 0, true);
-        arena.sprites[next] = Sprite { offset: arena.used as u32, width: width, height: height, opaque: opaque };
+        arena.sprites[next] = Sprite {
+            offset: arena.used as u32,
+            width: width,
+            height: height,
+            columns: 0,
+            opaque: opaque
+        };
         arena.used = arena.used + size;
         arena.count = next;
-        transition { _ -> SpriteHandle { index: next } }
+        transition {
+            _ -> SpriteHandle { index: next }
+        }
     }
 }
 
 // Store premultiplied ARGB words. Opaque pixels can be copied straight
 // into the RGB framebuffer after masking out the alpha byte.
-machine convert(pool: @mutable [u32], dst: u64, rgba: @[u8], src: u64, opaque: bool) -> bool terminates? {
+machine convert(
+    pool: @mutable [u32],
+    dst: u64,
+    rgba: @[u8],
+    src: u64,
+    opaque: bool
+) -> bool
+    terminates?
+{
     transition rgba.length >= 4 && src <= rgba.length - 4 && dst < pool.length {
         true -> pixel(pool, dst, rgba, src, opaque),
         false -> opaque
     }
 
-    machine pixel(pool: @mutable [u32], dst: u64, rgba: @[u8], src: u64, opaque: bool) -> bool terminates?
-    requires dst < pool.length
-    requires rgba.length >= 4 && src <= rgba.length - 4 {
+    machine pixel(
+        pool: @mutable [u32],
+        dst: u64,
+        rgba: @[u8],
+        src: u64,
+        opaque: bool
+    ) -> bool
+        terminates?
+        requires dst < pool.length
+        requires rgba.length >= 4 && src <= rgba.length - 4
+    {
         let a: u8 = rgba[src + 3];
         let r: u32 = scale(rgba[src], a) as u32;
         let g: u32 = scale(rgba[src + 1], a) as u32;
         let b: u32 = scale(rgba[src + 2], a) as u32;
         pool[dst] = ((a as u32) * 16777216) | (r * 65536) | (g * 256) | b;
-        transition { _ -> convert(pool, dst + 1, rgba, src + 4, opaque && a == 255) }
+        transition {
+            _ -> convert(pool, dst + 1, rgba, src + 4, opaque && a == 255)
+        }
     }
 }
 
 // Decode into the unused tail of the arena. The current sprite gets its
 // own slice so a backward copy can never read a previous sprite. Malformed
 // packets leave the handle table and the used portion of the pool intact.
-public machine upload_packets(arena: @mutable SpriteArena, pool: @mutable [u32], width: u16, height: u16, stream: @[u8]) -> SpriteHandle terminates? {
+public machine upload_packets(
+    arena: @mutable SpriteArena,
+    pool: @mutable [u32],
+    width: u16,
+    height: u16,
+    stream: @[u8]
+) -> SpriteHandle
+    terminates?
+{
     let size: u64 = (width as u64) * (height as u64);
     let base: u64 = arena.used;
     transition size > 0 && arena.count < 4095 && base < 4294967296 && base <= pool.length && size <= pool.length - base {
@@ -74,10 +131,18 @@ public machine upload_packets(arena: @mutable SpriteArena, pool: @mutable [u32],
             transition result != 0 && arena.count < 4095 {
                 true -> {
                     let next: u64 = arena.count + 1;
-                    arena.sprites[next] = Sprite { offset: base as u32, width: width, height: height, opaque: result == 1 };
+                    arena.sprites[next] = Sprite {
+                        offset: base as u32,
+                        width: width,
+                        height: height,
+                        columns: 0,
+                        opaque: result == 1
+                    };
                     arena.used = base + size;
                     arena.count = next;
-                    transition { _ -> SpriteHandle { index: next } }
+                    transition {
+                        _ -> SpriteHandle { index: next }
+                    }
                 },
                 false -> SpriteHandle { index: 0 }
             }
@@ -88,9 +153,21 @@ public machine upload_packets(arena: @mutable SpriteArena, pool: @mutable [u32],
 
 // Return 0 for malformed packets, 1 for opaque and 2 for translucent.
 // Backreferences repeat converted pixels, including overlapping runs.
-machine packets(dst: @mutable [u32], src: @[u8], at: u64, out: u64, opaque: bool) -> u8 terminates? {
+machine packets(
+    dst: @mutable [u32],
+    src: @[u8],
+    at: u64,
+    out: u64,
+    opaque: bool
+) -> u8
+    terminates?
+{
     transition {
-        out == dst.length && at == src.length -> match opaque { true -> 1, false -> 2 },
+        out == dst.length && at == src.length ->
+            match opaque {
+                true -> 1,
+                false -> 2
+            },
         out < dst.length && src.length >= 2 && at <= src.length - 2 -> {
             let header: u64 = (src[at] as u64) + (src[at + 1] as u64) * 256;
             let count: u64 = header % 32768;
@@ -102,7 +179,9 @@ machine packets(dst: @mutable [u32], src: @[u8], at: u64, out: u64, opaque: bool
                     transition begin <= end && end <= src.length {
                         true -> {
                             let solid: bool = convert(dst, out, @src[begin..end], 0, opaque);
-                            transition { _ -> packets(dst, src, end, out + count, solid) }
+                            transition {
+                                _ -> packets(dst, src, end, out + count, solid)
+                            }
                         },
                         false -> 0
                     }
@@ -112,7 +191,9 @@ machine packets(dst: @mutable [u32], src: @[u8], at: u64, out: u64, opaque: bool
                     transition distance > 0 && distance <= out {
                         true -> {
                             repeat_pixels(dst, out, out + count, distance);
-                            transition { _ -> packets(dst, src, at + 4, out + count, opaque) }
+                            transition {
+                                _ -> packets(dst, src, at + 4, out + count, opaque)
+                            }
                         },
                         false -> 0
                     }
@@ -124,11 +205,20 @@ machine packets(dst: @mutable [u32], src: @[u8], at: u64, out: u64, opaque: bool
     }
 }
 
-machine repeat_pixels(dst: @mutable [u32], start: u64, end: u64, distance: u64) terminates? {
+machine repeat_pixels(
+    dst: @mutable [u32],
+    start: u64,
+    end: u64,
+    distance: u64
+)
+    terminates?
+{
     transition start < end && end <= dst.length && distance <= start {
         true -> {
             dst[start] = dst[start - distance];
-            transition { _ -> repeat_pixels(dst, start + 1, end, distance) }
+            transition {
+                _ -> repeat_pixels(dst, start + 1, end, distance)
+            }
         },
         false -> {}
     }
