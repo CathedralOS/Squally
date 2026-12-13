@@ -40,10 +40,10 @@ Copy `Resources/Private` into the checkout as described below. If you already ha
 Build the game, pack the menus and maps, then launch from the game’s build directory.
 
 ```sh
-omega Source/squally/build.omg
-omega Source/tools/menus/build.omg
+omega build Source/squally/build.omg
+omega build Source/tools/menus/build.omg
 ./Source/tools/menus/build/omega-program.exe
-omega Source/tools/forest/build.omg
+omega build Source/tools/forest/build.omg
 ./Source/tools/forest/build/omega-program.exe
 cd Source/squally/build
 ./omega-program.exe
