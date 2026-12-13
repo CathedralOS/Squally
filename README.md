@@ -423,8 +423,11 @@ her again repeats her directions. The western door leads back to the hall.
 After the rescue, Elriel appears beside Liana. Press V near Liana and
 advance with Space or Enter. When she thanks you, she gives you either
 a Bucket Helm or an Old Shoe. The game saves the item immediately.
-Guano’s next line shows which one you received. Returning to Liana
-afterward repeats her shopping reminder.
+Guano’s next line shows which one you received. After Liana answers,
+Marcel enters to warn the party. If you quit after receiving the hat,
+the palace resumes at Marcel’s first line. Advance through his last
+line to receive the Wind Spellbook and the objective to head north.
+Returning to Liana afterward repeats her shopping reminder.
 
 Press V at the next crossing east of the Bard to reach the uphill road.
 Chiron stops you at the gate until you speak with Queen Liana. Space
@@ -1034,13 +1037,14 @@ stores 2–4 IOUs in bits 0–2. Bit 3 marks a health potion and bit 4 a
 mana potion. Drinking the potion clears its bit. The IOU count stays
 in the record so reloading restores the guaranteed items and XP once.
 Bits 5–6 of byte 132 store Liana’s reward (0 for none, 1 for Bucket
-Helm, 2 for Old Shoe). A reward requires Elriel’s rescue. Bit 7 stays
-clear. Byte 133 complements byte 132. In SQHF, bit 6 of byte 130 records
+Helm, 2 for Old Shoe). A reward requires Elriel’s rescue. Bit 7 records
+the Wind Spellbook and requires a hat. Earlier saves with the hat
+but no spellbook resume Marcel’s warning. Byte 133 complements byte 132. In SQHF, bit 6 of byte 130 records
 Elriel’s rescue. Existing SQHF records with this bit clear keep her
 in the cage. Earlier formats start with Grogg alive.
 
 The lower wind tunnel, drops from the upper street, the seagull puzzle,
-the rest of Sullen Forest, Marcel’s warning and the Wind Spellbook,
+the rest of Sullen Forest, the northern gate, quick warp to the guild,
 the palace’s other exits, wind editing, foreground cells with
 depth fading, deck editing, general inventory and other pickpocket
 targets are pending.
@@ -1114,7 +1118,7 @@ audio, inventory and other menu destinations are pending.
 
 The Omega tests cover profile selection, map decoding, slopes, jump and
 landing, camera bounds, respawn, save validation, clip changes, looping,
-rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 346 scenarios.
+rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 348 scenarios.
 A nonzero exit identifies the failed trip. Codes 1000–1005 indicate a setup,
 startup probe or cleanup failure. Each run uses
 isolated packs and saves. It exercises menu paths, slot isolation, restoration across launches,
@@ -1250,9 +1254,11 @@ rescue autosave and verify that a second punch after a restart no
 longer opens dialogue. Trips 335–337 check the east door autosave,
 the return trip and a locked door before Elriel’s rescue.
 Trips 338–343 cross the unlocked gate, fly in both directions and
-check the palace path and return door across restarts. Trips 344–346
-return to Liana, stop after her thank-you line and verify that reloading
-keeps the same reward and skips the handoff.
+check the palace path and return door across restarts. Trips 344–348
+return to Liana and stop after her thank-you line. Reloading keeps the
+hat and starts Marcel’s warning. The runner interrupts the last line,
+then finishes the conversation after another restart and checks that
+the spellbook persists and movement resumes.
 Temple road trips test dialogue movement locks, stone activation, autosave
 and local recall after a restart. The rear passage trips check both
 bridge endpoints, the IOU autosave, reloading and recall across layers.
