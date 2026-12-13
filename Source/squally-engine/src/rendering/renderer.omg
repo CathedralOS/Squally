@@ -15,6 +15,7 @@ public data Draw [copy] {
     x: i32;
     y: i32;
     opacity: u8;
+    additive: bool;
     flip_x: bool;
     flip_y: bool;
 }
@@ -26,7 +27,7 @@ public machine blend(
 ) -> u32 {
     transition opacity == 255 {
         true -> over(src, dst),
-        false -> faded(src, dst, opacity)
+        false -> over(modulate(src, opacity), dst)
     }
 }
 
@@ -41,45 +42,62 @@ machine over(
         src >= 0xFF000000 -> (src & 0xFFFFFF),
         _ -> mix(src, dst, 255 - (src / 16777216))
     }
+}
 
-    machine mix(
-        src: u32,
-        dst: u32,
-        inv: u32
-    ) -> u32
-        requires inv <= 255
-    {
-        let r: u32 = ((src / 65536) % 256) + ((((dst / 65536) % 256) * inv + 127) / 255);
-        let g: u32 = ((src / 256) % 256) + ((((dst / 256) % 256) * inv + 127) / 255);
-        let b: u32 = (src % 256) + (((dst % 256) * inv + 127) / 255);
-        let red: u32 = match r > 255 {
-            true -> 255,
-            false -> r
-        };
-        let green: u32 = match g > 255 {
-            true -> 255,
-            false -> g
-        };
-        let blue: u32 = match b > 255 {
-            true -> 255,
-            false -> b
-        };
-        transition {
-            _ -> (((red & 255) * 65536) | ((green & 255) * 256) | blue)
-        }
+machine mix(
+    src: u32,
+    dst: u32,
+    inv: u32
+) -> u32
+    requires inv <= 255
+{
+    let r: u32 = ((src / 65536) % 256) + ((((dst / 65536) % 256) * inv + 127) / 255);
+    let g: u32 = ((src / 256) % 256) + ((((dst / 256) % 256) * inv + 127) / 255);
+    let b: u32 = (src % 256) + (((dst % 256) * inv + 127) / 255);
+    let red: u32 = match r > 255 {
+        true -> 255,
+        false -> r
+    };
+    let green: u32 = match g > 255 {
+        true -> 255,
+        false -> g
+    };
+    let blue: u32 = match b > 255 {
+        true -> 255,
+        false -> b
+    };
+    transition {
+        _ -> (((red & 255) * 65536) | ((green & 255) * 256) | blue)
     }
 }
 
-machine faded(
+machine modulate(
     src: u32,
-    dst: u32,
     opacity: u8
 ) -> u32 {
     let a: u32 = |sprites|::scale((src / 16777216) as u8, opacity) as u32;
     let r: u32 = |sprites|::scale(((src / 65536) % 256) as u8, opacity) as u32;
     let g: u32 = |sprites|::scale(((src / 256) % 256) as u8, opacity) as u32;
     let b: u32 = |sprites|::scale((src % 256) as u8, opacity) as u32;
-    over((a * 16777216) | (r * 65536) | (g * 256) | b, dst)
+    (a * 16777216) | (r * 65536) | (g * 256) | b
+}
+
+data Blend [copy] {
+    opacity: u8;
+    additive: bool;
+}
+
+// ONE, ONE preserves the destination. Uploaded RGB already includes texture alpha.
+machine composite(
+    source: u32,
+    destination: u32,
+    mode: Blend
+) -> u32 {
+    transition {
+        !mode.additive -> blend(source, destination, mode.opacity),
+        mode.opacity == 255 -> mix(source, destination, 255),
+        _ -> mix(modulate(source, mode.opacity), destination, 255)
+    }
 }
 
 data Axis [copy] {
@@ -237,11 +255,12 @@ machine raster(
             false -> y.start
         };
         let count: u64 = (image.width as u64) * (image.height as u64);
+        let mode: Blend = Blend { opacity: draw.opacity, additive: draw.additive };
         transition {
             x.start >= x.end -> {},
-            image.columns > 0 && stored(image, pool.length) -> rows(dst, size.width, pool, image, x, y, first as u64, draw.opacity),
+            image.columns > 0 && stored(image, pool.length) -> rows(dst, size.width, pool, image, x, y, first as u64, mode),
             image.columns == 0 && (image.offset as u64) + count <= pool.length ->
-                rows(dst, size.width, @pool[(image.offset as u64)..(image.offset as u64) + count], image, x, y, first as u64, draw.opacity),
+                rows(dst, size.width, @pool[(image.offset as u64)..(image.offset as u64) + count], image, x, y, first as u64, mode),
             _ -> {}
         }
     }
@@ -255,12 +274,12 @@ machine rows(
     x: Axis,
     y: Axis,
     row: u64,
-    opacity: u8
+    mode: Blend
 )
     terminates?
 {
     transition row < (y.end as u64) {
-        true -> render_row(dst, stride, pool, image, x, y, row, opacity),
+        true -> render_row(dst, stride, pool, image, x, y, row, mode),
         false -> {}
     }
 
@@ -272,7 +291,7 @@ machine rows(
         x: Axis,
         y: Axis,
         row: u64,
-        opacity: u8
+        mode: Blend
     )
         terminates?
         requires row < 65536
@@ -285,9 +304,9 @@ machine rows(
         let base: u64 = row * (stride as u64);
         // A snapped span can advance both indices together. Check the
         // rounded right edge before bypassing the sampler's last-texel clamp.
-        draw_row(dst, base, pool, offset, x, opacity, image);
+        draw_row(dst, base, pool, offset, x, mode, image);
         transition {
-            _ -> rows(dst, stride, pool, image, x, y, row + 1, opacity)
+            _ -> rows(dst, stride, pool, image, x, y, row + 1, mode)
         }
     }
 
@@ -297,7 +316,7 @@ machine rows(
         pool: @[u32],
         offset: u64,
         x: Axis,
-        opacity: u8,
+        mode: Blend,
         image: |sprites|::Sprite
     )
         terminates?
@@ -305,13 +324,13 @@ machine rows(
     {
         let left: u64 = x.start as u64;
         let right: u64 = x.end as u64;
-        let direct: bool = x.inverse == 1.0 && !x.flip && opacity == 255 && right + (x.skipped as u64) <= left + (image.width as u64);
+        let direct: bool = x.inverse == 1.0 && !x.flip && (!mode.additive && mode.opacity == 255) && right + (x.skipped as u64) <= left + (image.width as u64);
         transition {
             offset >= 4294967296 -> {},
             direct && image.columns > 0 -> shared_spans(dst, base + left, base + right, pool, offset, x.skipped as u64, image.opaque),
             direct -> span(dst, base + left, base + right, pool, offset + (x.skipped as u64), image.opaque),
-            image.columns > 0 -> shared_scan(dst, base, pool, offset, x, left, opacity),
-            _ -> scan(dst, base, pool, offset, x, left, opacity, image.opaque && opacity == 255)
+            image.columns > 0 -> shared_scan(dst, base, pool, offset, x, left, mode),
+            _ -> scan(dst, base, pool, offset, x, left, mode, image.opaque && (!mode.additive && mode.opacity == 255))
         }
     }
 }
@@ -375,7 +394,7 @@ machine shared_scan(
     row: u64,
     x: Axis,
     col: u64,
-    opacity: u8
+    mode: Blend
 )
     terminates?
     requires base < 4294967296
@@ -385,9 +404,9 @@ machine shared_scan(
             let source: u64 = address(pool, row, sample(x, col));
             transition source < pool.length {
                 true -> {
-                    dst[base + col] = blend(pool[source], dst[base + col], opacity);
+                    dst[base + col] = composite(pool[source], dst[base + col], mode);
                     transition {
-                        _ -> shared_scan(dst, base, pool, row, x, col + 1, opacity)
+                        _ -> shared_scan(dst, base, pool, row, x, col + 1, mode)
                     }
                 },
                 false -> {}
@@ -430,14 +449,14 @@ machine scan(
     offset: u64,
     x: Axis,
     col: u64,
-    opacity: u8,
+    mode: Blend,
     copy_rgb: bool
 )
     terminates?
     requires base < 4294967296 && offset < 4294967296
 {
     transition col < (x.end as u64) {
-        true -> pixel(dst, base, pixels, offset, x, col, opacity, copy_rgb),
+        true -> pixel(dst, base, pixels, offset, x, col, mode, copy_rgb),
         false -> {}
     }
 
@@ -448,7 +467,7 @@ machine scan(
         offset: u64,
         x: Axis,
         col: u64,
-        opacity: u8,
+        mode: Blend,
         copy_rgb: bool
     )
         terminates?
@@ -461,10 +480,10 @@ machine scan(
                 let color: u32 = pixels[source];
                 dst[target] = match copy_rgb {
                     true -> color & 0xFFFFFF,
-                    false -> blend(color, dst[target], opacity)
+                    false -> composite(color, dst[target], mode)
                 };
                 transition {
-                    _ -> scan(dst, base, pixels, offset, x, col + 1, opacity, copy_rgb)
+                    _ -> scan(dst, base, pixels, offset, x, col + 1, mode, copy_rgb)
                 }
             },
             false -> {}
@@ -568,6 +587,7 @@ machine paint(
             let draw: Draw = Draw {
                 sprite: node.sprite,
                 opacity: node.opacity,
+                additive: node.additive,
                 x: 0,
                 y: 0,
                 flip_x: node.flip_x,
@@ -608,7 +628,7 @@ data Transform [copy] {
     start: u16;
     end: u16;
     bottom: u16;
-    opacity: u8;
+    mode: Blend;
 }
 
 machine magnitude(
@@ -664,7 +684,7 @@ machine transformed(
                 start: bounded(p.x - w, size.width),
                 end: bounded(p.x + w + 1.0, size.width),
                 bottom: bounded(cy + h + 1.0, size.height),
-                opacity: draw.opacity
+                mode: Blend { opacity: draw.opacity, additive: draw.additive }
             };
             let top: u64 = bounded(cy - h, size.height) as u64;
             transition stored(image, pool.length) && tr.start < tr.end {
@@ -695,7 +715,7 @@ machine quad(
             let dy: f32 = |float_operations|::F32::from_u64(y) + 0.5 - tr.cy;
             let u: f32 = tr.u + dx * tr.ux + dy * tr.uy;
             let v: f32 = tr.v + dx * tr.vx + dy * tr.vy;
-            sample_part(dst, y * (stride as u64) + x, pool, image, tr.opacity, u, v);
+            sample_part(dst, y * (stride as u64) + x, pool, image, tr.mode, u, v);
             transition {
                 _ -> quad(dst, stride, pool, image, tr, y, x + 1)
             }
@@ -708,7 +728,7 @@ machine sample_part(
     index: u64,
     pool: @[u32],
     image: |sprites|::Sprite,
-    opacity: u8,
+    mode: Blend,
     u: f32,
     v: f32
 ) {
@@ -720,7 +740,7 @@ machine sample_part(
     };
     transition u >= 0.0 && v >= 0.0 && x < image.width && y < image.height && src < pool.length && index < dst.length {
         true -> {
-            dst[index] = blend(pool[src], dst[index], opacity);
+            dst[index] = composite(pool[src], dst[index], mode);
         },
         false -> {}
     }
