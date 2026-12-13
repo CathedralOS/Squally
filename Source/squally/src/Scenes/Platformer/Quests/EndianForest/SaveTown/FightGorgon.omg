@@ -1,11 +1,21 @@
 use {squally_engine}/src/nodes/node_arena.omg as nodes;
 use {squally_engine}/src/animation.omg;
 use src/training.omg;
+use src/Resources/ActorRigs.omg as actor_rigs;
+
+const IDLE: u64 = 0;
+const DEATH: u64 = 3;
+
+public data GuardSpawn [copy] {
+    rig: u64;
+    facing_left: bool;
+    position: |nodes|::Vec3;
+}
 
 data Guard {
     root: |nodes|::NodeHandle;
     rig: u64;
-    left: bool;
+    facing_left: bool;
     actor: |animation|::Playback;
 }
 
@@ -18,20 +28,20 @@ public data Encounter {
 }
 
 public machine resident(
-    e: @mutable Encounter,
+    encounter: @mutable Encounter,
     slot: u64,
     broken: bool
 ) -> bool {
     transition {
-        slot == 0 || slot > 8 || slot == e.commander || slot == e.wreck -> false,
-        broken && e.wreck == 0 -> {
-            e.wreck = slot;
+        slot == 0 || slot > 8 || slot == encounter.commander || slot == encounter.wreck -> false,
+        broken && encounter.wreck == 0 -> {
+            encounter.wreck = slot;
             transition {
                 _ -> true
             }
         },
-        !broken && e.commander == 0 -> {
-            e.commander = slot;
+        !broken && encounter.commander == 0 -> {
+            encounter.commander = slot;
             transition {
                 _ -> true
             }
@@ -41,26 +51,32 @@ public machine resident(
 }
 
 public machine guard(
-    e: @mutable Encounter,
+    encounter: @mutable Encounter,
     scene: @mutable |nodes|::NodeArena,
-    rig: u16,
-    facing: u16,
-    x: f32,
-    y: f32,
-    z: f32
+    spawn: GuardSpawn
 ) -> bool {
-    let i: u64 = e.count;
-    transition i < 8 && facing <= 1 && (rig == 2 || rig == 3 || rig == 5 || rig == 6 || rig == 10 || rig == 12 || rig == 13) {
+    let index: u64 = encounter.count;
+    transition index < 8 && spawn.rig < |actor_rigs|::COUNT && spawn.rig != |actor_rigs|::SQUALLY {
         true -> {
             mutable root: |nodes|::Node;
-            root.position = |nodes|::Vec3 { x: x * 0.5, y: y * 0.5, z: z * 0.5 };
-            e.guards[i].root = |nodes|::insert(scene, root);
-            e.guards[i].rig = rig as u64;
-            e.guards[i].left = facing == 1;
-            e.guards[i].actor.appearance.scale = 0.5;
-            e.count = i + 1;
-            transition {
-                _ -> (e.guards[i].root.index > 0)
+            root.position = |nodes|::Vec3 {
+                x: spawn.position.x * 0.5,
+                y: spawn.position.y * 0.5,
+                z: spawn.position.z * 0.5
+            };
+            let anchor: |nodes|::NodeHandle = |nodes|::insert(scene, root);
+            transition anchor.index > 0 {
+                true -> {
+                    encounter.guards[index].root = anchor;
+                    encounter.guards[index].rig = spawn.rig;
+                    encounter.guards[index].facing_left = spawn.facing_left;
+                    encounter.guards[index].actor.appearance.scale = 0.5;
+                    encounter.count = index + 1;
+                    transition {
+                        _ -> true
+                    }
+                },
+                false -> false
             }
         },
         false -> false
@@ -68,24 +84,30 @@ public machine guard(
 }
 
 public machine bind(
-    e: @mutable Encounter,
+    encounter: @mutable Encounter,
     scene: @mutable |nodes|::NodeArena,
     rigs: @[|animation|::Rig; 14],
-    i: u64
+    index: u64
 ) -> bool
     terminates?
 {
     transition {
-        e.count != 8 || e.commander == 0 || e.wreck == 0 -> false,
-        i == 8 -> true,
-        i < 8 && e.guards[i].rig < 14 -> {
-            let id: u64 = e.guards[i].rig;
-            let anchor: |nodes|::NodeHandle = e.guards[i].root;
-            transition id < 14 && rigs[id].clip_count >= 4 && |animation|::bind_parts(@rigs[id], scene, @mutable e.guards[i].actor, anchor, false) {
+        encounter.count != 8 || encounter.commander == 0 || encounter.wreck == 0 -> false,
+        index == 8 -> true,
+        index < 8 -> {
+            let rig_index: u64 = encounter.guards[index].rig;
+            let anchor: |nodes|::NodeHandle = encounter.guards[index].root;
+            transition rig_index < |actor_rigs|::COUNT && rigs[rig_index].clip_count >= 4 && |animation|::bind_parts(
+                    @rigs[rig_index],
+                    scene,
+                    @mutable encounter.guards[index].actor,
+                    anchor,
+                    false
+                ) {
                 true -> {
-                    |nodes|::move_span(scene, e.guards[i].actor.span, anchor, true);
+                    |nodes|::move_span(scene, encounter.guards[index].actor.span, anchor, true);
                     transition {
-                        _ -> bind(e, scene, rigs, i + 1)
+                        _ -> bind(encounter, scene, rigs, index + 1)
                     }
                 },
                 false -> false
@@ -98,28 +120,28 @@ public machine bind(
 // The map's group-a allies only join the battle. The overworld guards
 // remain in their last Death frame. Gorgon turns to face the player.
 public machine animate(
-    e: @mutable Encounter,
+    encounter: @mutable Encounter,
     scene: @mutable |nodes|::NodeArena,
     rigs: @[|animation|::Rig; 14],
-    ms: f32,
-    i: u64
+    elapsed_ms: f32,
+    index: u64
 )
     terminates?
 {
-    transition i < e.count && i < 8 {
+    transition index < encounter.count && index < 8 {
         true -> {
-            let id: u64 = e.guards[i].rig;
-            let clip: u64 = match e.struck {
-                true -> 3,
-                false -> 0
+            let rig_index: u64 = encounter.guards[index].rig;
+            let clip: u64 = match encounter.struck {
+                true -> DEATH,
+                false -> IDLE
             };
-            let left: bool = e.guards[i].left;
-            transition id < 14 {
+            let facing_left: bool = encounter.guards[index].facing_left;
+            transition rig_index < |actor_rigs|::COUNT {
                 true -> {
-                    let step: f32 = |training|::frame_step(@rigs[id], @e.guards[i].actor, clip, ms);
-                    |animation|::play(@rigs[id], scene, @mutable e.guards[i].actor, clip, step, left);
+                    let step: f32 = |training|::frame_step(@rigs[rig_index], @encounter.guards[index].actor, clip, elapsed_ms);
+                    |animation|::play(@rigs[rig_index], scene, @mutable encounter.guards[index].actor, clip, step, facing_left);
                     transition {
-                        _ -> animate(e, scene, rigs, ms, i + 1)
+                        _ -> animate(encounter, scene, rigs, elapsed_ms, index + 1)
                     }
                 },
                 false -> {}
