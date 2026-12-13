@@ -503,10 +503,11 @@ Hold W as you swim toward the island to climb onto the grass.
 Hold S to dive beneath it and press V beside the chest on the lake
 bed. It draws from the generic forest pool. Press V at the hut on the
 east bank to visit Matu. Shift-click Matu to send Guano to pick his
-pocket. The cage by the door is breakable. Press V at the door to
+pocket, or press V beside him to play Hexus. The cage by the door is
+breakable. Press V at the door to
 return to the bank near the life stone. Return west through the lake
-entrance to reach the upper road again. Matu’s Hexus match, the bomber
-encounter and the onward exit to Zone 3-3 are still pending.
+entrance to reach the upper road again. The bomber encounter
+and the onward exit to Zone 3-3 are still pending.
 
 The Wind Spellbook also unlocks quick warp. Click the tornado below
 the potion icon or press T. Click Warp or press Enter to confirm.
@@ -812,6 +813,12 @@ row. SHL doubles each value and discards the high bit on overflow.
 SHR halves each value and rounds down. The first win awards three or four
 IOUs and a chance at a Tier 1 card. Rematches update the record
 without awarding another prize.
+
+Matu in the lake hut plays Tier 5 Hexus. His 36-card deck includes
+two zeroes of each suit, MOV, ADD, SHL and SHR. The original generator
+requests 62 attack. The available number cards total only 54, so the
+original search returns nine threes, nine twos and eight ones. Matu
+awards his own first-win prize from the same forest pool as Lycan.
 
 Jump into the vent west of Lycan. Ride the three wind columns until
 you clear the sloped landing, then move right. Run up the ramp and
@@ -1169,6 +1176,11 @@ SQHL (150 bytes) adds Matu’s two material rolls in byte 148 and
 their complement in byte 149. An unopened lake chest uses a zero
 mask in this record. Visiting the hut alone keeps the shorter format.
 
+SQHM (164 bytes) adds Matu’s Hexus record in bytes 150–163 using
+the same layout as Lycan’s record. It corresponds to the original
+`matu-hexus` key. Byte 148 stays zero if Guano has left Matu’s
+pocket untouched. Older profiles start with no matches against Matu.
+
 The lower wind tunnel, drops from the upper street, the seagull puzzle,
 the rest of Sullen Forest, the lake bomber encounter,
 other shrine destinations,
@@ -1245,7 +1257,7 @@ audio, inventory and other menu destinations are pending.
 
 The Omega tests cover profile selection, map decoding, slopes, jump and
 landing, camera bounds, respawn, save validation, clip changes, looping,
-rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 412 scenarios.
+rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 418 scenarios.
 A nonzero exit identifies the failed trip. Codes 1000–1005 indicate a setup,
 startup probe or cleanup failure. Each run uses
 isolated packs and saves. It exercises menu paths, slot isolation, restoration across launches,
@@ -1410,7 +1422,9 @@ the island, activate the far stone and dive beneath the island. They
 open the submerged chest, verify that interacting again after reload
 preserves the roll and recall the party to the far stone.
 Trips 406–412 visit Matu twice, check both door spawns and verify
-that Guano cannot reroll the pocket after a restart.
+that Guano cannot reroll the pocket after a restart. Trips 413–418
+play two matches against Matu across restarts and check the loss
+count, pocket loot and lake chest after returning outside.
 Temple road trips test dialogue movement locks, stone activation, autosave
 and local recall after a restart. The rear passage trips check both
 bridge endpoints, the IOU autosave, reloading and recall across layers.
