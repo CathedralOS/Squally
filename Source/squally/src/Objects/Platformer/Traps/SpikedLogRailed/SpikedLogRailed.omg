@@ -1,0 +1,321 @@
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {squally_engine}/src/rendering/sprites.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/numeric/numeric_policy.omg as numeric;
+
+public const ORIGINAL: u64 = 0;
+public const STOP: u64 = 1;
+public const LEFT: u64 = 2;
+public const RIGHT: u64 = 3;
+public const DURATION: f32 = 16.0;
+const MOVE_SPEED: f32 = 512.0;
+const FRAME_TIME: f32 = 0.05;
+const DEPTH_TOLERANCE: f32 = 12.0;
+const LOG_HALF_WIDTH: f32 = 64.0;
+const LOG_HALF_HEIGHT: f32 = 256.0;
+const SPIKE_HALF_WIDTH: f32 = 96.0;
+const SPIKE_HALF_HEIGHT: f32 = 240.0;
+const PLAYER_HALF_WIDTH: f32 = 58.88;
+const PLAYER_HIT_RADIUS: f32 = 52.992;
+
+public data Log {
+    beam: |nodes|::NodeHandle;
+    sprite: |nodes|::NodeHandle;
+    origin: f32;
+    width: f32;
+    x: f32;
+    y: f32;
+    depth: f32;
+    inverse: bool;
+}
+
+public data Field {
+    items: [Log; 2];
+    count: u64;
+    beam: |sprites|::SpriteHandle;
+    frames: [|sprites|::SpriteHandle; 10];
+    frame: u64;
+    elapsed: f32;
+    // Both traps register the same moveRailedSpikes code address.
+    instruction: u64;
+    remaining: f32;
+    editing: bool;
+    draft: u64;
+    hint: |sprites|::SpriteHandle;
+    panels: [|sprites|::SpriteHandle; 4];
+}
+
+public machine bind(
+    field: @mutable Field,
+    scene: @mutable |nodes|::NodeArena,
+    x: f32,
+    y: f32,
+    depth: f32,
+    width: f32,
+    inverse: bool
+) -> bool {
+    let slot: u64 = field.count;
+    transition slot < field.items.length && scene.count <= 4093 && width > 0.0 && field.beam.index != 0 && field.frames[0].index != 0 {
+        true -> {
+            mutable node: |nodes|::Node;
+            node.position = |nodes|::Vec3 { x: x * 0.5, y: y * 0.5, z: depth * 0.5 };
+            node.opacity = 255;
+            node.sprite_scale = 1.0;
+            node.sprite = field.beam;
+            field.items[slot].beam = |nodes|::insert(scene, node);
+            node.sprite = field.frames[0];
+            field.items[slot].sprite = |nodes|::insert(scene, node);
+            field.items[slot].origin = x;
+            field.items[slot].width = width;
+            field.items[slot].x = x;
+            field.items[slot].y = y;
+            field.items[slot].depth = depth;
+            field.items[slot].inverse = inverse;
+            field.count = slot + 1;
+            transition {
+                _ -> field.items[slot].beam.index != 0 && field.items[slot].sprite.index != 0
+            }
+        },
+        false -> false
+    }
+}
+
+machine sync(
+    log: @Log,
+    scene: @mutable |nodes|::NodeArena,
+    frame: |sprites|::SpriteHandle
+) {
+    let beam: u64 = log.beam.index;
+    let sprite: u64 = log.sprite.index;
+    transition beam > 0 && beam < scene.nodes.length && sprite > 0 && sprite < scene.nodes.length && sprite <= scene.count {
+        true -> {
+            scene.nodes[beam].position.x = log.x * 0.5;
+            scene.nodes[sprite].position.x = log.x * 0.5;
+            scene.nodes[sprite].sprite = frame;
+        },
+        false -> {}
+    }
+}
+
+public machine reset(
+    field: @mutable Field,
+    scene: @mutable |nodes|::NodeArena
+) {
+    field.instruction = ORIGINAL;
+    field.remaining = 0.0;
+    field.editing = false;
+    field.draft = ORIGINAL;
+    field.frame = 0;
+    field.elapsed = 0.0;
+    field.items[0].x = field.items[0].origin;
+    field.items[1].x = field.items[1].origin;
+    sync(@field.items[0], scene, field.frames[0]);
+    sync(@field.items[1], scene, field.frames[0]);
+}
+
+// The hack button stays at the map origin, 128 units above the rail.
+// Only the beam, animation and their collision shapes travel.
+machine in_view(
+    log: @Log,
+    x: f32,
+    y: f32,
+    depth: f32
+) -> bool {
+    let button_y: f32 = log.y + 128.0;
+    log.sprite.index != 0 && log.depth <= depth + DEPTH_TOLERANCE && x >= log.origin - 960.0 && x <= log.origin + 960.0 && y >= button_y - 540.0
+        && y <= button_y + 540.0
+}
+
+public machine available(
+    field: @Field,
+    x: f32,
+    y: f32,
+    depth: f32
+) -> bool {
+    in_view(@field.items[0], x, y, depth) || in_view(@field.items[1], x, y, depth)
+}
+
+public machine input(
+    field: @mutable Field,
+    key: u64
+) {
+    transition {
+        !field.editing && key == 9 && field.count > 0 -> {
+            field.draft = field.instruction;
+            field.editing = true;
+        },
+        !field.editing -> {},
+        key == 27 || key == 9 -> {
+            field.editing = false;
+            field.draft = field.instruction;
+        },
+        key == 13 -> {
+            field.instruction = field.draft;
+            field.remaining = match field.instruction == ORIGINAL {
+                true -> 0.0,
+                false -> DURATION
+            };
+            field.editing = false;
+        },
+        key == 48 || key == 96 -> {
+            field.draft = STOP;
+        },
+        key == 37 -> {
+            field.draft = LEFT;
+        },
+        key == 39 -> {
+            field.draft = RIGHT;
+        },
+        key == 82 -> {
+            field.draft = ORIGINAL;
+        },
+        _ -> {}
+    }
+}
+
+machine move_log(
+    log: @mutable Log,
+    movement_x: f32,
+    instruction: u64,
+    dt: f32
+) {
+    // EAX starts at zero. CMOVG chooses -1, CMOVL chooses +1, then
+    // IMUL applies the authored inverse. A replacement MOV sets EAX directly.
+    let direction: f32 = match {
+        instruction == STOP -> 0.0,
+        instruction == LEFT -> -1.0,
+        instruction == RIGHT -> 1.0,
+        movement_x == 0.0 -> 0.0,
+        (movement_x > 0.0) == log.inverse -> 1.0,
+        _ -> -1.0
+    };
+    let next: f32 = log.x + direction * MOVE_SPEED * dt;
+    let left: f32 = log.origin - log.width * 0.5;
+    let right: f32 = log.origin + log.width * 0.5;
+    log.x = match {
+        next < left -> left,
+        next > right -> right,
+        _ -> next
+    };
+}
+
+public machine tick(
+    field: @mutable Field,
+    scene: @mutable |nodes|::NodeArena,
+    movement_x: f32,
+    dt: f32
+) {
+    transition field.count > 0 && !field.editing && dt > 0.0 {
+        true -> {
+            let elapsed: f32 = field.elapsed + dt;
+            let steps: u32 in |numeric|::Saturating = |floats|::U32::from_f32(elapsed / FRAME_TIME);
+            let advance: u32 = steps as - |numeric|::Saturating;
+            field.elapsed = elapsed - |floats|::F32::from_u32(advance) * FRAME_TIME;
+            let frame: u64 = (field.frame % 10 + (advance as u64)) % 10;
+            field.frame = frame;
+            let patched: f32 = match dt < field.remaining {
+                true -> dt,
+                false -> field.remaining
+            };
+            let instruction: u64 = field.instruction;
+            move_log(@mutable field.items[0], movement_x, instruction, patched);
+            move_log(@mutable field.items[1], movement_x, instruction, patched);
+            move_log(@mutable field.items[0], movement_x, ORIGINAL, dt - patched);
+            move_log(@mutable field.items[1], movement_x, ORIGINAL, dt - patched);
+            field.remaining = field.remaining - patched;
+            field.instruction = match field.remaining > 0.0 {
+                true -> instruction,
+                false -> ORIGINAL
+            };
+            sync(@field.items[0], scene, field.frames[frame]);
+            sync(@field.items[1], scene, field.frames[frame]);
+        },
+        false -> {}
+    }
+}
+
+machine same_plane(
+    log: @Log,
+    depth: f32
+) -> bool {
+    log.sprite.index != 0 && depth >= log.depth - DEPTH_TOLERANCE && depth <= log.depth + DEPTH_TOLERANCE
+}
+
+machine touching(
+    log: @Log,
+    x: f32,
+    y: f32,
+    depth: f32
+) -> bool {
+    let width: f32 = SPIKE_HALF_WIDTH + PLAYER_HIT_RADIUS;
+    let height: f32 = SPIKE_HALF_HEIGHT + PLAYER_HIT_RADIUS;
+    same_plane(log, depth) && x >= log.x - width && x <= log.x + width && y >= log.y - height && y <= log.y + height
+}
+
+public machine touches_damage(
+    field: @Field,
+    x: f32,
+    y: f32,
+    depth: f32
+) -> bool {
+    touching(@field.items[0], x, y, depth) || touching(@field.items[1], x, y, depth)
+}
+
+machine block_side(
+    log: @Log,
+    current: f32,
+    wanted: f32,
+    y: f32,
+    depth: f32
+) -> f32 {
+    let reach: f32 = LOG_HALF_WIDTH + PLAYER_HALF_WIDTH;
+    let height: f32 = LOG_HALF_HEIGHT + PLAYER_HALF_WIDTH;
+    match {
+        !same_plane(log, depth) || y <= log.y - height || y >= log.y + height -> wanted,
+        current <= log.x - reach && wanted > log.x - reach -> log.x - reach,
+        current >= log.x + reach && wanted < log.x + reach -> log.x + reach,
+        _ -> wanted
+    }
+}
+
+public machine side(
+    field: @Field,
+    current: f32,
+    wanted: f32,
+    y: f32,
+    depth: f32
+) -> f32 {
+    let west: f32 = block_side(@field.items[0], current, wanted, y, depth);
+    block_side(@field.items[1], current, west, y, depth)
+}
+
+machine block_vertical(
+    log: @Log,
+    x: f32,
+    y: f32,
+    limit: f32,
+    ceiling: bool,
+    depth: f32
+) -> f32 {
+    let reach: f32 = LOG_HALF_WIDTH + PLAYER_HALF_WIDTH;
+    let bottom: f32 = log.y - LOG_HALF_HEIGHT - PLAYER_HALF_WIDTH;
+    let top: f32 = log.y + LOG_HALF_HEIGHT + 176.0;
+    match {
+        !same_plane(log, depth) || x <= log.x - reach || x >= log.x + reach -> limit,
+        ceiling && y < log.y - LOG_HALF_HEIGHT && limit > bottom -> bottom,
+        !ceiling && y >= top - 48.0 && limit < top -> top,
+        _ -> limit
+    }
+}
+
+public machine vertical(
+    field: @Field,
+    x: f32,
+    y: f32,
+    limit: f32,
+    ceiling: bool,
+    depth: f32
+) -> f32 {
+    let west: f32 = block_vertical(@field.items[0], x, y, limit, ceiling, depth);
+    block_vertical(@field.items[1], x, y, west, ceiling, depth)
+}
