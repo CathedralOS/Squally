@@ -89,7 +89,7 @@ Start-Process ./Source/squally/build/omega-program.exe -WorkingDirectory ./Sourc
 ```
 
 The app reads `title.rgba`, `save-select.rgba`, `squally.sqa`, `dummy.sqa`, `orc.sqa`,
-`troll.sqa`, `guano.sqa`, `ogre.sqa`, `warrior.sqa`, `goblin.sqa`, `shaman.sqa`, `boar.sqa`, `swordsman.sqa`, `perceptron.sqa`,
+`troll.sqa`, `guano.sqa`, `ogre.sqa`, `warrior.sqa`, `goblin.sqa`, `shaman.sqa`, `boar.sqa`, `swordsman.sqa`, `perceptron.sqa`, `bomber.sqa`,
 `zone-1-0.sqm`, `zone-1-1.sqm`, `zone-1-2.sqm`, `zone-1-3.sqm`, `mages-guild.sqm`,
 `gauntlet-entrance.sqm`, `gauntlet-1.sqm`, `gauntlet-2.sqm`, `gauntlet-3.sqm`,
 `gauntlet-4.sqm`, `mages-prison.sqm`, `elbridge.sqm`, `gramps.sqm`,
@@ -166,7 +166,7 @@ identify failures for Squally, the dummy, the orc, the troll, Guano and the ogre
 in that order. Codes 10 through 34, 36 through 38 and 41 through 45
 identify the failed map in load order. Code 31 also covers the Orc
 Warrior rig. Codes 35, 39 and 40 cover the Goblin Warrior Pig,
-Goblin Shaman and Goblin Grunt Boar rigs.
+Goblin Shaman and Goblin Grunt Boar rigs. Code 53 covers the Orc Bomber rig.
 After correcting the source assets, rerun the forest packer to regenerate the full set.
 
 SQM4 uses the top two bits of each record tag to select its payload.
@@ -500,14 +500,20 @@ an attempt also resets the chase on reload.
 
 Continue east on the upper road to reach the lake in Zone 3-2.
 Hold W as you swim toward the island to climb onto the grass.
+Two Orc Bombers guard the middle of the island. Each has 21 HP
+and 22 MP. They take turns and can cast Time Bomb on Squally and
+Guano separately. Each countdown starts at seven and ticks once a
+second. Press Tab, type INC and press Enter to reverse a countdown
+for 3.1 seconds. The editor pauses combat and selects Squally’s
+editable countdown first. A second edit can protect Guano.
+Defeating both guards awards a single forest drop and saves the win.
 Hold S to dive beneath it and press V beside the chest on the lake
 bed. It draws from the generic forest pool. Press V at the hut on the
 east bank to visit Matu. Shift-click Matu to send Guano to pick his
 pocket, or press V beside him to play Hexus. The cage by the door is
-breakable. Press V at the door to
-return to the bank near the life stone. Return west through the lake
-entrance to reach the upper road again. The bomber encounter
-and the onward exit to Zone 3-3 are still pending.
+breakable. Press V at the door to return to the bank near the life
+stone. Return west through the lake entrance to reach the upper road
+again. The onward exit to Zone 3-3 is still pending.
 
 The Wind Spellbook also unlocks quick warp. Click the tornado below
 the potion icon or press T. Click Warp or press Enter to confirm.
@@ -1181,8 +1187,13 @@ the same layout as Lycan’s record. It corresponds to the original
 `matu-hexus` key. Byte 148 stays zero if Guano has left Matu’s
 pocket untouched. Older profiles start with no matches against Matu.
 
+SQHN (168 bytes) adds the island guards’ reward in bytes 164–165
+and its complement in bytes 166–167. The reward marks the encounter
+cleared. The chest, Matu’s pocket and his Hexus record can all stay
+empty. Swimming under the island leaves the encounter available.
+
 The lower wind tunnel, drops from the upper street, the seagull puzzle,
-the rest of Sullen Forest, the lake bomber encounter,
+the rest of Sullen Forest,
 other shrine destinations,
 the palace’s other exits, foreground cells with
 depth fading, deck editing, general inventory and other pickpocket
@@ -1417,8 +1428,9 @@ use the far cavern door in both directions, cross the bridge, activate
 the upper stone and recall from the rear path after a restart.
 Trips 391–395 cover capture and respawn, escape behind the boulder,
 the completion autosave, recall and a return past the trigger.
-Trips 396–405 cross the lake entrance in both directions, reload on
-the island, activate the far stone and dive beneath the island. They
+Trips 396–405 cross the lake entrance in both directions, defeat the
+island guards, reload on the island, activate the far stone and dive
+beneath the island. They
 open the submerged chest, verify that interacting again after reload
 preserves the roll and recall the party to the far stone.
 Trips 406–412 visit Matu twice, check both door spawns and verify
