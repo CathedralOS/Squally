@@ -1,0 +1,222 @@
+use src/Resources/tmx.omg;
+use src/Resources/motion.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {squally_engine}/src/rendering/sprites.omg;
+
+public const EAST_STREET: u64 = 16;
+public const ELBRIDGE: u64 = 43;
+public const DECK: u64 = 44;
+public const CAPTAIN: u64 = 45;
+public const RUINS: u64 = 46;
+public const HULL: u64 = 47;
+
+public data Door {
+    destination: u16;
+    left: f32;
+    right: f32;
+    bottom: f32;
+    top: f32;
+    prompt: |sprites|::SpriteHandle;
+}
+
+public data Passage {
+    west: f32;
+    east: f32;
+    street: u16;
+    ship: u16;
+    captain: u16;
+    hull: u16;
+    edge: Door;
+    cabin: Door;
+    hold: Door;
+}
+
+machine marker(
+    map: @|tmx|::Map,
+    name: @[u8],
+    index: u64
+) -> u16
+    terminates?
+{
+    transition index <= map.count && index < map.objects.length {
+        true -> {
+            let object: |tmx|::Object = map.objects[index];
+            transition {
+                (|tmx|::named(map, object, "spawn") || |tmx|::named(map, object, "spawn-wood-door")) && |tmx|::has(map, object, "transition", name) -> {
+                    let x: u64 = |motion|::quantize(|tmx|::center(object));
+                    transition {
+                        x >= 64 && x < 65536 && |tmx|::center(object) <= map.width - 64.0 -> (x as u16),
+                        _ -> 0
+                    }
+                },
+                _ -> marker(map, name, index + 1)
+            }
+        },
+        false -> 0
+    }
+}
+
+machine bind_door(
+    door: @mutable Door,
+    map: @|tmx|::Map,
+    kind: @[u8],
+    path: @[u8],
+    name: @[u8],
+    destination: u64,
+    index: u64
+) -> bool
+    terminates?
+{
+    transition index <= map.count && index < map.objects.length && destination < 65536 {
+        true -> {
+            let object: |tmx|::Object = map.objects[index];
+            transition {
+                |tmx|::named(map, object, kind) && |tmx|::has(map, object, "map", path) && |tmx|::has(map, object, "transition", name) -> {
+                    door.destination = destination as u16;
+                    // Town_Main is clipped at the walkable lip before the eastern edge trigger.
+                    let left: f64 = match map.zone == EAST_STREET && object.x > map.width - 64.0 {
+                        true -> map.width - 64.0,
+                        false -> object.x
+                    };
+                    door.left = |floats|::F32::from_f64(left);
+                    door.right = |floats|::F32::from_f64(object.x + object.width);
+                    door.bottom = |floats|::F32::from_f64(map.height - object.y - object.height);
+                    door.top = |floats|::F32::from_f64(map.height - object.y);
+                    transition {
+                        _ -> (door.right > door.left && door.top > door.bottom)
+                    }
+                },
+                _ -> bind_door(door, map, kind, path, name, destination, index + 1)
+            }
+        },
+        false -> false
+    }
+}
+
+public machine resolve(
+    route: @mutable Passage,
+    map: @|tmx|::Map
+) -> bool
+    terminates?
+{
+    transition {
+        map.zone == EAST_STREET -> {
+            route.street = marker(map, "docks", 1);
+            transition {
+                _ -> (route.street != 0 && bind_door(@mutable route.edge, map, "edge-portal", "EndianForest/Town_Docks", "main", ELBRIDGE, 1))
+            }
+        },
+        map.zone == ELBRIDGE -> {
+            route.street = marker(map, "main", 1);
+            route.ship = marker(map, "ship", 1);
+            transition {
+                _ ->
+                    (route.street != 0 && route.ship != 0 && walls(route, map, 1) && bind_door(
+                        @mutable route.edge,
+                        map,
+                        "edge-portal",
+                        "EndianForest/Town_Main",
+                        "docks",
+                        EAST_STREET,
+                        1
+                    ))
+            }
+        },
+        map.zone == RUINS -> {
+            route.ship = marker(map, "ship", 1);
+            transition {
+                _ -> (route.ship != 0 && walls(route, map, 1))
+            }
+        },
+        map.zone == DECK -> {
+            route.ship = marker(map, "ship", 1);
+            route.captain = marker(map, "captain", 1);
+            route.hull = marker(map, "hull", 1);
+            transition {
+                _ ->
+                    (route.ship != 0 && route.captain != 0 && route.hull != 0 && bind_door(
+                        @mutable route.cabin,
+                        map,
+                        "portal",
+                        "EndianForest/Ship_Captain",
+                        "captain",
+                        CAPTAIN,
+                        1
+                    ) && bind_door(@mutable route.hold, map, "portal", "EndianForest/Ship_Hull", "hull", HULL, 1))
+            }
+        },
+        map.zone == CAPTAIN -> {
+            route.captain = marker(map, "captain", 1);
+            transition {
+                _ -> (route.captain != 0 && bind_door(@mutable route.cabin, map, "portal", "EndianForest/Ship_Main", "captain", DECK, 1))
+            }
+        },
+        map.zone == HULL -> {
+            route.hull = marker(map, "hull", 1);
+            transition {
+                _ -> (route.hull != 0 && bind_door(@mutable route.hold, map, "portal", "EndianForest/Ship_Main", "hull", DECK, 1))
+            }
+        },
+        _ -> true
+    }
+}
+
+public machine near(
+    door: @Door,
+    x: f32,
+    y: f32
+) -> bool {
+    door.destination != 0 && x >= door.left && x <= door.right && y >= door.bottom && y <= door.top
+}
+
+public machine arrival(
+    route: @Passage,
+    from: u64,
+    to: u64
+) -> u16 {
+    match {
+        (from == EAST_STREET && to == ELBRIDGE) || (from == ELBRIDGE && to == EAST_STREET) -> route.street,
+        (from == DECK && to == CAPTAIN) || (from == CAPTAIN && to == DECK) -> route.captain,
+        (from == DECK && to == HULL) || (from == HULL && to == DECK) -> route.hull,
+        (from == ELBRIDGE || from == RUINS) && to == DECK -> route.ship,
+        from == CAPTAIN && (to == ELBRIDGE || to == RUINS) -> route.ship,
+        _ -> 0
+    }
+}
+
+// The docks contain several collision rectangles outside the playable
+// pier. Keep the nearest vertical solid on each side of the ship spawn.
+machine walls(
+    route: @mutable Passage,
+    map: @|tmx|::Map,
+    index: u64
+) -> bool
+    terminates?
+{
+    transition {
+        index > map.count -> (route.east > route.west + 128.0),
+        index < map.objects.length -> {
+            let object: |tmx|::Object = map.objects[index];
+            let left: f32 = |floats|::F32::from_f64(object.x);
+            let right: f32 = |floats|::F32::from_f64(object.x + object.width);
+            let spawn: f32 = |floats|::F32::from_u16(route.ship);
+            match |tmx|::typed(map, object, "collision") && |tmx|::named(map, object, "solid") && object.height > object.width {
+                true -> {
+                    route.west = match right < spawn && right > route.west {
+                        true -> right,
+                        false -> route.west
+                    };
+                    route.east = match left > spawn && (route.east == 0.0 || left < route.east) {
+                        true -> left,
+                        false -> route.east
+                    };
+                },
+                false -> {}
+            };
+            transition {
+                _ -> walls(route, map, index + 1)
+            }
+        },
+        _ -> false
+    }
+}
