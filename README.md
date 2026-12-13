@@ -96,7 +96,7 @@ The app reads `title.rgba`, `save-select.rgba`, `squally.sqa`, `dummy.sqa`, `orc
 `elbridge-rear.sqm`, `liana-entrance.sqm`, `liana.sqm`, `elbridge-upper.sqm`,
 `elbridge-east.sqm`, `zone-2-0.sqm`, `zone-2-0-chest.sqm`, `zone-2-0-trail.sqm`,
 `zone-2-1.sqm`, `zone-2-1-temple.sqm`, `zone-2-2.sqm`, `zone-2-3.sqm`, `zone-2-8.sqm`,
-`zone-2-4.sqm`, `zone-2-5.sqm`, `zone-2-6.sqm`, `zone-2-6-rear.sqm`, `zone-2-7.sqm`, `sky-dock-1.sqm`, `mages-warp.sqm`, `zone-3-0.sqm`, `zone-3-1.sqm`, `zone-3-0-rear.sqm` and `zone-3-2.sqm`
+`zone-2-4.sqm`, `zone-2-5.sqm`, `zone-2-6.sqm`, `zone-2-6-rear.sqm`, `zone-2-7.sqm`, `sky-dock-1.sqm`, `mages-warp.sqm`, `zone-3-0.sqm`, `zone-3-1.sqm`, `zone-3-0-rear.sqm`, `zone-3-2.sqm` and `home-hut.sqm`
 from its working directory. Game exit codes 30 through 59 identify a
 map decoding failure for the first 30 maps in order. Code 70 identifies
 Zone 2-7, code 71 identifies SkyDock_1 and code 72 identifies Mages_Warp. Codes 60 through 69
@@ -148,7 +148,7 @@ ordered object references and fixed-point decimal attributes. Rebuild the
 maps and motion packs together with the forest commands above. The packer
 also reads English quest text from `Data/Strings` beside `Resources`.
 
-Regenerate all 37 maps together after updating the packer. SQM4 assigns
+Regenerate all 38 maps together after updating the packer. SQM4 assigns
 a texture ID on first use in zone order. Later layers reference that ID
 and retain their own transform. The loader checks dimensions and an
 eight-byte fingerprint before reusing a sprite handle. Keep all
@@ -501,10 +501,12 @@ an attempt also resets the chase on reload.
 Continue east on the upper road to reach the lake in Zone 3-2.
 Hold W as you swim toward the island to climb onto the grass.
 Hold S to dive beneath it and press V beside the chest on the lake
-bed. It draws from the generic forest pool. The hut and life stone stand
-on the east bank. Return west through the lake entrance to reach
-the upper road again. The bomber encounter, hut
-interior and onward exit to Zone 3-3 are still pending.
+bed. It draws from the generic forest pool. Press V at the hut on the
+east bank to visit Matu. Shift-click Matu to send Guano to pick his
+pocket. The cage by the door is breakable. Press V at the door to
+return to the bank near the life stone. Return west through the lake
+entrance to reach the upper road again. Matu’s Hexus match, the bomber
+encounter and the onward exit to Zone 3-3 are still pending.
 
 The Wind Spellbook also unlocks quick warp. Click the tornado below
 the potion icon or press T. Click Warp or press Enter to confirm.
@@ -1139,7 +1141,7 @@ SQHH (138 bytes) separates the quick warp return map from the location
 flags when visiting the Fields, remembering a return to the Fields or
 saving an active Fields stone. Byte 134 keeps the north street and shrine
 bits. Bit 6 marks the front Fields layer, bit 4 the cavern and bit 3
-the rear Fields layer. Bits 6 and 3 together mark the lake. Bit 5
+the rear Fields layer. Bits 6 and 3 together mark the lake. Bits 4 and 3 mark the hut. Bit 5
 selects the upper road, cavern walkway or lake island.
 Bit 2 remembers a completed Perceptron encounter in SQHH and later.
 The low two bits store the active Fields stone (0, 1 or 2). In SQHG,
@@ -1162,6 +1164,10 @@ SQHK (148 bytes) stores the remaining lake chest contents as a little-endian
 mask in bytes 144–145 and their complements in bytes 146–147. Bit 12
 keeps the chest open after its last potion is used. Older profiles start
 with the chest closed.
+
+SQHL (150 bytes) adds Matu’s two material rolls in byte 148 and
+their complement in byte 149. An unopened lake chest uses a zero
+mask in this record. Visiting the hut alone keeps the shorter format.
 
 The lower wind tunnel, drops from the upper street, the seagull puzzle,
 the rest of Sullen Forest, the lake bomber encounter,
@@ -1239,7 +1245,7 @@ audio, inventory and other menu destinations are pending.
 
 The Omega tests cover profile selection, map decoding, slopes, jump and
 landing, camera bounds, respawn, save validation, clip changes, looping,
-rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 405 scenarios.
+rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 412 scenarios.
 A nonzero exit identifies the failed trip. Codes 1000–1005 indicate a setup,
 startup probe or cleanup failure. Each run uses
 isolated packs and saves. It exercises menu paths, slot isolation, restoration across launches,
@@ -1403,6 +1409,8 @@ Trips 396–405 cross the lake entrance in both directions, reload on
 the island, activate the far stone and dive beneath the island. They
 open the submerged chest, verify that interacting again after reload
 preserves the roll and recall the party to the far stone.
+Trips 406–412 visit Matu twice, check both door spawns and verify
+that Guano cannot reroll the pocket after a restart.
 Temple road trips test dialogue movement locks, stone activation, autosave
 and local recall after a restart. The rear passage trips check both
 bridge endpoints, the IOU autosave, reloading and recall across layers.
