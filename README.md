@@ -739,9 +739,12 @@ pairs Grogg and his two group-a shamans from Zone_2_7 with the five
 spawn markers in Combat_TempleBoss by team and spawn order. Regenerate
 the forest pack before running a build that expects these records.
 
-The playable route currently stops at the forced combat trigger. The
-boss fight, Elriel’s rescue and the east exit to Zone 2-8 are pending,
-along with the chamber chest, wind hall enemies and treasure passage.
+Four black triangles close over the throne room in half a second.
+At one second the camera switches to the temple battlefield. Squally,
+Guano, Grogg and the two shamans animate on their own platforms.
+Escape saves and returns to the menu. The playable route stops here.
+Battle turns, Elriel’s rescue, the east exit to Zone 2-8, the chamber
+chest, wind hall enemies and treasure passage are pending.
 
 Walking into the potion totem unlocks Quick Potion for this profile.
 Click the flask in the upper left or press P outside combat. The game

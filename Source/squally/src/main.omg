@@ -27,6 +27,9 @@ use src/scrappy.omg;
 use src/profiles.omg;
 use {squally_engine}/src/animation.omg;
 use {omega}/language/core/float/float_operations.omg as floats;
+use src/Scenes/Platformer/Level/Combat/CombatScene.omg as battlefield;
+use src/Scenes/Platformer/Level/Huds/FadeHuds/TriangleFadeHud.omg as triangles;
+use src/Scenes/Platformer/Level/Combat/CombatMap.omg as combat;
 use src/forest.omg;
 use src/menus.omg;
 use {omega}/language/core/authority/filesystem_authority.omg as fs;
@@ -86,6 +89,7 @@ data Screen {
 }
 
 data Game {
+    temple: |battlefield|::Scene;
     rigs: [|animation|::Rig; 10];
     idle: |animation|::Playback;
     actors: [|animation|::Playback; 31];
@@ -1519,6 +1523,12 @@ machine render_screen(
     let lens: |camera|::Camera = |camera|::orthographic(origin, 1.0);
     let size: |renderer|::Size = |renderer|::Size { width: 960, height: 540 };
     transition {
+        game.playing && game.zone == 30 && |combat|::visible(@game.zones[30].formation) ->
+            |renderer|::render(@mutable game.pixels[..], size, @game.temple.arena, @game.sprites, @game.pool[..], game.temple.lens),
+        game.playing && game.zone == 30 && game.zones[30].formation.engaged -> {
+            |forest|::render(@game.zones[30], @mutable game.pixels[..], @game.sprites, @game.pool[..]);
+            |triangles|::draw(@mutable game.pixels[..], game.zones[30].formation.elapsed_ms);
+        },
         game.playing && game.zones[zone_index(game.zone)].table.active -> {
             |sarude|::render(@game.zones[zone_index(game.zone)].table, @mutable game.pixels[..], @game.sprites, @game.pool[..]);
             let opponent: u64 = zone_index(game.zone);
@@ -1777,6 +1787,7 @@ machine keyboard(
     terminates?
 {
     transition {
+        level.formation.engaged -> {},
         level.guard.speaking -> |exit_guard|::dismiss(@mutable level.guard, key, down, repeated),
         level.arrival.speaking -> |arrival|::input(@mutable level.arrival, key, down, repeated),
         level.pocket.page != 0 && down && !repeated && (key == 32 || key == 13) -> {
@@ -1958,6 +1969,26 @@ machine east_gate(
     game.zones[17].portal.locked = !cleared;
 }
 
+machine bind_temple(
+    game: @mutable Game
+) -> bool
+    terminates?
+{
+    let i: u64 = game.zones[30].greeting.resident;
+    transition {
+        i < 8 && i < game.zones[30].resident_count ->
+            |battlefield|::build(
+                @mutable game.temple,
+                @game.zones[30].formation,
+                @game.zones[30].torches,
+                @game.rigs,
+                @game.zones[30].residents[i].rig,
+                game.zones[30].residents[i].playback.appearance.scale
+            ),
+        _ -> false
+    }
+}
+
 machine bind_actors(
     game: @mutable Game
 ) -> bool
@@ -2042,8 +2073,11 @@ machine bind_actors(
         && game.zones[9].challenge.tutorial == 3 && game.zones[9].challenge.loaded == 64 && game.zones[9].doors[0].destination == 5 && game.zones[9].frame_count == 16
         && game.zones[9].next_objective.index != 0;
     let rune_images: [|sprites|::SpriteHandle; 45] = game.zones[10].cell.images;
-    let world_ok: bool = route_ok && bind_zones(game, 0) && |training|::bind(@mutable game.zones[1].battle, @mutable game.zones[1].scene, @game.rigs[1])
-        && |addition|::bind(@mutable game.zones[22].addition, @mutable game.zones[22].scene, rune_images) && |guano|::bind(
+    let world_ok: bool = route_ok && bind_zones(game, 0) && bind_temple(game) && |training|::bind(
+        @mutable game.zones[1].battle,
+        @mutable game.zones[1].scene,
+        @game.rigs[1]
+    ) && |addition|::bind(@mutable game.zones[22].addition, @mutable game.zones[22].scene, rune_images) && |guano|::bind(
         @mutable game.zones[10].cell,
         @mutable game.zones[10].scene,
         0
@@ -2316,6 +2350,26 @@ machine update_bridge(
     }
 }
 
+machine combat_frame(
+    game: @mutable Game,
+    budget: u64
+)
+    terminates?
+{
+    let i: u64 = game.zones[30].greeting.resident;
+    let x: f32 = game.zones[30].position.x;
+    let ms: f32 = |floats|::F32::from_u64(budget);
+    |combat|::advance(@mutable game.zones[30].formation, budget);
+    transition {
+        !|combat|::visible(@game.zones[30].formation) -> {
+            |forest|::dragon_tick(@mutable game.zones[30], x, ms * 0.001);
+            update_actor(game, ms);
+        },
+        i < 8 -> |battlefield|::animate(@mutable game.temple, @game.zones[30].formation, @game.rigs, @game.zones[30].residents[i].rig, ms),
+        _ -> {}
+    }
+}
+
 machine animate(
     game: @mutable Game,
     elapsed: u64
@@ -2329,6 +2383,7 @@ machine animate(
     transition game.playing {
         true -> {
             transition {
+                game.zone == 30 && game.zones[30].formation.engaged -> combat_frame(game, budget),
                 game.swim.editing || game.potion.open -> {},
                 game.zones[zone_index(game.zone)].table.active -> |sarude|::tick(@mutable game.zones[zone_index(game.zone)].table, budget),
                 game.zones[zone_index(game.zone)].corridor.open || game.zones[zone_index(game.zone)].challenge.active -> {},
@@ -2368,7 +2423,7 @@ machine animate(
         travel(game);
         update_actor(game, ms);
         // Publish a crossing at the authored spawn before applying any more held movement.
-        transition remaining > 16 && before == game.zone {
+        transition remaining > 16 && before == game.zone && !game.zones[zone_index(before)].formation.engaged {
             true -> step(game, remaining - 16),
             false -> {}
         }
@@ -2386,9 +2441,9 @@ machine potion_available(
 machine free(
     level: @|forest|::Level
 ) -> bool {
-    !level.addition.editing && level.life.health > 0 && !level.table.active && !level.battle.active && !level.corridor.open && !level.challenge.active
-        && !level.encounter.active && !level.guard.speaking && !level.arrival.speaking && level.greeting.page == 0 && level.pocket.page == 0 && !|guano|::busy(@level.cell)
-        && level.warning.phase != 3
+    !level.formation.engaged && !level.addition.editing && level.life.health > 0 && !level.table.active && !level.battle.active && !level.corridor.open
+        && !level.challenge.active && !level.encounter.active && !level.guard.speaking && !level.arrival.speaking && level.greeting.page == 0
+        && level.pocket.page == 0 && !|guano|::busy(@level.cell) && level.warning.phase != 3
 }
 
 machine stock(
