@@ -1,0 +1,206 @@
+use src/Resources/tmx.omg;
+use src/Resources/motion.omg;
+use {squally_engine}/src/rendering/sprites.omg;
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {omega}/language/core/math/math.omg;
+use {omega}/language/core/numeric/numeric_policy.omg as numeric;
+use {omega}/language/core/float/float_operations.omg as floats;
+
+public const GREETINGS: u64 = 1;
+public const WHICH_WAY_TO_TOWN: u64 = 2;
+public const HEAD_THROUGH_BACK: u64 = 3;
+public const ONE_FAVOR: u64 = 4;
+public const CHARITY: u64 = 5;
+public const WHAT_DO_YOU_ASK: u64 = 6;
+public const TALK_TO_ALCHEMIST: u64 = 7;
+public const WILL_DO: u64 = 8;
+public const SHIPMENTS: u64 = 9;
+
+public data Quest {
+    actor: u64;
+    marker: |nodes|::NodeHandle;
+    phase: f32;
+    visibility: f32;
+    exit_door: u64;
+    return_x: u16;
+    left: f32;
+    right: f32;
+    bottom: f32;
+    top: f32;
+    pages: [|sprites|::SpriteHandle; 9];
+    hint: |sprites|::SpriteHandle;
+    exit_hint: |sprites|::SpriteHandle;
+    objective: |sprites|::SpriteHandle;
+    page: u64;
+    completed: bool;
+    shipments: bool;
+    item_given: bool;
+    pending: bool;
+}
+
+public machine bind(
+    quest: @mutable Quest,
+    map: @|tmx|::Map
+) -> bool
+    terminates?
+{
+    let door: u64 = |tmx|::find(map, "portal", "exit-door");
+    let spawn: u64 = |tmx|::find(map, "spawn-wood-door", "main");
+    transition door > 0 && door < map.objects.length && spawn > 0 && spawn < map.objects.length {
+        true -> {
+            let portal: |tmx|::Object = map.objects[door];
+            let arrival: |tmx|::Object = map.objects[spawn];
+            let x: u64 = |motion|::quantize(|tmx|::center(arrival));
+            transition x >= 64 && x < 65536 && |tmx|::has(map, portal, "tag", "exit-door") && |tmx|::has(map, portal, "map", "UnderflowRuins/Zone_1_0")
+                    && |tmx|::has(map, portal, "transition", "main") && |tmx|::has(map, portal, "is-locked", "true") && |tmx|::has(
+                    map,
+                    arrival,
+                    "transition",
+                    "main"
+                ) {
+                true -> {
+                    quest.exit_door = portal.id;
+                    quest.return_x = x as u16;
+                    quest.left = |floats|::F32::from_f64(portal.x);
+                    quest.right = |floats|::F32::from_f64(portal.x + portal.width);
+                    quest.bottom = |floats|::F32::from_f64(map.height - portal.y - portal.height);
+                    quest.top = |floats|::F32::from_f64(map.height - portal.y);
+                    transition {
+                        _ -> (quest.right > quest.left && quest.top > quest.bottom)
+                    }
+                },
+                false -> false
+            }
+        },
+        false -> false
+    }
+}
+
+// The thank-you pretext is scheduled only on loading the completed task
+// after Griffin's cure. Talking to Aphrodite initially gives no item.
+public machine load(
+    quest: @mutable Quest,
+    completed: bool,
+    griffin_cured: bool,
+    item_given: bool
+) {
+    quest.page = 0;
+    quest.phase = 0.0;
+    quest.visibility = 0.0;
+    quest.completed = completed;
+    quest.item_given = item_given;
+    quest.shipments = completed && griffin_cured && !item_given;
+    quest.pending = false;
+}
+
+// EntityQuestVisualBehavior moves the exclamation mark 16 world units
+// above its resting position, easing each leg over 1.25 seconds.
+public machine tick(
+    quest: @mutable Quest,
+    scene: @mutable |nodes|::NodeArena,
+    dt: f32
+) {
+    let index: u64 = quest.marker.index;
+    transition index > 0 && index < scene.nodes.length && dt >= 0.0 {
+        true -> {
+            let elapsed: f32 = quest.phase + dt;
+            quest.phase = match elapsed >= 2.5 {
+                true -> elapsed - 2.5,
+                false -> elapsed
+            };
+            let visibility: f32 = match quest.completed {
+                true -> quest.visibility - dt * 2.0,
+                false -> quest.visibility + dt * 2.0
+            };
+            quest.visibility = match {
+                visibility < 0.0 -> 0.0,
+                visibility > 1.0 -> 1.0,
+                _ -> visibility
+            };
+            let alpha: u8 in |numeric|::Saturating = |floats|::U8::from_f32(255.0 * quest.visibility);
+            scene.nodes[index].opacity = alpha as - |numeric|::Saturating;
+            let angle: f64 = |floats|::F64::from_f32(quest.phase) * 2.0 * 3.141592653589793f64 / 2.5;
+            scene.nodes[index].position.y = (160.0 + 96.0) * 0.5 + 4.0 * (1.0 - |floats|::F32::from_f64(|math|::cos(angle)));
+        },
+        false -> {}
+    }
+}
+
+public machine available(
+    quest: @Quest
+) -> bool {
+    quest.actor != 0 && quest.page == 0 && (!quest.completed || quest.shipments)
+}
+
+public machine exit_available(
+    quest: @Quest,
+    x: f32,
+    y: f32
+) -> bool {
+    quest.exit_door != 0 && quest.completed && quest.page == 0 && x >= quest.left && x <= quest.right && y >= quest.bottom && y <= quest.top
+}
+
+public machine interact(
+    quest: @mutable Quest
+) -> bool {
+    transition available(quest) {
+        true -> {
+            quest.page = match quest.shipments {
+                true -> SHIPMENTS,
+                false -> GREETINGS
+            };
+            transition {
+                _ -> true
+            }
+        },
+        false -> false
+    }
+}
+
+public machine panel(
+    quest: @Quest
+) -> |sprites|::SpriteHandle {
+    match quest.page > 0 && quest.page <= quest.pages.length {
+        true -> quest.pages[quest.page - 1],
+        false -> |sprites|::SpriteHandle { index: 0 }
+    }
+}
+
+// Dismissing G completes the task and unlocks the exit before Scrappy's
+// final reply. Only the later shipments callback grants AquaMarineEarrings.
+public machine advance(
+    quest: @mutable Quest
+) -> bool {
+    transition {
+        quest.page >= GREETINGS && quest.page < TALK_TO_ALCHEMIST -> {
+            quest.page = quest.page + 1;
+            transition {
+                _ -> false
+            }
+        },
+        quest.page == TALK_TO_ALCHEMIST -> {
+            quest.completed = true;
+            quest.pending = true;
+            quest.page = WILL_DO;
+            transition {
+                _ -> false
+            }
+        },
+        quest.page == WILL_DO -> {
+            quest.page = 0;
+            transition {
+                _ -> false
+            }
+        },
+        quest.page == SHIPMENTS && quest.shipments && !quest.item_given -> {
+            quest.item_given = true;
+            quest.shipments = false;
+            quest.pending = true;
+            quest.page = 0;
+            transition {
+                _ -> true
+            }
+        },
+        _ -> false
+    }
+}

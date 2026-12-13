@@ -19,10 +19,16 @@ const AFTER_FIGHT: u8 = 1;
 const RETURNED_TO_QUEEN: u8 = 2;
 const PORTAL_DECK: u8 = 4;
 const WHALE_RESCUED: u8 = 8;
+const TALKED_TO_APHRODITE: u8 = 16;
+const RUINS_STONE: u8 = 32;
 
 // Route 42 with the town bit set gives the voyage its own SQPC room codes.
 // Preserve rooms 11 through 15 for the original ship and dock saves.
 const SAIL_ROUTE: u8 = 42;
+// The five Zone_1_0 floors occupy rooms 6 through 2, from water to depth -768.
+const RUINS_WATER_ROOM: u8 = 6;
+const RUINS_DEEPEST_ROOM: u8 = 2;
+const RUINS_DEEPEST_LAYER: u8 = 4;
 const RUINS_DOCKS_REAR: u8 = 7;
 const SHORELINE_FRONT: u8 = 8;
 const SHORELINE_REAR: u8 = 9;
@@ -96,6 +102,9 @@ public data Slot [copy] {
     returned_to_queen: bool;
     whale: bool;
     shore_rear: bool;
+    talked_to_aphrodite: bool;
+    ruins_layer: u8;
+    ruins_stone: bool;
     liana_hat: u8;
     wind_book: bool;
     torches: u8;
@@ -305,7 +314,7 @@ public machine encode(
         progress.town == 1 -> 32,
         _ -> 0
     };
-    let sailing: bool = progress.zone >= |sea|::ELBRIDGE && progress.zone <= |sea|::HOME_APHRODITE;
+    let sailing: bool = progress.zone >= |sea|::ELBRIDGE && progress.zone <= |sea|::ZONE_1_0;
     let here: u8 = match (progress.zone >= 11 && progress.zone <= 31) || (progress.zone >= 33 && progress.zone <= 42) || sailing {
         true -> 128,
         false -> 0
@@ -403,7 +412,13 @@ public machine encode(
                 _ -> 0
             }
         },
-        (progress.whale || (sailing && progress.zone != |sea|::ELBRIDGE)) && !progress.returned_to_queen -> {
+        progress.ruins_layer > RUINS_DEEPEST_LAYER || (progress.zone != |sea|::ZONE_1_0 && progress.ruins_layer != 0) || ((progress.ruins_stone || progress.ruins_layer != 0) && !progress.talked_to_aphrodite) -> {
+            write_tag(bytes, "----");
+            transition {
+                _ -> 0
+            }
+        },
+        (progress.whale || progress.talked_to_aphrodite || (sailing && progress.zone != |sea|::ELBRIDGE)) && !progress.returned_to_queen -> {
             write_tag(bytes, "----");
             transition {
                 _ -> 0
@@ -432,6 +447,7 @@ public machine encode(
                 progress.zone == |sea|::SHORELINE && progress.shore_rear -> SHORELINE_REAR,
                 progress.zone == |sea|::SHORELINE -> SHORELINE_FRONT,
                 progress.zone == |sea|::HOME_APHRODITE -> APHRODITE_HOME,
+                progress.zone == |sea|::ZONE_1_0 && progress.ruins_layer <= RUINS_DEEPEST_LAYER -> RUINS_WATER_ROOM - progress.ruins_layer,
                 sailing -> ELBRIDGE_DOCKS + ((progress.zone - |sea|::ELBRIDGE) as u8),
                 (progress.zone >= 33 && progress.zone <= 42) -> 11,
                 progress.zone == 16 -> 1,
@@ -1372,7 +1388,12 @@ machine save_repairs(
                                         true -> WHALE_RESCUED,
                                         false -> 0
                                     };
-                                    bytes[178] = quest | rescue | match progress.zone == 13 && progress.high_ledge {
+                                    let ruins: u8 = match {
+                                        progress.ruins_stone -> TALKED_TO_APHRODITE | RUINS_STONE,
+                                        progress.talked_to_aphrodite -> TALKED_TO_APHRODITE,
+                                        _ -> 0
+                                    };
+                                    bytes[178] = quest | rescue | ruins | match progress.zone == 13 && progress.high_ledge {
                                         true -> PORTAL_DECK,
                                         false -> 0
                                     };
@@ -1488,8 +1509,9 @@ machine valid_gorgon(
 machine valid_save_town(
     flags: u8
 ) -> bool {
-    // The whale is aboard the ship, which opens after returning to Queen Liana.
-    (flags & AFTER_FIGHT) != 0 && flags <= (AFTER_FIGHT | RETURNED_TO_QUEEN | PORTAL_DECK | WHALE_RESCUED) && ((flags & WHALE_RESCUED) == 0 || (flags & RETURNED_TO_QUEEN) != 0)
+    let known: u8 = AFTER_FIGHT | RETURNED_TO_QUEEN | PORTAL_DECK | WHALE_RESCUED | TALKED_TO_APHRODITE | RUINS_STONE;
+    (flags & known) == flags && (flags & AFTER_FIGHT) != 0 && ((flags & (WHALE_RESCUED | TALKED_TO_APHRODITE)) == 0 || (flags & RETURNED_TO_QUEEN) != 0)
+        && ((flags & RUINS_STONE) == 0 || (flags & TALKED_TO_APHRODITE) != 0)
 }
 
 machine valid_repair(
@@ -1783,6 +1805,7 @@ public machine decode(
             let sailing: bool = (guard & 128) != 0 && (extra & 106) == SAIL_ROUTE;
             let room: u8 = court & 15;
             let base_zone: u64 = match {
+                sailing && room >= RUINS_DEEPEST_ROOM && room <= RUINS_WATER_ROOM -> |sea|::ZONE_1_0,
                 sailing && room == RUINS_DOCKS_REAR -> |sea|::RUINS,
                 sailing && (room == SHORELINE_FRONT || room == SHORELINE_REAR) -> |sea|::SHORELINE,
                 sailing && room == APHRODITE_HOME -> |sea|::HOME_APHRODITE,
@@ -1891,6 +1914,12 @@ public machine decode(
                         returned_to_queen: (save_town_flags(bytes) & RETURNED_TO_QUEEN) != 0,
                         whale: (save_town_flags(bytes) & WHALE_RESCUED) != 0,
                         shore_rear: sailing && (room == RUINS_DOCKS_REAR || room == SHORELINE_REAR),
+                        talked_to_aphrodite: (save_town_flags(bytes) & TALKED_TO_APHRODITE) != 0,
+                        ruins_stone: (save_town_flags(bytes) & RUINS_STONE) != 0,
+                        ruins_layer: match sailing && room >= RUINS_DEEPEST_ROOM && room <= RUINS_WATER_ROOM {
+                            true -> RUINS_WATER_ROOM - room,
+                            false -> 0
+                        },
                         gorgon_loot: match bytes.length >= 178 {
                             true -> bytes[176],
                             false -> 0
@@ -2029,7 +2058,7 @@ public machine decode(
                         trail_cleared: bytes.length >= 30 && (bytes[24] & 4) != 0,
                         bridge_raised: bytes.length >= 30 && (bytes[24] & 2) != 0,
                         sullen: (court / 64) as u64,
-                        island: (court & 15) == 5,
+                        island: !sailing && room == 5,
                         chest: chest,
                         cavern_iou: cavern_collected(bytes),
                         island_chest: island_mask(bytes),
@@ -2109,6 +2138,9 @@ public machine decode(
                         returned_to_queen: false,
                         whale: false,
                         shore_rear: false,
+                        talked_to_aphrodite: false,
+                        ruins_layer: 0,
+                        ruins_stone: false,
                         liana_hat: 0,
                         wind_book: false,
                         torches: 0,
@@ -2225,6 +2257,9 @@ public machine decode(
                 returned_to_queen: false,
                 whale: false,
                 shore_rear: false,
+                talked_to_aphrodite: false,
+                ruins_layer: 0,
+                ruins_stone: false,
                 liana_hat: 0,
                 wind_book: false,
                 torches: 0,
@@ -2690,9 +2725,11 @@ machine valid_court(
 machine valid_sail_route(
     bytes: @[u8]
 ) -> bool {
+    // Shoreline opens directly onto the water. The higher floors require the house exit.
     // A voyage room cannot also specify an Elbridge upper floor or temple hall.
-    bytes.length >= 20 && (bytes[10] & 106) == SAIL_ROUTE && ((bytes[18] & 15) == ELBRIDGE_DOCKS || (bytes.length >= 180 && (bytes[18] & 15) >= RUINS_DOCKS_REAR
-        && (save_town_flags(bytes) & RETURNED_TO_QUEEN) != 0 && (bytes[48] & 74) == 0 && (bytes[76] & 86) == 0))
+    bytes.length >= 20 && (bytes[10] & 106) == SAIL_ROUTE && ((bytes[18] & 15) == ELBRIDGE_DOCKS || (bytes.length >= 180 && (bytes[18] & 15) >= RUINS_DEEPEST_ROOM
+        && ((bytes[18] & 15) >= RUINS_WATER_ROOM || (save_town_flags(bytes) & TALKED_TO_APHRODITE) != 0) && (save_town_flags(bytes) & RETURNED_TO_QUEEN) != 0
+        && (bytes[48] & 74) == 0 && (bytes[76] & 86) == 0))
 }
 
 // SQP9 (house), SQPA (rear street) and SQPB (hall) retain the

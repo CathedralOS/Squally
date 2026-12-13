@@ -1,0 +1,397 @@
+use src/Resources/RuinsWater.omg as water;
+use src/Resources/tmx.omg;
+use src/Resources/contours.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+
+public const WATER: u8 = 0;
+public const MAIN: u8 = 1;
+public const MIDDLE: u8 = 2;
+public const STONE: u8 = 3;
+public const BACK: u8 = 4;
+
+public data Layer {
+    west: f32;
+    east: f32;
+    depth: f32;
+    waterline: f32;
+    count: u64;
+    points: [|contours|::Point; 12];
+}
+
+public data Bridge [copy] {
+    source: u8;
+    destination: u8;
+    left: f32;
+    right: f32;
+    bottom: f32;
+    top: f32;
+    arrival: f32;
+}
+
+public data Path {
+    layer: u8;
+    layers: [Layer; 5];
+    bridges: [Bridge; 10];
+    arrival: f32;
+}
+
+machine warp(
+    map: @|tmx|::Map,
+    from: @[u8],
+    to: @[u8],
+    index: u64
+) -> u64
+    terminates?
+{
+    transition index <= map.count && index < map.objects.length {
+        true -> {
+            let object: |tmx|::Object = map.objects[index];
+            transition {
+                |tmx|::named(map, object, "warp") && |tmx|::has(map, object, "from", from) && |tmx|::has(map, object, "to", to) && |tmx|::has(map, object, "relayer", "true") ->
+                    index,
+                _ -> warp(map, from, to, index + 1)
+            }
+        },
+        false -> 0
+    }
+}
+
+machine link(
+    map: @|tmx|::Map,
+    source: u8,
+    destination: u8,
+    start: |tmx|::Object,
+    end: |tmx|::Object
+) -> Bridge {
+    Bridge {
+        source: source,
+        destination: destination,
+        left: |floats|::F32::from_f64(start.x),
+        right: |floats|::F32::from_f64(start.x + start.width),
+        bottom: |floats|::F32::from_f64(map.height - start.y - start.height),
+        top: |floats|::F32::from_f64(map.height - start.y),
+        arrival: |floats|::F32::from_f64(|tmx|::center(end))
+    }
+}
+
+machine pair(
+    path: @mutable Path,
+    map: @|tmx|::Map,
+    index: u64,
+    front: u8,
+    back: u8,
+    from: @[u8],
+    to: @[u8]
+) -> bool
+    terminates?
+{
+    let first: u64 = warp(map, from, to, 1);
+    let second: u64 = warp(map, to, from, 1);
+    let a: u64 = front as u64;
+    let b: u64 = back as u64;
+    transition index < 9 && first > 0 && first < map.objects.length && second > 0 && second < map.objects.length && a < path.layers.length && b < path.layers.length {
+        true -> {
+            let start: |tmx|::Object = map.objects[first];
+            let end: |tmx|::Object = map.objects[second];
+            path.bridges[index] = link(map, front, back, start, end);
+            path.bridges[index + 1] = link(map, back, front, end, start);
+            transition {
+                _ -> (path.layers[a].depth == |floats|::F32::from_f64(start.z) && path.layers[b].depth == |floats|::F32::from_f64(end.z))
+            }
+        },
+        false -> false
+    }
+}
+
+public machine bridge(
+    path: @Path,
+    x: f32,
+    y: f32,
+    index: u64
+) -> u64
+    terminates?
+{
+    transition index < path.bridges.length {
+        true -> {
+            let gate: Bridge = path.bridges[index];
+            transition {
+                gate.source == path.layer && gate.source != WATER && x >= gate.left && x <= gate.right && y >= gate.bottom && y <= gate.top -> index,
+                _ -> bridge(path, x, y, index + 1)
+            }
+        },
+        false -> path.bridges.length
+    }
+}
+
+// EntityGroundCollisionBehavior::isOnGround rejects segments within
+// ten degrees of vertical. tan(80 degrees) is the limiting rise/run.
+const WALL_SLOPE: f64 = 5.671281819617707;
+
+machine surface(
+    layer: @Layer,
+    x: f64,
+    index: u64
+) -> f32
+    terminates?
+{
+    transition index > 0 && index < layer.count && index < layer.points.length {
+        true -> {
+            let left: |contours|::Point = layer.points[index - 1];
+            let right: |contours|::Point = layer.points[index];
+            transition {
+                x > right.x && index + 1 < layer.count -> surface(layer, x, index + 1),
+                x <= left.x -> |floats|::F32::from_f64(left.y),
+                x >= right.x || right.x <= left.x -> |floats|::F32::from_f64(right.y),
+                // Project a wall to its foot so even a short frame cannot
+                // turn its face into a succession of walkable steps.
+                right.y - left.y >= WALL_SLOPE * (right.x - left.x) -> |floats|::F32::from_f64(right.y),
+                left.y - right.y >= WALL_SLOPE * (right.x - left.x) -> |floats|::F32::from_f64(left.y),
+                _ -> |floats|::F32::from_f64(left.y + (right.y - left.y) * (x - left.x) / (right.x - left.x))
+            }
+        },
+        false -> 0.0
+    }
+}
+
+public machine ground_at(
+    path: @Path,
+    x: f32
+) -> f32
+    terminates?
+{
+    let index: u64 = path.layer as u64;
+    transition index < path.layers.length {
+        true -> surface(@path.layers[index], |floats|::F64::from_f32(x), 1),
+        false -> 0.0
+    }
+}
+
+machine cavern(
+    layer: @mutable Layer,
+    shape: @mutable |contours|::Shape,
+    map: @|tmx|::Map,
+    id: u64,
+    vertices: u64
+) -> bool
+    terminates?
+{
+    let index: u64 = |tmx|::by_id(map, id, 1);
+    transition index > 0 && index < map.objects.length {
+        true -> {
+            let object: |tmx|::Object = map.objects[index];
+            layer.depth = |floats|::F32::from_f64(object.z);
+            transition {
+                _ -> (|tmx|::named(map, object, "caverns") && |contours|::polygon(shape, map, object, false) && shape.count == vertices)
+            }
+        },
+        false -> false
+    }
+}
+
+machine bounds(
+    layer: @mutable Layer,
+    count: u64,
+    west: f64,
+    east: f64
+) -> bool {
+    layer.count = count;
+    layer.west = |floats|::F32::from_f64(west);
+    layer.east = |floats|::F32::from_f64(east);
+    transition {
+        _ -> (count > 1 && count <= layer.points.length && west + 128.0 < east)
+    }
+}
+
+// Tiled winds the underwater shelf across the closing edge of the polygon.
+machine underwater(
+    layer: @mutable Layer,
+    shape: @mutable |contours|::Shape,
+    map: @|tmx|::Map
+) -> bool
+    terminates?
+{
+    transition cavern(layer, shape, map, 959, 28) {
+        true -> {
+            layer.points[0] = shape.p[24];
+            layer.points[1] = shape.p[25];
+            layer.points[2] = shape.p[26];
+            layer.points[3] = shape.p[27];
+            layer.points[4] = shape.p[0];
+            layer.points[5] = shape.p[1];
+            transition {
+                _ -> bounds(layer, 6, 0.0, shape.p[1].x)
+            }
+        },
+        false -> false
+    }
+}
+
+// The two rectangles meet at a drop before the central rock face.
+machine entrance(
+    layer: @mutable Layer,
+    shape: @mutable |contours|::Shape,
+    map: @|tmx|::Map
+) -> bool
+    terminates?
+{
+    let landing: u64 = |tmx|::by_id(map, 936, 1);
+    let bed: u64 = |tmx|::by_id(map, 1055, 1);
+    transition landing > 0 && landing < map.objects.length && bed > 0 && bed < map.objects.length && cavern(layer, shape, map, 1072, 9) {
+        true -> {
+            let ledge: |tmx|::Object = map.objects[landing];
+            let below: |tmx|::Object = map.objects[bed];
+            layer.points[0] = |contours|::Point { x: 0.0, y: map.height - ledge.y };
+            layer.points[1] = |contours|::Point { x: ledge.x + ledge.width, y: map.height - ledge.y };
+            layer.points[2] = |contours|::Point { x: ledge.x + ledge.width, y: map.height - below.y };
+            layer.points[3] = |contours|::Point { x: shape.p[3].x, y: map.height - below.y };
+            layer.points[4] = shape.p[3];
+            layer.points[5] = shape.p[4];
+            layer.points[6] = shape.p[5];
+            layer.points[7] = shape.p[6];
+            layer.points[8] = shape.p[7];
+            layer.points[9] = shape.p[8];
+            layer.points[10] = shape.p[0];
+            transition {
+                _ -> bounds(layer, 11, 0.0, map.width)
+            }
+        },
+        false -> false
+    }
+}
+
+machine middle(
+    layer: @mutable Layer,
+    shape: @mutable |contours|::Shape,
+    map: @|tmx|::Map
+) -> bool
+    terminates?
+{
+    transition cavern(layer, shape, map, 967, 7) {
+        true -> {
+            let west: f64 = shape.p[3].x;
+            let lip: f64 = shape.p[4].x;
+            layer.points[0] = shape.p[3];
+            layer.points[1] = shape.p[4];
+            transition cavern(layer, shape, map, 966, 15) {
+                true -> {
+                    layer.points[2] = |contours|::Point { x: lip, y: shape.p[12].y };
+                    layer.points[3] = |contours|::Point { x: shape.p[14].x, y: shape.p[13].y };
+                    layer.points[4] = shape.p[14];
+                    layer.points[5] = shape.p[0];
+                    layer.points[6] = shape.p[1];
+                    layer.points[7] = shape.p[2];
+                    layer.points[8] = shape.p[3];
+                    layer.points[9] = shape.p[4];
+                    layer.points[10] = shape.p[5];
+                    transition {
+                        _ -> bounds(layer, 11, west, shape.p[5].x)
+                    }
+                },
+                false -> false
+            }
+        },
+        false -> false
+    }
+}
+
+machine rear(
+    layer: @mutable Layer,
+    shape: @mutable |contours|::Shape,
+    map: @|tmx|::Map,
+    stone: bool
+) -> bool
+    terminates?
+{
+    let wall: u64 = |tmx|::by_id(
+        map,
+        match stone {
+            true -> 1002,
+            false -> 1003
+        },
+        1
+    );
+    transition wall > 0 && wall < map.objects.length && |tmx|::named(map, map.objects[wall], "solid") {
+        true -> {
+            let west: f64 = map.objects[wall].x + map.objects[wall].width;
+            transition {
+                stone && cavern(layer, shape, map, 1080, 16) -> {
+                    layer.points[0] = shape.p[14];
+                    layer.points[1] = shape.p[15];
+                    layer.points[2] = shape.p[0];
+                    layer.points[3] = shape.p[1];
+                    transition {
+                        _ -> bounds(layer, 4, west, shape.p[1].x)
+                    }
+                },
+                !stone && cavern(layer, shape, map, 1081, 10) -> {
+                    layer.points[0] = shape.p[7];
+                    layer.points[1] = shape.p[8];
+                    transition {
+                        _ -> bounds(layer, 2, west, shape.p[8].x)
+                    }
+                },
+                _ -> false
+            }
+        },
+        false -> false
+    }
+}
+
+public machine waterline(
+    path: @Path
+) -> f32 {
+    let active: u64 = path.layer as u64;
+    match active < path.layers.length {
+        true -> path.layers[active].waterline,
+        false -> 0.0
+    }
+}
+
+machine water_layers(
+    path: @mutable Path,
+    map: @|tmx|::Map,
+    index: u64
+) -> bool
+    terminates?
+{
+    transition index < path.layers.length {
+        true -> {
+            let height: f32 = |water|::surface(map, path.layers[index].depth, path.layers[index].west, path.layers[index].east);
+            path.layers[index].waterline = height;
+            transition {
+                _ -> water_layers(path, map, index + 1)
+            }
+        },
+        false -> true
+    }
+}
+
+public machine resolve(
+    path: @mutable Path,
+    map: @|tmx|::Map
+) -> bool
+    terminates?
+{
+    mutable shape: |contours|::Shape;
+    underwater(@mutable path.layers[0], @mutable shape, map) && entrance(@mutable path.layers[1], @mutable shape, map) && middle(
+        @mutable path.layers[2],
+        @mutable shape,
+        map
+    ) && rear(@mutable path.layers[3], @mutable shape, map, true) && rear(@mutable path.layers[4], @mutable shape, map, false) && pair(
+        path,
+        map,
+        0,
+        MAIN,
+        MIDDLE,
+        "bridge-3-A",
+        "bridge-6-A"
+    ) && pair(path, map, 2, MIDDLE, STONE, "bridge-6-B", "bridge-9-B") && pair(path, map, 4, STONE, BACK, "bridge-9-C", "bridge-12-C") && pair(
+        path,
+        map,
+        6,
+        MIDDLE,
+        STONE,
+        "bridge-6-D",
+        "bridge-9-D"
+    ) && pair(path, map, 8, MAIN, MIDDLE, "bridge-3-E", "bridge-6-E") && water_layers(path, map, 0)
+}
