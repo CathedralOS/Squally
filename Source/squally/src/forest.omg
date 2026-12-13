@@ -131,6 +131,10 @@ public data Level {
     defeated: f32;
     ceilings: [Edge; 32];
     switch_link: |button|::Link;
+    summit: [Edge; 10];
+    summit_count: u64;
+    summit_end: f32;
+    on_summit: bool;
     gallery: [Edge; 16];
     gallery_count: u64;
     on_gallery: bool;
@@ -610,7 +614,7 @@ public machine load(
                     false -> false
                 }
             },
-            (kind == 14 || kind == 15 || kind == 28 || kind == 30 || kind == 62 || kind == 59 || kind == 70 || kind == 80 || kind == 94 || kind == 102 || kind == 108) && level.objects.pending == 0 -> {
+            (kind == 14 || kind == 15 || kind == 28 || kind == 30 || kind == 62 || kind == 59 || kind == 70 || kind == 80 || kind == 94 || kind == 102 || kind == 108 || kind == 120) && level.objects.pending == 0 -> {
                 let low: Point = Point { x: |floats|::F32::from_u16(w), y: |floats|::F32::from_u16(h) };
                 let high: Point = Point {
                     x: |floats|::F32::from_u16(word(bytes, at + 6)),
@@ -684,6 +688,18 @@ public machine load(
                         level.doors[level.door_count].high = high;
                         level.doors[level.door_count].destination = word(bytes, at + 10);
                         level.door_count = level.door_count + 1;
+                        transition {
+                            _ -> record(level, catalog, arena, pool, bytes, at + 14)
+                        }
+                    },
+                    kind == 120 && level.summit_count < 10 && high.x <= level.width && low.y > 0.0 && high.y > 0.0 && low.y <= level.height && high.y <= level.height -> {
+                        level.summit[level.summit_count].a = low;
+                        level.summit[level.summit_count].b = high;
+                        level.summit_count = level.summit_count + 1;
+                        level.summit_end = match high.x > level.summit_end {
+                            true -> high.x,
+                            false -> level.summit_end
+                        };
                         transition {
                             _ -> record(level, catalog, arena, pool, bytes, at + 14)
                         }
@@ -1377,8 +1393,9 @@ machine respawn(
     let joined: bool = level.encounter.joined;
     let cleared: bool = level.battle.won;
     |training|::reset(@mutable level.battle, cleared);
-    level.on_gallery = level.gallery_count > 0 && id == 2;
-    let upper: bool = level.on_gallery || (platform (level, target.x, 0) > 0.0 && target.y > level.waterline);
+    level.on_summit = level.summit_count > 0 && id == 2;
+    level.on_gallery = !level.on_summit && level.gallery_count > 0 && id == 2;
+    let upper: bool = level.on_summit || level.on_gallery || (platform (level, target.x, 0) > 0.0 && target.y > level.waterline);
     place_party(level, target, id, joined, upper);
 }
 
@@ -1391,10 +1408,12 @@ machine place_party(
 )
     terminates?
 {
-    level.on_gallery = upper && level.on_gallery;
-    let deck: f32 = match level.on_gallery {
-        true -> gallery(level, target.x, 0),
-        false -> platform (level, target.x, 0)
+    level.on_summit = upper && level.on_summit;
+    level.on_gallery = upper && !level.on_summit && level.on_gallery;
+    let deck: f32 = match {
+        level.on_summit -> summit(level, target.x),
+        level.on_gallery -> gallery(level, target.x, 0),
+        _ -> platform (level, target.x, 0)
     };
     let surface: f32 = match upper && deck > 0.0 {
         true -> deck,
@@ -1558,6 +1577,27 @@ machine waves(
     }
 }
 
+machine edge_height(
+    edges: @[Edge],
+    count: u64,
+    x: f32,
+    i: u64
+) -> f32
+    terminates?
+{
+    transition i < count && i < edges.length && i < 24 {
+        true -> {
+            let a: Point = edges[i].a;
+            let b: Point = edges[i].b;
+            transition x >= a.x && x <= b.x && b.x > a.x {
+                true -> (a.y + (b.y - a.y) * ((x - a.x) / (b.x - a.x))),
+                false -> edge_height(edges, count, x, i + 1)
+            }
+        },
+        false -> 0.0
+    }
+}
+
 machine platform(
     level: @Level,
     x: f32,
@@ -1565,16 +1605,8 @@ machine platform(
 ) -> f32
     terminates?
 {
-    transition i < level.platform_count && i < 24 {
-        true -> {
-            let a: Point = level.platforms[i].a;
-            let b: Point = level.platforms[i].b;
-            transition x >= a.x && x <= b.x && b.x > a.x {
-                true -> (a.y + (b.y - a.y) * ((x - a.x) / (b.x - a.x))),
-                false -> platform (level, x, i + 1)
-            }
-        },
-        false -> 0.0
+    transition {
+        _ -> edge_height(@level.platforms[..], level.platform_count, x, i)
     }
 }
 
@@ -1585,16 +1617,19 @@ machine gallery(
 ) -> f32
     terminates?
 {
-    transition i < level.gallery_count && i < 16 {
-        true -> {
-            let a: Point = level.gallery[i].a;
-            let b: Point = level.gallery[i].b;
-            transition x >= a.x && x <= b.x && b.x > a.x {
-                true -> (a.y + (b.y - a.y) * ((x - a.x) / (b.x - a.x))),
-                false -> gallery(level, x, i + 1)
-            }
-        },
-        false -> 0.0
+    transition {
+        _ -> edge_height(@level.gallery[..], level.gallery_count, x, i)
+    }
+}
+
+machine summit(
+    level: @Level,
+    x: f32
+) -> f32
+    terminates?
+{
+    transition {
+        _ -> edge_height(@level.summit[..], level.summit_count, x, 0)
     }
 }
 
@@ -1664,6 +1699,7 @@ machine move_player(
         false -> level.bank
     };
     let limit: f32 = match {
+        level.on_summit && level.summit_end > 128.0 -> level.summit_end,
         level.switch_link.hatch.index > 0 && level.position.y > level.switch_link.door_y - 1280.0 -> level.switch_link.door_x + 100.0,
         level.bank > 128.0 && (level.bank_end == 0.0 || bank_x <= level.bank_end) && level.position.y < platform (level, bank_x, 0) -> level.bank,
         level.shaft_wall > 128.0 && level.shaft_wall < level.width -> level.shaft_wall,
@@ -1672,14 +1708,22 @@ machine move_player(
     let target: f32 = clamp(level.position.x + dx * dt, 64.0, limit - 64.0);
     let wanted: f32 = |logs|::side(@level.corridor.logs, level.position.x, target, level.position.y, 0);
     let next: f32 = |exit_guard|::contact(@mutable level.guard, level.position.x, wanted, level.position.y, dt);
-    let high: f32 = gallery(level, next, 0);
-    let above: bool = high > 0.0 && level.position.y >= high + 128.0;
-    let deck: f32 = match above {
-        true -> high,
-        false -> platform (level, next, 0)
+    // A walker can step up 48 units. A rising jump must clear the lip
+    // before a one-way tread can become its floor and cancel its velocity.
+    let clearance: f32 = match level.velocity_y > 0.0 {
+        true -> 176.0,
+        false -> 128.0
     };
-    // Allow a 48-unit step up from the feet, as on the main floor.
-    let upper: bool = deck > 0.0 && level.position.y >= deck + 128.0;
+    let top: f32 = summit(level, next);
+    let highest: bool = top > 0.0 && level.position.y >= top + clearance;
+    let high: f32 = gallery(level, next, 0);
+    let above: bool = high > 0.0 && level.position.y >= high + clearance;
+    let deck: f32 = match {
+        highest -> top,
+        above -> high,
+        _ -> platform (level, next, 0)
+    };
+    let upper: bool = deck > 0.0 && level.position.y >= deck + clearance;
     let surface: f32 = match upper {
         true -> deck + 176.0,
         false -> ground(level, next) + 176.0
@@ -1690,7 +1734,7 @@ machine move_player(
     // Jump onto a higher shelf instead of stepping through its side.
     let wall: bool = level.bank > 0.0 && next >= level.bank && (level.bank_end == 0.0 || next <= level.bank_end) && deck > 0.0 && !upper;
     // Keep the lower tread underfoot until a jump clears the next riser.
-    let riser: bool = (level.on_gallery && high > 0.0 && !above) || (level.on_platform && deck > 0.0 && !upper);
+    let riser: bool = (level.on_summit && top > 0.0 && !highest) || (level.on_gallery && high > 0.0 && !above) || (level.on_platform && deck > 0.0 && !upper);
     let blocked: bool = dt > 0.0 && (wall || riser || surface > level.position.y + 48.0 || lintel);
     let x: f32 = match blocked {
         true -> level.position.x,
@@ -1704,6 +1748,7 @@ machine move_player(
         !on_top && level.switch_link.plate.index > 0 && x >= level.switch_link.x - 112.0 && x <= level.switch_link.x + 112.0 ->
             level.switch_link.y + 72.0 - level.switch_link.depth + 176.0,
         !blocked -> surface,
+        level.on_summit -> summit(level, x) + 176.0,
         level.on_gallery -> gallery(level, x, 0) + 176.0,
         on_top -> platform (level, x, 0) + 176.0,
         _ -> ground(level, x) + 176.0
@@ -1726,9 +1771,13 @@ machine move_player(
     let roof: f32 = |logs|::vertical(@level.corridor.logs, x, level.position.y, hatch, true, 0);
     let landed: bool = y <= floor || (level.grounded && !launch && vy <= 0.0 && level.position.y <= floor + 48.0);
     let wet: bool = level.position.y <= level.waterline + 112.0;
+    level.on_summit = match blocked {
+        true -> level.on_summit,
+        false -> highest
+    };
     level.on_gallery = match blocked {
         true -> level.on_gallery,
-        false -> above
+        false -> !highest && above
     };
     level.on_platform = on_top;
     level.position.x = x;
@@ -2301,8 +2350,11 @@ public machine companion(
                 level.helper.following = previous || (gate.index != 0 && level.helper.x == level.cell.captive_x);
                 walk(level, ms);
                 let x: f32 = level.helper.x;
-                let ledge: f32 = gallery(level, x, 0);
-                let y: f32 = match level.on_gallery && ledge > 0.0 {
+                let ledge: f32 = match level.on_summit {
+                    true -> summit(level, x),
+                    false -> gallery(level, x, 0)
+                };
+                let y: f32 = match (level.on_summit || level.on_gallery) && ledge > 0.0 {
                     true -> ledge,
                     false -> ground(level, x)
                 };
@@ -2387,9 +2439,11 @@ machine support(
         true -> deck,
         false -> base
     };
-    match upper > low && upper <= feet {
-        true -> upper,
-        false -> low
+    let top: f32 = summit(level, x);
+    match {
+        top > upper && top > low && top <= feet -> top,
+        upper > low && upper <= feet -> upper,
+        _ -> low
     }
 }
 
