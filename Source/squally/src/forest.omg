@@ -78,6 +78,7 @@ use {squally_engine}/src/rendering/sprites.omg;
 use {squally_engine}/src/rendering/renderer.omg;
 use {squally_engine}/src/rendering/camera.omg;
 use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/numeric/numeric_policy.omg as numeric;
 
 public data Point [copy] {
     x: f32;
@@ -211,6 +212,7 @@ public data Level {
     life: |life_stones|::State;
     recall: bool;
     defeated: f32;
+    fallen: bool;
     ceilings: [Edge; 32];
     switch_link: |button|::Link;
     summit: [Edge; 10];
@@ -1686,6 +1688,9 @@ public machine tick(
             }
         },
         level.corridor.open -> {},
+        level.fallen -> {
+            level.defeated = level.defeated + dt;
+        },
         level.life.health == 0 && level.defeated + dt < 1.5 -> {
             level.defeated = level.defeated + dt;
         },
@@ -1693,6 +1698,56 @@ public machine tick(
         level.ambush.approach.started -> approach_gorgon(level, dt),
         _ -> move_player(level, dt)
     }
+}
+
+public machine respawn_due(
+    level: @Level
+) -> bool {
+    level.fallen && level.defeated >= 1.5
+}
+
+// A damage collision reloads the recorded LifeStone's map, not the current entrance.
+// The source party and current map inventory are carried across by the caller.
+public machine load_respawn(
+    level: @mutable Level,
+    zone: u64,
+    profile: u64,
+    joined: bool,
+    warned: bool,
+    mana: u16
+)
+    terminates?
+{
+    let checkpoint: u64 = level.life.checkpoint;
+    let won: bool = level.battle.won;
+    let entry: f32 = match checkpoint > 0 && checkpoint < level.life.stones.length {
+        true -> level.life.stones[checkpoint].spawn_x,
+        false -> level.spawn.x
+    };
+    let spawn: u16 in |numeric|::Saturating = |floats|::U16::from_f32(entry);
+    let upper: bool = ((zone == 18 || zone == 26 || zone == 28 || zone == 33) && checkpoint == 2) || (zone == 38 && checkpoint == 1);
+    level.on_summit = zone == 28 && upper;
+    level.on_gallery = zone == 26 && upper;
+    match |sea|::ruins_path(zone) {
+        true -> {
+            let layer: u8 = match zone == |sea|::ZONE_1_0 {
+                true -> |ruins|::STONE,
+                false -> |ruins|::PYRAMID_FRONT
+            };
+            let restored: bool = |sea|::select_ruins(@mutable level.passage, layer);
+        },
+        false -> {}
+    };
+    load_profile(level, profile, spawn as - |numeric|::Saturating, joined, checkpoint, warned, won, upper);
+    level.life.mana = mana;
+    match joined {
+        true -> {
+            let helper: |stats|::Vitals = |stats|::guano(level.life.rank);
+            level.life.helper_health = helper.health;
+        },
+        false -> {}
+    };
+    level.life.pending = true;
 }
 
 machine respawn(
@@ -1760,6 +1815,7 @@ machine place_party(
     level.requested_x = 0;
     level.requested = 0;
     level.defeated = 0.0;
+    level.fallen = false;
     level.grounded = false;
     level.velocity_y = 0.0;
     level.jump = false;
@@ -2237,6 +2293,15 @@ machine move_player(
         (level.passage.zone != |sea|::ZONE_1_0 || level.passage.ruins.layer == |ruins|::STONE) && (level.passage.zone != |sea|::ZONE_1_2 || level.passage.ruins.layer == |ruins|::PYRAMID_FRONT),
         |sea|::depth(@level.passage)
     );
+    match |ruins|::touches_damage(@level.passage.ruins, x, level.position.y) {
+        true -> {
+            level.life.health = 0;
+            level.fallen = true;
+            level.attacking = false;
+            level.requested = 0;
+        },
+        false -> {}
+    };
     level.battle.island.seed = level.seed;
     level.battle.island.helper_alive = level.encounter.joined && level.life.helper_health > 0;
     |training|::approach(@mutable level.battle, x, level.position.y, dt, level.encounter.joined, landed);
@@ -2753,6 +2818,7 @@ public machine crossing(
     transition {
         level.aphrodite.page != 0 || level.sail.page != 0 || level.after_fight.speaking || level.return_to_queen_again.page != 0 || level.guard.speaking || level.arrival.speaking || level.greeting.page != 0 || level.encounter.active || level.battle.active ->
             0,
+        level.fallen -> 0,
         level.requested != 0 -> level.requested,
         sea_exit != 0 -> sea_exit,
         air_route(level, 0) -> level.air_routes[0].destination,
