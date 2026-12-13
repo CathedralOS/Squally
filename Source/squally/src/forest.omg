@@ -34,6 +34,8 @@ use src/sarude.omg;
 use src/swing.omg;
 use src/Objects/Platformer/Traps/SpikedLog/SpikedLog.omg as logs;
 use src/Scenes/Platformer/Quests/EndianForest/SaveTown/FightGorgon.omg as gorgon;
+use src/Scenes/Platformer/Quests/EndianForest/SailForRuins/SailForRuins.omg as sail;
+use src/Resources/SeaRoute.omg as sea;
 use src/Scenes/Platformer/Quests/EndianForest/SaveTown/AfterFight.omg as after;
 use src/Scenes/Platformer/Quests/EndianForest/SaveTown/ReturnToQueenAgain.omg as return_again;
 use src/Scenes/Platformer/Quests/EndianForest/SaveTown/PortalRoute.omg as portal_route;
@@ -106,6 +108,8 @@ public data Level {
     cast: |gauntlet|::Cast;
     puzzle: |logic|::Puzzle;
     siege: |mages|::Scene;
+    sail: |sail|::Crossing;
+    passage: |sea|::Passage;
     after_fight: |after|::AfterFight;
     mage_portal: |portal_route|::Route;
     return_to_queen_again: |return_again|::Audience;
@@ -151,7 +155,7 @@ public data Level {
     return_hint: |sprites|::SpriteHandle;
     residents: [Resident; 8];
     resident_count: u64;
-    water: [|nodes|::NodeHandle; 8];
+    water: [|nodes|::NodeHandle; 16];
     water_count: u64;
     battle: |training|::Battle;
     corridor: |hacking|::Corridor;
@@ -1197,7 +1201,7 @@ machine spawn(
             }
         },
         kind == 31 -> false,
-        kind == 29 && level.water_count < 8 && width == 512.0 -> {
+        kind == 29 && level.water_count < level.water.length && width == 512.0 -> {
             mutable pivot: |nodes|::Node;
             pivot.position.x = |floats|::F32::from_u64(level.water_count) * 59.0;
             let root: |nodes|::NodeHandle = |nodes|::insert(@mutable level.scene, pivot);
@@ -1597,7 +1601,7 @@ public machine tick(
             |interactions|::update(@mutable level.objects, @mutable level.scene, idle, dt, false);
             debris_physics(level, dt);
         },
-        level.after_fight.speaking || level.return_to_queen_again.page != 0 || level.greeting.page != 0 || level.puzzle.page != 0 -> {},
+        level.sail.page != 0 || level.after_fight.speaking || level.return_to_queen_again.page != 0 || level.greeting.page != 0 || level.puzzle.page != 0 -> {},
         level.battle.active -> {
             |training|::tick(@mutable level.battle, dt);
             shaman_gate(level);
@@ -1904,7 +1908,7 @@ machine waves(
 )
     terminates?
 {
-    transition i < 8 && i < level.water_count {
+    transition i < level.water.length && i < level.water_count {
         true -> {
             let id: u64 = level.water[i].index;
             transition id > 0 && id < 4096 {
@@ -2060,6 +2064,8 @@ machine move_player(
         false -> level.bank
     };
     let limit: f32 = match {
+        level.passage.east > 128.0 -> level.passage.east,
+        level.passage.cabin.destination == |sea|::CAPTAIN as u16 && level.count >= 3 && level.count <= level.surface.length -> level.surface[level.count - 2].x,
         level.formation.loot == 0 && level.grogg.combat.left > 128.0 -> level.grogg.combat.left + 64.0,
         level.on_summit && level.summit_end > 128.0 -> level.summit_end,
         level.on_platform && level.corridor_end > 128.0 -> level.corridor_end,
@@ -2069,9 +2075,10 @@ machine move_player(
         _ -> level.width
     };
     |wind|::drift(@mutable level.wind, level.position.x, level.position.y, dt);
-    let west: f32 = match level.lower_spawn > 0 && level.portal.west {
-        true -> level.portal.low.x + 64.0,
-        false -> 64.0
+    let west: f32 = match {
+        level.passage.west > 0.0 -> level.passage.west + 64.0,
+        level.lower_spawn > 0 && level.portal.west -> level.portal.low.x + 64.0,
+        _ -> 64.0
     };
     let target: f32 = clamp(level.position.x + (dx + level.wind.drift) * dt, west, limit - 64.0);
     let gate: f32 = |logic|::side(@level.puzzle, level.position.x, target, level.position.y - 176.0, 0);
@@ -2483,7 +2490,7 @@ public machine use_action(
     terminates?
 {
     transition {
-        level.after_fight.speaking || level.return_to_queen_again.page != 0 || level.greeting.page != 0 || level.puzzle.page != 0 -> {},
+        level.sail.page != 0 || level.after_fight.speaking || level.return_to_queen_again.page != 0 || level.greeting.page != 0 || level.puzzle.page != 0 -> {},
         |logic|::target (@level.puzzle, level.position.x, level.position.y) > 0 -> {
             let id: u64 = |logic|::target (@level.puzzle, level.position.x, level.position.y);
             level.left = false;
@@ -2555,6 +2562,22 @@ public machine use_action(
             level.requested = level.mage_portal.destination;
             level.requested_x = 0;
         },
+        |sail|::can_board(@level.sail, level.position.x, level.position.y) -> {
+            level.requested = |sea|::DECK as u16;
+        },
+        |sea|::near(@level.passage.cabin, level.position.x, level.position.y) -> {
+            level.requested = level.passage.cabin.destination;
+        },
+        |sea|::near(@level.passage.hold, level.position.x, level.position.y) -> {
+            level.requested = level.passage.hold.destination;
+        },
+        near_captain(level) && |sail|::interact(@mutable level.sail) -> {
+            level.left = false;
+            level.right = false;
+            level.jump = false;
+            level.punch = false;
+            level.requested = 0;
+        },
         _ -> enter_door(level)
     }
 }
@@ -2624,9 +2647,11 @@ public machine crossing(
     level: @Level
 ) -> u16 {
     transition {
-        level.after_fight.speaking || level.return_to_queen_again.page != 0 || level.guard.speaking || level.arrival.speaking || level.greeting.page != 0 || level.encounter.active || level.battle.active ->
+        level.sail.page != 0 || level.after_fight.speaking || level.return_to_queen_again.page != 0 || level.guard.speaking || level.arrival.speaking || level.greeting.page != 0 || level.encounter.active || level.battle.active ->
             0,
         level.requested != 0 -> level.requested,
+        level.left != level.right && level.left == (level.passage.edge.destination == |sea|::EAST_STREET as u16) && |sea|::near(@level.passage.edge, level.position.x, level.position.y) ->
+            level.passage.edge.destination,
         air_route(level, 0) -> level.air_routes[0].destination,
         air_route(level, 1) -> level.air_routes[1].destination,
         level.rise != level.dive && level.position.x >= level.vertical.low.x && level.position.x <= level.vertical.high.x && level.position.y - 112.0 <= level.vertical.high.y && level.position.y + 112.0 >= level.vertical.low.y && ((level.dive && (level.vertical.destination == 24 || level.vertical.destination == 40)) || (level.rise && (level.vertical.destination == 23 || level.vertical.destination == 39))) ->
@@ -2823,6 +2848,11 @@ public machine render(
         level.guard.speaking -> |hacking|::draw(pixels, arena, pool, level.guard.speech, 88, 18),
         level.arrival.speaking -> |hacking|::draw(pixels, arena, pool, level.arrival.speech, 88, 18),
         level.warning.phase == 3 -> |hacking|::draw(pixels, arena, pool, level.warning.speech, 88, 18),
+        level.sail.page != 0 -> |hacking|::draw(pixels, arena, pool, |sail|::panel(@level.sail), 88, 18),
+        |sail|::can_board(@level.sail, level.position.x, level.position.y) -> |hacking|::draw(pixels, arena, pool, level.sail.board_hint, 376, 36),
+        |sea|::near(@level.passage.cabin, level.position.x, level.position.y) -> |hacking|::draw(pixels, arena, pool, level.passage.cabin.prompt, 376, 36),
+        |sea|::near(@level.passage.hold, level.position.x, level.position.y) -> |hacking|::draw(pixels, arena, pool, level.passage.hold.prompt, 376, 36),
+        near_captain(level) -> |hacking|::draw(pixels, arena, pool, level.sail.hint, 376, 36),
         level.after_fight.speaking -> |hacking|::draw(pixels, arena, pool, level.after_fight.thanks, 88, 18),
         level.return_to_queen_again.page != 0 -> |hacking|::draw(pixels, arena, pool, |return_again|::panel(@level.return_to_queen_again), 88, 374),
         |portal_route|::near(@level.mage_portal, level.after_fight.completed, level.position.x, level.position.y) ->
@@ -3389,5 +3419,34 @@ public machine engage_gorgon(
             level.ambush.speaking = !level.formation.engaged;
         },
         false -> {}
+    }
+}
+
+machine near_captain(
+    level: @Level
+) -> bool {
+    let distance: f32 = level.position.x - level.sail.x;
+    let height: f32 = level.position.y - level.sail.y;
+    level.sail.blackbeard != 0 && !level.sail.ruins && level.grounded && distance >= -192.0 && distance <= 192.0 && height >= -256.0 && height <= 256.0
+}
+
+public machine sailing_input(
+    level: @mutable Level,
+    key: u64
+) {
+    transition {
+        key == 38 || key == 87 -> |sail|::select(@mutable level.sail, -1),
+        key == 40 || key == 83 -> |sail|::select(@mutable level.sail, 1),
+        key == 13 || key == 32 -> {
+            let declined: bool = |sail|::advance(@mutable level.sail);
+            let portal: u64 = |sail|::take_portal(@mutable level.sail);
+            level.requested = match {
+                declined || portal == 0 -> 0,
+                portal == level.sail.back_portal -> |sea|::ELBRIDGE as u16,
+                portal == level.sail.leave_portal -> |sea|::RUINS as u16,
+                _ -> 0
+            };
+        },
+        _ -> {}
     }
 }
