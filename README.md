@@ -500,9 +500,10 @@ an attempt also resets the chase on reload.
 
 Continue east on the upper road to reach the lake in Zone 3-2.
 Hold W as you swim toward the island to climb onto the grass.
-Hold S to dive and swim beneath it. The hut and life stone stand
+Hold S to dive beneath it and press V beside the chest on the lake
+bed. It draws from the generic forest pool. The hut and life stone stand
 on the east bank. Return west through the lake entrance to reach
-the upper road again. The bomber encounter, underwater chest, hut
+the upper road again. The bomber encounter, hut
 interior and onward exit to Zone 3-3 are still pending.
 
 The Wind Spellbook also unlocks quick warp. Click the tornado below
@@ -892,7 +893,7 @@ potions restore 3 MP, capped at 18 HP and 9 MP at level 2 or 20 HP and
 potion in the bag.
 
 Each use autosaves and consumes one copy from the rear chest first,
-then the island, temple and gallery chests in order. Hold I and press
+then the island, temple, gallery and lake chests in order. Hold I and press
 Right to inspect the remaining contents of all opened chests. Press
 Left to return to the rewards view. Empty chests stay open.
 
@@ -1157,8 +1158,13 @@ purple map defaults. Bit 4 remembers the solve event even during the
 opening delay. Bit 5 marks the AND card collected. Existing saves use
 the original torch defaults.
 
+SQHK (148 bytes) stores the remaining lake chest contents as a little-endian
+mask in bytes 144–145 and their complements in bytes 146–147. Bit 12
+keeps the chest open after its last potion is used. Older profiles start
+with the chest closed.
+
 The lower wind tunnel, drops from the upper street, the seagull puzzle,
-the rest of Sullen Forest, the upper Fields route and its encounters,
+the rest of Sullen Forest, the lake bomber encounter,
 other shrine destinations,
 the palace’s other exits, foreground cells with
 depth fading, deck editing, general inventory and other pickpocket
@@ -1233,7 +1239,7 @@ audio, inventory and other menu destinations are pending.
 
 The Omega tests cover profile selection, map decoding, slopes, jump and
 landing, camera bounds, respawn, save validation, clip changes, looping,
-rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 403 scenarios.
+rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 405 scenarios.
 A nonzero exit identifies the failed trip. Codes 1000–1005 indicate a setup,
 startup probe or cleanup failure. Each run uses
 isolated packs and saves. It exercises menu paths, slot isolation, restoration across launches,
@@ -1393,9 +1399,10 @@ use the far cavern door in both directions, cross the bridge, activate
 the upper stone and recall from the rear path after a restart.
 Trips 391–395 cover capture and respawn, escape behind the boulder,
 the completion autosave, recall and a return past the trigger.
-Trips 396–403 cross the lake entrance in both directions, reload on
-the island, activate the far stone, dive beneath the island and recall
-from the lake bed.
+Trips 396–405 cross the lake entrance in both directions, reload on
+the island, activate the far stone and dive beneath the island. They
+open the submerged chest, verify that interacting again after reload
+preserves the roll and recall the party to the far stone.
 Temple road trips test dialogue movement locks, stone activation, autosave
 and local recall after a restart. The rear passage trips check both
 bridge endpoints, the IOU autosave, reloading and recall across layers.
