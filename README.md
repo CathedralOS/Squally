@@ -96,8 +96,8 @@ The app reads `title.rgba`, `save-select.rgba`, `squally.sqa`, `dummy.sqa`, `orc
 `elbridge-rear.sqm`, `liana-entrance.sqm`, `liana.sqm`, `elbridge-upper.sqm`,
 `elbridge-east.sqm`, `zone-2-0.sqm`, `zone-2-0-chest.sqm`, `zone-2-0-trail.sqm`,
 `zone-2-1.sqm`, `zone-2-1-temple.sqm`, `zone-2-2.sqm`, `zone-2-3.sqm`, `zone-2-8.sqm`,
-`zone-2-4.sqm`, `zone-2-5.sqm` and `zone-2-6.sqm`
-from its working directory. Game exit codes 30 through 58 identify a
+`zone-2-4.sqm`, `zone-2-5.sqm`, `zone-2-6.sqm` and `zone-2-6-rear.sqm`
+from its working directory. Game exit codes 30 through 59 identify a
 map decoding failure in the order listed above. Codes 60 through 69
 identify animation decoding failures in the order of the ten rig files.
 The Omega menu packer uses Windows GDI+ to resize PNG layers and draw
@@ -147,7 +147,7 @@ ordered object references and fixed-point decimal attributes. Rebuild the
 maps and motion packs together with the forest commands above. The packer
 also reads English quest text from `Data/Strings` beside `Resources`.
 
-Regenerate all 29 maps together after updating the packer. SQM4 assigns
+Regenerate all 30 maps together after updating the packer. SQM4 assigns
 a texture ID on first use in zone order. Later layers reference that ID
 and retain their own transform. The loader checks dimensions and an
 eight-byte fingerprint before reusing a sprite handle. Keep all
@@ -680,7 +680,12 @@ flask cast use Tab, DEC and Enter to reverse its eight healing pulses.
 The warrior can also spend 4 MP to throw an axe. Victory awards one
 forest loot roll and 68 XP at level 2 or 55 XP at level 3.
 
-The rear bridge in Zone 2-6, the chamber chest, the wind hall enemies and
+Continue east to the wooden bridge. Press V to cross to the rear
+stairs or return to the terrace. Jump up the stairs to the west.
+Ride the updraft to reach the green vase. R recalls the party to the
+landing life stone if it has been activated.
+
+The upper bridge in Zone 2-6, the chamber chest, the wind hall enemies and
 the treasure passage are pending.
 
 Walking into the potion totem unlocks Quick Potion for this profile.
@@ -875,6 +880,10 @@ SQH7 (98 bytes) retains the landing fields and stores the terrace
 victory roll in bytes 94–95, little endian, with their complements
 in bytes 96–97. Returning to earlier rooms keeps the same roll.
 
+SQH8 (100 bytes) adds the rear stairs. Byte 98 stores a mana claim
+in bit 0 or an IOU in bit 1 and the rear position in bit 2. Byte 99
+is its complement. Returning without a claim uses the earlier format.
+
 The lower wind tunnel, drops from the upper street, the docks,
 the rest of Sullen Forest, the rest of Elriel’s quest,
 the palace’s other exits, wind editing, foreground cells with
@@ -903,7 +912,7 @@ The horse’s SQAP rig also preserves the different draw order of each clip.
 The high trail lever uses an SQAL rig with Idle, PullBack and Reset clips.
 Draw order within a clip stays fixed. Nonlinear curves are pending.
 
-Omega preloads 29 map node arenas. Menus, rigs and maps share a
+Omega preloads 30 map node arenas. Menus, rigs and maps share a
 512 MiB sprite pool. Loading reuses a 32 MiB staging buffer. Movement,
 floor contact and the camera use logical map coordinates.
 
@@ -942,7 +951,7 @@ audio, inventory and other menu destinations are pending.
 
 The Omega tests cover profile selection, map decoding, slopes, jump and
 landing, camera bounds, respawn, save validation, clip changes, looping,
-rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 301 scenarios.
+rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 306 scenarios.
 A nonzero exit identifies the failed trip. Codes 1000–1005 indicate a setup,
 startup probe or cleanup failure. Each run uses
 isolated packs and saves. It exercises menu paths, slot isolation, restoration across launches,
@@ -1056,6 +1065,8 @@ Trips 295–299 load an SQH5 victory, cross to the landing, return,
 reenter, activate the life stone and recall after a restart.
 Trips 300–301 win the terrace fight, reload the victory and walk
 past the guards while checking that the original loot roll survives.
+Trips 302–306 cross the bridge in both directions, reload on the rear
+stairs, smash the vase and recall to the landing.
 Temple road trips test dialogue movement locks, stone activation, autosave
 and local recall after a restart. The rear passage trips check both
 bridge endpoints, the IOU autosave, reloading and recall across layers.
