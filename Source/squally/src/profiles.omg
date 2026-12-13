@@ -1,3 +1,4 @@
+use src/Objects/Platformer/ItemPools/ChestPools/UnderflowRuins/ChestPoolURGeneric.omg as ruins_pool;
 use src/Resources/SeaRoute.omg as sea;
 use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/EndianForest/EFHexusTier.omg as forest_duel;
 use src/Objects/Platformer/ItemPools/ChestPools/EndianForest/ChestPoolEFRare.omg as rare;
@@ -21,6 +22,7 @@ const PORTAL_DECK: u8 = 4;
 const WHALE_RESCUED: u8 = 8;
 const TALKED_TO_APHRODITE: u8 = 16;
 const RUINS_STONE: u8 = 32;
+const HIPPO_RESCUED: u8 = 64;
 
 // Route 42 with the town bit set gives the voyage its own SQPC room codes.
 // Preserve rooms 11 through 15 for the original ship and dock saves.
@@ -101,6 +103,9 @@ public data Slot [copy] {
     after_fight: bool;
     returned_to_queen: bool;
     whale: bool;
+    hippo: bool;
+    ruins_water_chest: u32;
+    ruins_back_chest: u32;
     shore_rear: bool;
     talked_to_aphrodite: bool;
     ruins_layer: u8;
@@ -199,6 +204,7 @@ machine extended_size(
     progress: Slot
 ) -> u64 {
     match {
+        progress.ruins_water_chest != 0 || progress.ruins_back_chest != 0 -> 192,
         progress.after_fight || progress.returned_to_queen -> 180,
         progress.gorgon_loot != 0 -> 178,
         progress.ogre_puzzle != 0 || progress.cyclops_puzzle != 0 -> 176,
@@ -412,13 +418,13 @@ public machine encode(
                 _ -> 0
             }
         },
-        progress.ruins_layer > RUINS_DEEPEST_LAYER || (progress.zone != |sea|::ZONE_1_0 && progress.ruins_layer != 0) || ((progress.ruins_stone || progress.ruins_layer != 0) && !progress.talked_to_aphrodite) -> {
+        progress.ruins_layer > RUINS_DEEPEST_LAYER || (progress.zone != |sea|::ZONE_1_0 && progress.ruins_layer != 0) || ((progress.ruins_stone || progress.ruins_layer != 0 || progress.ruins_back_chest != 0) && !progress.talked_to_aphrodite) -> {
             write_tag(bytes, "----");
             transition {
                 _ -> 0
             }
         },
-        (progress.whale || progress.talked_to_aphrodite || (sailing && progress.zone != |sea|::ELBRIDGE)) && !progress.returned_to_queen -> {
+        (progress.whale || progress.hippo || progress.ruins_water_chest != 0 || progress.talked_to_aphrodite || (sailing && progress.zone != |sea|::ELBRIDGE)) && !progress.returned_to_queen -> {
             write_tag(bytes, "----");
             transition {
                 _ -> 0
@@ -885,6 +891,7 @@ machine landing_record(
 {
     landing_fields(progress, bytes, size);
     let tag: @[u8] = match size {
+        192 -> "SQHT",
         180 -> "SQHS",
         178 -> "SQHR",
         176 -> "SQHQ",
@@ -1065,7 +1072,8 @@ machine hall_record(
     let coins: u8 = progress.hall_vase_coins;
     write_tag(bytes, "----");
     transition {
-        size == 180 && progress.gorgon_loot == 0 -> 0,
+        size >= 180 && progress.gorgon_loot == 0 -> 0,
+        size == 192 && !valid_ruins_loot(progress.ruins_water_chest, progress.ruins_back_chest) -> 0,
         progress.gorgon_loot != 0 && !|gorgon_pool|::valid(progress.gorgon_loot) -> 0,
         progress.ogre_puzzle != 0 && !|puzzle_pool|::valid(progress.ogre_puzzle) -> 0,
         progress.cyclops_puzzle != 0 && !|puzzle_pool|::valid(progress.cyclops_puzzle) -> 0,
@@ -1194,6 +1202,7 @@ public machine record_size(
         tag == "SQPZ" -> 78,
         tag == "SQH1" -> 80,
         tag == "SQH2" -> 82,
+        tag == "SQHT" -> 192,
         tag == "SQHS" -> 180,
         tag == "SQHR" -> 178,
         tag == "SQHQ" -> 176,
@@ -1377,7 +1386,7 @@ machine save_repairs(
                         true -> {
                             bytes[176] = progress.gorgon_loot;
                             bytes[177] = 255 - bytes[176];
-                            transition size == 180 && bytes.length >= 180 {
+                            transition size >= 180 && bytes.length >= 180 {
                                 true -> {
                                     // Returning to the Queen also completes Sarude's skippable conversation.
                                     let quest: u8 = match progress.returned_to_queen {
@@ -1388,16 +1397,27 @@ machine save_repairs(
                                         true -> WHALE_RESCUED,
                                         false -> 0
                                     };
+                                    let hippo: u8 = match progress.hippo {
+                                        true -> HIPPO_RESCUED,
+                                        false -> 0
+                                    };
                                     let ruins: u8 = match {
                                         progress.ruins_stone -> TALKED_TO_APHRODITE | RUINS_STONE,
                                         progress.talked_to_aphrodite -> TALKED_TO_APHRODITE,
                                         _ -> 0
                                     };
-                                    bytes[178] = quest | rescue | ruins | match progress.zone == 13 && progress.high_ledge {
+                                    bytes[178] = quest | rescue | hippo | ruins | match progress.zone == 13 && progress.high_ledge {
                                         true -> PORTAL_DECK,
                                         false -> 0
                                     };
                                     bytes[179] = 255 - bytes[178];
+                                    transition size == 192 && bytes.length >= 192 {
+                                        true -> {
+                                            write_ruins_chest(@mutable bytes[180..186], progress.ruins_water_chest);
+                                            write_ruins_chest(@mutable bytes[186..192], progress.ruins_back_chest);
+                                        },
+                                        false -> {}
+                                    }
                                 },
                                 false -> {}
                             }
@@ -1491,10 +1511,64 @@ machine installed(
     }
 }
 
+// SQHT stores a little-endian 24-bit mask followed by its one's complement
+// for each chest. An empty draw still carries the pool's OPENED bit.
+machine write_ruins_chest(
+    bytes: @mutable [u8],
+    mask: u32
+)
+    requires bytes.length >= 6
+{
+    bytes[0] = (mask % 256) as u8;
+    bytes[1] = ((mask / 256) % 256) as u8;
+    bytes[2] = ((mask / 65536) % 256) as u8;
+    bytes[3] = 255 - bytes[0];
+    bytes[4] = 255 - bytes[1];
+    bytes[5] = 255 - bytes[2];
+}
+
+machine ruins_mask(
+    bytes: @[u8]
+) -> u32
+    requires bytes.length >= 6
+{
+    (bytes[0] as u32) + (bytes[1] as u32) * 256 + (bytes[2] as u32) * 65536
+}
+
+machine chest_rewards(
+    bytes: @[u8],
+    back: bool
+) -> u32 {
+    match {
+        bytes.length != 192 -> 0,
+        back -> ruins_mask(@bytes[186..192]),
+        _ -> ruins_mask(@bytes[180..186])
+    }
+}
+
+machine valid_ruins_loot(
+    water: u32,
+    back: u32
+) -> bool {
+    (water != 0 || back != 0) && (water == 0 || |ruins_pool|::valid(water)) && (back == 0 || |ruins_pool|::valid(back))
+}
+
+machine valid_ruins_chests(
+    bytes: @[u8]
+) -> bool
+    requires bytes.length >= 192
+{
+    let water: u32 = ruins_mask(@bytes[180..186]);
+    let back: u32 = ruins_mask(@bytes[186..192]);
+    (bytes[178] & RETURNED_TO_QUEEN) != 0 && (back == 0 || (bytes[178] & TALKED_TO_APHRODITE) != 0) && bytes[183] == 255 - bytes[180] && bytes[184] == 255 - bytes[181]
+        && bytes[185] == 255 - bytes[182] && bytes[189] == 255 - bytes[186] && bytes[190] == 255 - bytes[187] && bytes[191] == 255 - bytes[188]
+        && valid_ruins_loot(water, back)
+}
+
 machine save_town_flags(
     bytes: @[u8]
 ) -> u8 {
-    match bytes.length == 180 {
+    match bytes.length >= 180 {
         true -> bytes[178],
         false -> 0
     }
@@ -1509,8 +1583,8 @@ machine valid_gorgon(
 machine valid_save_town(
     flags: u8
 ) -> bool {
-    let known: u8 = AFTER_FIGHT | RETURNED_TO_QUEEN | PORTAL_DECK | WHALE_RESCUED | TALKED_TO_APHRODITE | RUINS_STONE;
-    (flags & known) == flags && (flags & AFTER_FIGHT) != 0 && ((flags & (WHALE_RESCUED | TALKED_TO_APHRODITE)) == 0 || (flags & RETURNED_TO_QUEEN) != 0)
+    let known: u8 = AFTER_FIGHT | RETURNED_TO_QUEEN | PORTAL_DECK | WHALE_RESCUED | HIPPO_RESCUED | TALKED_TO_APHRODITE | RUINS_STONE;
+    (flags & known) == flags && (flags & AFTER_FIGHT) != 0 && ((flags & (WHALE_RESCUED | HIPPO_RESCUED | TALKED_TO_APHRODITE)) == 0 || (flags & RETURNED_TO_QUEEN) != 0)
         && ((flags & RUINS_STONE) == 0 || (flags & TALKED_TO_APHRODITE) != 0)
 }
 
@@ -1528,6 +1602,8 @@ machine valid_repair(
                     transition {
                         bytes.length == 176 -> (@bytes[0..4] == "SQHQ" && (bytes[172] != 0 || bytes[174] != 0)),
                         bytes.length == 178 -> (@bytes[0..4] == "SQHR" && valid_gorgon(bytes)),
+                        bytes.length == 192 ->
+                            (@bytes[0..4] == "SQHT" && valid_gorgon(bytes) && bytes[179] == 255 - bytes[178] && valid_save_town(bytes[178]) && valid_ruins_chests(bytes)),
                         bytes.length == 180 -> (@bytes[0..4] == "SQHS" && valid_gorgon(bytes) && bytes[179] == 255 - bytes[178] && valid_save_town(bytes[178])),
                         _ -> false
                     }
@@ -1685,7 +1761,7 @@ machine fields_record(
                 || warp_flags(bytes) == 136 || warp_flags(bytes) == 56 || warp_flags(bytes) == 40 || tunnel_flags(warp_flags(bytes)) || siege_flags(warp_flags(bytes))
                 || lake_flags(warp_flags(bytes)) || lake_checkpoint(bytes) || (bytes[136] >= 33 && bytes[136] <= 42) || fields_stone(bytes) != 0
                 || (bytes[134] & 4) != 0)),
-        bytes.length == 148 || bytes.length == 150 || bytes.length == 164 || bytes.length == 168 || bytes.length == 170 || bytes.length == 172 || bytes.length == 176 || bytes.length == 178 || bytes.length == 180 ->
+        bytes.length == 148 || bytes.length == 150 || bytes.length == 164 || bytes.length == 168 || bytes.length == 170 || bytes.length == 172 || bytes.length == 176 || bytes.length == 178 || bytes.length == 180 || bytes.length == 192 ->
             ((valid_matu_match(bytes) || (bytes.length == 148 && @bytes[0..4] == "SQHK") || (bytes.length == 150 && @bytes[0..4] == "SQHL" && |pockets|::valid(bytes[148])
                 && bytes[149] == 255 - bytes[148])) && bytes[146] == 255 - bytes[144] && bytes[147] == 255 - bytes[145] && ((bytes.length >= 150
                 && lake_reward(bytes) == 0) || |chest_pool|::valid(lake_reward(bytes))) && bytes[143] == 255 - bytes[142] && (bytes[142] == 0
@@ -1913,6 +1989,9 @@ public machine decode(
                         after_fight: (save_town_flags(bytes) & AFTER_FIGHT) != 0,
                         returned_to_queen: (save_town_flags(bytes) & RETURNED_TO_QUEEN) != 0,
                         whale: (save_town_flags(bytes) & WHALE_RESCUED) != 0,
+                        hippo: (save_town_flags(bytes) & HIPPO_RESCUED) != 0,
+                        ruins_water_chest: chest_rewards(bytes, false),
+                        ruins_back_chest: chest_rewards(bytes, true),
                         shore_rear: sailing && (room == RUINS_DOCKS_REAR || room == SHORELINE_REAR),
                         talked_to_aphrodite: (save_town_flags(bytes) & TALKED_TO_APHRODITE) != 0,
                         ruins_stone: (save_town_flags(bytes) & RUINS_STONE) != 0,
@@ -2137,6 +2216,9 @@ public machine decode(
                         after_fight: false,
                         returned_to_queen: false,
                         whale: false,
+                        hippo: false,
+                        ruins_water_chest: 0,
+                        ruins_back_chest: 0,
                         shore_rear: false,
                         talked_to_aphrodite: false,
                         ruins_layer: 0,
@@ -2256,6 +2338,9 @@ public machine decode(
                 after_fight: false,
                 returned_to_queen: false,
                 whale: false,
+                hippo: false,
+                ruins_water_chest: 0,
+                ruins_back_chest: 0,
                 shore_rear: false,
                 talked_to_aphrodite: false,
                 ruins_layer: 0,

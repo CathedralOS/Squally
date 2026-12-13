@@ -1,0 +1,204 @@
+use src/Objects/Platformer/ItemPools/ChestPools/UnderflowRuins/ChestPoolURGeneric.omg as rewards_pool;
+use src/Resources/RuinsRoute.omg as ruins;
+use src/hacker_mode.omg as ui;
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {squally_engine}/src/rendering/sprites.omg;
+
+public data Chest {
+    root: |nodes|::NodeHandle;
+    x: f32;
+    y: f32;
+    loot: u32;
+}
+
+public data State {
+    water: Chest;
+    back: Chest;
+    closed: |sprites|::SpriteHandle;
+    opened: |sprites|::SpriteHandle;
+    prompt: |sprites|::SpriteHandle;
+    panel: |sprites|::SpriteHandle;
+    labels: [|sprites|::SpriteHandle; 18];
+    potions: |rewards_pool|::Potions;
+    pending: bool;
+    notice: f32;
+    last_reward: u32;
+}
+
+public machine bind(
+    chest: @mutable Chest,
+    scene: @mutable |nodes|::NodeArena,
+    closed: |sprites|::SpriteHandle,
+    x: f32,
+    y: f32,
+    depth: f32
+) -> bool {
+    transition chest.root.index == 0 && closed.index != 0 {
+        true -> {
+            mutable node: |nodes|::Node;
+            node.position = |nodes|::Vec3 { x: x * 0.5, y: y * 0.5, z: depth * 0.5 };
+            node.sprite_scale = 1.0;
+            node.opacity = 255;
+            node.sprite = closed;
+            chest.root = |nodes|::insert(scene, node);
+            chest.x = x;
+            chest.y = y;
+            transition {
+                _ -> chest.root.index > 0
+            }
+        },
+        false -> false
+    }
+}
+
+machine reachable(
+    chest: @Chest,
+    x: f32,
+    y: f32
+) -> bool {
+    chest.root.index > 0 && chest.loot == 0 && x >= chest.x - 128.0 && x <= chest.x + 128.0 && y >= chest.y - 232.0 && y <= chest.y + 232.0
+}
+
+public machine near(
+    state: @State,
+    layer: u8,
+    x: f32,
+    y: f32
+) -> bool {
+    (layer == |ruins|::WATER && reachable(@state.water, x, y)) || (layer == |ruins|::BACK && reachable(@state.back, x, y))
+}
+
+machine display(
+    scene: @mutable |nodes|::NodeArena,
+    chest: @Chest,
+    closed: |sprites|::SpriteHandle,
+    opened: |sprites|::SpriteHandle
+) {
+    let index: u64 = chest.root.index;
+    transition index > 0 && index <= scene.count && index < scene.nodes.length {
+        true -> {
+            scene.nodes[index].sprite = match chest.loot == 0 {
+                true -> closed,
+                false -> opened
+            };
+        },
+        false -> {}
+    }
+}
+
+public machine restore(
+    state: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    water: u32,
+    back: u32
+) {
+    state.notice = 0.0;
+    state.pending = false;
+    state.last_reward = 0;
+    state.water.loot = water;
+    state.back.loot = back;
+    display(scene, @state.water, state.closed, state.opened);
+    display(scene, @state.back, state.closed, state.opened);
+}
+
+public machine open(
+    state: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    layer: u8,
+    seed: u64
+)
+    terminates?
+{
+    let water: bool = layer == |ruins|::WATER && state.water.root.index != 0 && state.water.loot == 0;
+    let back: bool = layer == |ruins|::BACK && state.back.root.index != 0 && state.back.loot == 0;
+    transition water || back {
+        true -> {
+            let loot: u32 = |rewards_pool|::sample(seed, state.potions);
+            state.last_reward = loot;
+            state.pending = true;
+            state.notice = 4.0;
+            transition water {
+                true -> {
+                    state.water.loot = loot;
+                    display(scene, @state.water, state.closed, state.opened);
+                },
+                false -> {
+                    state.back.loot = loot;
+                    display(scene, @state.back, state.closed, state.opened);
+                }
+            }
+        },
+        false -> {}
+    }
+}
+
+public machine tick(
+    state: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    depth: f32,
+    dt: f32
+) {
+    state.notice = match
+    state.notice > dt {
+        true -> state.notice - dt, false -> 0.0
+    }
+    ;
+    // Only the water chest has ZFadeBehavior. C++ checks the camera's
+    // depth in 64-unit increments with a half-increment tolerance.
+    let index: u64 = state.water.root.index;
+    transition index > 0 && index <= scene.count && index < scene.nodes.length {
+        true -> {
+            let gap: f32 = scene.nodes[index].position.z * 2.0 - depth;
+            scene.nodes[index].opacity = match {
+                gap >= 416.0 -> 64,
+                gap >= 32.0 -> 127,
+                _ -> 255
+            };
+        },
+        false -> {}
+    }
+}
+
+public machine rewards(
+    state: @State,
+    x: i32,
+    y: i32,
+    pixels: @mutable [u32],
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32]
+)
+    terminates?
+{
+    transition state.notice > 0.0 && state.last_reward != 0 && x >= 0 && x <= 620 && y >= 0 && y <= 422 {
+        true -> {
+            |ui|::draw(pixels, arena, pool, state.panel, x, y);
+            list(state, x, y, pixels, arena, pool, 0, 0);
+        },
+        false -> {}
+    }
+}
+
+machine list(
+    state: @State,
+    x: i32,
+    y: i32,
+    pixels: @mutable [u32],
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32],
+    index: u64,
+    slot: u64
+)
+    terminates?
+    requires x >= 0 && x <= 620 && y >= 0 && y <= 422
+{
+    transition {
+        index >= 18 || slot >= 5 -> {},
+        index < 18 && (state.last_reward & (1 << index)) != 0 -> {
+            |ui|::draw(pixels, arena, pool, state.labels[index], x + 16 + ((slot % 2) as i32) * 158, y + 42 + ((slot / 2) as i32) * 23);
+            transition {
+                _ -> list(state, x, y, pixels, arena, pool, index + 1, slot + 1)
+            }
+        },
+        _ -> list(state, x, y, pixels, arena, pool, index + 1, slot)
+    }
+}
