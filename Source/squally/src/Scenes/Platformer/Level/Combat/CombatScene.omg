@@ -1,12 +1,19 @@
 use src/Scenes/Platformer/Level/Combat/CombatMap.omg as combat;
+use src/Scenes/Platformer/Level/Combat/Timeline.omg as timeline;
 use src/Objects/Platformer/Interactables/Lights/Torch.omg as torch;
 use {squally_engine}/src/nodes/node_arena.omg as nodes;
 use src/prison.omg;
+use src/Scenes/Platformer/Components/Entities/Enemies/Overworld/EndianForest/KingGrogg/GroggOutOfCombatAttackBehavior.omg as dragon;
+use {squally_engine}/src/rendering/sprites.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/numeric/numeric_policy.omg as numeric;
 use {squally_engine}/src/animation.omg;
 use {squally_engine}/src/rendering/camera.omg;
 
 public data Scene {
     arena: |nodes|::NodeArena;
+    orb: |nodes|::NodeHandle;
+    mouth: |nodes|::NodeHandle;
     lens: |camera|::Camera;
     lights: |torch|::Lights;
     actors: [|animation|::Playback; 5];
@@ -33,10 +40,14 @@ public machine build(
     s.lights.loaded = lights.loaded;
     s.lights.halo = lights.halo;
     transition {
-        f.count == 5 && f.loaded > 0 && f.zoom > 0.0 && handle.index > 0 && layers(s, f, 0) && actor(s, f.points[0], @rigs[0], 0, 0.46) && actor(s, f.points[1], @rigs[4], 1, 0.5) && actor(s, f.points[2], boss, 2, scale) && actor(s, f.points[3], @rigs[8], 3, 0.5) && actor(s, f.points[4], @rigs[8], 4, 0.5) -> {
+        f.camera_count == 5 && f.count == 5 && f.panel_count == 16 && rigs[4].clip_count == 4 && f.loaded > 0 && f.zoom > 0.0 && handle.index > 0 && layers(s, f, 0) && actor(s, f.points[0], @rigs[0], 0, 0.46) && actor(s, f.points[1], @rigs[4], 1, 0.5) && actor(s, f.points[2], boss, 2, scale) && actor(s, f.points[3], @rigs[8], 3, 0.5) && actor(s, f.points[4], @rigs[8], 4, 0.5) -> {
             sort(@mutable s.arena, 1);
+            mutable fx: |nodes|::Node;
+            fx.sprite_scale = 0.5;
+            s.mouth = |nodes|::insert(@mutable s.arena, fx);
+            s.orb = |nodes|::insert(@mutable s.arena, fx);
             transition {
-                _ -> true
+                _ -> (s.orb.index > 0 && s.mouth.index > 0)
             }
         },
         _ -> false
@@ -137,13 +148,161 @@ public machine animate(
 )
     terminates?
 {
+    track(s, f, ms);
     |torch|::tick(@mutable s.lights, @mutable s.arena, ms * 0.001);
-    |animation|::play(@rigs[0], @mutable s.arena, @mutable s.actors[0], 0, ms, false);
-    |animation|::play(boss, @mutable s.arena, @mutable s.actors[2], 0, ms, true);
-    |animation|::play(@rigs[8], @mutable s.arena, @mutable s.actors[3], 0, ms, true);
-    |animation|::play(@rigs[8], @mutable s.arena, @mutable s.actors[4], 0, ms, true);
-    transition f.fighters[1].health > 0 {
-        true -> |animation|::play(@rigs[4], @mutable s.arena, @mutable s.actors[1], 0, ms, false),
+    pose(s, f, @rigs[0], 0, ms);
+    pose(s, f, boss, 2, ms);
+    pose(s, f, @rigs[8], 3, ms);
+    pose(s, f, @rigs[8], 4, ms);
+    transition f.helper_present {
+        true -> pose(s, f, @rigs[4], 1, ms),
         false -> |prison|::fade(@mutable s.arena, s.actors[1].span.first.index, s.actors[1].span.length, 0)
+    }
+}
+
+machine pose(
+    s: @mutable Scene,
+    f: @|combat|::Formation,
+    rig: @|animation|::Rig,
+    i: u64,
+    ms: f32
+)
+    terminates?
+    requires i < 5
+{
+    let dead: bool = f.fighters[i].health == 0;
+    let action: u64 = f.timeline.entries[i].action.clip;
+    let clip: u64 = match {
+        dead && i != 0 -> 3,
+        f.timeline.casting && f.timeline.elapsed >= 0.0 && f.timeline.actor == i && action < 8 && f.timeline.elapsed * 1000.0 < rig.clips[action].length ->
+            action,
+        _ -> 0
+    };
+    let end: f32 = rig.clips[3].length;
+    let elapsed: f32 = s.actors[i].elapsed;
+    let step: f32 = match {
+        !dead || s.actors[i].clip != 3 || elapsed + ms < end -> ms,
+        elapsed + 1.0 < end -> end - elapsed - 1.0,
+        _ -> 0.0
+    };
+    |animation|::play(rig, @mutable s.arena, @mutable s.actors[i], clip, step, i >= 2);
+}
+
+machine frame(
+    t: f32
+) -> u64 {
+    let n: u16 in |numeric|::Saturating = |floats|::U16::from_f32(t * 20.0);
+    (n as - |numeric|::Saturating) as u64
+}
+
+public machine projectile(
+    s: @mutable Scene,
+    f: @|combat|::Formation,
+    fire: @|dragon|::Attack,
+    shadow: @[|sprites|::SpriteHandle; 29]
+) {
+    let orb: u64 = s.orb.index;
+    let mouth: u64 = s.mouth.index;
+    let i: u64 = f.timeline.actor;
+    transition orb > 0 && orb < 4096 && mouth > 0 && mouth < 4096 && i < 5 {
+        true -> {
+            s.arena.nodes[orb].opacity = 0;
+            s.arena.nodes[mouth].opacity = 0;
+            let action: |timeline|::Cast = f.timeline.entries[i].action;
+            let j: u64 = action.target;
+            let age: f32 = f.timeline.elapsed - action.launch;
+            let duration: f32 = action.impact - action.launch;
+            transition f.timeline.casting && action.launch > 0.0 && duration > 0.0 && age >= 0.0 && j < 5 {
+                true -> {
+                    let a: |combat|::Spawn = f.points[i];
+                    let b: |combat|::Spawn = f.points[j];
+                    let dragon: bool = i == 2;
+                    let n: u64 = frame(age);
+                    let hit: bool = age >= duration;
+                    let k: u64 = frame(age - duration);
+                    let t: f32 = match hit {
+                        true -> duration,
+                        false -> age
+                    };
+                    let r: f32 = t / duration;
+                    let x: f32 = a.x - 96.0;
+                    let y: f32 = a.floor + 96.0;
+                    s.arena.nodes[mouth].sprite = match dragon {
+                        true -> fire.breath[n % 5],
+                        false -> shadow[20 + n % 9]
+                    };
+                    s.arena.nodes[mouth].position = |nodes|::Vec3 {
+                        x: match dragon {
+                            true -> x * 0.5 - 90.0,
+                            false -> x * 0.5
+                        },
+                        y: y * 0.5,
+                        z: a.depth * 0.5
+                    };
+                    s.arena.nodes[mouth].opacity = match n < 5 || (!dragon && n < 9) {
+                        true -> 255,
+                        false -> 0
+                    };
+                    s.arena.nodes[mouth].flip_x = true;
+                    s.arena.nodes[orb].position = |nodes|::Vec3 {
+                        x: (x + (b.x - x) * r) * 0.5,
+                        y: (y + (b.floor + 64.0 - y) * r + 32.0 * t * (duration - t)) * 0.5,
+                        z: (a.depth + (b.depth - a.depth) * r) * 0.5
+                    };
+                    s.arena.nodes[orb].sprite = match {
+                        dragon && hit -> fire.explosion[k % 9],
+                        dragon -> fire.flame[n % 8],
+                        hit -> shadow[4 + k % 16],
+                        _ -> shadow[n % 4]
+                    };
+                    s.arena.nodes[orb].flip_x = !hit;
+                    s.arena.nodes[orb].opacity = match !hit || k < 9 || (!dragon && k < 16) {
+                        true -> 255,
+                        false -> 0
+                    };
+                },
+                false -> {}
+            }
+        },
+        false -> {}
+    }
+}
+
+machine track(
+    s: @mutable Scene,
+    f: @|combat|::Formation,
+    ms: f32
+) {
+    let id: u64 = s.lens.node.index;
+    let i: u64 = f.timeline.actor;
+    let index: u64 = match {
+        !f.timeline.casting -> 5,
+        i < 5 && (f.timeline.hit || (f.timeline.entries[i].action.launch > 0.0 && f.timeline.elapsed >= f.timeline.entries[i].action.launch)) ->
+            f.timeline.entries[i].action.target,
+        _ -> i
+    };
+    let center: |nodes|::Vec3 = match index < 5 {
+        true -> f.cameras[index],
+        false -> f.focus
+    };
+    let zoom: f32 = match index < 5 {
+        true -> center.z,
+        false -> f.zoom
+    };
+    let z: f32 = (zoom - 1.0) * (270.0 / s.lens.half_fov_tangent);
+    let blend: f32 = match ms < 160.0 {
+        true -> ms / 160.0,
+        false -> 1.0
+    };
+    transition id > 0 && id < 4096 {
+        true -> {
+            let p: |nodes|::Vec3 = s.arena.nodes[id].position;
+            s.arena.nodes[id].position = |nodes|::Vec3 {
+                x: p.x + (center.x - p.x) * blend,
+                y: p.y + (center.y - p.y) * blend,
+                z: p.z + (z - p.z) * blend
+            };
+        },
+        false -> {}
     }
 }
