@@ -12,7 +12,15 @@ public const PYRAMID_FRONT: u8 = 0;
 public const PYRAMID_MIDDLE: u8 = 1;
 public const PYRAMID_BACK: u8 = 2;
 
+// A full-height wall partitions each of the two inner planes in Zone_1_3.
+// Restoring only the depth would put a player on the wrong side of the wall.
+public const MIDDLE_WEST: u8 = 1;
+public const BACK_WEST: u8 = 2;
+public const MIDDLE_EAST: u8 = 3;
+public const BACK_EAST: u8 = 4;
+
 public data Layer {
+    platforms: bool;
     west: f32;
     east: f32;
     depth: f32;
@@ -174,8 +182,38 @@ public machine ground_on(
 {
     let index: u64 = layer as u64;
     transition index < path.layers.length {
-        true -> surface(@path.layers[index], |floats|::F64::from_f32(x), 1),
+        true -> {
+            let position: f64 = |floats|::F64::from_f32(x);
+            transition path.layers[index].platforms {
+                true -> platform_top(@path.layers[index], position, 0, 0.0),
+                false -> surface(@path.layers[index], position, 1)
+            }
+        },
         false -> 0.0
+    }
+}
+
+// Each pair of points is a separate top edge. Never interpolate across a gap.
+// A narrow seam between the steps and a slab still supports Squally's feet.
+machine platform_top(
+    layer: @Layer,
+    x: f64,
+    index: u64,
+    support: f64
+) -> f32
+    terminates?
+{
+    transition index < layer.count && index < 11 && index + 1 < layer.points.length {
+        true -> {
+            let start: |contours|::Point = layer.points[index];
+            let end: |contours|::Point = layer.points[index + 1];
+            transition {
+                x >= start.x && x <= end.x -> |floats|::F32::from_f64(start.y),
+                x > start.x - 64.0 && x < end.x + 64.0 -> platform_top(layer, x, index + 2, start.y),
+                _ -> platform_top(layer, x, index + 2, support)
+            }
+        },
+        false -> |floats|::F32::from_f64(support)
     }
 }
 
@@ -509,6 +547,117 @@ machine pyramid_layer(
         },
         false -> false
     }
+}
+
+machine gallery_geometry(
+    layer: @mutable Layer,
+    map: @|tmx|::Map,
+    gate: |tmx|::Object,
+    index: u64
+) -> bool
+    terminates?
+{
+    transition {
+        index > map.count -> layer.count >= 2 && layer.east > layer.west + 128.0,
+        index < map.objects.length -> {
+            let piece: |tmx|::Object = map.objects[index];
+            let left: f64 = piece.x;
+            let right: f64 = left + piece.width;
+            let count: u64 = layer.count;
+            transition {
+                piece.z != gate.z || (!|tmx|::named(map, piece, "ruins-thick") && !|tmx|::named(map, piece, "temple") && !|tmx|::named(map, piece, "solid")) || |tmx|::has(map, piece, "collision", "none") ->
+                    gallery_geometry(layer, map, gate, index + 1),
+                piece.y < gate.y -> {
+                    // A high ceiling (including the solid above the rear traps) does not bound movement.
+                    match piece.y + piece.height >= gate.y + gate.height {
+                        true -> {
+                            let west: f32 = |floats|::F32::from_f64(right);
+                            let east: f32 = |floats|::F32::from_f64(left);
+                            match {
+                                right < gate.x && west > layer.west -> {
+                                    layer.west = west;
+                                },
+                                left > gate.x + gate.width && east < layer.east -> {
+                                    layer.east = east;
+                                },
+                                _ -> {}
+                            }
+                        },
+                        false -> {}
+                    };
+                    transition {
+                        _ -> gallery_geometry(layer, map, gate, index + 1)
+                    }
+                },
+                count <= 10 && count + 1 < layer.points.length -> {
+                    let height: f64 = map.height - piece.y;
+                    layer.points[count] = |contours|::Point { x: left, y: height };
+                    layer.points[count + 1] = |contours|::Point { x: right, y: height };
+                    layer.count = count + 2;
+                    transition {
+                        _ -> gallery_geometry(layer, map, gate, index + 1)
+                    }
+                },
+                _ -> false
+            }
+        },
+        _ -> false
+    }
+}
+
+machine gallery(
+    layer: @mutable Layer,
+    map: @|tmx|::Map,
+    from: @[u8],
+    to: @[u8]
+) -> bool
+    terminates?
+{
+    let index: u64 = warp(map, from, to, 1);
+    transition index > 0 && index < map.objects.length {
+        true -> {
+            let gate: |tmx|::Object = map.objects[index];
+            layer.platforms = true;
+            layer.count = 0;
+            layer.depth = |floats|::F32::from_f64(gate.z);
+            layer.west = 0.0;
+            layer.east = |floats|::F32::from_f64(map.width);
+            transition {
+                _ -> (gallery_geometry(layer, map, gate, 1) && platform_top(layer, |tmx|::center(gate), 0, 0.0) > 0.0)
+            }
+        },
+        false -> false
+    }
+}
+
+public machine galleries(
+    path: @mutable Path,
+    map: @|tmx|::Map
+) -> bool
+    terminates?
+{
+    gallery(@mutable path.layers[0], map, "3-A", "1-A") && gallery(@mutable path.layers[1], map, "1-A", "3-A") && gallery(
+        @mutable path.layers[2],
+        map,
+        "6-B",
+        "3-B"
+    ) && gallery(@mutable path.layers[3], map, "3-C", "6-C") && gallery(@mutable path.layers[4], map, "3-D", "1-D") && pair(
+        path,
+        map,
+        0,
+        PYRAMID_FRONT,
+        MIDDLE_WEST,
+        "3-A",
+        "1-A"
+    ) && pair(path, map, 2, MIDDLE_WEST, BACK_WEST, "3-B", "6-B") && pair(path, map, 4, BACK_WEST, MIDDLE_EAST, "6-C", "3-C") && pair(
+        path,
+        map,
+        6,
+        MIDDLE_EAST,
+        BACK_EAST,
+        "1-D",
+        "3-D"
+    )
 }
 
 public machine pyramid(
