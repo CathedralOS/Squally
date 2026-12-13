@@ -1,0 +1,166 @@
+use src/Objects/Platformer/ItemPools/Tiered/Tier1/Tier1.omg as random;
+
+// Existing inventory identities are shared with the Endian Forest pools.
+public const CLOVER: u8 = 4;
+public const FEATHER: u8 = 5;
+public const HONEY: u8 = 6;
+public const ACORN: u8 = 7;
+public const BAMBOO: u8 = 8;
+public const GUNPOWDER_T1: u8 = 9;
+public const WOOD: u8 = 10;
+public const COAL: u8 = 11;
+public const COPPER: u8 = 12;
+public const QUARTZ: u8 = 13;
+public const HEALTH_POTION: u8 = 14;
+public const MANA_POTION: u8 = 15;
+public const DARK_SEED: u8 = 23;
+public const SAND_ROOT: u8 = 24;
+public const WEAK_CHITIN: u8 = 25;
+public const GUNPOWDER_T2: u8 = 26;
+public const IRON: u8 = 27;
+public const SILVER: u8 = 28;
+
+public const OPENED: u32 = 262144;
+const VERY_COMMON: u64 = 7500;
+const COMMON: u64 = 5000;
+const REASONABLE: u64 = 2500;
+const UNCOMMON: u64 = 1500;
+const RARE: u64 = 800;
+const LEGENDARY: u64 = 200;
+
+public data Potions [copy] {
+    health: u64;
+    mana: u64;
+}
+
+// Stable bit order follows MergePool: Alchemy, Smithing, then Potion tier 2.
+public machine item(
+    index: u64
+) -> u8 {
+    let items: [u8; 18] = [
+        HONEY,
+        ACORN,
+        DARK_SEED,
+        SAND_ROOT,
+        CLOVER,
+        FEATHER,
+        WEAK_CHITIN,
+        GUNPOWDER_T2,
+        BAMBOO,
+        GUNPOWDER_T1,
+        COAL,
+        WOOD,
+        IRON,
+        COPPER,
+        SILVER,
+        QUARTZ,
+        HEALTH_POTION,
+        MANA_POTION
+    ];
+    match index < 18 {
+        true -> items[index],
+        false -> 0
+    }
+}
+
+// ItemChance uses a target stock of three and a 15 percentage-point
+// adjustment per potion, with a floor of one eighth of the base chance.
+public machine potion_chance(
+    count: u64
+) -> u64 {
+    match {
+        count <= 5 -> 9500 - count * 1500,
+        _ -> COMMON / 8
+    }
+}
+
+machine chance(
+    id: u8,
+    stock: Potions
+) -> u64 {
+    match {
+        id == HONEY || id == ACORN -> VERY_COMMON,
+        id == DARK_SEED || id == SAND_ROOT || id == BAMBOO || id == GUNPOWDER_T1 || id == SILVER -> RARE,
+        id == CLOVER || id == FEATHER || id == WOOD || id == COPPER -> UNCOMMON,
+        id == WEAK_CHITIN || id == GUNPOWDER_T2 || id == IRON -> COMMON,
+        id == QUARTZ -> LEGENDARY,
+        id == COAL -> REASONABLE,
+        id == HEALTH_POTION -> potion_chance(stock.health),
+        id == MANA_POTION -> potion_chance(stock.mana),
+        _ -> 0
+    }
+}
+
+// ChestPoolURGeneric has no direct awards. Its nested random pool draws
+// three to five times. Each draw walks a fresh shuffle until one item wins.
+public machine sample(
+    seed: u64,
+    stock: Potions
+) -> u32
+    terminates?
+{
+    mutable order: [u64; 18] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17];
+    let first: u64 = |random|::next(seed);
+    transition {
+        _ -> draw(@mutable order, 18, 18, 3 + first % 3, first, stock, OPENED)
+    }
+}
+
+machine draw(
+    order: @mutable [u64; 18],
+    count: u64,
+    remaining: u64,
+    draws: u64,
+    seed: u64,
+    stock: Potions,
+    mask: u32
+) -> u32
+    terminates?
+{
+    transition {
+        draws == 0 || count == 0 || count > 18 -> mask,
+        remaining == 0 -> draw(order, count, count, draws - 1, seed, stock, mask),
+        remaining <= count && remaining <= 18 -> {
+            let choice: u64 = |random|::next(seed);
+            let roll: u64 = |random|::next(choice);
+            let position: u64 = (choice / 65536) % remaining;
+            transition position < 18 {
+                true -> {
+                    let index: u64 = order[position];
+                    transition index < 18 && (roll / 256) % 10000 < chance(item(index), stock) {
+                        true -> {
+                            order[position] = order[count - 1];
+                            transition {
+                                _ -> draw(order, count - 1, count - 1, draws - 1, roll, stock, mask | (1 << (index % 18)))
+                            }
+                        },
+                        false -> {
+                            order[position] = order[remaining - 1];
+                            order[remaining - 1] = index;
+                            transition {
+                                _ -> draw(order, count, remaining - 1, draws, roll, stock, mask)
+                            }
+                        }
+                    }
+                },
+                false -> mask
+            }
+        },
+        _ -> mask
+    }
+}
+
+// Opening is persistent even when every candidate failed its roll.
+public machine valid(
+    mask: u32
+) -> bool {
+    let awards: u32 = mask & (OPENED - 1);
+    mask >= OPENED && mask < OPENED * 2 && (count_nibble(awards) as u32) + (count_nibble(awards / 16) as u32) + (count_nibble(awards / 256) as u32) + (count_nibble(awards / 4096) as u32) + (count_nibble(awards / 65536) as u32) <= 5
+}
+
+machine count_nibble(
+    value: u32
+) -> u8 {
+    let counts: [u8; 16] = [0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4];
+    counts[(value % 16) as u64]
+}
