@@ -3,6 +3,10 @@ use src/Resources/contours.omg;
 use src/Scenes/Platformer/Quests/EndianForest/SaveTown/RepairRam.omg as repair;
 use src/Scenes/Platformer/Components/Entities/Movement/EntityPacingBehavior.omg as pacing;
 use src/Entities/Platformer/StatsTables/StatsTables.omg as stats;
+use src/Scenes/Platformer/Quests/EndianForest/SaveTown/GorgonApproach.omg as approach;
+use src/Scenes/Platformer/Quests/EndianForest/SaveTown/GorgonRebound.omg as rebound;
+
+use src/Objects/Platformer/ItemPools/DropPools/EndianForest/DropPoolEFGorgon.omg as gorgon_pool;
 use src/Objects/Platformer/ItemPools/DropPools/EndianForest/DropPoolEFGrogg.omg as boss_pool;
 use src/Objects/Platformer/Liquids/Water.omg as water;
 use src/Objects/Platformer/Interactables/HexusShrine/HexusShrine.omg as shrine;
@@ -1383,6 +1387,8 @@ public machine load_profile(
     level.challenge.active = false;
     |shrine|::tick(@mutable level.shrine, @mutable level.scene, level.challenge.won, 0.0);
     level.table.active = false;
+    |approach|::reset(@mutable level.ambush.approach);
+    level.ambush.speaking = false;
     |combat|::reset(@mutable level.formation);
     |dragon|::reset(@mutable level.opening, @mutable level.scene);
     |welcome|::reset(@mutable level.greeting);
@@ -1554,6 +1560,7 @@ public machine tick(
     |torch|::tick(@mutable level.torches, @mutable level.scene, dt);
     patrols(level, 0, dt, false);
     tick_exit(level, dt);
+    advance_siege(level, dt);
     |addition|::tick(@mutable level.addition, dt);
     |guano|::tick(@mutable level.cell, level.position.x, level.battle.won, dt);
     transition {
@@ -1634,6 +1641,7 @@ public machine tick(
             level.defeated = level.defeated + dt;
         },
         level.life.health == 0 || level.recall -> respawn(level),
+        level.ambush.approach.started -> approach_gorgon(level, dt),
         _ -> move_player(level, dt)
     }
 }
@@ -1803,14 +1811,30 @@ public machine animate_residents(
                 level.residents[i].patrol.walking -> 1,
                 _ -> 0
             };
-            |animation|::play(@level.residents[i].rig, @mutable level.scene, @mutable level.residents[i].playback, clip, ms, flipped);
+            match level.ambush.commander == i + 1 {
+                true -> {
+                    |rebound|::tick(@mutable level.ambush.rebound, @mutable level.scene, flipped, level.ambush.struck, ms * 0.001);
+                    level.residents[i].playback.clip = level.ambush.rebound.clip;
+                    level.residents[i].playback.elapsed = level.ambush.rebound.elapsed_ms;
+                    |animation|::play(
+                        @level.residents[i].rig,
+                        @mutable level.scene,
+                        @mutable level.residents[i].playback,
+                        level.ambush.rebound.clip,
+                        0.0,
+                        flipped
+                    );
+                },
+                false -> |animation|::play(@level.residents[i].rig, @mutable level.scene, @mutable level.residents[i].playback, clip, ms, flipped)
+            };
             let alpha: u8 = match {
                 level.ambush.wreck == i + 1 && !level.ambush.struck -> 0,
                 level.spellbook.actor == i + 1 && !level.spellbook.visible -> 0,
                 level.audience.elriel == i + 1 && !level.audience.rescued -> 0,
                 level.ship.temple && !|sky|::visible(@level.ship, i + 1, level.greeting.resident) -> 0,
                 level.rescue.actor == i + 1 && level.rescue.completed && !level.rescue.leaving -> 0,
-                level.formation.loot != 0 && i == level.greeting.resident -> 0,
+                level.formation.loot != 0 && level.ambush.commander == i + 1 -> 0,
+                level.formation.loot != 0 && !level.formation.gorgon && i == level.greeting.resident -> 0,
                 level.guard.actor == i + 1 && level.guard.cleared -> 0,
                 level.warning.actor == i + 1 -> |prison|::opacity(@level.warning),
                 _ -> 255
@@ -2345,7 +2369,7 @@ public machine challenge_lycan(
     }
 }
 // Commit the roll before showing the result so Escape and autosave agree.
-public machine settle_grogg(
+public machine settle_boss(
     level: @mutable Level
 )
     terminates?
@@ -2359,8 +2383,15 @@ public machine settle_grogg(
             };
             level.life.mana = level.formation.fighters[0].mana;
             level.life.helper_health = level.formation.fighters[1].health;
-            level.greeting.completed = true;
-            level.formation.loot = |boss_pool|::sample(level.formation.timeline.seed);
+            match level.formation.gorgon {
+                true -> {
+                    level.formation.loot = |gorgon_pool|::sample(level.formation.timeline.seed);
+                },
+                false -> {
+                    level.greeting.completed = true;
+                    level.formation.loot = |boss_pool|::sample(level.formation.timeline.seed);
+                }
+            };
             level.formation.pending = true;
             level.left = false;
             level.right = false;
@@ -2371,13 +2402,16 @@ public machine settle_grogg(
     }
 }
 
-public machine leave_grogg(
+public machine leave_boss(
     level: @mutable Level
 ) {
     transition level.formation.engaged && level.formation.timeline.won && level.formation.loot != 0 {
         true -> {
             |combat|::reset(@mutable level.formation);
-            |dragon|::reset(@mutable level.opening, @mutable level.scene);
+            transition level.formation.gorgon {
+                true -> |approach|::reset(@mutable level.ambush.approach),
+                false -> |dragon|::reset(@mutable level.opening, @mutable level.scene)
+            }
         },
         false -> {}
     }
@@ -2755,6 +2789,7 @@ public machine render(
         level.guard.speaking -> |hacking|::draw(pixels, arena, pool, level.guard.speech, 88, 18),
         level.arrival.speaking -> |hacking|::draw(pixels, arena, pool, level.arrival.speech, 88, 18),
         level.warning.phase == 3 -> |hacking|::draw(pixels, arena, pool, level.warning.speech, 88, 18),
+        level.ambush.speaking -> |hacking|::draw(pixels, arena, pool, level.ambush.challenge, 88, 18),
         level.ram.actor > 0 && level.greeting.page > 0 -> |hacking|::draw(pixels, arena, pool, level.ram.images[0], 88, 18),
         level.ram.remaining > 2.5 -> |hacking|::draw(pixels, arena, pool, level.ram.images[4], 376, 36),
         level.ram.installed < 3 && |repair|::near(@level.ram, level.position.x, level.position.y) ->
@@ -3241,6 +3276,79 @@ machine briefing(
             level.punch = false;
             level.attacking = false;
             level.requested = 0;
+        },
+        false -> {}
+    }
+}
+
+machine advance_siege(
+    level: @mutable Level,
+    dt: f32
+) {
+    let dome: u64 = level.ambush.dome.index;
+    transition dome > 0 && dome < level.scene.nodes.length {
+        true -> {
+            match level.ambush.struck && level.formation.loot == 0 && |approach|::trigger(@mutable level.ambush.approach, level.position.x, level.position.y) {
+                true -> {
+                    level.ambush.origin = level.position.x;
+                    level.jump = false;
+                    level.punch = false;
+                    level.attacking = false;
+                    level.requested = 0;
+                },
+                false -> {}
+            };
+            |approach|::tick(@mutable level.ambush.approach, dt);
+            level.scene.nodes[dome].opacity = match level.formation.loot != 0 {
+                true -> 0,
+                false -> |approach|::opacity(@level.ambush.approach)
+            };
+        },
+        false -> {}
+    }
+}
+
+machine approach_gorgon(
+    level: @mutable Level,
+    dt: f32
+)
+    terminates?
+{
+    let distance: f32 = level.ambush.approach.destination - level.position.x;
+    let step: f32 = match |approach|::walking(@level.ambush.approach) {
+        true -> 600.0 * dt,
+        false -> 0.0
+    };
+    let movement: f32 = clamp(distance, -step, step);
+    level.left = movement < 0.0;
+    level.right = movement > 0.0;
+    let x: f32 = level.position.x + movement;
+    level.position.x = x;
+    level.position.y = ground(level, x) + 176.0;
+    level.velocity_y = 0.0;
+    level.grounded = true;
+    level.ambush.speaking = step > 0.0 && distance == movement;
+    sync(level, movement);
+}
+
+public machine engage_gorgon(
+    level: @mutable Level
+) {
+    transition level.formation.gorgon && (level.ambush.speaking || (level.formation.engaged && level.formation.timeline.lost)) {
+        true -> {
+            |combat|::reset(@mutable level.formation);
+            |combat|::engage(
+                @mutable level.formation,
+                true,
+                level.life.health,
+                level.life.mana,
+                level.encounter.joined,
+                level.life.helper_health,
+                level.life.rank
+            );
+            level.formation.timeline.seed = level.seed;
+            level.formation.pending = level.formation.engaged;
+            level.ambush.speaking = !level.formation.engaged;
         },
         false -> {}
     }

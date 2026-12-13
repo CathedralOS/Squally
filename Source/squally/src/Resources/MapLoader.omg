@@ -1,4 +1,6 @@
 use src/Resources/ActorRigs.omg as rigs;
+use src/Scenes/Platformer/Level/Combat/CombatMap.omg as combat_map;
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
 use {squally_engine}/src/animation.omg;
 use {squally_engine}/src/rendering/sprites.omg;
 use {squally_engine}/src/rendering/spans.omg;
@@ -20,6 +22,13 @@ use src/Resources/prompts.omg;
 use src/Resources/hexus.omg;
 use {omega}/language/core/authority/presentation_authority.omg as presentation;
 use {omega}/language/core/authority/filesystem_authority.omg as fs;
+
+const SKY: u16 = 1;
+const DECORATION: u16 = 2;
+const REPEAT_X: u16 = 4;
+const COMBAT_PANEL: u64 = 130;
+const GROGG_PANEL: u64 = 0;
+const GORGON_PANEL: u64 = 1;
 
 public data Workspace {
     canvas: |drawing|::Canvas;
@@ -311,11 +320,65 @@ machine temple_battle(
         30,
         true,
         "../../Public/Platformer/Maps/EndianForest/Combat_TempleBoss.tmx"
-    ) && |combat|::formation(@w.scene, @team, @mutable w.stream) && |records|::prompt(@mutable w.stream, 130, 0, 0.0, 0.0) && |objects|::battlefield(
-        @w.scene,
-        @mutable w.ground,
-        @mutable w.stream
-    )
+    ) && |combat|::formation(@w.scene, @team, @mutable w.stream) && |records|::prompt(@mutable w.stream, COMBAT_PANEL, GROGG_PANEL, 0.0, 0.0)
+        && |objects|::battlefield(@w.scene, @mutable w.ground, @mutable w.stream)
+}
+
+// Resolve the overworld team before reusing its TMX buffer for the arena.
+// The caller has already placed the guards and resolved the cinematic markers.
+public machine load_gorgon_battle(
+    resources: @mutable Workspace,
+    level: @mutable |forest|::Level,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32]
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    mutable team: |combat|::Team;
+    let zone: u64 = resources.scene.zone;
+    resources.stream.used = 0;
+    transition |combat|::gorgon_party(@resources.scene, @mutable team, 1) && |tmx|::load(
+            @mutable resources.scene,
+            @mutable resources.canvas,
+            zone,
+            true,
+            "../../Public/Platformer/Maps/EndianForest/Combat_Gorgon.tmx"
+        ) && |combat|::formation(@resources.scene, @team, @mutable resources.stream) && |records|::prompt(
+            @mutable resources.stream,
+            COMBAT_PANEL,
+            GORGON_PANEL,
+            0.0,
+            0.0
+        ) {
+        true -> {
+            let start: u64 = resources.scene.sky.start;
+            let end: u64 = resources.scene.sky.end;
+            level.formation.gorgon = true;
+            transition start < end && end <= 1048576 && |records|::decor(
+                    @mutable resources.stream,
+                    SKY as u64,
+                    "Backgrounds/",
+                    @resources.scene.bytes[start..end],
+                    0.0,
+                    0.0,
+                    -32768.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    false
+                ) && |objects|::battlefield(@resources.scene, @mutable resources.ground, @mutable resources.stream) {
+                true -> {
+                    let length: u64 = resources.stream.used;
+                    transition {
+                        _ -> layers(resources, level, arena, pool, 0, length)
+                    }
+                },
+                false -> false
+            }
+        },
+        false -> false
+    }
 }
 
 public machine load_map(
@@ -421,7 +484,7 @@ machine scale(
     width: u32,
     height: u32
 ) -> u64 {
-    let x: f64 = match kind == 4 || width == 0 {
+    let x: f64 = match kind == REPEAT_X || width == 0 {
         true -> 1.0,
         false -> w / |floats|::F64::from_u32(width)
     };
@@ -480,6 +543,24 @@ machine scenery(
     let y: f32 = position(@w.stream.bytes[..], at + 10);
     let z: f32 = position(@w.stream.bytes[..], at + 12);
     transition {
+        level.formation.gorgon && kind == SKY && image.sprite.index > 0 -> {
+            mutable sky: |nodes|::Node;
+            sky.sprite = image.sprite;
+            sky.sprite_scale = 1.0;
+            sky.opacity = 255;
+            sky.render_at_camera = true;
+            sky.position.z = z * 0.5;
+            transition {
+                _ -> |combat_map|::scenery(@mutable level.formation, sky, DECORATION)
+            }
+        },
+        level.formation.gorgon && kind == REPEAT_X && image.sprite.index > 0 && ratio > 0 && ratio < 65536 -> {
+            let scale: f32 = |floats|::F32::from_u64(ratio) / 1024.0;
+            let tile_width: f32 = |floats|::F32::from_u16(image.width) * scale * 2.0;
+            transition {
+                _ -> repeat_scenery(level, image, scale, x, y, z, |floats|::F32::from_f64(width), tile_width, 0.0)
+            }
+        },
         _ ->
             (image.sprite.index > 0 && ratio > 0 && ratio < 65536 && |forest|::place_image(
                 level,
@@ -492,6 +573,29 @@ machine scenery(
                 z,
                 image.sprite
             ))
+    }
+}
+
+// Repeated background and foreground textures share a single uploaded sprite.
+machine repeat_scenery(
+    level: @mutable |forest|::Level,
+    image: SceneryImage,
+    scale: f32,
+    x: f32,
+    y: f32,
+    z: f32,
+    width: f32,
+    tile_width: f32,
+    offset: f32
+) -> bool
+    terminates?
+{
+    transition {
+        tile_width <= 0.0 -> false,
+        offset * 2.0 >= width + tile_width -> true,
+        |forest|::place_image(level, DECORATION, image.width, image.height, scale, x + offset, y, z, image.sprite) && (offset == 0.0 || |forest|::place_image(level, DECORATION, image.width, image.height, scale, x - offset, y, z, image.sprite)) ->
+            repeat_scenery(level, image, scale, x, y, z, width, tile_width, offset + tile_width),
+        _ -> false
     }
 }
 
@@ -642,7 +746,8 @@ machine resident_actor(
         name == "horse" -> |motion|::AnimationProfile::Horse,
         name == "ram" -> |motion|::AnimationProfile::Ram,
         name == "king-grogg" -> |motion|::AnimationProfile::KingGrogg,
-        name == "gorgon" || (name == "airship" && flags == 2) -> |motion|::AnimationProfile::SingleWithDrawOrder,
+        name == "gorgon" -> |motion|::AnimationProfile::Gorgon,
+        name == "airship" && flags == 2 -> |motion|::AnimationProfile::SingleWithDrawOrder,
         name == "airship" -> |motion|::AnimationProfile::Single,
         flags >= 2 || name == "elriel" -> |motion|::AnimationProfile::Walking,
         _ -> |motion|::AnimationProfile::Single
@@ -1074,7 +1179,7 @@ machine load_images(
     }
 }
 
-machine finish_image(
+public machine finish_image(
     resources: @mutable Workspace,
     arena: @mutable |sprites|::SpriteArena,
     pool: @mutable [u32],

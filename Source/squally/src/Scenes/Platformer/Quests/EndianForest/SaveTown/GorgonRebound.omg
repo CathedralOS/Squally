@@ -1,0 +1,178 @@
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {squally_engine}/src/rendering/sprites.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/numeric/numeric_policy.omg as numeric;
+
+const IDLE: u64 = 0;
+const ATTACK_REBOUND: u64 = 1;
+const ATTACK_STRONG_REBOUND: u64 = 2;
+const ATTACK_CHARGE_REBOUND: u64 = 3;
+
+// Clip durations from Entities/Enemies/EndianForest/Gorgon/Animations.scml.
+const IDLE_MS: f32 = 2400.0;
+const REBOUND_MS: f32 = 1600.0;
+const STRONG_MS: f32 = 1100.0;
+const CHARGE_MS: f32 = 3000.0;
+const BURST_FRAME_MS: f32 = 50.0;
+const ENTITY_CENTER_Y: f32 = 256.0;
+const SCENE_SCALE: f32 = 0.5;
+
+public data Rebound {
+    frames: [|sprites|::SpriteHandle; 5];
+    shield: |nodes|::NodeHandle;
+    sword: |nodes|::NodeHandle;
+    knife: |nodes|::NodeHandle;
+    cycle_ms: f32;
+    clip: u64;
+    elapsed_ms: f32;
+}
+
+public machine frame_path(
+    index: u64
+) -> @[u8] {
+    match index {
+        0 -> "FX/EnergyBurst/EnergyBurst_0000.png",
+        1 -> "FX/EnergyBurst/EnergyBurst_0001.png",
+        2 -> "FX/EnergyBurst/EnergyBurst_0002.png",
+        3 -> "FX/EnergyBurst/EnergyBurst_0003.png",
+        4 -> "FX/EnergyBurst/EnergyBurst_0004.png",
+        _ -> ""
+    }
+}
+
+public machine bind(
+    rebound: @mutable Rebound,
+    scene: @mutable |nodes|::NodeArena,
+    root: |nodes|::NodeHandle
+) -> bool {
+    transition {
+        root.index == 0 || root.index > scene.count || scene.count >= scene.nodes.length - 3 || rebound.shield.index != 0 -> false,
+        rebound.frames[0].index == 0 || rebound.frames[1].index == 0 || rebound.frames[2].index == 0 || rebound.frames[3].index == 0 || rebound.frames[4].index == 0 ->
+            false,
+        _ -> {
+            mutable impact: |nodes|::Node;
+            impact.parent = root;
+            // The loader already reduced the burst textures to scene resolution.
+            impact.sprite_scale = 1.0;
+            rebound.shield = |nodes|::insert(scene, impact);
+            rebound.sword = |nodes|::insert(scene, impact);
+            rebound.knife = |nodes|::insert(scene, impact);
+            rebound.clip = ATTACK_REBOUND;
+            transition {
+                _ -> (rebound.knife.index > 0)
+            }
+        }
+    }
+}
+
+machine wrap(
+    elapsed: f32,
+    duration: f32
+) -> f32 {
+    let cycles: u32 in |numeric|::Saturating = |floats|::U32::from_f32(elapsed / duration);
+    elapsed - duration * |floats|::F32::from_u32(cycles as - |numeric|::Saturating)
+}
+
+// FightGorgon::runGorgonLoop chains the three callbacks, carrying any
+// excess time into the next clip when a tick crosses a boundary.
+machine advance(
+    rebound: @mutable Rebound,
+    struck: bool,
+    step_ms: f32
+) {
+    transition struck {
+        true -> {
+            let idle_elapsed: f32 = match rebound.clip == IDLE {
+                true -> rebound.elapsed_ms,
+                false -> 0.0
+            };
+            rebound.cycle_ms = 0.0;
+            rebound.clip = IDLE;
+            rebound.elapsed_ms = wrap(idle_elapsed + step_ms, IDLE_MS);
+        },
+        false -> {
+            let charge_start: f32 = REBOUND_MS + STRONG_MS;
+            let elapsed: f32 = wrap(rebound.cycle_ms + step_ms, charge_start + CHARGE_MS);
+            rebound.cycle_ms = elapsed;
+            transition {
+                elapsed < REBOUND_MS -> {
+                    rebound.clip = ATTACK_REBOUND;
+                    rebound.elapsed_ms = elapsed;
+                },
+                elapsed < charge_start -> {
+                    rebound.clip = ATTACK_STRONG_REBOUND;
+                    rebound.elapsed_ms = elapsed - REBOUND_MS;
+                },
+                _ -> {
+                    rebound.clip = ATTACK_CHARGE_REBOUND;
+                    rebound.elapsed_ms = elapsed - charge_start;
+                }
+            }
+        }
+    }
+}
+
+// SmartAnimationSequenceNode adds a blank frame after the last sprite.
+machine impact(
+    scene: @mutable |nodes|::NodeArena,
+    frames: @[|sprites|::SpriteHandle; 5],
+    node: |nodes|::NodeHandle,
+    horizontal: f32,
+    vertical: f32,
+    age_ms: f32
+) {
+    let index: u64 = node.index;
+    transition index > 0 && index <= scene.count && index < scene.nodes.length {
+        true -> {
+            scene.nodes[index].position.x = horizontal * SCENE_SCALE;
+            scene.nodes[index].position.y = (ENTITY_CENTER_Y + vertical) * SCENE_SCALE;
+            transition age_ms >= 0.0 && age_ms < 5.0 * BURST_FRAME_MS {
+                true -> {
+                    let frame: u32 in |numeric|::Saturating = |floats|::U32::from_f32(age_ms / BURST_FRAME_MS);
+                    let slot: u64 = (frame as - |numeric|::Saturating) as u64;
+                    transition slot < frames.length {
+                        true -> {
+                            scene.nodes[index].sprite = frames[slot];
+                            scene.nodes[index].opacity = 255;
+                        },
+                        false -> {}
+                    }
+                },
+                false -> {
+                    scene.nodes[index].opacity = 0;
+                }
+            }
+        },
+        false -> {}
+    }
+}
+
+public machine tick(
+    rebound: @mutable Rebound,
+    scene: @mutable |nodes|::NodeArena,
+    flipped: bool,
+    struck: bool,
+    dt: f32
+) {
+    advance(rebound, struck, dt * 1000.0);
+    let direction: f32 = match flipped {
+        true -> -1.0,
+        false -> 1.0
+    };
+    let knife_age: f32 = match rebound.clip == ATTACK_REBOUND {
+        true -> rebound.elapsed_ms - 500.0,
+        false -> -1.0
+    };
+    let sword_age: f32 = match rebound.clip == ATTACK_REBOUND {
+        true -> rebound.elapsed_ms - 1000.0,
+        false -> -1.0
+    };
+    let shield_age: f32 = match {
+        rebound.clip == ATTACK_STRONG_REBOUND -> rebound.elapsed_ms - 500.0,
+        rebound.clip == ATTACK_CHARGE_REBOUND -> rebound.elapsed_ms - 2250.0,
+        _ -> -1.0
+    };
+    impact(scene, @rebound.frames, rebound.knife, 256.0 * direction, 144.0, knife_age);
+    impact(scene, @rebound.frames, rebound.sword, 420.0 * direction, 256.0, sword_age);
+    impact(scene, @rebound.frames, rebound.shield, 256.0 * direction, 128.0, shield_age);
+}
