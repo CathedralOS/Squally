@@ -656,7 +656,9 @@ Enter to skip the speed penalty for the rest of that cast. The timer
 pauses while the editor is open.
 
 While the curse is still active, including after an edit, the shamans
-can spend 9 MP on Shadow Bolt for 4–6 damage. Let the curse expire
+can spend 9 MP on Shadow Bolt. After the cast, a ring flashes and the
+bolt arcs toward Squally. It deals 4–6 damage on contact. The rear
+shaman's shots take longer to arrive. Let the curse expire
 before attacking again to encourage another curse instead. A shaman
 without enough mana can slash for 3–5 damage. Victory awards 75 XP
 at level 2 or 60 at level 3, plus a single forest loot roll.
