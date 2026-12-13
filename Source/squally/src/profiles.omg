@@ -59,6 +59,7 @@ public data Slot [copy] {
     landing_stone: bool;
     landing_drops: u8;
     shaman_loot: u16;
+    sentry_loot: u16;
     chamber_drops: u8;
     hall_vase_mana: u8;
     hall_vase_coins: u8;
@@ -108,6 +109,7 @@ machine extended_size(
     progress: Slot
 ) -> u64 {
     match {
+        progress.sentry_loot != 0 -> 98,
         progress.zone == 28 || progress.landing_stone || progress.landing_drops != 0 -> 94,
         progress.shaman_loot != 0 -> 92,
         progress.zone == 27 || progress.chamber_drops != 0 -> 88,
@@ -290,7 +292,7 @@ public machine encode(
     bytes[7] = 255 - bytes[5];
     // SQPC adds the current town room (zero outside town) and TalkToQueen.
     transition {
-        vitals(progress) && (progress.vase > 2 || !progress.queen || !progress.troll || !within_caps(progress.hp, progress.mp, third_rank(progress.trail_cleared, progress.bank_loot != 0, progress.waterfall_loot != 0, progress.riders != 0, progress.shaman_loot != 0))) -> {
+        vitals(progress) && (progress.vase > 2 || !progress.queen || !progress.troll || !within_caps(progress.hp, progress.mp, progress.sentry_loot != 0 || third_rank(progress.trail_cleared, progress.bank_loot != 0, progress.waterfall_loot != 0, progress.riders != 0, progress.shaman_loot != 0))) -> {
             write_tag(bytes, "----");
             transition {
                 _ -> 0
@@ -729,6 +731,55 @@ machine write_tag(
     }
 }
 
+machine landing_record(
+    progress: Slot,
+    bytes: @mutable [u8],
+    size: u64,
+    x: u16
+) -> u16
+    requires bytes.length >= 92
+{
+    transition size >= 94 && bytes.length >= 94 {
+        true -> {
+            let here: u8 = match {
+                progress.zone != 28 -> 0,
+                progress.high_ledge -> 96,
+                _ -> 32
+            };
+            let stone: u8 = match progress.landing_stone {
+                true -> 16,
+                false -> 0
+            };
+            bytes[92] = here | stone | progress.landing_drops;
+            bytes[93] = 255 - bytes[92];
+            transition size == 98 && bytes.length >= 98 {
+                true -> {
+                    bytes[94] = (progress.sentry_loot % 256) as u8;
+                    bytes[95] = (progress.sentry_loot / 256) as u8;
+                    bytes[96] = 255 - bytes[94];
+                    bytes[97] = 255 - bytes[95];
+                    write_tag(bytes, "SQH7");
+                    transition {
+                        _ -> x
+                    }
+                },
+                false -> {
+                    write_tag(bytes, "SQH6");
+                    transition {
+                        _ -> x
+                    }
+                }
+            }
+        },
+        false -> {
+            write_tag(bytes, "SQH5");
+            transition {
+                _ -> x
+            }
+        }
+    }
+}
+
 // Append only the required fields. Never publish a shorter record if the
 // selected format cannot fit or a slot claims two mutually exclusive drops.
 machine hall_record(
@@ -744,7 +795,7 @@ machine hall_record(
     let coins: u8 = progress.hall_vase_coins;
     write_tag(bytes, "----");
     transition {
-        size > bytes.length || (size == 94 && (progress.shaman_loot == 0 || !valid_landing_drops(progress.landing_drops))) || (progress.shaman_loot != 0 && !|drops|::valid(progress.shaman_loot)) || (progress.chamber_drops & (progress.chamber_drops / 16)) != 0 || progress.hall_ious > 7 || (mana & coins) != 0 || (progress.hall_puzzle != 0 && !|puzzle_pool|::valid(progress.hall_puzzle)) ->
+        size > bytes.length || (progress.sentry_loot != 0 && !|drops|::valid(progress.sentry_loot)) || (size >= 94 && (progress.shaman_loot == 0 || !valid_landing_drops(progress.landing_drops))) || (progress.shaman_loot != 0 && !|drops|::valid(progress.shaman_loot)) || (progress.chamber_drops & (progress.chamber_drops / 16)) != 0 || progress.hall_ious > 7 || (mana & coins) != 0 || (progress.hall_puzzle != 0 && !|puzzle_pool|::valid(progress.hall_puzzle)) ->
             0,
         _ -> {
             bytes[76] = flags;
@@ -791,30 +842,8 @@ machine hall_record(
                                                     bytes[89] = (progress.shaman_loot / 256) as u8;
                                                     bytes[90] = 255 - bytes[88];
                                                     bytes[91] = 255 - bytes[89];
-                                                    transition size == 94 && bytes.length >= 94 {
-                                                        true -> {
-                                                            let here: u8 = match {
-                                                                progress.zone != 28 -> 0,
-                                                                progress.high_ledge -> 96,
-                                                                _ -> 32
-                                                            };
-                                                            let stone: u8 = match progress.landing_stone {
-                                                                true -> 16,
-                                                                false -> 0
-                                                            };
-                                                            bytes[92] = here | stone | progress.landing_drops;
-                                                            bytes[93] = 255 - bytes[92];
-                                                            write_tag(bytes, "SQH6");
-                                                            transition {
-                                                                _ -> x
-                                                            }
-                                                        },
-                                                        false -> {
-                                                            write_tag(bytes, "SQH5");
-                                                            transition {
-                                                                _ -> x
-                                                            }
-                                                        }
+                                                    transition {
+                                                        _ -> landing_record(progress, bytes, size, x)
                                                     }
                                                 },
                                                 _ -> {
@@ -873,6 +902,7 @@ public machine record_size(
         tag == "SQPZ" -> 78,
         tag == "SQH1" -> 80,
         tag == "SQH2" -> 82,
+        tag == "SQH7" -> 98,
         tag == "SQH6" -> 94,
         tag == "SQH5" -> 92,
         tag == "SQH4" -> 88,
@@ -937,7 +967,7 @@ public machine decode(
                 false -> 0
             };
             let zone: u64 = match {
-                bytes.length == 94 && (bytes[92] & 32) != 0 -> 28,
+                bytes.length >= 94 && (bytes[92] & 32) != 0 -> 28,
                 (hall & 64) != 0 -> 27,
                 (hall & 2) != 0 -> 26,
                 (rescue & 64) != 0 -> 25,
@@ -1006,9 +1036,13 @@ public machine decode(
                             32 -> 3,
                             _ -> 0
                         },
-                        landing_stone: bytes.length == 94 && (bytes[92] & 16) != 0,
-                        landing_drops: match bytes.length == 94 {
+                        landing_stone: bytes.length >= 94 && (bytes[92] & 16) != 0,
+                        landing_drops: match bytes.length >= 94 {
                             true -> bytes[92] & 15,
+                            false -> 0
+                        },
+                        sentry_loot: match bytes.length == 98 {
+                            true -> sentry_mask(bytes),
                             false -> 0
                         },
                         shaman_loot: match bytes.length >= 92 {
@@ -1052,7 +1086,7 @@ public machine decode(
                         },
                         chiron_match: history,
                         cow: (rescue & 1) != 0,
-                        high_ledge: (rescue & 10) != 0 || (hall & 4) != 0 || (bytes.length == 94 && (bytes[92] & 64) != 0),
+                        high_ledge: (rescue & 10) != 0 || (hall & 4) != 0 || (bytes.length >= 94 && (bytes[92] & 64) != 0),
                         water_spell: (rescue & 4) != 0 || @bytes[0..4] == "SQPS",
                         waterfall_loot: match bytes.length >= 48 {
                             true -> waterfall_mask(bytes),
@@ -1157,6 +1191,7 @@ public machine decode(
                         landing_stone: false,
                         landing_drops: 0,
                         shaman_loot: 0,
+                        sentry_loot: 0,
                         chamber_drops: 0,
                         hall_vase_mana: 0,
                         hall_vase_coins: 0,
@@ -1228,6 +1263,7 @@ public machine decode(
                 landing_stone: false,
                 landing_drops: 0,
                 shaman_loot: 0,
+                sentry_loot: 0,
                 chamber_drops: 0,
                 hall_vase_mana: 0,
                 hall_vase_coins: 0,
@@ -1339,6 +1375,14 @@ machine temple_mask(
     (bytes[68] as u16) | ((bytes[69] as u16) * 256)
 }
 
+machine sentry_mask(
+    bytes: @[u8]
+) -> u16
+    requires bytes.length >= 98
+{
+    (bytes[94] as u16) | ((bytes[95] as u16) * 256)
+}
+
 machine shaman_mask(
     bytes: @[u8]
 ) -> u16
@@ -1370,13 +1414,13 @@ machine valid_landing(
 {
     transition {
         bytes.length == 92 -> @bytes[0..4] == "SQH5",
-        bytes.length == 94 && @bytes[0..4] == "SQH6" -> {
+        bytes.length >= 94 && ((bytes.length == 94 && @bytes[0..4] == "SQH6") || (bytes.length == 98 && @bytes[0..4] == "SQH7" && |drops|::valid(sentry_mask(bytes)) && bytes[96] == 255 - bytes[94] && bytes[97] == 255 - bytes[95])) -> {
             let flags: u8 = bytes[92];
             let position: u8 = flags & 96;
             transition {
                 _ ->
-                    (flags > 0 && flags < 128 && bytes[93] == 255 - flags && valid_landing_drops(flags & 15) && (position == 0 || (position != 64
-                        && (hall & 64) != 0)))
+                    ((flags > 0 || bytes.length == 98) && flags < 128 && bytes[93] == 255 - flags && valid_landing_drops(flags & 15) && (position == 0
+                        || (position != 64 && (hall & 64) != 0)))
             }
         },
         _ -> false
@@ -1497,13 +1541,13 @@ machine valid_rewards(
                             valid_bank(bytes) && (bytes[14] & 32) != 0 && within_caps(
                                 (bytes[34] & 127) as u16,
                                 bytes[35] as u16,
-                                bytes.length >= 48 && third_rank(
+                                bytes.length == 98 || (bytes.length >= 48 && third_rank(
                                     (bytes[24] & 4) != 0,
                                     bank_mask(bytes) != 0,
                                     waterfall_mask(bytes) != 0,
                                     bytes.length >= 76 && rider_mask(bytes) != 0,
                                     bytes.length >= 92
-                                )
+                                ))
                             ) && bytes[36] == 255 - bytes[34] && bytes[37] == 255 - bytes[35] && bytes[40] == 255 - bytes[38] && bytes[41] == 255 - bytes[39],
                         bytes.length == 38 ->
                             ((@bytes[0..4] == "SQPJ" && bytes[34] > 0 && bytes[34] <= 16 && bytes[35] <= 8) || (@bytes[0..4] == "SQPK" && (bytes[14] & 32) != 0
