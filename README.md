@@ -705,8 +705,16 @@ SHR halves each value and rounds down. The first win awards three or four
 IOUs and a chance at a Tier 1 card. Rematches update the record
 without awarding another prize.
 
-The floor above the vent, the chamber chest, the wind hall enemies
-and the treasure passage are pending.
+Jump into the vent west of Lycan. Ride the three wind columns until
+you clear the sloped landing, then move right. Run up the ramp and
+jump east across the gap. Climb the six steps and jump onto the
+shelf with the second life stone. R recalls you to the last stone
+activated in this room, including from the rear stairs. There is a
+brown vase east of the skull door.
+
+The skull door leads to Zone 2-7, which is still pending along with
+the summit Hexus shrine, chamber chest, wind hall enemies and
+treasure passage.
 
 Walking into the potion totem unlocks Quick Potion for this profile.
 Click the flask in the upper left or press P outside combat. The game
@@ -923,6 +931,13 @@ It uses the same layout as Chiron’s record in bytes 54–67, with
 a separate prize and separate win, loss and draw counts. Profiles
 through SQHA start with no matches against Lycan.
 
+SQHC (128 bytes) adds a summit flag byte at 126 and its complement
+at 127. Bits 0–1 track the brown vase (0 intact, 1 mana, 2 IOU).
+Bit 2 puts the player on the summit and requires the raised floor
+in Zone 2-6 with the gallery bit clear. Bit 3 selects the second
+life stone instead of the landing stone. A profile can reach the
+summit without playing Lycan. In that case his record stays empty.
+
 The lower wind tunnel, drops from the upper street, the docks,
 the rest of Sullen Forest, the rest of Elriel’s quest,
 the palace’s other exits, wind editing, foreground cells with
@@ -990,7 +1005,7 @@ audio, inventory and other menu destinations are pending.
 
 The Omega tests cover profile selection, map decoding, slopes, jump and
 landing, camera bounds, respawn, save validation, clip changes, looping,
-rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 318 scenarios.
+rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 323 scenarios.
 A nonzero exit identifies the failed trip. Codes 1000–1005 indicate a setup,
 startup probe or cleanup failure. Each run uses
 isolated packs and saves. It exercises menu paths, slot isolation, restoration across launches,
@@ -1113,6 +1128,9 @@ Trips 314–316 load an SQH9 profile, collect Lycan’s gift, revisit
 him after a restart and send Guano to pick his pocket. Trips
 317–318 play two matches across a restart and check that the second
 loss is recorded alongside the original gift and pocket roll.
+Trips 319–323 ride the vent from an SQH9 save, jump across the gap,
+climb the summit steps, break the vase and recall to the upper stone
+from both sides of the bridge.
 Temple road trips test dialogue movement locks, stone activation, autosave
 and local recall after a restart. The rear passage trips check both
 bridge endpoints, the IOU autosave, reloading and recall across layers.

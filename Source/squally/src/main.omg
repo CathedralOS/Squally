@@ -340,8 +340,8 @@ machine launch(
         let file: u64 = blocks? |files|::WindowsFilesystemHost::create_file(path, 2147483648, 1, 3, 128);
         transition {
             file != 0 -> {
-                mutable bytes: [u8; 127];
-                let count: i64 = blocks? |files|::WindowsFilesystemHost::read_file(file, @mutable bytes[..], 127);
+                mutable bytes: [u8; 129];
+                let count: i64 = blocks? |files|::WindowsFilesystemHost::read_file(file, @mutable bytes[..], 129);
                 let closed: i32 = blocks? |files|::WindowsFilesystemHost::close_handle(file);
                 let widths: [f32; 30] = [
                     game.zones[0].width,
@@ -377,6 +377,7 @@ machine launch(
                 ];
                 let slot: |profiles|::Slot = match {
                     count == 8 && closed == 0 -> |profiles|::decode(@bytes[0..8], @widths[..]),
+                    count == 128 && closed == 0 -> |profiles|::decode(@bytes[0..128], @widths[..]),
                     count == 126 && closed == 0 -> |profiles|::decode(@bytes[0..126], @widths[..]),
                     count == 112 && closed == 0 -> |profiles|::decode(@bytes[0..112], @widths[..]),
                     count == 108 && closed == 0 -> |profiles|::decode(@bytes[0..108], @widths[..]),
@@ -462,6 +463,9 @@ machine launch(
                             landing_drops: 0,
                             shaman_loot: 0,
                             temple_gallery: false,
+                            temple_summit: false,
+                            summit_stone: false,
+                            summit_vase: 0,
                             gallery_chest: 0,
                             lycan_gift: 0,
                             lycan_loot: 0,
@@ -521,7 +525,7 @@ machine launch(
         blocks?
         requires id < 3
     {
-        mutable bytes: [u8; 126];
+        mutable bytes: [u8; 128];
         let zone: u64 = zone_index(game.zone);
         let checkpoint: u64 = game.zones[zone].life.checkpoint;
         let dead: bool = game.zones[zone].life.health == 0;
@@ -579,6 +583,8 @@ machine launch(
         progress.gallery_drops = ((game.zones[28].vases.mana / 4) & 15) | ((game.zones[28].vases.coins & 60) * 4);
         progress.rear_vase = (game.zones[29].vases.mana & 1) | ((game.zones[29].vases.coins & 1) * 2);
         progress.landing_stone = game.zones[28].life.checkpoint == 1;
+        progress.summit_stone = game.zones[28].life.checkpoint == 2;
+        progress.summit_vase = ((game.zones[28].vases.mana / 64) & 1) | ((game.zones[28].vases.coins / 32) & 2);
         progress.landing_drops = (game.zones[28].vases.mana & 3) | ((game.zones[28].vases.coins & 3) * 4);
         progress.chamber_drops = (game.zones[27].vases.mana & 15) | ((game.zones[27].vases.coins & 15) * 16);
         progress.hall_vase_mana = game.zones[26].vases.mana;
@@ -611,7 +617,11 @@ machine launch(
             false -> game.zones[26].on_gallery
         };
         progress.temple_gallery = zone == 28 && progress.high_ledge && game.zones[28].on_gallery;
-        progress.high_ledge = progress.high_ledge || progress.hall_gallery;
+        progress.temple_summit = zone == 28 && match dead || game.zones[28].life.pending {
+            true -> checkpoint == 2,
+            false -> game.zones[28].on_summit
+        };
+        progress.high_ledge = progress.high_ledge || progress.hall_gallery || progress.temple_summit;
         progress.add_open = game.zones[22].addition.unlocked;
         progress.sentry_loot = game.zones[28].battle.loot;
         progress.shaman_loot = game.zones[27].battle.loot;
@@ -633,7 +643,7 @@ machine launch(
         progress.x = |profiles|::encode(position, progress, @mutable bytes[..]);
         let length: u64 = |profiles|::record_size(@bytes[0..4]);
         let file: u64 = blocks? |files|::WindowsFilesystemHost::create_file(temp, 1073741824, 0, 2, 128);
-        transition file != 0 && length > 0 && length <= 126 {
+        transition file != 0 && length > 0 && length <= 128 {
             true -> {
                 let written: i64 = blocks? |files|::WindowsFilesystemHost::write_file(file, @bytes[0..length]);
                 let flushed: i32 = blocks? |files|::WindowsFilesystemHost::flush_file_buffers(file);
@@ -767,8 +777,8 @@ machine launch(
                 }
             },
             event && game.playing && game.potion.open && kind == 257 -> blocks? pump(game),
-            event && game.playing && game.zone == 29 && kind == 256 && key == 82 && (game.message.words[3] & 1073741824) == 0 && game.zones[28].life.checkpoint == 1 -> {
-                let x: u16 in |numeric|::Saturating = |floats|::U16::from_f32(game.zones[28].life.stones[1].spawn_x);
+            event && game.playing && game.zone == 29 && kind == 256 && key == 82 && (game.message.words[3] & 1073741824) == 0 && game.zones[28].life.checkpoint > 0 && game.zones[28].life.checkpoint < 3 -> {
+                let x: u16 in |numeric|::Saturating = |floats|::U16::from_f32(game.zones[28].life.stones[game.zones[28].life.checkpoint].spawn_x);
                 game.zones[29].requested = 28;
                 game.zones[29].requested_x = x as - |numeric|::Saturating;
                 transition {
@@ -1064,9 +1074,11 @@ machine launch(
         let slot: |profiles|::Slot = game.slots[profile];
         |arrival|::restore(@mutable game.zones[11].arrival, slot.arrived || slot.town == 2, slot.zone, |floats|::F32::from_u16(slot.x));
         game.zones[18].life.checkpoint = slot.sullen;
-        game.zones[28].life.checkpoint = match slot.landing_stone {
-            true -> 1,
-            false -> 0
+        game.zones[28].on_summit = slot.temple_summit;
+        game.zones[28].life.checkpoint = match {
+            slot.summit_stone -> 2,
+            slot.landing_stone -> 1,
+            _ -> 0
         };
         game.zones[26].life.checkpoint = slot.hall_stone as u64;
         game.zones[26].on_gallery = slot.hall_gallery;
@@ -1132,8 +1144,8 @@ machine launch(
         |vase|::load(@mutable game.zones[29].vases, slot.rear_vase & 1, slot.rear_vase / 2);
         |vase|::load(
             @mutable game.zones[28].vases,
-            (slot.landing_drops & 3) | ((slot.gallery_drops & 15) * 4),
-            (slot.landing_drops / 4) | ((slot.gallery_drops / 16) * 4)
+            (slot.landing_drops & 3) | ((slot.gallery_drops & 15) * 4) | ((slot.summit_vase & 1) * 64),
+            (slot.landing_drops / 4) | ((slot.gallery_drops / 16) * 4) | (((slot.summit_vase / 2) & 1) * 64)
         );
         |iou|::load(@mutable game.zones[28].coins, @mutable game.zones[28].scene, slot.gallery_ious);
         |vase|::load(@mutable game.zones[27].vases, slot.chamber_drops & 15, slot.chamber_drops / 16);
@@ -1952,26 +1964,26 @@ machine bind_actors(
         && game.zones[22].platform_count == 4 && game.zones[22].objects.loaded == 16 && game.zones[22].torches.count == 6 && game.zones[21].torches.count == 6
         && game.zones[21].doors[0].destination == 22 && game.zones[22].doors[2].destination == 26 && game.zones[26].doors[0].destination == 27
         && game.zones[26].return_x > 0 && game.zones[27].doors[0].destination == 28 && game.zones[27].doors[1].destination == 26 && game.zones[27].return_x > 0
-        && game.zones[28].doors[0].destination == 27 && game.zones[28].life.stones[1].spawn_x > 0.0 && game.zones[28].platform_count == 6 && game.zones[28].vases.present == 63
-        && game.zones[28].coins.present == 3 && game.zones[28].gallery_count == 10 && game.zones[28].wind.count == 3 && game.zones[28].doors[2].destination == 29
-        && game.zones[29].doors[1].destination == 28 && |forest|::paired(@game.zones[28], 2, @game.zones[29], 1) && game.zones[29].vases.present == 1
-        && game.zones[29].wind.count == 1 && game.zones[28].doors[1].destination == 29 && game.zones[29].doors[0].destination == 28 && |forest|::paired(
+        && game.zones[28].doors[0].destination == 27 && game.zones[28].life.stones[1].spawn_x > 0.0 && game.zones[28].platform_count == 6 && game.zones[28].vases.present == 127
+        && game.zones[28].summit_count == 10 && game.zones[28].life.stones[2].spawn_x > 0.0 && game.zones[28].coins.present == 3 && game.zones[28].gallery_count == 10
+        && game.zones[28].wind.count == 3 && game.zones[28].doors[2].destination == 29 && game.zones[29].doors[1].destination == 28 && |forest|::paired(
         @game.zones[28],
-        1,
+        2,
         @game.zones[29],
-        0
-    ) && game.zones[27].torches.count == 5 && game.zones[27].objects.count == 1 && game.zones[27].vases.present == 15 && game.zones[27].platform_count == 1
-        && game.zones[26].portal.destination == 22 && game.zones[26].life.stones[1].spawn_x > 0.0 && game.zones[26].life.stones[2].spawn_x > 0.0
-        && game.zones[26].switch_link.hatch.index > 0 && game.zones[26].switch_link.plate.index > 0 && game.zones[26].corridor.logs.count == 6
-        && game.zones[26].gallery_count == 11 && game.zones[26].wind.count == 12 && game.zones[26].torches.count == 17 && |forest|::has_platform(
+        1
+    ) && game.zones[29].vases.present == 1 && game.zones[29].wind.count == 1 && game.zones[28].doors[1].destination == 29 && game.zones[29].doors[0].destination == 28
+        && |forest|::paired(@game.zones[28], 1, @game.zones[29], 0) && game.zones[27].torches.count == 5 && game.zones[27].objects.count == 1
+        && game.zones[27].vases.present == 15 && game.zones[27].platform_count == 1 && game.zones[26].portal.destination == 22 && game.zones[26].life.stones[1].spawn_x > 0.0
+        && game.zones[26].life.stones[2].spawn_x > 0.0 && game.zones[26].switch_link.hatch.index > 0 && game.zones[26].switch_link.plate.index > 0
+        && game.zones[26].corridor.logs.count == 6 && game.zones[26].gallery_count == 11 && game.zones[26].wind.count == 12 && game.zones[26].torches.count == 17
+        && |forest|::has_platform(@game.zones[22], |floats|::F32::from_u16(game.zones[22].addition.return_x)) && game.zones[22].doors[1].destination == 25
+        && game.zones[25].portal.destination == 22 && game.zones[25].resident_count == 1 && game.zones[22].return_x > 0 && |forest|::has_platform(
         @game.zones[22],
-        |floats|::F32::from_u16(game.zones[22].addition.return_x)
-    ) && game.zones[22].doors[1].destination == 25 && game.zones[25].portal.destination == 22 && game.zones[25].resident_count == 1 && game.zones[22].return_x > 0
-        && |forest|::has_platform(@game.zones[22], |floats|::F32::from_u16(game.zones[22].return_x)) && game.zones[22].doors[0].destination == 21
-        && |forest|::paired(@game.zones[21], 0, @game.zones[22], 0) && game.zones[22].coins.present == 1 && game.zones[21].life.stones[1].spawn_x > 0.0
-        && game.zones[21].greeting.loaded == 2 && game.zones[21].portal.destination == 18 && game.zones[21].portal.west && game.zones[21].waterline > 0.0
-        && game.zones[18].coins.present == 3 && game.zones[18].corridor.swings.count == 16 && game.zones[18].waterline > 0.0 && game.rigs[0].clip_count == 8
-        && game.zones[18].doors[2].destination == 19 && game.zones[19].doors[0].destination == 18 && game.zones[18].doors[0].destination == 20
+        |floats|::F32::from_u16(game.zones[22].return_x)
+    ) && game.zones[22].doors[0].destination == 21 && |forest|::paired(@game.zones[21], 0, @game.zones[22], 0) && game.zones[22].coins.present == 1
+        && game.zones[21].life.stones[1].spawn_x > 0.0 && game.zones[21].greeting.loaded == 2 && game.zones[21].portal.destination == 18 && game.zones[21].portal.west
+        && game.zones[21].waterline > 0.0 && game.zones[18].coins.present == 3 && game.zones[18].corridor.swings.count == 16 && game.zones[18].waterline > 0.0
+        && game.rigs[0].clip_count == 8 && game.zones[18].doors[2].destination == 19 && game.zones[19].doors[0].destination == 18 && game.zones[18].doors[0].destination == 20
         && game.zones[20].doors[0].destination == 18 && game.zones[20].objects.count == 1 && |forest|::paired(@game.zones[18], 0, @game.zones[20], 0)
         && |bridges|::ready(@game.zones[18].bridge) && |bridges|::ready(@game.zones[20].bridge) && game.zones[20].bridge.lever > 0 && game.zones[18].bridge.door == 2
         && game.zones[20].bridge.door == 2 && game.zones[18].doors[1].destination == 20 && game.zones[20].doors[1].destination == 18 && |forest|::paired(
@@ -2138,9 +2150,11 @@ machine travel(
             game.zone = dest;
             game.zones[26].on_gallery = chamber && dest == 26 || game.zones[26].on_gallery;
             let gallery: bool = terrace && dest == 28 && target == game.zones[29].doors[1].entry_x;
+            let summit: bool = terrace && dest == 28 && checkpoint == 2 && target != game.zones[29].doors[0].entry_x && !gallery;
+            game.zones[28].on_summit = summit;
             game.zones[28].on_gallery = gallery;
-            let island: bool = gallery || (chamber && dest == 26) || ((from == 25 || from == 26) && dest == 22) || ridge || (!channel && dest == 18
-                && |forest|::has_platform(@game.zones[18], |floats|::F32::from_u16(entry)));
+            let island: bool = summit || gallery || (chamber && dest == 26) || ((from == 25 || from == 26) && dest == 22) || ridge || (!channel
+                && dest == 18 && |forest|::has_platform(@game.zones[18], |floats|::F32::from_u16(entry)));
             game.zones[dest].life.rank = party_rank(game);
             |forest|::load_profile(@mutable game.zones[dest], profile, entry, joined, checkpoint, warned, won, island);
             let stairs: bool = terrace && (dest == 29 || gallery || target == game.zones[29].doors[0].entry_x);
@@ -2219,7 +2233,7 @@ machine loose_ious(
     let cavern: u64 = |iou|::count(game.zones[18].coins.taken);
     let temple: u64 = |iou|::count(game.zones[22].coins.taken);
     let hall: u64 = |iou|::count(game.zones[26].coins.taken);
-    match rear <= 1 && landing <= 6 && gallery <= 2 && chamber <= 4 && cavern <= 8 && temple <= 8 && hall <= 8 && jars <= 8 && temple_jar <= 1 {
+    match rear <= 1 && landing <= 7 && gallery <= 2 && chamber <= 4 && cavern <= 8 && temple <= 8 && hall <= 8 && jars <= 8 && temple_jar <= 1 {
         true -> rear + landing + gallery + chamber + cavern + temple + hall + jars + temple_jar,
         false -> 0
     }
