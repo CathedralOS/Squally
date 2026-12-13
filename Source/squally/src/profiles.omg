@@ -6,6 +6,8 @@ use {omega}/language/core/numeric/numeric_policy.omg as numeric;
 
 use src/Objects/Platformer/ItemPools/ChestPools/EndianForest/ChestPoolEFGeneric.omg as chest_pool;
 
+use src/Entities/Platformer/StatsTables/StatsTables.omg as stats;
+use src/Objects/Platformer/ItemPools/DropPools/EndianForest/DropPoolEFGrogg.omg as boss_pool;
 use src/Objects/Platformer/ItemPools/DropPools/EndianForest/DropPoolEFGeneric.omg as drops;
 
 public data Slot [copy] {
@@ -66,6 +68,7 @@ public data Slot [copy] {
     summit_puzzle: u8;
     throne_drops: u8;
     grogg_spoken: bool;
+    grogg_loot: u8;
     gallery_chest: u16;
     lycan_gift: u8;
     lycan_loot: u8;
@@ -109,12 +112,26 @@ machine third_rank(
     (shamans && (trail || bank || falls || riders)) || (trail && bank && (falls || riders)) || (falls && riders && (trail || bank))
 }
 
+// Every throne profile has cleared the prison and the two shamans.
+machine fourth_rank(
+    trail: bool,
+    bank: bool,
+    falls: bool,
+    riders: bool,
+    sentries: bool
+) -> bool {
+    let xp: u16 = |stats|::experience(true, true, true, trail, bank, falls);
+    let before: u16 = |stats|::with_sentries(|stats|::with_shamans(|stats|::with_riders(xp, riders), true), sentries);
+    |stats|::rank(|stats|::with_grogg(before, true)) >= 4
+}
+
 machine within_caps(
     hp: u16,
     mp: u16,
-    third: bool
+    third: bool,
+    fourth: bool
 ) -> bool {
-    hp > 0 && ((hp <= 18 && mp <= 9) || (third && hp <= 20 && mp <= 10))
+    hp > 0 && ((hp <= 18 && mp <= 9) || (third && hp <= 20 && mp <= 10) || (fourth && hp <= 22 && mp <= 11))
 }
 
 // Each extended profile contains all fields of its predecessors.
@@ -123,6 +140,7 @@ machine extended_size(
     progress: Slot
 ) -> u64 {
     match {
+        progress.grogg_loot != 0 -> 134,
         progress.zone == 30 || progress.grogg_spoken || progress.throne_drops != 0 -> 132,
         progress.summit_puzzle != 0 -> 130,
         progress.temple_summit || progress.summit_stone || progress.summit_vase != 0 -> 128,
@@ -313,7 +331,7 @@ public machine encode(
     bytes[7] = 255 - bytes[5];
     // SQPC adds the current town room (zero outside town) and TalkToQueen.
     transition {
-        vitals(progress) && (progress.vase > 2 || !progress.queen || !progress.troll || !within_caps(progress.hp, progress.mp, progress.sentry_loot != 0 || third_rank(progress.trail_cleared, progress.bank_loot != 0, progress.waterfall_loot != 0, progress.riders != 0, progress.shaman_loot != 0))) -> {
+        vitals(progress) && (progress.vase > 2 || !progress.queen || !progress.troll || !within_caps(progress.hp, progress.mp, progress.grogg_loot != 0 || progress.sentry_loot != 0 || third_rank(progress.trail_cleared, progress.bank_loot != 0, progress.waterfall_loot != 0, progress.riders != 0, progress.shaman_loot != 0), progress.grogg_loot != 0 && fourth_rank(progress.trail_cleared, progress.bank_loot != 0, progress.waterfall_loot != 0, progress.riders != 0, progress.sentry_loot != 0))) -> {
             write_tag(bytes, "----");
             transition {
                 _ -> 0
@@ -475,7 +493,7 @@ machine potion_record(
 {
     transition {
         !vitals(progress) -> x,
-        bytes.length >= 38 && progress.hp <= 20 && progress.mp <= 10 -> {
+        bytes.length >= 38 && progress.hp <= 22 && progress.mp <= 11 -> {
             write_tag(bytes, "SQPK");
             let hp: u8 = progress.hp as u8;
             bytes[34] = match progress.quick {
@@ -764,6 +782,7 @@ machine landing_record(
 {
     landing_fields(progress, bytes, size);
     let tag: @[u8] = match size {
+        134 -> "SQHF",
         132 -> "SQHE",
         130 -> "SQHD",
         128 -> "SQHC",
@@ -871,7 +890,7 @@ machine gallery_fields(
                                         true -> {
                                             bytes[128] = progress.summit_puzzle;
                                             bytes[129] = 255 - bytes[128];
-                                            transition size == 132 && bytes.length >= 132 {
+                                            transition size >= 132 && bytes.length >= 132 {
                                                 true -> {
                                                     let here: u8 = match progress.zone == 30 {
                                                         true -> 16,
@@ -883,6 +902,13 @@ machine gallery_fields(
                                                     };
                                                     bytes[130] = speech | here | progress.throne_drops;
                                                     bytes[131] = 255 - bytes[130];
+                                                    transition size == 134 && bytes.length >= 134 {
+                                                        true -> {
+                                                            bytes[132] = progress.grogg_loot;
+                                                            bytes[133] = 255 - bytes[132];
+                                                        },
+                                                        false -> {}
+                                                    }
                                                 },
                                                 false -> {}
                                             }
@@ -918,7 +944,8 @@ machine hall_record(
     let coins: u8 = progress.hall_vase_coins;
     write_tag(bytes, "----");
     transition {
-        size == 132 && !valid_landing_drops(progress.throne_drops) -> 0,
+        size == 134 && (!progress.grogg_spoken || !|boss_pool|::valid(progress.grogg_loot)) -> 0,
+        size >= 132 && !valid_landing_drops(progress.throne_drops) -> 0,
         size >= 130 && progress.summit_puzzle != 0 && !|puzzle_pool|::valid(progress.summit_puzzle) -> 0,
         size >= 128 && (progress.summit_vase > 2 || (progress.summit_stone && progress.landing_stone) || (progress.temple_summit && (progress.zone != 28 || !progress.high_ledge || progress.temple_gallery))) ->
             0,
@@ -1031,6 +1058,7 @@ public machine record_size(
         tag == "SQPZ" -> 78,
         tag == "SQH1" -> 80,
         tag == "SQH2" -> 82,
+        tag == "SQHF" -> 134,
         tag == "SQHE" -> 132,
         tag == "SQHD" -> 130,
         tag == "SQHC" -> 128,
@@ -1190,6 +1218,10 @@ public machine decode(
                         summit_puzzle: summit_prize(bytes),
                         throne_drops: throne_flags(bytes) & 15,
                         grogg_spoken: (throne_flags(bytes) & 32) != 0,
+                        grogg_loot: match bytes.length >= 134 {
+                            true -> bytes[132],
+                            false -> 0
+                        },
                         temple_summit: bytes.length >= 128 && (bytes[126] & 4) != 0,
                         summit_stone: bytes.length >= 128 && (bytes[126] & 8) != 0,
                         summit_vase: match bytes.length >= 128 {
@@ -1374,6 +1406,7 @@ public machine decode(
                         summit_puzzle: 0,
                         throne_drops: 0,
                         grogg_spoken: false,
+                        grogg_loot: 0,
                         gallery_chest: 0,
                         lycan_gift: 0,
                         lycan_loot: 0,
@@ -1460,6 +1493,7 @@ public machine decode(
                 summit_puzzle: 0,
                 throne_drops: 0,
                 grogg_spoken: false,
+                grogg_loot: 0,
                 gallery_chest: 0,
                 lycan_gift: 0,
                 lycan_loot: 0,
@@ -1541,7 +1575,7 @@ machine chest_mask(
 machine throne_flags(
     bytes: @[u8]
 ) -> u8 {
-    match bytes.length == 132 {
+    match bytes.length >= 132 {
         true -> bytes[130],
         false -> 0
     }
@@ -1555,10 +1589,11 @@ machine valid_summit_record(
     transition {
         bytes.length == 128 -> @bytes[0..4] == "SQHC" && bytes[126] > 0,
         bytes.length == 130 -> @bytes[0..4] == "SQHD" && |puzzle_pool|::valid(bytes[128]) && bytes[129] == 255 - bytes[128],
-        bytes.length == 132 ->
-            (@bytes[0..4] == "SQHE" && (bytes[128] == 0 || |puzzle_pool|::valid(bytes[128])) && bytes[129] == 255 - bytes[128] && bytes[130] > 0
-                && bytes[130] < 64 && bytes[131] == 255 - bytes[130] && valid_landing_drops(bytes[130] & 15) && ((bytes[130] & 16) == 0 || ((bytes[76] & 64) != 0
-                && (bytes[92] & 96) == 0 && (bytes[98] & 4) == 0))),
+        bytes.length >= 132 ->
+            (((bytes.length == 132 && @bytes[0..4] == "SQHE") || (bytes.length == 134 && @bytes[0..4] == "SQHF" && (bytes[130] & 32) != 0 && |boss_pool|::valid(bytes[132])
+                && bytes[133] == 255 - bytes[132])) && (bytes[128] == 0 || |puzzle_pool|::valid(bytes[128])) && bytes[129] == 255 - bytes[128]
+                && bytes[130] > 0 && bytes[130] < 64 && bytes[131] == 255 - bytes[130] && valid_landing_drops(bytes[130] & 15) && ((bytes[130] & 16) == 0
+                || ((bytes[76] & 64) != 0 && (bytes[92] & 96) == 0 && (bytes[98] & 4) == 0))),
         _ -> false
     }
 }
@@ -1846,13 +1881,20 @@ machine valid_rewards(
                             valid_bank(bytes) && (bytes[14] & 32) != 0 && within_caps(
                                 (bytes[34] & 127) as u16,
                                 bytes[35] as u16,
-                                (bytes.length >= 98 && sentry_mask(bytes) != 0) || (bytes.length >= 48 && third_rank(
+                                bytes.length >= 134 || (bytes.length >= 98 && sentry_mask(bytes) != 0) || (bytes.length >= 48 && third_rank(
                                     (bytes[24] & 4) != 0,
                                     bank_mask(bytes) != 0,
                                     waterfall_mask(bytes) != 0,
                                     bytes.length >= 76 && rider_mask(bytes) != 0,
                                     bytes.length >= 92
-                                ))
+                                )),
+                                bytes.length >= 134 && fourth_rank(
+                                    (bytes[24] & 4) != 0,
+                                    bank_mask(bytes) != 0,
+                                    waterfall_mask(bytes) != 0,
+                                    rider_mask(bytes) != 0,
+                                    sentry_mask(bytes) != 0
+                                )
                             ) && bytes[36] == 255 - bytes[34] && bytes[37] == 255 - bytes[35] && bytes[40] == 255 - bytes[38] && bytes[41] == 255 - bytes[39],
                         bytes.length == 38 ->
                             ((@bytes[0..4] == "SQPJ" && bytes[34] > 0 && bytes[34] <= 16 && bytes[35] <= 8) || (@bytes[0..4] == "SQPK" && (bytes[14] & 32) != 0
