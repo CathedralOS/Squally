@@ -467,7 +467,12 @@ materials are saved once, and the patrol stays defeated on return.
 
 Continue west past the patrol and press V at the wooden door to enter
 the cavern. Press V at the same doorway inside to return to the Fields.
-Both crossings autosave. The torch puzzle, lift and far exit are pending.
+Both crossings autosave. Follow the lower tunnel east to the cart lift.
+Stand under the cart and jump as it nears the bottom on its way down.
+Ride it up and jump right near the top to reach the upper walkway.
+A restart on the walkway keeps the party upstairs. A restart on the
+moving cart puts the party on the lower path below it.
+The torch puzzle and far exit are pending.
 
 The Wind Spellbook also unlocks quick warp. Click the tornado below
 the potion icon or press T. Click Warp or press Enter to confirm.
@@ -1102,7 +1107,8 @@ SQHH (138 bytes) separates the quick warp return map from the location
 flags when visiting the Fields, remembering a return to the Fields or
 saving an active Fields stone. Byte 134 keeps the north street and shrine
 bits, adds bit 6 for the Fields, bit 4 for the cavern and bit 0 for the
-first stone. In SQHG, bit 4 still belongs to the return map. Byte 136
+first stone. In the cavern, bit 5 selects the upper walkway. In SQHG,
+bit 4 still belongs to the return map. Byte 136
 stores the full return map ID. Each is followed by its complement.
 
 SQHI (142 bytes) extends SQHH after the Fields patrol is defeated.
@@ -1185,7 +1191,7 @@ audio, inventory and other menu destinations are pending.
 
 The Omega tests cover profile selection, map decoding, slopes, jump and
 landing, camera bounds, respawn, save validation, clip changes, looping,
-rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 369 scenarios.
+rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 373 scenarios.
 A nonzero exit identifies the failed trip. Codes 1000–1005 indicate a setup,
 startup probe or cleanup failure. Each run uses
 isolated packs and saves. It exercises menu paths, slot isolation, restoration across launches,
@@ -1337,6 +1343,8 @@ check life stone recall across a restart. Trips 365–366 ride the second
 shaft, edit Hot Potato, defeat both swordsmen and walk through the
 cleared encounter after restarting with the original loot roll.
 Trips 367–369 walk west, enter the cavern and return after a restart.
+Trips 370–373 reenter, reach the lift, ride up, jump onto the walkway
+and resume there after another restart.
 Temple road trips test dialogue movement locks, stone activation, autosave
 and local recall after a restart. The rear passage trips check both
 bridge endpoints, the IOU autosave, reloading and recall across layers.
