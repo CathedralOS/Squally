@@ -1,0 +1,379 @@
+use src/Entities/Platformer/StatsTables/StatsTables.omg as stats;
+use src/Scenes/Platformer/Level/Combat/Attacks/Debuffs/CurseOfTongues/CurseOfTongues.omg as tongues;
+
+public data Cast [copy] {
+    target: u64;
+    clip: u64;
+    label: u64;
+    cost: u16;
+    damage: u16;
+    curse: bool;
+    launch: f32;
+    impact: f32;
+    recover: f32;
+}
+
+public data Entry [copy] {
+    progress: f32;
+    speed: f32;
+    bonus: f32;
+    curse: f32;
+    staged: bool;
+    action: Cast;
+}
+
+public data Timeline {
+    entries: [Entry; 5];
+    limits: [|stats|::Vitals; 5];
+    rank: u16;
+    seed: u64;
+    choosing: bool;
+    actor: u64;
+    target: u64;
+    casting: bool;
+    elapsed: f32;
+    hit: bool;
+    won: bool;
+    lost: bool;
+}
+
+machine entry(
+    progress: f32,
+    speed: f32
+) -> Entry {
+    mutable e: Entry;
+    e.progress = progress;
+    e.speed = speed;
+    transition {
+        _ -> e
+    }
+}
+
+// Both Grogg's projectile and force-combat give the enemy first strike.
+public machine start(
+    t: @mutable Timeline,
+    rank: u16
+) {
+    let level_speed: f32 = match {
+        rank >= 3 -> 0.02,
+        rank >= 2 -> 0.01,
+        _ -> 0.0
+    };
+    t.entries[0] = entry(0.575, 1.025 + level_speed);
+    t.entries[1] = entry(0.45, 1.01 + level_speed);
+    t.entries[2] = entry(0.725, 1.4);
+    t.entries[3] = entry(0.325, 1.275);
+    t.entries[4] = entry(0.2, 1.26);
+    t.limits[0] = |stats|::Vitals { health: |stats|::health(rank), mana: |stats|::mana(rank) };
+    t.limits[1] = |stats|::guano(rank);
+    t.limits[2] = |stats|::king_grogg();
+    t.limits[3] = |stats|::goblin_shaman();
+    t.limits[4] = |stats|::goblin_shaman();
+    t.rank = rank;
+    t.seed = 1;
+    t.choosing = false;
+    t.casting = false;
+    t.target = 2;
+    t.actor = 0;
+    t.hit = false;
+    t.elapsed = 0.0;
+    t.won = false;
+    t.lost = false;
+}
+
+machine roll(
+    t: @mutable Timeline
+) -> u64 {
+    t.seed = ((t.seed % 4294967296) * 1664525 + 1013904223) % 4294967296;
+    transition {
+        _ -> (t.seed / 65536)
+    }
+}
+
+machine enemy(
+    t: @mutable Timeline,
+    v: @[|stats|::Vitals; 5],
+    i: u64
+) -> Cast
+    requires i >= 2 && i < 5
+{
+    let pick: u64 = roll(t);
+    let target: u64 = match {
+        v[0].health == 0 -> 1,
+        v[1].health == 0 -> 0,
+        _ -> pick % 2
+    };
+    let mp: u16 = v[i].mana;
+    let choice: |tongues|::Choice = |tongues|::choose(mp, t.entries[target].curse);
+    let n: u16 = (roll(t) % 2) as u16;
+    transition {
+        i == 2 && mp >= 12 && pick % 83 < 75 ->
+            Cast {
+                target: target,
+                clip: 1,
+                label: 12,
+                cost: 12,
+                damage: 7 + n,
+                curse: false,
+                launch: 0.5,
+                impact: 0.5,
+                recover: 2.0
+            },
+        i == 2 -> Cast {
+                target: target,
+                clip: 2,
+                label: 13,
+                cost: 0,
+                damage: 4 + n,
+                curse: false,
+                launch: 0.0,
+                impact: 0.7,
+                recover: 1.7
+            },
+        choice.curse -> Cast {
+                target: target,
+                clip: 1,
+                label: 14,
+                cost: 6,
+                damage: 0,
+                curse: true,
+                launch: 0.0,
+                impact: 0.7,
+                recover: 1.7
+            },
+        choice.bolt -> Cast {
+                target: target,
+                clip: 1,
+                label: 15,
+                cost: 9,
+                damage: 4 + n,
+                curse: false,
+                launch: 0.7,
+                impact: 0.7,
+                recover: 2.7
+            },
+        _ -> Cast {
+                target: target,
+                clip: 2,
+                label: 13,
+                cost: 0,
+                damage: 3 + n,
+                curse: false,
+                launch: 0.0,
+                impact: 0.7,
+                recover: 1.7
+            }
+    }
+}
+
+public machine input(
+    t: @mutable Timeline,
+    v: @[|stats|::Vitals; 5],
+    key: u64
+) {
+    let i: u64 = t.actor;
+    let target: u64 = t.target;
+    let pound: bool = key == 81 && i == 0;
+    transition {
+        !t.choosing || i >= 2 -> {},
+        key >= 49 && key <= 51 && v[key - 47].health > 0 -> {
+            t.target = key - 47;
+        },
+        i < 2 && target >= 2 && target < 5 && v[target].health > 0 && (key == 32 || key == 13 || (pound && v[i].mana >= 5)) -> {
+            let cost: u16 = match pound {
+                true -> 5,
+                false -> 0
+            };
+            let clip: u64 = match i == 0 {
+                true -> 6,
+                false -> 2
+            };
+            let label: u64 = match {
+                i == 1 -> 11,
+                pound -> 10,
+                _ -> 9
+            };
+            let delay: f32 = match i == 0 {
+                true -> 0.4,
+                false -> 0.7
+            };
+            let seed: u64 = roll(t);
+            t.entries[i].action = Cast {
+                target: target,
+                clip: clip,
+                label: label,
+                cost: cost,
+                damage: |stats|::unarmed(seed, pound, t.rank),
+                curse: false,
+                launch: 0.0,
+                impact: delay,
+                recover: delay + 1.0
+            };
+            t.entries[i].staged = true;
+            t.choosing = false;
+        },
+        _ -> {}
+    }
+}
+
+machine move(
+    t: @mutable Timeline,
+    v: @[|stats|::Vitals; 5],
+    dt: f32,
+    i: u64
+)
+    terminates?
+{
+    transition i < 5 {
+        true -> {
+            let e: Entry = t.entries[i];
+            let speed: f32 = |tongues|::speed(e.speed, e.curse, false) + e.bonus;
+            let value: f32 = e.progress + dt * speed * 0.175;
+            t.entries[i].progress = match {
+                v[i].health == 0 || value < 0.0 -> 0.0,
+                value > 1.0 -> 1.0,
+                _ -> value
+            };
+            t.entries[i].curse = match e.curse > dt {
+                true -> e.curse - dt,
+                false -> 0.0
+            };
+            t.entries[i].staged = e.staged && value >= 0.75 && v[i].health > 0;
+            transition {
+                _ -> move (t, v, dt, i + 1)
+            }
+        },
+        false -> {}
+    }
+}
+
+machine ready(
+    t: @mutable Timeline,
+    v: @mutable [|stats|::Vitals; 5],
+    i: u64
+)
+    terminates?
+{
+    transition {
+        i >= 5 -> {},
+        i < 5 && (v[i].health == 0 || t.entries[i].progress < 0.75) -> ready(t, v, i + 1),
+        i < 2 && !t.entries[i].staged -> {
+            t.actor = i;
+            t.choosing = true;
+            t.target = match {
+                t.target >= 2 && t.target < 5 && v[t.target].health > 0 -> t.target,
+                v[2].health > 0 -> 2,
+                v[3].health > 0 -> 3,
+                _ -> 4
+            };
+        },
+        i >= 2 && i < 5 && !t.entries[i].staged -> {
+            let action: Cast = enemy(t, v, i);
+            t.entries[i].staged = true;
+            t.entries[i].action = action;
+            transition {
+                _ -> ready(t, v, i + 1)
+            }
+        },
+        i < 5 && t.entries[i].progress >= 1.0 -> {
+            let target: u64 = t.entries[i].action.target;
+            t.entries[i].action.target = match {
+                target < 5 && v[target].health > 0 -> target,
+                i >= 2 && v[0].health > 0 -> 0,
+                i >= 2 -> 1,
+                v[2].health > 0 -> 2,
+                v[3].health > 0 -> 3,
+                _ -> 4
+            };
+            let cost: u16 = t.entries[i].action.cost;
+            let mp: u16 = v[i].mana;
+            v[i].mana = match mp >= cost {
+                true -> mp - cost,
+                false -> 0
+            };
+            t.actor = i;
+            t.casting = true;
+            // TimelineEntry focuses the caster for one second before executing.
+            t.elapsed = -1.0;
+            t.hit = false;
+        },
+        _ -> ready(t, v, i + 1)
+    }
+}
+
+machine apply(
+    t: @mutable Timeline,
+    v: @mutable [|stats|::Vitals; 5],
+    a: Cast
+) {
+    let j: u64 = a.target;
+    t.hit = true;
+    transition {
+        j >= 5 -> {},
+        j < 5 && a.curse -> {
+            t.entries[j].curse = |tongues|::duration();
+        },
+        _ -> {
+            let hp: u16 = v[j].health;
+            v[j].health = match hp > a.damage {
+                true -> hp - a.damage,
+                false -> 0
+            };
+            let e: Entry = t.entries[j];
+            t.entries[j].progress = match {
+                v[j].health == 0 -> 0.0,
+                e.staged -> e.progress * 0.5,
+                _ -> e.progress
+            };
+            t.entries[j].bonus = match e.staged {
+                true -> 0.1,
+                false -> e.bonus
+            };
+            t.entries[j].staged = false;
+        }
+    }
+}
+
+machine resolve(
+    t: @mutable Timeline,
+    v: @mutable [|stats|::Vitals; 5],
+    i: u64,
+    dt: f32
+)
+    requires i < 5
+{
+    let a: Cast = t.entries[i].action;
+    t.elapsed = t.elapsed + dt;
+    transition {
+        !t.hit && t.elapsed >= a.impact -> apply(t, v, a),
+        t.elapsed >= a.recover -> {
+            t.casting = false;
+            t.entries[i].progress = 0.0;
+            t.entries[i].staged = false;
+            t.entries[i].bonus = 0.0;
+            t.won = v[2].health == 0 && v[3].health == 0 && v[4].health == 0;
+            t.lost = v[0].health == 0 && v[1].health == 0;
+        },
+        _ -> {}
+    }
+}
+
+public machine tick(
+    t: @mutable Timeline,
+    v: @mutable [|stats|::Vitals; 5],
+    dt: f32
+)
+    terminates?
+{
+    let i: u64 = t.actor;
+    transition {
+        t.choosing || t.won || t.lost || dt <= 0.0 -> {},
+        t.casting && i < 5 -> resolve(t, v, i, dt),
+        _ -> {
+            move (t, v, dt, 0);
+            transition {
+                _ -> ready(t, v, 0)
+            }
+        }
+    }
+}

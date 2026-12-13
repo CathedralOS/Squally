@@ -742,9 +742,21 @@ the forest pack before running a build that expects these records.
 Four black triangles close over the throne room in half a second.
 At one second the camera switches to the temple battlefield. Squally,
 Guano, Grogg and the two shamans animate on their own platforms.
-Escape saves and returns to the menu. The playable route stops here.
-Battle turns, Elriel’s rescue, the east exit to Zone 2-8, the chamber
-chest, wind hall enemies and treasure passage are pending.
+Each card shows health in green, mana in blue and turn progress in
+gold. At the white mark (75%), time pauses for a party member to choose
+an attack. Press 1 for Grogg or 2 or 3 for a shaman. The red underline
+marks the target. Space or Enter selects Squally’s punch or Guano’s axe
+slash. Squally can press Q to spend 5 MP on Pound instead.
+
+Staged attacks turn orange and fire at the end of the bar. A hit during
+that window interrupts the attack and halves progress. A purple bar
+means Curse of Tongues is slowing that fighter. The camera follows the
+caster and target as Dragon Breath and Shadow Bolt cross the platforms.
+
+Escape saves the overworld position and returns to the menu. Battle
+results and rewards do not persist yet. The fireball tutorial, combat
+hacking, Grogg’s flask, Elriel’s rescue, the east exit to Zone 2-8,
+the chamber chest, wind hall enemies and treasure passage are pending.
 
 Walking into the potion totem unlocks Quick Potion for this profile.
 Click the flask in the upper left or press P outside combat. The game
@@ -993,6 +1005,8 @@ goblin use SQA3 to change draw order between clips while reusing part
 textures. The importer resolves each SCML file ID within its folder
 before assigning a shared texture index to the rider and mount.
 The Warrior uses SQAB to keep AttackThrow and ThrowItem separate.
+Guano’s SQA3 rig stores Idle, Walk, Attack and Death. Rebuild guano.sqa
+and the forest maps together to load the combat clips and camera targets.
 Grogg’s SQAG rig stores Idle, AttackDragon, Attack, Death and ThrowItem.
 Each pose uses signed 13.3 offsets to accommodate the falling rider
 and a 16-bit opacity that includes inherited bone alpha. Older rigs
