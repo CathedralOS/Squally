@@ -184,9 +184,9 @@ map files on disk. The renderer uses the same pixel layout as before.
 The tutorial totem displays a hint on approach. Face the cage just to
 its right and press Space at close range. The punch lasts 450 ms and
 can break the cage between 200 and 350 ms. Each cage reuses its three
-part nodes and a shared 16-frame effect. Pieces follow short arcs and
-disappear after one second. They have no collision bodies yet. The cage
-resets on map entry.
+part nodes and a shared 16-frame effect. The base and side launch left
+and the lid launches right. They land on terrain or platforms and stay
+until you reenter the map. Walk into a piece to push it.
 
 Continue right to meet Scrappy. Movement pauses during the encounter.
 Lines advance automatically, or press Enter or Space to advance a line.
@@ -522,7 +522,8 @@ A miss increases the next attempt’s chances. Touch or punch the drop
 to collect it. Mana orbs restore 30% of maximum MP, rounded up.
 The broken vase follows its own arc while the reward stays near the
 break point. Its 113 × 92 collision box lands on terrain and platforms.
-It does not yet collide with the player or other moving bodies.
+You can push it like a cage piece. Debris does not yet collide with
+other debris.
 The two PNGs in `Resources/Public/Particles/Objects` used for this
 effect are the embedded textures from ManaOrb.plist and VaseBreak.plist.
 Crossing the temple bridge preserves HP and MP.
@@ -647,7 +648,9 @@ the down arrow to return to the gallery. Both crossings preserve HP
 and MP. The clay and gray vases on the lower floor use the same drop
 pool as the wind hall.
 
-The shamans, cage, chest and access to the higher ledge are pending.
+Punch the empty cage between the two doors to break it. It contains no
+animal and resets when you reenter. The shamans, chest and access to
+the higher ledge are pending.
 The up-arrow door stays closed until the shaman encounter is implemented.
 The wind hall enemies and treasure passage are also pending.
 
