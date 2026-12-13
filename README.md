@@ -96,10 +96,11 @@ The app reads `title.rgba`, `save-select.rgba`, `squally.sqa`, `dummy.sqa`, `orc
 `elbridge-rear.sqm`, `liana-entrance.sqm`, `liana.sqm`, `elbridge-upper.sqm`,
 `elbridge-east.sqm`, `zone-2-0.sqm`, `zone-2-0-chest.sqm`, `zone-2-0-trail.sqm`,
 `zone-2-1.sqm`, `zone-2-1-temple.sqm`, `zone-2-2.sqm`, `zone-2-3.sqm`, `zone-2-8.sqm`,
-`zone-2-4.sqm`, `zone-2-5.sqm`, `zone-2-6.sqm`, `zone-2-6-rear.sqm`, `zone-2-7.sqm`, `sky-dock-1.sqm`, `mages-warp.sqm`, `zone-3-0.sqm`, `zone-3-1.sqm`, `zone-3-0-rear.sqm`, `zone-3-2.sqm` and `home-hut.sqm`
+`zone-2-4.sqm`, `zone-2-5.sqm`, `zone-2-6.sqm`, `zone-2-6-rear.sqm`, `zone-2-7.sqm`, `sky-dock-1.sqm`, `mages-warp.sqm`, `zone-3-0.sqm`, `zone-3-1.sqm`, `zone-3-0-rear.sqm`, `zone-3-2.sqm`, `home-hut.sqm` and `zone-3-3.sqm`
 from its working directory. Game exit codes 30 through 59 identify a
 map decoding failure for the first 30 maps in order. Code 70 identifies
-Zone 2-7, code 71 identifies SkyDock_1 and code 72 identifies Mages_Warp. Codes 60 through 69
+Zone 2-7, code 71 identifies SkyDock_1 and code 72 identifies Mages_Warp.
+Codes 73–78 identify the Fields, cavern, rear Fields, lake, hut and siege approach in that order. Codes 60 through 69
 identify animation decoding failures in the order of the ten rig files.
 The Omega menu packer uses Windows GDI+ to resize PNG layers and draw
 English labels. It publishes each pack from a temporary file. Exit codes
@@ -148,7 +149,7 @@ ordered object references and fixed-point decimal attributes. Rebuild the
 maps and motion packs together with the forest commands above. The packer
 also reads English quest text from `Data/Strings` beside `Resources`.
 
-Regenerate all 38 maps together after updating the packer. SQM4 assigns
+Regenerate all 39 maps together after updating the packer. SQM4 assigns
 a texture ID on first use in zone order. Later layers reference that ID
 and retain their own transform. The loader checks dimensions and an
 eight-byte fingerprint before reusing a sprite handle. Keep all
@@ -513,7 +514,19 @@ east bank to visit Matu. Shift-click Matu to send Guano to pick his
 pocket, or press V beside him to play Hexus. The cage by the door is
 breakable. Press V at the door to return to the bank near the life
 stone. Return west through the lake entrance to reach the upper road
-again. The onward exit to Zone 3-3 is still pending.
+again.
+
+Walk east from the lake to reach Zone 3-3. The camera pulls back as
+you approach the shield. Sarude and Scrappy exchange four lines.
+Press Enter or Space to advance. The last line sets the ambush
+objective. Press V near Sarude to hear his final hint again.
+
+To reach the life stone, stand just west of the overhang. Press B,
+1 and Enter, hold W for a second, then move right above the lip.
+The underside blocks a direct ascent from beneath the shield.
+Press R to recall to the stone after activating it.
+Gorgon's encounter, the army, the mage portal and travel to Zone 3-4
+are still pending.
 
 The Wind Spellbook also unlocks quick warp. Click the tornado below
 the potion icon or press T. Click Warp or press Enter to confirm.
@@ -1154,8 +1167,9 @@ SQHH (138 bytes) separates the quick warp return map from the location
 flags when visiting the Fields, remembering a return to the Fields or
 saving an active Fields stone. Byte 134 keeps the north street and shrine
 bits. Bit 6 marks the front Fields layer, bit 4 the cavern and bit 3
-the rear Fields layer. Bits 6 and 3 together mark the lake. Bits 4 and 3 mark the hut. Bit 5
-selects the upper road, cavern walkway or lake island.
+the rear Fields layer. Bits 6 and 3 together mark the lake. Bits 4 and 3 mark the hut.
+Bits 6 and 4 mark the siege approach. Bit 5 selects the upper road,
+cavern walkway, lake island or ledge above the shield.
 Bit 2 remembers a completed Perceptron encounter in SQHH and later.
 The low two bits store the active Fields stone (0, 1 or 2). In SQHG,
 the low five bits still belong to the return map. In SQHH and later,
@@ -1192,6 +1206,10 @@ and its complement in bytes 166–167. The reward marks the encounter
 cleared. The chest, Matu’s pocket and his Hexus record can all stay
 empty. Swimming under the island leaves the encounter available.
 
+SQHO (170 bytes) adds the mage briefing and the Zone 3-3 life stone
+in bits 0 and 1 of byte 168. Byte 169 holds the complement. Either
+can be earned first. The island reward may be zero in this format.
+
 The lower wind tunnel, drops from the upper street, the seagull puzzle,
 the rest of Sullen Forest,
 other shrine destinations,
@@ -1212,7 +1230,8 @@ before assigning a shared texture index to the rider and mount.
 The Warrior uses SQAB to keep AttackThrow and ThrowItem separate.
 Guano’s SQA3 rig stores Idle, Walk, Attack and Death. Rebuild guano.sqa
 and the forest maps together to load the combat clips and camera targets.
-A rig shares 128 animation keys across its clips. The second airship’s
+A rig shares 128 animation keys across its clips and supports up to
+40 parts per key. Gorgon's SQAV idle clip uses 34 parts. The second airship’s
 SQAV rig uses 66 keys for one clip and preserves propeller opacity.
 Grogg’s SQAG rig stores Idle, AttackDragon, Attack, Death and ThrowItem.
 Each pose uses signed 13.3 offsets to accommodate the falling rider
@@ -1268,7 +1287,7 @@ audio, inventory and other menu destinations are pending.
 
 The Omega tests cover profile selection, map decoding, slopes, jump and
 landing, camera bounds, respawn, save validation, clip changes, looping,
-rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 418 scenarios.
+rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 428 scenarios.
 A nonzero exit identifies the failed trip. Codes 1000–1005 indicate a setup,
 startup probe or cleanup failure. Each run uses
 isolated packs and saves. It exercises menu paths, slot isolation, restoration across launches,
@@ -1437,6 +1456,9 @@ Trips 406–412 visit Matu twice, check both door spawns and verify
 that Guano cannot reroll the pocket after a restart. Trips 413–418
 play two matches against Matu across restarts and check the loss
 count, pocket loot and lake chest after returning outside.
+Trips 419–425 cross the lake boundary both ways, finish the mage
+briefing, revisit Sarude and cross the trigger again after reloading.
+Trips 426–428 climb over the shield and recall to the upper stone.
 Temple road trips test dialogue movement locks, stone activation, autosave
 and local recall after a restart. The rear passage trips check both
 bridge endpoints, the IOU autosave, reloading and recall across layers.
