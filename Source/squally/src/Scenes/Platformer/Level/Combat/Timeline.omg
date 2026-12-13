@@ -16,8 +16,18 @@ use src/Scenes/Platformer/Components/Entities/Enemies/Combat/UnderflowRuins/Tigr
 use src/Scenes/Platformer/Level/Combat/Attacks/Debuffs/BrokenBlade/BrokenBlade.omg as broken_blade;
 use src/Scenes/Platformer/Components/Entities/Enemies/Combat/UnderflowRuins/TigerManCombatBehavior.omg as tiger;
 
+use src/Scenes/Platformer/Level/Combat/Attacks/Buffs/SharpenedBlade/SharpenedBlade.omg as sharpened;
+use src/Scenes/Platformer/Components/Entities/Enemies/Combat/UnderflowRuins/LionManCombatBehavior.omg as lion;
+
 const BROKEN_BLADE: u64 = 12;
+use src/Scenes/Platformer/Inventory/Items/Consumables/ThrowPotion.omg as potion;
+const THROW_HEALTH: u64 = 16;
+const THROW_MANA: u64 = 17;
 const NO_TARGET: u64 = 5;
+const SHARPENED_BLADE: u64 = 14;
+const FIRST_LION: u64 = 2;
+const TIGER_ALLY: u64 = 3;
+const SECOND_LION: u64 = 4;
 const ARROW_RAIN: u64 = 12;
 const INVERSION: u64 = 14;
 const GORGON: u64 = 2;
@@ -30,7 +40,7 @@ const THROW_FLAMING_WEAPON: u64 = 15;
 const WEAVE_DELAY: f32 = 0.25;
 const EDIT_HASTE: u64 = 2;
 const EDIT_STONE_SKIN: u64 = 3;
-const NO_EDIT: u64 = 4;
+const NO_EDIT: u64 = 5;
 
 public data Cast [copy] {
     target: u64;
@@ -55,9 +65,13 @@ public data Entry [copy] {
 }
 
 public data Timeline {
+    potion_spent: bool;
+    mana_potion: bool;
     desert: bool;
     tigress: bool;
     tiger_man: bool;
+    lion_man: bool;
+    sharpened: [|sharpened|::Buff; 5];
     broken_blade: [|broken_blade|::Debuff; 2];
     rain: |rain|::Rain;
     inversion: [|inversion|::Buff; 5];
@@ -157,6 +171,31 @@ public machine start_tiger(
     start_pair(t, first_strike, |tiger|::SPEED, |stats|::tiger_man());
 }
 
+public machine start_lions(
+    t: @mutable Timeline,
+    rank: u16,
+    first_strike: bool
+) {
+    initialize(t, rank, first_strike);
+    t.desert = true;
+    t.lion_man = true;
+    t.limits[FIRST_LION] = |stats|::lion_man();
+    t.limits[TIGER_ALLY] = |stats|::tiger_man();
+    t.limits[SECOND_LION] = |stats|::lion_man();
+    match first_strike {
+        true -> {
+            t.entries[FIRST_LION] = entry(0.575, |lion|::SPEED + 0.025);
+            t.entries[TIGER_ALLY] = entry(0.45, |tiger|::SPEED + 0.01);
+            t.entries[SECOND_LION] = entry(0.075, |lion|::SPEED);
+        },
+        false -> {
+            t.entries[FIRST_LION] = entry(0.725, |lion|::SPEED + 0.05);
+            t.entries[TIGER_ALLY] = entry(0.325, |tiger|::SPEED + 0.025);
+            t.entries[SECOND_LION] = entry(0.2, |lion|::SPEED + 0.01);
+        }
+    };
+}
+
 machine start_pair(
     t: @mutable Timeline,
     first_strike: bool,
@@ -187,9 +226,14 @@ machine initialize(
     mutable fresh_bombs: |bombers|::Island;
     mutable empty_rain: |rain|::Rain;
     mutable empty_buffs: [|inversion|::Buff; 5];
+    t.potion_spent = false;
+    t.mana_potion = false;
     t.desert = false;
     t.tigress = false;
     t.tiger_man = false;
+    t.lion_man = false;
+    mutable clear_sharpened: [|sharpened|::Buff; 5];
+    t.sharpened = clear_sharpened;
     mutable clear_blades: [|broken_blade|::Debuff; 2];
     t.broken_blade = clear_blades;
     t.rain = empty_rain;
@@ -348,12 +392,15 @@ machine desert_action(
     requires fighter < 5
 {
     let pending: bool = (t.entries[2].staged && t.entries[2].action.label == ARROW_RAIN) || (t.entries[3].staged && t.entries[3].action.label == ARROW_RAIN);
-    let blade: u64 = match t.tiger_man {
+    let lion_man: bool = t.lion_man && (fighter == FIRST_LION || fighter == SECOND_LION);
+    let tiger_man: bool = t.tiger_man || (t.lion_man && fighter == TIGER_ALLY);
+    let blade: u64 = match tiger_man {
         true -> blade_target(t, fighters, mp),
         false -> NO_TARGET
     };
     let delay: f32 = match {
-        t.tiger_man -> |tiger|::CAST_TIME,
+        lion_man -> |lion|::CAST_TIME,
+        tiger_man -> |tiger|::CAST_TIME,
         t.tigress -> |tigress|::CAST_TIME,
         _ -> |lioness|::CAST_TIME
     };
@@ -363,6 +410,11 @@ machine desert_action(
     attack.impact = delay;
     attack.recover = delay + 1.0;
     match {
+        lion_man && |lion|::can_cast(mp, t.sharpened[fighter]) -> {
+            attack.target = fighter;
+            attack.label = SHARPENED_BLADE;
+            attack.cost = |sharpened|::COST;
+        },
         blade < 2 -> {
             attack.target = blade;
             attack.clip = 1;
@@ -374,7 +426,7 @@ machine desert_action(
             attack.label = INVERSION;
             attack.cost = |inversion|::COST;
         },
-        !t.tiger_man && !t.tigress && |lioness|::cast_arrow_rain(mp, pending, t.rain.remaining > 0) -> {
+        !t.lion_man && !t.tiger_man && !t.tigress && |lioness|::cast_arrow_rain(mp, pending, t.rain.remaining > 0) -> {
             attack.label = ARROW_RAIN;
             attack.cost = |rain|::COST;
         },
@@ -548,6 +600,8 @@ public machine desert_hack(
         !t.desert || t.won || t.lost -> NO_EDIT,
         fighters[0].health > 0 && t.broken_blade[0].remaining > 0.0 && !t.broken_blade[0].bypassed -> 0,
         fighters[1].health > 0 && t.broken_blade[1].remaining > 0.0 && !t.broken_blade[1].bypassed -> 1,
+        fighters[FIRST_LION].health > 0 && t.sharpened[FIRST_LION].remaining > 0.0 && !t.sharpened[FIRST_LION].bypassed -> FIRST_LION,
+        fighters[SECOND_LION].health > 0 && t.sharpened[SECOND_LION].remaining > 0.0 && !t.sharpened[SECOND_LION].bypassed -> SECOND_LION,
         t.rain.remaining > 0 && !t.rain.redirected -> 0,
         fighters[2].health > 0 && t.inversion[2].remaining > 0.0 && !t.inversion[2].bypassed -> 2,
         fighters[3].health > 0 && t.inversion[3].remaining > 0.0 && !t.inversion[3].bypassed -> 3,
@@ -563,11 +617,15 @@ machine edit_desert(
         key == 27 || key == 9 -> {
             t.editing = false;
         },
-        t.tiger_man && t.affected < 2 && key == 13 && t.typed == 3 -> {
+        (t.tiger_man || t.lion_man) && t.affected < 2 && key == 13 && t.typed == 3 -> {
             t.broken_blade[t.affected].bypassed = true;
             t.editing = false;
         },
-        t.tiger_man -> {
+        t.lion_man && t.affected < 5 && key == 13 && t.typed == 3 -> {
+            t.sharpened[t.affected].bypassed = true;
+            t.editing = false;
+        },
+        t.tiger_man || t.lion_man -> {
             t.typed = |hacking|::edit(t.typed, key, 78, 79, 80);
         },
         t.affected == 0 && key == 13 && t.typed == 1 -> {
@@ -587,6 +645,70 @@ machine edit_desert(
         _ -> {
             t.typed = |hacking|::edit(t.typed, key, 78, 79, 80);
         }
+    }
+}
+
+public machine throwing(
+    action: Cast
+) -> bool {
+    action.label == THROW_HEALTH || action.label == THROW_MANA
+}
+
+// The item stays in inventory until Consumable's attack-complete callback.
+// Another ally may stage a throw only if a second bottle is available.
+public machine can_throw(
+    t: @Timeline,
+    fighters: @[|stats|::Vitals; 5],
+    target: u64,
+    mana: bool,
+    available: u64
+) -> bool {
+    let actor: u64 = t.actor;
+    let ally: u64 = match actor == 0 {
+        true -> 1,
+        false -> 0
+    };
+    let other: Entry = t.entries[ally];
+    let label: u64 = match mana {
+        true -> THROW_MANA,
+        false -> THROW_HEALTH
+    };
+    let reserved: u64 = match fighters[ally].health > 0 && other.staged && other.action.label == label {
+        true -> 1,
+        false -> 0
+    };
+    t.choosing && !t.casting && !t.editing && !t.won && !t.lost && actor < 2 && target < 2 && available > reserved && fighters[actor].health > 0
+        && fighters[target].health > 0 && match mana {
+        true -> fighters[target].mana < t.limits[target].mana,
+        false -> fighters[target].health < t.limits[target].health
+    }
+}
+
+public machine throw_potion(
+    t: @mutable Timeline,
+    target: u64,
+    mana: bool
+) {
+    let actor: u64 = t.actor;
+    transition t.choosing && actor < 2 && target < 2 {
+        true -> {
+            mutable action: Cast;
+            action.label = match mana {
+                true -> THROW_MANA,
+                false -> THROW_HEALTH
+            };
+            action.clip = match actor == 0 {
+                true -> 7,
+                false -> 4
+            };
+            action.target = target;
+            action.impact = |potion|::RELEASE + |potion|::FLIGHT;
+            action.recover = |potion|::RELEASE + |potion|::RECOVERY;
+            t.entries[actor].action = action;
+            t.entries[actor].staged = true;
+            t.choosing = false;
+        },
+        false -> {}
     }
 }
 
@@ -735,6 +857,7 @@ machine ready(
             let target: u64 = t.entries[i].action.target;
             t.entries[i].action.target = match {
                 target < 5 && v[target].health > 0 -> target,
+                i < 2 && throwing(t.entries[i].action) -> i,
                 i >= 2 && v[0].health > 0 -> 0,
                 i >= 2 -> 1,
                 v[2].health > 0 -> 2,
@@ -770,13 +893,22 @@ machine apply(
     t.hit = true;
     transition {
         j >= 5 -> {},
-        t.tiger_man && t.actor >= 2 && a.label == BROKEN_BLADE && j < 2 -> {
+        j < 2 && a.label == THROW_HEALTH -> {
+            v[j].health = |potion|::combat_restore(v[j].health, t.limits[j].health, false);
+        },
+        j < 2 && a.label == THROW_MANA -> {
+            v[j].mana = |potion|::combat_restore(v[j].mana, t.limits[j].mana, true);
+        },
+        t.lion_man && t.actor >= 2 && a.label == SHARPENED_BLADE && j < 5 -> {
+            t.sharpened[j] = |sharpened|::cast();
+        },
+        (t.tiger_man || t.lion_man) && t.actor >= 2 && a.label == BROKEN_BLADE && j < 2 -> {
             t.broken_blade[j] = |broken_blade|::cast();
         },
-        t.desert && !t.tiger_man && t.actor >= 2 && a.label == ARROW_RAIN -> {
+        t.desert && !t.tiger_man && !t.lion_man && t.actor >= 2 && a.label == ARROW_RAIN -> {
             t.rain = |rain|::cast();
         },
-        t.desert && t.actor >= 2 && a.label == INVERSION && j < 5 -> {
+        t.tigress && t.actor >= 2 && a.label == INVERSION && j < 5 -> {
             t.inversion[j] = |inversion|::cast();
         },
         j < 5 && t.gorgon && t.actor == GORGON && a.label == CAST_STONE_SKIN_HASTE -> {
@@ -795,7 +927,8 @@ machine apply(
         _ -> {
             let hp: u16 = v[j].health;
             let damage: u16 = match {
-                t.tiger_man && t.actor < 2 -> |broken_blade|::damage(t.broken_blade[t.actor], a.damage),
+                t.lion_man && t.actor >= 2 && t.actor < 5 -> |sharpened|::damage(t.sharpened[t.actor], a.damage),
+                (t.tiger_man || t.lion_man) && t.actor < 2 -> |broken_blade|::damage(t.broken_blade[t.actor], a.damage),
                 t.gorgon && j == GORGON -> |stone_skin|::damage(a.damage, t.stone_skin, t.stone_skin_bypassed, t.multiply),
                 _ -> a.damage
             };
@@ -858,6 +991,13 @@ machine resolve(
             apply(t, v, second);
         },
         t.hit && t.elapsed >= a.recover && (!dragon || t.fire.age - t.fire.impact_age >= 0.45) -> {
+            match throwing(a) {
+                true -> {
+                    t.potion_spent = true;
+                    t.mana_potion = a.label == THROW_MANA;
+                },
+                false -> {}
+            };
             t.casting = false;
             t.entries[i].progress = 0.0;
             t.entries[i].staged = false;
@@ -929,6 +1069,8 @@ machine advance_desert(
 )
     terminates?
 {
+    |sharpened|::advance(@mutable t.sharpened[FIRST_LION], dt);
+    |sharpened|::advance(@mutable t.sharpened[SECOND_LION], dt);
     |broken_blade|::advance(@mutable t.broken_blade[0], dt);
     |broken_blade|::advance(@mutable t.broken_blade[1], dt);
     |inversion|::advance(@mutable t.inversion[2], dt);
@@ -944,7 +1086,7 @@ machine advance_desert(
             fighters[1].health = passive_hit(fighters[1].health, damage);
         }
     };
-    t.won = fighters[2].health == 0 && fighters[3].health == 0;
+    t.won = fighters[2].health == 0 && fighters[3].health == 0 && fighters[4].health == 0;
     t.lost = fighters[0].health == 0 && fighters[1].health == 0;
 }
 
