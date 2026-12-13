@@ -29,6 +29,7 @@ public data Group {
     floor: f32;
     x: f32;
     y: f32;
+    width: f32;
     height: f32;
     weapon_width: f32;
     weapon_height: f32;
@@ -46,8 +47,9 @@ public data Group {
 }
 
 public data Desert {
-    lioness: Group;
-    tigress: Group;
+    group_a: Group;
+    group_b: Group;
+    tiger_man: bool;
     attacking_tigress: bool;
     first_strike: bool;
     elapsed: f32;
@@ -168,8 +170,8 @@ public machine reset(
     desert.elapsed = 0.0;
     desert.first_strike = false;
     desert.attacking_tigress = false;
-    return_home(@mutable desert.lioness, scene);
-    return_home(@mutable desert.tigress, scene);
+    return_home(@mutable desert.group_a, scene);
+    return_home(@mutable desert.group_b, scene);
 }
 
 machine within(
@@ -211,7 +213,7 @@ machine pursue(
 {
     let dx: f32 = player.x - group.x;
     let dy: f32 = player.y - group.y - group.height * 0.5;
-    let nearby: bool = route.ruins.layer == group.layer && within(dx, AGRO_RANGE_X) && within(dy, AGRO_RANGE_Y);
+    let nearby: bool = (route.zone == |sea|::ZONE_1_1 || route.ruins.layer == group.layer) && within(dx, AGRO_RANGE_X) && within(dy, AGRO_RANGE_Y);
     let speed: f32 = group.speed + RUN_ACCELERATION * dt;
     group.speed = 0.0;
     match group.attacking {
@@ -247,7 +249,10 @@ machine pursue(
                 dx < -step -> group.x - step,
                 _ -> player.x
             };
-            let floor: f32 = |sea|::ground_at(route, next);
+            let floor: f32 = match route.zone == |sea|::ZONE_1_1 {
+                true -> group.floor,
+                false -> |sea|::ground_at(route, next)
+            };
             match floor <= group.y + 48.0 {
                 true -> {
                     group.x = next;
@@ -268,6 +273,13 @@ machine pursue(
         },
         false -> {}
     }
+}
+
+machine punched(
+    group: @Group,
+    player: |interactions|::Player
+) -> bool {
+    |interactions|::punch_hits(player, group.x - player.x, group.y + group.height * 0.5 - player.y, group.width * 0.5, group.height * 0.5)
 }
 
 machine advance(
@@ -291,10 +303,10 @@ machine advance(
             let dx: f32 = group.x - player.x;
             let dy: f32 = group.y + group.height * 0.5 - player.y;
             transition {
-                route.ruins.layer != group.layer -> false,
-                |interactions|::punch_hits(player, dx, dy, 64.0, group.height * 0.5) -> true,
+                route.zone == |sea|::ZONE_1_0 && route.ruins.layer != group.layer -> false,
+                punched(group, player) -> true,
                 elapsed < CONTACT_DELAY -> false,
-                within(dx, 128.0) && within(dy, 64.0 + group.height * 0.5) -> true,
+                within(dx, 64.0 + group.width * 0.5) && within(dy, 64.0 + group.height * 0.5) -> true,
                 group.attacking && group.swing >= SWING_ONSET && group.swing < SWING_ONSET + SWING_SUSTAIN ->
                     weapon_contact(group, scene, player, group.playback.span.first.index, group.playback.span.length),
                 _ -> false
@@ -312,32 +324,18 @@ public machine tick(
 ) -> bool
     terminates?
 {
-    transition route.zone == |sea|::ZONE_1_0 {
+    transition route.zone == |sea|::ZONE_1_0 || route.zone == |sea|::ZONE_1_1 {
         true -> {
             desert.elapsed = desert.elapsed + dt;
             let elapsed: f32 = desert.elapsed;
-            let lioness: bool = advance(@mutable desert.lioness, scene, route, player, elapsed, dt);
-            let tigress: bool = advance(@mutable desert.tigress, scene, route, player, elapsed, dt);
-            transition lioness || tigress {
+            let first: bool = advance(@mutable desert.group_a, scene, route, player, elapsed, dt);
+            let tigress: bool = advance(@mutable desert.group_b, scene, route, player, elapsed, dt);
+            transition first || tigress {
                 true -> {
                     desert.attacking_tigress = tigress;
                     desert.first_strike = match tigress {
-                        true ->
-                            |interactions|::punch_hits(
-                                player,
-                                desert.tigress.x - player.x,
-                                desert.tigress.y + desert.tigress.height * 0.5 - player.y,
-                                64.0,
-                                desert.tigress.height * 0.5
-                            ),
-                        false ->
-                            |interactions|::punch_hits(
-                                player,
-                                desert.lioness.x - player.x,
-                                desert.lioness.y + desert.lioness.height * 0.5 - player.y,
-                                64.0,
-                                desert.lioness.height * 0.5
-                            )
+                        true -> punched(@desert.group_b, player),
+                        false -> punched(@desert.group_a, player)
                     };
                     transition {
                         _ -> true
@@ -354,9 +352,10 @@ public machine select(
     desert: @Desert,
     formation: @mutable |combat|::Formation
 ) {
-    transition desert.attacking_tigress {
-        true -> |combat|::select_desert(formation, true, desert.tigress.leader, desert.tigress.ally, desert.first_strike),
-        false -> |combat|::select_desert(formation, false, desert.lioness.leader, desert.lioness.ally, desert.first_strike)
+    transition {
+        desert.tiger_man -> |combat|::select_tiger(formation, desert.group_a.leader, desert.group_a.ally, desert.first_strike),
+        desert.attacking_tigress -> |combat|::select_desert(formation, true, desert.group_b.leader, desert.group_b.ally, desert.first_strike),
+        _ -> |combat|::select_desert(formation, false, desert.group_a.leader, desert.group_a.ally, desert.first_strike)
     }
 }
 
@@ -369,15 +368,15 @@ public machine defeat(
     desert.elapsed = 0.0;
     transition desert.attacking_tigress {
         true -> {
-            desert.tigress.defeated = true;
+            desert.group_b.defeated = true;
             transition {
-                _ -> pose(@mutable desert.tigress, scene, 0.0)
+                _ -> pose(@mutable desert.group_b, scene, 0.0)
             }
         },
         false -> {
-            desert.lioness.defeated = true;
+            desert.group_a.defeated = true;
             transition {
-                _ -> pose(@mutable desert.lioness, scene, 0.0)
+                _ -> pose(@mutable desert.group_a, scene, 0.0)
             }
         }
     }
