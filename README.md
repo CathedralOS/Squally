@@ -89,7 +89,7 @@ Start-Process ./Source/squally/build/omega-program.exe -WorkingDirectory ./Sourc
 ```
 
 The app reads `title.rgba`, `save-select.rgba`, `squally.sqa`, `dummy.sqa`, `orc.sqa`,
-`troll.sqa`, `guano.sqa`, `ogre.sqa`, `warrior.sqa`, `goblin.sqa`, `shaman.sqa`, `boar.sqa`, `swordsman.sqa`,
+`troll.sqa`, `guano.sqa`, `ogre.sqa`, `warrior.sqa`, `goblin.sqa`, `shaman.sqa`, `boar.sqa`, `swordsman.sqa`, `perceptron.sqa`,
 `zone-1-0.sqm`, `zone-1-1.sqm`, `zone-1-2.sqm`, `zone-1-3.sqm`, `mages-guild.sqm`,
 `gauntlet-entrance.sqm`, `gauntlet-1.sqm`, `gauntlet-2.sqm`, `gauntlet-3.sqm`,
 `gauntlet-4.sqm`, `mages-prison.sqm`, `elbridge.sqm`, `gramps.sqm`,
@@ -490,7 +490,15 @@ uphill to the wooden bridge. Press V to cross to the upper road, then
 walk east to activate the second life stone. Cross back and press R
 to recall the party to its active stone on the front layer.
 
-The Perceptron encounter and the eastern exit are still pending.
+Head east past the upper stone to trigger Scrappy’s warning. Press
+Space or Enter, then run west to the wooden bridge. Press V to cross
+to the rear path and hide behind the boulder to the right. Perceptron
+speeds up after four seconds. Stay hidden until Scrappy speaks again,
+then finish both pages to save the escape. Getting caught sends you
+back to your active life stone after Perceptron speaks. Leaving during
+an attempt also resets the chase on reload.
+
+The eastern exit is still pending.
 
 The Wind Spellbook also unlocks quick warp. Click the tornado below
 the potion icon or press T. Click Warp or press Enter to confirm.
@@ -1126,6 +1134,7 @@ flags when visiting the Fields, remembering a return to the Fields or
 saving an active Fields stone. Byte 134 keeps the north street and shrine
 bits. Bit 6 marks the front Fields layer, bit 4 the cavern and bit 3
 the rear Fields layer. Bit 5 selects the upper road or cavern walkway.
+Bit 2 remembers a completed Perceptron encounter in SQHH and later.
 The low two bits store the active Fields stone (0, 1 or 2). In SQHG,
 the low five bits still belong to the return map. Byte 136
 stores the full return map ID. Each is followed by its complement.
@@ -1216,7 +1225,7 @@ audio, inventory and other menu destinations are pending.
 
 The Omega tests cover profile selection, map decoding, slopes, jump and
 landing, camera bounds, respawn, save validation, clip changes, looping,
-rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 390 scenarios.
+rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 395 scenarios.
 A nonzero exit identifies the failed trip. Codes 1000–1005 indicate a setup,
 startup probe or cleanup failure. Each run uses
 isolated packs and saves. It exercises menu paths, slot isolation, restoration across launches,
@@ -1374,6 +1383,8 @@ locked display, solve the puzzle, take the AND card, reopen green and
 cross the four gates with the reward still recorded. Trips 381–390
 use the far cavern door in both directions, cross the bridge, activate
 the upper stone and recall from the rear path after a restart.
+Trips 391–395 cover capture and respawn, escape behind the boulder,
+the completion autosave, recall and a return past the trigger.
 Temple road trips test dialogue movement locks, stone activation, autosave
 and local recall after a restart. The rear passage trips check both
 bridge endpoints, the IOU autosave, reloading and recall across layers.

@@ -28,6 +28,7 @@ use src/Objects/Platformer/Physics/Wind/WindSetSpeedPreview.omg as gusts;
 use src/hacker_mode.omg as hacking;
 use src/scrappy.omg;
 use src/profiles.omg;
+use src/Scenes/Platformer/Quests/EndianForest/PerceptronEncounter/PerceptronEncounter.omg as gauntlet;
 use {squally_engine}/src/animation.omg;
 use {omega}/language/core/float/float_operations.omg as floats;
 use src/Scenes/Platformer/Level/Combat/CombatScene.omg as battlefield;
@@ -98,7 +99,8 @@ data Screen {
 data Game {
     warp: |tornado|::State;
     temple: |battlefield|::Scene;
-    rigs: [|animation|::Rig; 11];
+    pursuit: |gauntlet|::Chase;
+    rigs: [|animation|::Rig; 12];
     idle: |animation|::Playback;
     actors: [|animation|::Playback; 36];
     zones: [|forest|::Level; 36];
@@ -318,9 +320,10 @@ machine launch(
     ) -> i32
         blocks?
         terminates?
-        requires id < 11
+        requires id < 12
     {
         let file: u64 = match {
+            id == 11 -> blocks? |files|::WindowsFilesystemHost::create_file("perceptron.sqa" as + |paths|::Path, 2147483648, 1, 3, 128),
             id == 10 -> blocks? |files|::WindowsFilesystemHost::create_file("swordsman.sqa" as + |paths|::Path, 2147483648, 1, 3, 128),
             id == 9 -> blocks? |files|::WindowsFilesystemHost::create_file("boar.sqa" as + |paths|::Path, 2147483648, 1, 3, 128),
             id == 8 -> blocks? |files|::WindowsFilesystemHost::create_file("shaman.sqa" as + |paths|::Path, 2147483648, 1, 3, 128),
@@ -342,7 +345,7 @@ machine launch(
                         let loaded: bool = |animation|::load(@mutable game.rigs[id], @mutable game.sprites, @mutable game.pool[..], @game.rgba[0..count as u64]);
                         transition {
                             !loaded -> 60 + (id as i32),
-                            id < 10 -> blocks? load_motion(game, id + 1),
+                            id < 11 -> blocks? load_motion(game, id + 1),
                             bind_actors(game) -> blocks? open_window(game),
                             _ -> 12
                         }
@@ -512,6 +515,7 @@ machine launch(
                             liana_hat: 0,
                             wind_book: false,
                             torches: 0,
+                            escaped_perceptron: false,
                             patrol_loot: 0,
                             fields_stone: 0,
                             warp_origin: 0,
@@ -691,6 +695,7 @@ machine launch(
         ) || progress.hall_gallery || progress.temple_summit;
         progress.add_open = game.zones[22].addition.unlocked;
         progress.torches = game.zones[34].puzzle.flags;
+        progress.escaped_perceptron = game.pursuit.complete;
         progress.patrol_loot = game.zones[33].battle.loot;
         progress.sentry_loot = game.zones[28].battle.loot;
         progress.shaman_loot = game.zones[27].battle.loot;
@@ -709,7 +714,23 @@ machine launch(
             false -> game.zones[18].on_platform
         };
         progress.queen = game.zones[15].greeting.completed;
-        progress.x = |profiles|::encode(position, progress, @mutable bytes[..]);
+        // A map reload resets the cinematic. Resume an interrupted attempt at its life stone.
+        let retry: bool = (zone == 33 || zone == 35) && !game.pursuit.complete && (game.pursuit.x > 0.0 || game.pursuit.page != 0);
+        let stone: u64 = game.zones[33].life.checkpoint;
+        progress.zone = match retry {
+            true -> 33,
+            false -> progress.zone
+        };
+        progress.high_ledge = match retry {
+            true -> stone == 2,
+            false -> progress.high_ledge
+        };
+        let saved_x: f32 = match {
+            retry && stone > 0 && stone < 3 -> game.zones[33].life.stones[stone].spawn_x,
+            retry -> game.zones[33].spawn.x,
+            _ -> position
+        };
+        progress.x = |profiles|::encode(saved_x, progress, @mutable bytes[..]);
         let length: u64 = |profiles|::record_size(@bytes[0..4]);
         let file: u64 = blocks? |files|::WindowsFilesystemHost::create_file(temp, 1073741824, 0, 2, 128);
         transition file != 0 && length > 0 && length <= 144 {
@@ -813,6 +834,17 @@ machine launch(
             event && |gui|::windows_message_window(@game.message) != game.window -> blocks? pump(game),
             event && kind == 16 -> blocks? finish(game, 0),
             event && kind == 256 && key == 27 && (game.message.words[3] & 1073741824) != 0 -> blocks? pump(game),
+            event && game.playing && game.pursuit.page != 0 && (kind == 256 || kind == 257 || kind == 514) -> {
+                transition kind == 256 && (key == 13 || key == 32) && (game.message.words[3] & 1073741824) == 0 {
+                    true -> {
+                        |gauntlet|::confirm(@mutable game.pursuit, @game.zones[33].course);
+                        transition {
+                            _ -> blocks? pump(game)
+                        }
+                    },
+                    false -> blocks? pump(game)
+                }
+            },
             event && game.playing && (game.warp.open || warp_event(game, kind, key)) -> {
                 transition (kind == 256 && (game.message.words[3] & 1073741824) == 0) || kind == 514 || kind == 512 {
                     true -> {
@@ -1144,6 +1176,7 @@ machine launch(
         game.zones[24].greeting.pending = false;
         game.zones[34].puzzle.flags = game.slots[profile].torches;
         game.zones[34].puzzle.pending = false;
+        game.pursuit = |gauntlet|::restore(game.slots[profile].escaped_perceptron);
         game.zones[33].battle.won = game.slots[profile].patrol_loot != 0;
         game.zones[33].battle.loot = game.slots[profile].patrol_loot;
         game.zones[33].battle.pending = false;
@@ -1499,14 +1532,15 @@ machine launch(
                         || game.zones[13].greeting.pending || game.zones[16].greeting.pending || game.zones[15].greeting.pending || game.zones[11].arrival.pending
                         || game.zones[11].unlock_pending || game.zones[4].unlock_pending || game.zones[10].warning.pending || game.zones[10].battle.pending
                         || game.zones[10].cell.pending || game.zones[18].battle.pending || game.zones[23].cow.pending || game.zones[24].greeting.pending
-                        || game.zones[26].switch_link.pending || game.zones[22].addition.pending || game.zones[34].puzzle.pending || game.zones[33].battle.pending
-                        || game.zones[28].battle.pending || game.zones[27].battle.pending || game.zones[22].battle.pending || game.zones[23].battle.pending
-                        || game.zones[20].battle.pending || game.zones[20].bridge.pending || game.zones[26].coins.pending || game.zones[18].coins.pending
-                        || game.zones[22].coins.pending || game.zones[22].vases.pending || game.zones[30].formation.pending || game.zones[30].vases.pending
-                        || game.zones[29].vases.pending || game.zones[28].coins.pending || game.zones[28].vases.pending || game.zones[27].vases.pending
-                        || game.zones[26].vases.pending || game.zones[18].chest.pending || game.zones[19].chest.pending || game.zones[21].chest.pending
-                        || game.zones[28].chest.pending || game.zones[22].chest.pending || game.zones[31].greeting.pending || game.zones[30].greeting.pending
-                        || game.zones[28].greeting.pending || game.zones[28].pocket.pending || game.zones[21].pocket.pending || game.zones[3].pocket.pending) {
+                        || game.zones[26].switch_link.pending || game.zones[22].addition.pending || game.pursuit.pending || game.zones[34].puzzle.pending
+                        || game.zones[33].battle.pending || game.zones[28].battle.pending || game.zones[27].battle.pending || game.zones[22].battle.pending
+                        || game.zones[23].battle.pending || game.zones[20].battle.pending || game.zones[20].bridge.pending || game.zones[26].coins.pending
+                        || game.zones[18].coins.pending || game.zones[22].coins.pending || game.zones[22].vases.pending || game.zones[30].formation.pending
+                        || game.zones[30].vases.pending || game.zones[29].vases.pending || game.zones[28].coins.pending || game.zones[28].vases.pending
+                        || game.zones[27].vases.pending || game.zones[26].vases.pending || game.zones[18].chest.pending || game.zones[19].chest.pending
+                        || game.zones[21].chest.pending || game.zones[28].chest.pending || game.zones[22].chest.pending || game.zones[31].greeting.pending
+                        || game.zones[30].greeting.pending || game.zones[28].greeting.pending || game.zones[28].pocket.pending || game.zones[21].pocket.pending
+                        || game.zones[3].pocket.pending) {
                     true -> {
                         let saved: bool = blocks? save(game);
                         game.potion.pending = false;
@@ -1534,6 +1568,7 @@ machine launch(
                         game.zones[24].greeting.pending = false;
                         game.zones[26].switch_link.pending = false;
                         game.zones[22].addition.pending = false;
+                        game.pursuit.pending = false;
                         game.zones[34].puzzle.pending = false;
                         game.zones[33].battle.pending = false;
                         game.zones[28].battle.pending = false;
@@ -1667,6 +1702,13 @@ machine render_screen(
         },
         game.playing && game.zones[zone_index(game.zone)].challenge.active ->
             |hexus|::render(@game.zones[zone_index(game.zone)].challenge, @mutable game.pixels[..], @game.sprites, @game.pool[..]),
+        game.playing && game.pursuit.page > 0 -> {
+            |forest|::render(@game.zones[zone_index(game.zone)], @mutable game.pixels[..], @game.sprites, @game.pool[..]);
+            transition game.pursuit.page > 0 && game.pursuit.page <= 4 {
+                true -> |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[33].cast.cards[game.pursuit.page - 1], 88, 372),
+                false -> {}
+            }
+        },
         game.playing -> {
             |forest|::render(@game.zones[zone_index(game.zone)], @mutable game.pixels[..], @game.sprites, @game.pool[..]);
             potion_hud(game);
@@ -2284,6 +2326,7 @@ machine bind_actors(
         && game.zones[34].doors[1].destination == 35 && game.zones[34].return_x > 0 && game.zones[35].doors[0].destination == 34 && game.zones[33].doors[1].destination == 35
         && game.zones[35].doors[1].destination == 33 && |forest|::paired(@game.zones[33], 1, @game.zones[35], 1) && game.zones[34].doors[0].destination == 33
         && |logic|::ready(@game.zones[34].puzzle) && game.zones[34].cart.platform.index > 0 && game.zones[34].corridor_end > game.zones[34].cart.x
+        && game.zones[33].cast.pages == 4 && game.zones[33].cast.frames == 23 && game.zones[33].course.loaded == 5 && game.zones[35].course.loaded == 2
         && game.zones[33].wind.count == 7 && game.zones[11].next_objective.index > 0 && game.zones[11].platform_count == 1 && game.zones[11].doors[3].destination == 13
         && game.zones[11].doors[4].destination == 13 && game.zones[13].doors[0].destination == 14 && game.zones[14].doors[0].destination == 13
         && game.zones[13].return_x > 0 && game.zones[14].doors[1].destination == 15 && game.zones[14].return_x > 0 && game.zones[15].doors[0].destination == 14
@@ -2381,6 +2424,12 @@ machine bind_actors(
         @mutable game.zones[33].battle,
         @mutable game.zones[33].scene,
         @game.rigs[10]
+    ) && |gauntlet|::bind(@mutable game.zones[33].cast, @mutable game.zones[33].scene, @game.rigs[11], @game.rigs[8], false) && |gauntlet|::bind(
+        @mutable game.zones[35].cast,
+        @mutable game.zones[35].scene,
+        @game.rigs[11],
+        @game.rigs[8],
+        true
     ) && |training|::bind_ally(@mutable game.zones[33].battle, @mutable game.zones[33].scene, @game.rigs[10]) && game.zones[28].battle.sentries
         && game.rigs[9].clip_count == 5 && |training|::bind(@mutable game.zones[28].battle, @mutable game.zones[28].scene, @game.rigs[9]) && |training|::bind_ally(
         @mutable game.zones[28].battle,
@@ -2431,6 +2480,58 @@ machine update_actor(
 {
     let zone: u64 = zone_index(game.zone);
     animate_enemy(game, zone, dt_ms);
+    animate_pursuit(game, zone, dt_ms);
+    animate_player(game, zone, dt_ms);
+}
+machine animate_pursuit(
+    game: @mutable Game,
+    zone: u64,
+    dt_ms: f32
+)
+    terminates?
+    requires zone < 36
+{
+    transition zone == 33 || zone == 35 {
+        true -> {
+            let y: f32 = |forest|::road(@game.zones[33], game.pursuit.x);
+            let floor: f32 = |forest|::road(@game.zones[33], game.zones[33].course.victim.x);
+            let victim: bool = game.pursuit.page == 1;
+            let x: f32 = match victim {
+                true -> game.zones[33].course.victim.x,
+                false -> game.zones[zone].position.x
+            };
+            let strike_y: f32 = match victim {
+                true -> floor + 102.0 + 460.0,
+                false -> game.zones[zone].position.y + 392.0
+            };
+            let eye: u64 = game.zones[zone].eye.index;
+            let player_x: f32 = game.zones[zone].position.x;
+            |gauntlet|::frame(@mutable game.zones[zone].scene, eye, @game.pursuit, @game.zones[zone].course, player_x);
+            let bolt: u64 = game.zones[zone].cast.lightning.index;
+            |gauntlet|::strike(@mutable game.zones[zone].scene, bolt, @game.zones[33].cast.bolts, @game.pursuit, x, strike_y);
+            |gauntlet|::animate(
+                @mutable game.zones[zone].cast,
+                @mutable game.zones[zone].scene,
+                @game.zones[zone].course,
+                @game.pursuit,
+                @game.rigs[11],
+                @game.rigs[8],
+                y,
+                floor,
+                dt_ms
+            );
+        },
+        false -> {}
+    }
+}
+machine animate_player(
+    game: @mutable Game,
+    zone: u64,
+    dt_ms: f32
+)
+    terminates?
+    requires zone < 36
+{
     let joined: bool = game.zones[10].cell.joined;
     |forest|::companion(@mutable game.zones[zone], joined, @game.rigs[4], dt_ms);
     |forest|::animate_residents(@mutable game.zones[zone], dt_ms, 0);
@@ -2719,6 +2820,7 @@ machine animate(
                 game.warp.open || game.zones[zone_index(game.zone)].wind.control.editing || game.swim.editing || game.potion.open -> {},
                 game.zones[zone_index(game.zone)].table.active -> |sarude|::tick(@mutable game.zones[zone_index(game.zone)].table, budget),
                 game.zones[zone_index(game.zone)].corridor.open || game.zones[zone_index(game.zone)].challenge.active -> {},
+                game.pursuit.page != 0 -> cinematic(game, |floats|::F32::from_u64(budget)),
                 _ -> step(game, budget)
             }
         },
@@ -2753,9 +2855,10 @@ machine animate(
         );
         update_bridge(game, ms * 0.001);
         travel(game);
+        pursue(game, ms * 0.001);
         update_actor(game, ms);
         // Publish a crossing at the authored spawn before applying any more held movement.
-        transition remaining > 16 && before == game.zone && !game.zones[zone_index(before)].formation.engaged {
+        transition game.pursuit.page == 0 && remaining > 16 && before == game.zone && !game.zones[zone_index(before)].formation.engaged {
             true -> step(game, remaining - 16),
             false -> {}
         }
@@ -2838,7 +2941,7 @@ machine stop_movement(
 )
     requires zone < 36
 {
-    transition game.warp.open || game.zones[zone].wind.control.editing || game.swim.editing || game.potion.open {
+    transition game.pursuit.page != 0 || game.warp.open || game.zones[zone].wind.control.editing || game.swim.editing || game.potion.open {
         true -> {
             game.show_rewards = false;
             game.zones[zone].left = false;
@@ -2870,6 +2973,57 @@ machine potion_hud(
                 @game.sprites,
                 @game.pool[..]
             );
+        },
+        false -> {}
+    }
+}
+
+machine pursue(
+    game: @mutable Game,
+    dt: f32
+)
+    terminates?
+{
+    let zone: u64 = zone_index(game.zone);
+    transition {
+        zone == 33 || zone == 35 -> {
+            |gauntlet|::encounter(@mutable game.pursuit, @game.zones[zone].course, game.zones[zone].position.x, game.zones[zone].position.y, dt);
+            stop_movement(game, zone);
+        },
+        !game.pursuit.complete && game.pursuit.x > 0.0 -> {
+            game.pursuit = |gauntlet|::restore(false);
+        },
+        _ -> {}
+    }
+}
+
+machine cinematic(
+    game: @mutable Game,
+    ms: f32
+)
+    terminates?
+{
+    game.pursuit.flash = game.pursuit.flash + ms;
+    update_actor(game, ms);
+    transition game.pursuit.page == 5 && game.pursuit.flash >= 1380.0 {
+        true -> {
+            game.pursuit = |gauntlet|::restore(false);
+            let stone: u64 = game.zones[33].life.checkpoint;
+            transition game.zone == 35 {
+                true -> {
+                    let spawn: f32 = match stone > 0 && stone < 3 {
+                        true -> game.zones[33].life.stones[stone].spawn_x,
+                        false -> game.zones[33].spawn.x
+                    };
+                    let x: u16 in |numeric|::Saturating = |floats|::U16::from_f32(spawn);
+                    game.zones[35].requested = 33;
+                    game.zones[35].requested_x = x as - |numeric|::Saturating;
+                    travel(game);
+                },
+                false -> {
+                    game.zones[33].recall = true;
+                }
+            }
         },
         false -> {}
     }
