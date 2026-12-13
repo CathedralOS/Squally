@@ -96,7 +96,7 @@ The app reads `title.rgba`, `save-select.rgba`, `squally.sqa`, `dummy.sqa`, `orc
 `elbridge-rear.sqm`, `liana-entrance.sqm`, `liana.sqm`, `elbridge-upper.sqm`,
 `elbridge-east.sqm`, `zone-2-0.sqm`, `zone-2-0-chest.sqm`, `zone-2-0-trail.sqm`,
 `zone-2-1.sqm`, `zone-2-1-temple.sqm`, `zone-2-2.sqm`, `zone-2-3.sqm`, `zone-2-8.sqm`,
-`zone-2-4.sqm`, `zone-2-5.sqm`, `zone-2-6.sqm`, `zone-2-6-rear.sqm`, `zone-2-7.sqm`, `sky-dock-1.sqm`, `mages-warp.sqm`, `zone-3-0.sqm` and `zone-3-1.sqm`
+`zone-2-4.sqm`, `zone-2-5.sqm`, `zone-2-6.sqm`, `zone-2-6-rear.sqm`, `zone-2-7.sqm`, `sky-dock-1.sqm`, `mages-warp.sqm`, `zone-3-0.sqm`, `zone-3-1.sqm` and `zone-3-0-rear.sqm`
 from its working directory. Game exit codes 30 through 59 identify a
 map decoding failure for the first 30 maps in order. Code 70 identifies
 Zone 2-7, code 71 identifies SkyDock_1 and code 72 identifies Mages_Warp. Codes 60 through 69
@@ -148,7 +148,7 @@ ordered object references and fixed-point decimal attributes. Rebuild the
 maps and motion packs together with the forest commands above. The packer
 also reads English quest text from `Data/Strings` beside `Resources`.
 
-Regenerate all 35 maps together after updating the packer. SQM4 assigns
+Regenerate all 36 maps together after updating the packer. SQM4 assigns
 a texture ID on first use in zone order. Later layers reference that ID
 and retain their own transform. The loader checks dimensions and an
 eight-byte fingerprint before reusing a sprite handle. Keep all
@@ -484,8 +484,13 @@ press Right to check the reward. The case stays unlocked if the lights
 change again.
 
 Relight green, walk left off the walkway and return east below it.
-Jump from the blue gate to clear the dip at the green gate. The far
-exit to the rear layer is pending.
+Jump from the blue gate to clear the dip at the green gate. At the far
+wooden door, press V to reach the rear path of the Fields. Walk right
+uphill to the wooden bridge. Press V to cross to the upper road, then
+walk east to activate the second life stone. Cross back and press R
+to recall the party to its active stone on the front layer.
+
+The Perceptron encounter and the eastern exit are still pending.
 
 The Wind Spellbook also unlocks quick warp. Click the tornado below
 the potion icon or press T. Click Warp or press Enter to confirm.
@@ -1119,9 +1124,10 @@ required for this record.
 SQHH (138 bytes) separates the quick warp return map from the location
 flags when visiting the Fields, remembering a return to the Fields or
 saving an active Fields stone. Byte 134 keeps the north street and shrine
-bits, adds bit 6 for the Fields, bit 4 for the cavern and bit 0 for the
-first stone. In the cavern, bit 5 selects the upper walkway. In SQHG,
-bit 4 still belongs to the return map. Byte 136
+bits. Bit 6 marks the front Fields layer, bit 4 the cavern and bit 3
+the rear Fields layer. Bit 5 selects the upper road or cavern walkway.
+The low two bits store the active Fields stone (0, 1 or 2). In SQHG,
+the low five bits still belong to the return map. Byte 136
 stores the full return map ID. Each is followed by its complement.
 
 SQHI (142 bytes) extends SQHH after the Fields patrol is defeated.
@@ -1210,7 +1216,7 @@ audio, inventory and other menu destinations are pending.
 
 The Omega tests cover profile selection, map decoding, slopes, jump and
 landing, camera bounds, respawn, save validation, clip changes, looping,
-rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 380 scenarios.
+rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 390 scenarios.
 A nonzero exit identifies the failed trip. Codes 1000–1005 indicate a setup,
 startup probe or cleanup failure. Each run uses
 isolated packs and saves. It exercises menu paths, slot isolation, restoration across launches,
@@ -1365,7 +1371,9 @@ Trips 367–369 walk west, enter the cavern and return after a restart.
 Trips 370–373 reenter, reach the lift, ride up, jump onto the walkway
 and resume there after another restart. Trips 374–380 inspect the
 locked display, solve the puzzle, take the AND card, reopen green and
-cross the four gates with the reward still recorded.
+cross the four gates with the reward still recorded. Trips 381–390
+use the far cavern door in both directions, cross the bridge, activate
+the upper stone and recall from the rear path after a restart.
 Temple road trips test dialogue movement locks, stone activation, autosave
 and local recall after a restart. The rear passage trips check both
 bridge endpoints, the IOU autosave, reloading and recall across layers.
