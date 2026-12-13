@@ -1,0 +1,384 @@
+use src/Resources/SeaRoute.omg as sea;
+
+use src/Scenes/Platformer/Level/Combat/CombatMap.omg as combat;
+use src/interactions.omg;
+use {squally_engine}/src/animation.omg;
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {squally_engine}/src/rendering/sprites.omg;
+
+const IDLE: u64 = 0;
+const ATTACK: u64 = 1;
+const WALK: u64 = 4;
+const AGRO_RANGE_X: f32 = 720.0;
+const AGRO_RANGE_Y: f32 = 512.0;
+const INITIAL_DELAY: f32 = 0.25;
+const ENGAGE_DELAY: f32 = 1.0;
+const CONTACT_DELAY: f32 = 2.0;
+const MELEE_RANGE: f32 = 420.0;
+const SWING_ONSET: f32 = 0.25;
+const SWING_SUSTAIN: f32 = 2.25;
+const SWING_COOLDOWN: f32 = 1.5;
+const RUN_ACCELERATION: f32 = 5600.0;
+const MAX_HORIZONTAL_SPEED: f32 = 600.0;
+
+public data Group {
+    leader: u16;
+    ally: u16;
+    layer: u8;
+    home: f32;
+    floor: f32;
+    x: f32;
+    y: f32;
+    height: f32;
+    weapon_width: f32;
+    weapon_height: f32;
+    rig: |animation|::Rig;
+    playback: |animation|::Playback;
+    root: |nodes|::NodeHandle;
+    exclamation: |nodes|::NodeHandle;
+    chasing: bool;
+    warning: f32;
+    left: bool;
+    speed: f32;
+    swing: f32;
+    attacking: bool;
+    defeated: bool;
+}
+
+public data Desert {
+    lioness: Group;
+    tigress: Group;
+    attacking_tigress: bool;
+    first_strike: bool;
+    elapsed: f32;
+}
+
+public machine bind(
+    group: @mutable Group,
+    scene: @mutable |nodes|::NodeArena,
+    warning: |sprites|::SpriteHandle,
+    depth: f32
+) -> bool
+    terminates?
+{
+    mutable root: |nodes|::Node;
+    root.position = |nodes|::Vec3 { x: group.home * 0.5, y: group.floor * 0.5, z: depth * 0.5 };
+    group.root = |nodes|::insert(scene, root);
+    let handle: |nodes|::NodeHandle = group.root;
+    group.playback.appearance.scale = 0.5;
+    group.playback.appearance.equipped = true;
+    transition handle.index > 0 && warning.index > 0 && group.rig.clip_count > WALK && |animation|::bind_parts(
+            @group.rig,
+            scene,
+            @mutable group.playback,
+            handle,
+            false
+        ) {
+        true -> {
+            mutable marker: |nodes|::Node;
+            marker.parent = handle;
+            marker.position.y = (group.height + 64.0) * 0.5;
+            marker.sprite = warning;
+            marker.sprite_scale = 1.0;
+            group.exclamation = |nodes|::insert(scene, marker);
+            transition {
+                _ -> (group.exclamation.index > 0)
+            }
+        },
+        false -> false
+    }
+}
+
+machine hide(
+    scene: @mutable |nodes|::NodeArena,
+    first: u64,
+    count: u64
+)
+    terminates?
+{
+    transition count > 0 && first > 0 && first < 4096 && first <= scene.count {
+        true -> {
+            scene.nodes[first].opacity = 0;
+            transition {
+                _ -> hide(scene, first + 1, count - 1)
+            }
+        },
+        false -> {}
+    }
+}
+
+machine pose(
+    group: @mutable Group,
+    scene: @mutable |nodes|::NodeArena,
+    dt: f32
+)
+    terminates?
+{
+    let root: u64 = group.root.index;
+    let mark: u64 = group.exclamation.index;
+    transition root > 0 && root < 4096 && mark > 0 && mark < 4096 {
+        true -> {
+            scene.nodes[root].position.x = group.x * 0.5;
+            scene.nodes[root].position.y = group.y * 0.5;
+            scene.nodes[mark].opacity = match !group.defeated && group.warning > 0.0 {
+                true -> 255,
+                false -> 0
+            };
+            let clip: u64 = match {
+                group.attacking && group.swing * 1000.0 < group.rig.clips[1].length -> ATTACK,
+                group.speed > 0.0 -> WALK,
+                _ -> IDLE
+            };
+            let left: bool = group.left;
+            transition group.defeated {
+                true -> hide(scene, group.playback.span.first.index, group.playback.span.length),
+                false -> |animation|::play(@group.rig, scene, @mutable group.playback, clip, dt * 1000.0, left)
+            }
+        },
+        false -> {}
+    }
+}
+
+machine return_home(
+    group: @mutable Group,
+    scene: @mutable |nodes|::NodeArena
+)
+    terminates?
+{
+    group.x = group.home;
+    group.y = group.floor;
+    group.speed = 0.0;
+    group.swing = 0.0;
+    group.attacking = false;
+    group.chasing = false;
+    group.left = false;
+    group.warning = 0.0;
+    group.playback.elapsed = 0.0;
+    transition {
+        _ -> pose(group, scene, 0.0)
+    }
+}
+
+public machine reset(
+    desert: @mutable Desert,
+    scene: @mutable |nodes|::NodeArena
+)
+    terminates?
+{
+    desert.elapsed = 0.0;
+    desert.first_strike = false;
+    desert.attacking_tigress = false;
+    return_home(@mutable desert.lioness, scene);
+    return_home(@mutable desert.tigress, scene);
+}
+
+machine within(
+    delta: f32,
+    radius: f32
+) -> bool {
+    delta >= -radius && delta <= radius
+}
+
+// Use the SCML mainhand sprite currently attached to the animated part.
+machine weapon_contact(
+    group: @Group,
+    scene: @|nodes|::NodeArena,
+    player: |interactions|::Player,
+    index: u64,
+    remaining: u64
+) -> bool
+    terminates?
+{
+    transition {
+        remaining == 0 || index == 0 || index >= 4096 || index > scene.count -> false,
+        index < 4096 && scene.nodes[index].sprite.index == group.rig.mainhand.index && group.rig.mainhand.index > 0 && scene.nodes[index].opacity != 0 -> {
+            let hit: |nodes|::Vec3 = |nodes|::world_position(scene, |nodes|::NodeHandle { index: index });
+            transition {
+                _ -> (within(hit.x * 2.0 - player.x, 64.0 + group.weapon_width * 0.5) && within(hit.y * 2.0 - player.y, 64.0 + group.weapon_height * 0.5))
+            }
+        },
+        _ -> weapon_contact(group, scene, player, index + 1, remaining - 1)
+    }
+}
+
+machine pursue(
+    group: @mutable Group,
+    route: @|sea|::Passage,
+    player: |interactions|::Player,
+    dt: f32
+)
+    terminates?
+{
+    let dx: f32 = player.x - group.x;
+    let dy: f32 = player.y - group.y - group.height * 0.5;
+    let nearby: bool = route.ruins.layer == group.layer && within(dx, AGRO_RANGE_X) && within(dy, AGRO_RANGE_Y);
+    let speed: f32 = group.speed + RUN_ACCELERATION * dt;
+    group.speed = 0.0;
+    match group.attacking {
+        true -> {
+            group.swing = group.swing + dt;
+            group.attacking = group.swing < SWING_ONSET + SWING_SUSTAIN + SWING_COOLDOWN;
+        },
+        false -> {}
+    };
+    match {
+        group.attacking && group.swing * 1000.0 < group.rig.clips[1].length -> {},
+        !nearby -> {
+            group.chasing = false;
+            group.warning = 0.0;
+        },
+        !group.chasing -> {
+            group.chasing = true;
+            group.warning = ENGAGE_DELAY;
+            group.left = dx < 0.0;
+        },
+        group.warning > 0.0 -> {
+            group.warning = group.warning - dt;
+        },
+        _ -> {
+            group.left = dx < 0.0;
+            group.speed = match speed < MAX_HORIZONTAL_SPEED {
+                true -> speed,
+                false -> MAX_HORIZONTAL_SPEED
+            };
+            let step: f32 = group.speed * dt;
+            let next: f32 = match {
+                dx > step -> group.x + step,
+                dx < -step -> group.x - step,
+                _ -> player.x
+            };
+            let floor: f32 = |sea|::ground_at(route, next);
+            match floor <= group.y + 48.0 {
+                true -> {
+                    group.x = next;
+                    group.y = floor;
+                },
+                false -> {
+                    group.speed = 0.0;
+                }
+            };
+        }
+    };
+    // MeleeSwing tests range independently of the warning timer.
+    match nearby && group.chasing && !group.attacking && within(dx, MELEE_RANGE) {
+        true -> {
+            group.attacking = true;
+            group.swing = 0.0;
+            group.speed = 0.0;
+        },
+        false -> {}
+    }
+}
+
+machine advance(
+    group: @mutable Group,
+    scene: @mutable |nodes|::NodeArena,
+    route: @|sea|::Passage,
+    player: |interactions|::Player,
+    elapsed: f32,
+    dt: f32
+) -> bool
+    terminates?
+{
+    transition {
+        group.defeated || group.root.index == 0 -> false,
+        _ -> {
+            match elapsed >= INITIAL_DELAY {
+                true -> pursue(group, route, player, dt),
+                false -> {}
+            };
+            pose(group, scene, dt);
+            let dx: f32 = group.x - player.x;
+            let dy: f32 = group.y + group.height * 0.5 - player.y;
+            transition {
+                route.ruins.layer != group.layer -> false,
+                |interactions|::punch_hits(player, dx, dy, 64.0, group.height * 0.5) -> true,
+                elapsed < CONTACT_DELAY -> false,
+                within(dx, 128.0) && within(dy, 64.0 + group.height * 0.5) -> true,
+                group.attacking && group.swing >= SWING_ONSET && group.swing < SWING_ONSET + SWING_SUSTAIN ->
+                    weapon_contact(group, scene, player, group.playback.span.first.index, group.playback.span.length),
+                _ -> false
+            }
+        }
+    }
+}
+
+public machine tick(
+    desert: @mutable Desert,
+    scene: @mutable |nodes|::NodeArena,
+    route: @|sea|::Passage,
+    player: |interactions|::Player,
+    dt: f32
+) -> bool
+    terminates?
+{
+    transition route.zone == |sea|::ZONE_1_0 {
+        true -> {
+            desert.elapsed = desert.elapsed + dt;
+            let elapsed: f32 = desert.elapsed;
+            let lioness: bool = advance(@mutable desert.lioness, scene, route, player, elapsed, dt);
+            let tigress: bool = advance(@mutable desert.tigress, scene, route, player, elapsed, dt);
+            transition lioness || tigress {
+                true -> {
+                    desert.attacking_tigress = tigress;
+                    desert.first_strike = match tigress {
+                        true ->
+                            |interactions|::punch_hits(
+                                player,
+                                desert.tigress.x - player.x,
+                                desert.tigress.y + desert.tigress.height * 0.5 - player.y,
+                                64.0,
+                                desert.tigress.height * 0.5
+                            ),
+                        false ->
+                            |interactions|::punch_hits(
+                                player,
+                                desert.lioness.x - player.x,
+                                desert.lioness.y + desert.lioness.height * 0.5 - player.y,
+                                64.0,
+                                desert.lioness.height * 0.5
+                            )
+                    };
+                    transition {
+                        _ -> true
+                    }
+                },
+                false -> false
+            }
+        },
+        false -> false
+    }
+}
+
+public machine select(
+    desert: @Desert,
+    formation: @mutable |combat|::Formation
+) {
+    transition desert.attacking_tigress {
+        true -> |combat|::select_desert(formation, true, desert.tigress.leader, desert.tigress.ally, desert.first_strike),
+        false -> |combat|::select_desert(formation, false, desert.lioness.leader, desert.lioness.ally, desert.first_strike)
+    }
+}
+
+public machine defeat(
+    desert: @mutable Desert,
+    scene: @mutable |nodes|::NodeArena
+)
+    terminates?
+{
+    desert.elapsed = 0.0;
+    transition desert.attacking_tigress {
+        true -> {
+            desert.tigress.defeated = true;
+            transition {
+                _ -> pose(@mutable desert.tigress, scene, 0.0)
+            }
+        },
+        false -> {
+            desert.lioness.defeated = true;
+            transition {
+                _ -> pose(@mutable desert.lioness, scene, 0.0)
+            }
+        }
+    }
+}

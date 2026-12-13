@@ -12,7 +12,9 @@ use {omega}/language/core/numeric/numeric_policy.omg as numeric;
 use {squally_engine}/src/animation.omg;
 use {squally_engine}/src/rendering/camera.omg;
 
+use src/Scenes/Platformer/Level/Combat/Attacks/Buffs/Inversion/Inversion.omg as inversion;
 public data Scene {
+    effects: [|nodes|::NodeHandle; 8];
     arena: |nodes|::NodeArena;
     orb: |nodes|::NodeHandle;
     mouth: |nodes|::NodeHandle;
@@ -48,17 +50,148 @@ public machine build(
         false -> |actor_rigs|::GOBLIN_SHAMAN
     };
     transition {
-        support < rigs.length && f.camera_count == 5 && f.count == 5 && f.panel_count == 38 && rigs[|actor_rigs|::GUANO].clip_count == 4 && f.loaded > 0 && f.zoom > 0.0 && handle.index > 0 && layers(s, f, 0) && actor(s, f.points[0], @rigs[|actor_rigs|::SQUALLY], 0, 0.46) && actor(s, f.points[1], @rigs[|actor_rigs|::GUANO], 1, 0.5) && actor(s, f.points[2], boss, 2, scale) && actor(s, f.points[3], @rigs[support], 3, 0.5) && actor(s, f.points[4], @rigs[support], 4, 0.5) -> {
+        support < rigs.length && f.camera_count == 5 && |combat|::complete(f) && f.panel_count == 38 && rigs[|actor_rigs|::GUANO].clip_count == 4 && f.loaded > 0 && f.zoom > 0.0 && handle.index > 0 && layers(s, f, 0) && actor(s, f.points[0], @rigs[|actor_rigs|::SQUALLY], 0, 0.46) && actor(s, f.points[1], @rigs[|actor_rigs|::GUANO], 1, 0.5) && actor(s, f.points[2], boss, 2, scale) && supports(s, f, rigs, boss, scale, support) -> {
             sort(@mutable s.arena, 1);
             mutable fx: |nodes|::Node;
             fx.sprite_scale = 0.5;
             s.mouth = |nodes|::insert(@mutable s.arena, fx);
             s.orb = |nodes|::insert(@mutable s.arena, fx);
             transition {
-                _ -> (s.orb.index > 0 && s.mouth.index > 0)
+                _ -> (s.orb.index > 0 && s.mouth.index > 0 && bind_effects(s, f, 0))
             }
         },
         _ -> false
+    }
+}
+
+machine supports(
+    scene: @mutable Scene,
+    formation: @|combat|::Formation,
+    rigs: @[|animation|::Rig; 14],
+    leader: @|animation|::Rig,
+    scale: f32,
+    support: u64
+) -> bool
+    terminates?
+{
+    transition {
+        formation.desert -> actor(scene, formation.points[3], leader, 3, scale),
+        support < rigs.length -> actor(scene, formation.points[3], @rigs[support], 3, 0.5) && actor(scene, formation.points[4], @rigs[support], 4, 0.5),
+        _ -> false
+    }
+}
+
+machine bind_effects(
+    scene: @mutable Scene,
+    formation: @|combat|::Formation,
+    index: u64
+) -> bool
+    terminates?
+{
+    transition {
+        !formation.desert || index == 8 -> true,
+        index < 8 -> {
+            mutable node: |nodes|::Node;
+            node.sprite_scale = 0.5;
+            node.opacity = 0;
+            node.sprite = match {
+                !formation.tigress -> formation.arrow,
+                index < 2 -> formation.defend_aura,
+                _ -> formation.chant_aura
+            };
+            node.rotation_deg = match formation.tigress {
+                true -> 0.0,
+                false -> 180.0
+            };
+            scene.effects[index] = |nodes|::insert(@mutable scene.arena, node);
+            transition {
+                scene.effects[index].index > 0 -> bind_effects(scene, formation, index + 1),
+                _ -> false
+            }
+        },
+        _ -> false
+    }
+}
+
+machine fade_in(
+    seconds: f32
+) -> u8 {
+    let intensity: f32 = match {
+        seconds <= 0.0 -> 0.0,
+        seconds >= 0.25 -> 255.0,
+        _ -> seconds * 1020.0
+    };
+    let amount: u16 in |numeric|::Saturating = |floats|::U16::from_f32(intensity);
+    let alpha: u16 = amount as - |numeric|::Saturating;
+    transition {
+        alpha < 255 -> alpha as u8,
+        _ -> 255
+    }
+}
+
+machine effects(
+    scene: @mutable Scene,
+    formation: @|combat|::Formation,
+    index: u64
+)
+    terminates?
+{
+    transition index < 8 {
+        true -> {
+            let handle: u64 = scene.effects[index].index;
+            match {
+                handle == 0 || handle >= 4096 -> {},
+                formation.tigress && index < 4 -> {
+                    let actor: u64 = 2 + index % 2;
+                    match actor < 5 {
+                        true -> {
+                            let spawn: |combat|::Spawn = formation.points[actor];
+                            let remaining: f32 = formation.timeline.inversion[actor].remaining;
+                            let time: f32 = |inversion|::DURATION - remaining;
+                            scene.arena.nodes[handle].position = |nodes|::Vec3 {
+                                x: spawn.x * 0.5,
+                                y: spawn.floor * 0.5 + 64.0,
+                                z: spawn.depth * 0.5
+                            };
+                            scene.arena.nodes[handle].opacity = match {
+                                remaining <= 0.0 || formation.fighters[actor].health == 0 -> 0,
+                                index >= 2 && time > 0.75 -> fade_in(1.0 - time),
+                                _ -> fade_in(time)
+                            };
+                        },
+                        false -> {}
+                    };
+                },
+                !formation.tigress -> {
+                    let age: f32 = formation.timeline.rain.age - |floats|::F32::from_u16(index as u16) * 0.4;
+                    match age >= 0.0 && formation.timeline.rain.remaining > 0 {
+                        true -> {
+                            // Recycle each arrow after travelling 1280 pixels at 768 px/s.
+                            let duration: f32 = 1280.0 / 768.0;
+                            let cycle: u64 = match {
+                                age >= 2.0 * duration -> 2,
+                                age >= duration -> 1,
+                                _ -> 0
+                            };
+                            let travel: f32 = age - |floats|::F32::from_u16(cycle as u16) * duration;
+                            let random: u64 = ((index + cycle * 8 + 1) * 2654435761) % 65536;
+                            let x: f32 = |floats|::F32::from_u16(random as u16) * 768.0 / 65536.0 - 384.0;
+                            let top: |nodes|::Vec3 = formation.arena_top;
+                            scene.arena.nodes[handle].position = |nodes|::Vec3 { x: top.x + x, y: top.y + 256.0 - travel * 384.0, z: top.z };
+                            scene.arena.nodes[handle].opacity = fade_in(travel);
+                        },
+                        false -> {
+                            scene.arena.nodes[handle].opacity = 0;
+                        }
+                    };
+                },
+                _ -> {}
+            };
+            transition {
+                _ -> effects(scene, formation, index + 1)
+            }
+        },
+        false -> {}
     }
 }
 
@@ -160,13 +293,17 @@ public machine animate(
     |torch|::tick(@mutable s.lights, @mutable s.arena, ms * 0.001);
     pose(s, f, @rigs[|actor_rigs|::SQUALLY], 0, ms);
     pose(s, f, boss, 2, ms);
-    match f.gorgon {
-        true -> {
+    match {
+        f.desert -> {
+            pose(s, f, boss, 3, ms);
+            effects(s, f, 0);
+        },
+        f.gorgon -> {
             pose(s, f, @rigs[|actor_rigs|::ORC_BOMBER], 3, ms);
             pose(s, f, @rigs[|actor_rigs|::ORC_BOMBER], 4, ms);
             flaming_weapon(s, f, rigs[|actor_rigs|::ORC_BOMBER].mainhand);
         },
-        false -> {
+        _ -> {
             pose(s, f, @rigs[|actor_rigs|::GOBLIN_SHAMAN], 3, ms);
             pose(s, f, @rigs[|actor_rigs|::GOBLIN_SHAMAN], 4, ms);
         }
@@ -225,7 +362,7 @@ public machine projectile(
     let orb: u64 = s.orb.index;
     let mouth: u64 = s.mouth.index;
     let i: u64 = f.timeline.actor;
-    transition !f.gorgon && orb > 0 && orb < 4096 && mouth > 0 && mouth < 4096 && i < 5 {
+    transition !f.desert && !f.gorgon && orb > 0 && orb < 4096 && mouth > 0 && mouth < 4096 && i < 5 {
         true -> {
             s.arena.nodes[orb].opacity = 0;
             s.arena.nodes[mouth].opacity = 0;

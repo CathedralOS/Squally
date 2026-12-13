@@ -1,4 +1,6 @@
 use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/EndianForest/Puzzles/ForestPuzzle.omg as forest_puzzle;
+use src/Scenes/Platformer/Components/Entities/Enemies/Combat/AgroBehavior.omg as agro;
+use src/Objects/Platformer/ItemPools/DropPools/UnderflowRuins/DropPoolURGeneric.omg as desert_drops;
 use src/Resources/contours.omg;
 use src/Objects/Platformer/Interactables/Chests/RuinsChests.omg as ruins_chests;
 use src/Resources/RuinsRoute.omg as ruins;
@@ -114,6 +116,10 @@ public data Level {
     siege: |mages|::Scene;
     sail: |sail|::Crossing;
     passage: |sea|::Passage;
+    desert: |agro|::Desert;
+    lioness_loot: u16;
+    tigress_loot: u32;
+    tigress_first: bool;
     aphrodite: |aphrodite|::Quest;
     gulls: |gulls|::Flock;
     after_fight: |after|::AfterFight;
@@ -602,7 +608,7 @@ public machine apply_record(
                 false -> false
             }
         },
-        kind == 129 && level.formation.count == 5 && level.formation.zoom == 0.0 && scale > 0.0 && w == 0 && h == 0 -> {
+        kind == 129 && |combat|::complete(@level.formation) && level.formation.zoom == 0.0 && scale > 0.0 && w == 0 && h == 0 -> {
             level.formation.focus = |nodes|::Vec3 { x: x * 0.5, y: y * 0.5, z: 0.0 };
             level.formation.zoom = scale;
             transition {
@@ -2439,12 +2445,22 @@ public machine challenge_lycan(
     }
 }
 // Commit the roll before showing the result so Escape and autosave agree.
+machine rewarded(
+    level: @Level
+) -> bool {
+    transition {
+        level.formation.desert && level.formation.tigress -> level.tigress_loot != 0,
+        level.formation.desert -> level.lioness_loot != 0,
+        _ -> level.formation.loot != 0
+    }
+}
+
 public machine settle_boss(
     level: @mutable Level
 )
     terminates?
 {
-    transition level.formation.engaged && level.formation.timeline.won && level.formation.loot == 0 {
+    transition level.formation.engaged && level.formation.timeline.won && !rewarded(level) {
         true -> {
             let hp: u16 = level.formation.fighters[0].health;
             level.life.health = match hp > 0 {
@@ -2453,11 +2469,23 @@ public machine settle_boss(
             };
             level.life.mana = level.formation.fighters[0].mana;
             level.life.helper_health = level.formation.fighters[1].health;
-            match level.formation.gorgon {
-                true -> {
+            match {
+                level.formation.desert -> {
+                    match level.formation.tigress {
+                        true -> {
+                            level.tigress_loot = |desert_drops|::sample(level.formation.timeline.seed);
+                        },
+                        false -> {
+                            level.tigress_first = level.tigress_loot != 0;
+                            level.lioness_loot = |drops|::sample(level.formation.timeline.seed);
+                        }
+                    };
+                    |agro|::defeat(@mutable level.desert, @mutable level.scene);
+                },
+                level.formation.gorgon -> {
                     level.formation.loot = |gorgon_pool|::sample(level.formation.timeline.seed);
                 },
-                false -> {
+                _ -> {
                     level.greeting.completed = true;
                     level.formation.loot = |boss_pool|::sample(level.formation.timeline.seed);
                 }
@@ -2475,15 +2503,16 @@ public machine settle_boss(
 public machine leave_boss(
     level: @mutable Level
 ) {
-    transition level.formation.engaged && level.formation.timeline.won && level.formation.loot != 0 {
+    transition level.formation.engaged && level.formation.timeline.won && rewarded(level) {
         true -> {
             |combat|::reset(@mutable level.formation);
-            transition level.formation.gorgon {
-                true -> {
+            transition {
+                level.formation.desert -> {},
+                level.formation.gorgon -> {
                     |approach|::reset(@mutable level.ambush.approach);
                     level.after_fight.speaking = level.after_fight.thanks.index != 0 && !level.after_fight.completed;
                 },
-                false -> |dragon|::reset(@mutable level.opening, @mutable level.scene)
+                _ -> |dragon|::reset(@mutable level.opening, @mutable level.scene)
             }
         },
         false -> {}
@@ -2726,6 +2755,15 @@ public machine crossing(
     }
 }
 
+public machine engage_desert(
+    level: @mutable Level
+) {
+    |combat|::reset(@mutable level.formation);
+    |agro|::select(@level.desert, @mutable level.formation);
+    |combat|::engage(@mutable level.formation, true, level.life.health, level.life.mana, level.encounter.joined, level.life.helper_health, level.life.rank);
+    level.formation.timeline.seed = level.seed;
+}
+
 machine interact(
     level: @mutable Level,
     dt: f32
@@ -2748,6 +2786,10 @@ machine interact(
                 y: level.position.y,
                 facing_left: level.scene.nodes[index].flip_x,
                 striking: level.attacking && level.attack_time >= 0.2 && level.attack_time < 0.35
+            };
+            match !level.formation.engaged && |agro|::tick(@mutable level.desert, @mutable level.scene, @level.passage, actor, dt) {
+                true -> engage_desert(level),
+                false -> {}
             };
             level.objects.hide_totems = level.greeting.loaded == 9 && !level.greeting.completed;
             mutable impact: |interactions|::Player = actor;
@@ -2889,6 +2931,7 @@ public machine render(
         false -> {}
     };
     let hp: u16 = match {
+        level.life.rank >= 5 -> (((level.life.health as u32) * 16 + 23) / 24) as u16,
         level.life.rank >= 4 -> (((level.life.health as u32) * 16 + 21) / 22) as u16,
         level.life.rank >= 3 -> (((level.life.health as u32) * 16 + 19) / 20) as u16,
         level.life.rank >= 2 -> (((level.life.health as u32) * 16 + 17) / 18) as u16,
