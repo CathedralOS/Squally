@@ -691,8 +691,14 @@ bridge. Jump east across the gap and climb six steps to the long
 shelf. There are two IOUs and two gray vases along the way. Press V
 beside the chest at the east end to open it.
 
-Lycan, the floor above the vent, the chamber chest, the wind hall
-enemies and the treasure passage are pending.
+Press V beside Lycan on the gallery and advance with Space or Enter.
+Finishing his first conversation awards one wooden sword, axe, club
+or wand. With Guano in the party, Shift-click Lycan for a separate
+roll of one or two crafting materials. Hold I and press Right to see
+both rewards.
+
+Lycan’s Hexus match, the floor above the vent, the chamber chest,
+the wind hall enemies and the treasure passage are pending.
 
 Walking into the potion totem unlocks Quick Potion for this profile.
 Click the flask in the upper left or press P outside combat. The game
@@ -899,6 +905,11 @@ complements. Bytes 104–105 hold the gallery chest mask in little-endian
 order and bytes 106–107 hold its complements. Earlier formats still
 load and remain in use until a gallery field is needed.
 
+SQHA (112 bytes) adds Lycan’s gift in byte 108 (1–4 in the order
+listed above) and his pickpocket roll in byte 109 using the same
+material IDs as Chiron. Zero means unclaimed. Bytes 110–111 hold
+their complements. Earlier profiles default both fields to zero.
+
 The lower wind tunnel, drops from the upper street, the docks,
 the rest of Sullen Forest, the rest of Elriel’s quest,
 the palace’s other exits, wind editing, foreground cells with
@@ -966,7 +977,7 @@ audio, inventory and other menu destinations are pending.
 
 The Omega tests cover profile selection, map decoding, slopes, jump and
 landing, camera bounds, respawn, save validation, clip changes, looping,
-rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 313 scenarios.
+rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 316 scenarios.
 A nonzero exit identifies the failed trip. Codes 1000–1005 indicate a setup,
 startup probe or cleanup failure. Each run uses
 isolated packs and saves. It exercises menu paths, slot isolation, restoration across launches,
@@ -1085,6 +1096,8 @@ stairs, smash the vase and recall to the landing. Trips 307–313
 cross the upper bridge in both directions, jump to the first IOU,
 recall and verify that reopening the gallery chest after a restart
 keeps the same roll. They also exercise the chest inventory page.
+Trips 314–316 load an SQH9 profile, collect Lycan’s gift, revisit
+him after a restart and send Guano to pick his pocket.
 Temple road trips test dialogue movement locks, stone activation, autosave
 and local recall after a restart. The rear passage trips check both
 bridge endpoints, the IOU autosave, reloading and recall across layers.
