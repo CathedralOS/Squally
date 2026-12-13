@@ -1,0 +1,218 @@
+use {omega}/language/core/float/float_operations.omg as floats;
+use src/Resources/drawing.omg;
+use {omega}/language/core/authority/filesystem_authority.omg as fs;
+use {omega}/language/core/authority/presentation_authority.omg as presentation;
+
+// Surface identifiers continue the terrain styles used by records.surface.
+public const RUINS_GRAY_TEXTURE: u64 = 29;
+public const RUINS_GRAY: u64 = 30;
+public const RUINS_GRAY_THICK: u64 = 31;
+public const CAVERNS_RECTANGLE: u64 = 32;
+
+// Top corners are centered on their vertices. Leave room on all sides
+// for the largest corner (67 wide) without moving the collision surface.
+const MARGIN: i32 = 36;
+
+public machine supports(
+    style: u64
+) -> bool {
+    style == RUINS_GRAY_TEXTURE || style == RUINS_GRAY || style == RUINS_GRAY_THICK || style == CAVERNS_RECTANGLE
+}
+
+public machine padding(
+    style: u64
+) -> f64 {
+    match supports(style) && style != RUINS_GRAY_TEXTURE {
+        true -> |floats|::F64::from_i32(MARGIN * 2),
+        false -> 0.0
+    }
+}
+
+public machine paint(
+    canvas: @mutable |drawing|::Canvas,
+    style: u64,
+    width: i32,
+    height: i32
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let texture: @[u8] = match style == CAVERNS_RECTANGLE {
+        true -> "Textures/CavernsTexture.png",
+        false -> "Textures/RuinsGrayTexture.png"
+    };
+    let image: u64 = |drawing|::open(canvas, texture);
+    let inset: i32 = match style == RUINS_GRAY_TEXTURE {
+        true -> 0,
+        false -> MARGIN
+    };
+    mutable brush: u64;
+    let painted: bool = image != 0 && width > inset * 2 && height > inset * 2 && |drawing|::Native::GdipCreateTexture(image, 0, @mutable brush) == 0
+        && |drawing|::Native::GdipFillRectangleI(canvas.context, brush, inset, inset, width - inset * 2, height - inset * 2) == 0;
+    let freed: bool = brush == 0 || |drawing|::Native::GdipDeleteBrush(brush) == 0;
+    let closed: bool = image == 0 || |drawing|::Native::GdipDisposeImage(image) == 0;
+    transition {
+        width <= MARGIN || height <= MARGIN -> false,
+        !painted || !freed || !closed -> false,
+        style == RUINS_GRAY_TEXTURE -> true,
+        _ -> trim(canvas, style, width - MARGIN, height - MARGIN)
+    }
+}
+
+machine trim(
+    canvas: @mutable |drawing|::Canvas,
+    style: u64,
+    right: i32,
+    bottom: i32
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+    requires right > 0 && bottom > 0
+{
+    let directory: @[u8] = match {
+        style == RUINS_GRAY_THICK -> "Terrain/RuinsGrayThick/",
+        style == CAVERNS_RECTANGLE -> "Terrain/Caverns/",
+        _ -> "Terrain/RuinsGray/"
+    };
+    // TerrainObject centers the horizontal strips on the edges. Cocos
+    // offsets are Y-up and the software bitmap is Y-down.
+    let top: i32 = MARGIN + match {
+        style == RUINS_GRAY_THICK -> 44,
+        style == CAVERNS_RECTANGLE -> 0,
+        _ -> 16
+    };
+    let corner: i32 = top + match style == CAVERNS_RECTANGLE {
+        true -> 0,
+        false -> 2
+    };
+    let prefix: u64 = canvas.prefix;
+    transition prefix < 1024 && directory.length < 1024 && |drawing|::append(@mutable canvas.root, prefix, directory, 0) {
+        true -> {
+            canvas.prefix = prefix + directory.length;
+            let drawn: bool = segment(canvas, "Left.png", MARGIN, MARGIN, bottom - MARGIN, Edge::Left) && segment(
+                canvas,
+                "Right.png",
+                right,
+                MARGIN,
+                bottom - MARGIN,
+                Edge::Right
+            ) && segment(canvas, "Top.png", MARGIN, top, right - MARGIN, Edge::Horizontal) && segment(
+                canvas,
+                "Bottom.png",
+                MARGIN,
+                bottom,
+                right - MARGIN,
+                Edge::Horizontal
+            ) && segment(canvas, "TopLeft.png", MARGIN, corner, 0, Edge::Centered) && segment(canvas, "TopRight.png", right, corner, 0, Edge::Centered)
+                && segment(canvas, "BottomLeft.png", MARGIN, bottom, 0, Edge::BottomLeft) && segment(
+                canvas,
+                "BottomRight.png",
+                right,
+                bottom,
+                0,
+                Edge::BottomRight
+            );
+            canvas.prefix = prefix;
+            transition {
+                _ -> drawn
+            }
+        },
+        false -> false
+    }
+}
+
+data Edge [copy] {
+    case Left;
+    case Right;
+    case Horizontal;
+    case Centered;
+    case BottomLeft;
+    case BottomRight;
+}
+
+machine segment(
+    canvas: @mutable |drawing|::Canvas,
+    file: @[u8],
+    x: i32,
+    y: i32,
+    length: i32,
+    edge: Edge
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let image: u64 = |drawing|::open(canvas, file);
+    mutable width: u32;
+    mutable height: u32;
+    let ready: bool = image != 0 && |drawing|::Native::GdipGetImageWidth(image, @mutable width) == 0 && |drawing|::Native::GdipGetImageHeight(
+        image,
+        @mutable height
+    ) == 0 && width > 0 && width < 8192 && height > 0 && height < 8192;
+    let drawn: bool = match ready && width < 8192 && height < 8192 {
+        true -> place(canvas.context, image, x, y, width as i32, height as i32, length, edge),
+        false -> false
+    };
+    let closed: bool = image == 0 || |drawing|::Native::GdipDisposeImage(image) == 0;
+    drawn && closed
+}
+
+machine place(
+    context: u64,
+    image: u64,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    length: i32,
+    edge: Edge
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation
+    terminates?
+{
+    transition {
+        x < 0 || y < 0 || x > 65536 || y > 65536 || width <= 0 || width >= 8192 || height <= 0 || height >= 8192 -> false,
+        _ -> {
+            transition edge {
+                Edge::Left -> tile(context, image, x, y, width, height, length, true),
+                Edge::Right -> tile(context, image, x - width, y, width, height, length, true),
+                Edge::Horizontal -> tile(context, image, x, y - height / 2, width, height, length, false),
+                Edge::Centered -> (|drawing|::Native::GdipDrawImageRectI(context, image, x - width / 2, y - height / 2, width, height) == 0),
+                Edge::BottomLeft -> (|drawing|::Native::GdipDrawImageRectI(context, image, x, y - height / 2, width, height) == 0),
+                Edge::BottomRight -> (|drawing|::Native::GdipDrawImageRectI(context, image, x - width, y - height / 2, width, height) == 0)
+            }
+        }
+    }
+}
+
+machine tile(
+    context: u64,
+    image: u64,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    remaining: i32,
+    vertical: bool
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation
+    terminates?
+{
+    let w: i32 = match !vertical && remaining < width {
+        true -> remaining,
+        false -> width
+    };
+    let h: i32 = match vertical && remaining < height {
+        true -> remaining,
+        false -> height
+    };
+    transition {
+        remaining == 0 -> true,
+        remaining > 0 && w > 0 && w < 8192 && h > 0 && h < 8192 && x < 65536 && y < 65536 && |drawing|::Native::GdipDrawImageRectRectI(context, image, x, y, w, h, 0, 0, w, h, 2, 0, 0, 0) == 0 -> {
+            transition vertical {
+                true -> tile(context, image, x, y + h, width, height, remaining - h, true),
+                false -> tile(context, image, x + w, y, width, height, remaining - w, false)
+            }
+        },
+        _ -> false
+    }
+}

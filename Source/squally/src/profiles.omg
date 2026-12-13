@@ -20,10 +20,14 @@ const RETURNED_TO_QUEEN: u8 = 2;
 const PORTAL_DECK: u8 = 4;
 const WHALE_RESCUED: u8 = 8;
 
-// With the town bit set, route 42 was previously invalid. It gives the
-// five ship and dock maps their own room codes in the existing SQPC record.
+// Route 42 with the town bit set gives the voyage its own SQPC room codes.
+// Preserve rooms 11 through 15 for the original ship and dock saves.
 const SAIL_ROUTE: u8 = 42;
-const FIRST_SAIL_ROOM: u8 = 11;
+const RUINS_DOCKS_REAR: u8 = 7;
+const SHORELINE_FRONT: u8 = 8;
+const SHORELINE_REAR: u8 = 9;
+const APHRODITE_HOME: u8 = 10;
+const ELBRIDGE_DOCKS: u8 = 11;
 
 public data Slot [copy] {
     x: u16;
@@ -91,6 +95,7 @@ public data Slot [copy] {
     after_fight: bool;
     returned_to_queen: bool;
     whale: bool;
+    shore_rear: bool;
     liana_hat: u8;
     wind_book: bool;
     torches: u8;
@@ -300,7 +305,7 @@ public machine encode(
         progress.town == 1 -> 32,
         _ -> 0
     };
-    let sailing: bool = progress.zone >= |sea|::ELBRIDGE && progress.zone <= |sea|::HULL;
+    let sailing: bool = progress.zone >= |sea|::ELBRIDGE && progress.zone <= |sea|::HOME_APHRODITE;
     let here: u8 = match (progress.zone >= 11 && progress.zone <= 31) || (progress.zone >= 33 && progress.zone <= 42) || sailing {
         true -> 128,
         false -> 0
@@ -392,6 +397,12 @@ public machine encode(
     bytes[7] = 255 - bytes[5];
     // SQPC adds the current town room (zero outside town) and TalkToQueen.
     transition {
+        progress.shore_rear && progress.zone != |sea|::RUINS && progress.zone != |sea|::SHORELINE -> {
+            write_tag(bytes, "----");
+            transition {
+                _ -> 0
+            }
+        },
         (progress.whale || (sailing && progress.zone != |sea|::ELBRIDGE)) && !progress.returned_to_queen -> {
             write_tag(bytes, "----");
             transition {
@@ -417,7 +428,11 @@ public machine encode(
             // Without it, zero still means a save outside Elbridge.
             // Room codes 1–9 extend the route beyond the original 11–15.
             let room: u8 = match {
-                sailing -> FIRST_SAIL_ROOM + ((progress.zone - |sea|::ELBRIDGE) as u8),
+                progress.zone == |sea|::RUINS && progress.shore_rear -> RUINS_DOCKS_REAR,
+                progress.zone == |sea|::SHORELINE && progress.shore_rear -> SHORELINE_REAR,
+                progress.zone == |sea|::SHORELINE -> SHORELINE_FRONT,
+                progress.zone == |sea|::HOME_APHRODITE -> APHRODITE_HOME,
+                sailing -> ELBRIDGE_DOCKS + ((progress.zone - |sea|::ELBRIDGE) as u8),
                 (progress.zone >= 33 && progress.zone <= 42) -> 11,
                 progress.zone == 16 -> 1,
                 progress.zone == 17 -> 2,
@@ -1765,9 +1780,13 @@ public machine decode(
                 true -> bytes[76],
                 false -> 0
             };
+            let sailing: bool = (guard & 128) != 0 && (extra & 106) == SAIL_ROUTE;
+            let room: u8 = court & 15;
             let base_zone: u64 = match {
-                (guard & 128) != 0 && (extra & 106) == SAIL_ROUTE && (court & 15) >= FIRST_SAIL_ROOM ->
-                    |sea|::ELBRIDGE + (((court & 15) - FIRST_SAIL_ROOM) as u64),
+                sailing && room == RUINS_DOCKS_REAR -> |sea|::RUINS,
+                sailing && (room == SHORELINE_FRONT || room == SHORELINE_REAR) -> |sea|::SHORELINE,
+                sailing && room == APHRODITE_HOME -> |sea|::HOME_APHRODITE,
+                sailing && room >= ELBRIDGE_DOCKS -> |sea|::ELBRIDGE + ((room - ELBRIDGE_DOCKS) as u64),
                 (throne_flags(bytes) & 16) != 0 -> 30,
                 bytes.length >= 100 && (bytes[98] & 4) != 0 -> 29,
                 bytes.length >= 94 && (bytes[92] & 32) != 0 -> 28,
@@ -1871,6 +1890,7 @@ public machine decode(
                         after_fight: (save_town_flags(bytes) & AFTER_FIGHT) != 0,
                         returned_to_queen: (save_town_flags(bytes) & RETURNED_TO_QUEEN) != 0,
                         whale: (save_town_flags(bytes) & WHALE_RESCUED) != 0,
+                        shore_rear: sailing && (room == RUINS_DOCKS_REAR || room == SHORELINE_REAR),
                         gorgon_loot: match bytes.length >= 178 {
                             true -> bytes[176],
                             false -> 0
@@ -2088,6 +2108,7 @@ public machine decode(
                         after_fight: false,
                         returned_to_queen: false,
                         whale: false,
+                        shore_rear: false,
                         liana_hat: 0,
                         wind_book: false,
                         torches: 0,
@@ -2203,6 +2224,7 @@ public machine decode(
                 after_fight: false,
                 returned_to_queen: false,
                 whale: false,
+                shore_rear: false,
                 liana_hat: 0,
                 wind_book: false,
                 torches: 0,
@@ -2658,21 +2680,23 @@ machine valid_court(
 {
     let room: u8 = bytes[18] & 15;
     let objective: u8 = bytes[18] & 240;
-    let docks: bool = (bytes[10] & 106) == SAIL_ROUTE && room == FIRST_SAIL_ROOM;
+    let docks: bool = (bytes[10] & 106) == SAIL_ROUTE && room == ELBRIDGE_DOCKS;
     ((bytes.length == 20 && @bytes[0..4] == "SQPC") || (bytes.length >= 24 && (objective & 16) != 0 && valid_rewards(bytes))) && bytes[19] == 255 - bytes[18]
         && ((room < 3 || room > 10) || (objective & 16) != 0) && (objective == 16 || objective == 80 || objective == 144 || objective == 32 || (objective == 0
         && (docks || room == 1 || room == 2 || room == 15 || (room == 0 && (bytes[16] & 128) != 0)))) && (bytes[12] & 128) != 0 && (room == 0
         || (bytes[16] & 128) != 0) && valid_guard(bytes)
 }
 
-// SQP9 (house), SQPA (rear street) and SQPB (hall) retain the
-// SQP8 event bytes and require the Zone 1-3 route.
 machine valid_sail_route(
     bytes: @[u8]
 ) -> bool {
-    bytes.length >= 20 && (bytes[10] & 106) == SAIL_ROUTE && (bytes[18] & 15) >= FIRST_SAIL_ROOM && ((bytes[18] & 15) == FIRST_SAIL_ROOM || (save_town_flags(bytes) & RETURNED_TO_QUEEN) != 0)
+    // A voyage room cannot also specify an Elbridge upper floor or temple hall.
+    bytes.length >= 20 && (bytes[10] & 106) == SAIL_ROUTE && ((bytes[18] & 15) == ELBRIDGE_DOCKS || (bytes.length >= 180 && (bytes[18] & 15) >= RUINS_DOCKS_REAR
+        && (save_town_flags(bytes) & RETURNED_TO_QUEEN) != 0 && (bytes[48] & 74) == 0 && (bytes[76] & 86) == 0))
 }
 
+// SQP9 (house), SQPA (rear street) and SQPB (hall) retain the
+// SQP8 event bytes and require the Zone 1-3 route.
 machine valid_guard(
     bytes: @[u8]
 ) -> bool

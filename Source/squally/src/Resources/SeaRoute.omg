@@ -1,5 +1,6 @@
 use src/Resources/tmx.omg;
 use src/Resources/motion.omg;
+use src/Resources/Shoreline.omg as coast;
 use {omega}/language/core/float/float_operations.omg as floats;
 use {squally_engine}/src/rendering/sprites.omg;
 
@@ -9,6 +10,8 @@ public const DECK: u64 = 44;
 public const CAPTAIN: u64 = 45;
 public const RUINS: u64 = 46;
 public const HULL: u64 = 47;
+public const SHORELINE: u64 = 48;
+public const HOME_APHRODITE: u64 = 49;
 
 public data Door {
     destination: u16;
@@ -20,6 +23,13 @@ public data Door {
 }
 
 public data Passage {
+    zone: u64;
+    rear: bool;
+    pending: bool;
+    shore: |coast|::Shoreline;
+    home: Door;
+    home_spawn: u16;
+    bridge_prompt: |sprites|::SpriteHandle;
     west: f32;
     east: f32;
     street: u16;
@@ -99,6 +109,7 @@ public machine resolve(
 ) -> bool
     terminates?
 {
+    route.zone = map.zone;
     transition {
         map.zone == EAST_STREET -> {
             route.street = marker(map, "docks", 1);
@@ -125,7 +136,27 @@ public machine resolve(
         map.zone == RUINS -> {
             route.ship = marker(map, "ship", 1);
             transition {
-                _ -> (route.ship != 0 && walls(route, map, 1))
+                _ -> (route.ship != 0 && |coast|::resolve_docks(@mutable route.shore, map) && select_layer(route, false))
+            }
+        },
+        map.zone == SHORELINE -> {
+            transition |coast|::resolve(@mutable route.shore, map) {
+                true -> {
+                    let house: |coast|::Trigger = route.shore.house;
+                    route.home.destination = HOME_APHRODITE as u16;
+                    set_bounds(@mutable route.home, house);
+                    route.home_spawn = spawn_x(route.shore.house_spawn);
+                    transition {
+                        _ -> (route.home_spawn != 0 && select_layer(route, false))
+                    }
+                },
+                false -> false
+            }
+        },
+        map.zone == HOME_APHRODITE -> {
+            route.home_spawn = marker(map, "home", 1);
+            transition {
+                _ -> (route.home_spawn != 0 && bind_door(@mutable route.home, map, "portal", "UnderflowRuins/Shoreline", "home", SHORELINE, 1))
             }
         },
         map.zone == DECK -> {
@@ -175,12 +206,169 @@ public machine arrival(
     to: u64
 ) -> u16 {
     match {
+        (from == SHORELINE && to == RUINS) || (from == RUINS && to == SHORELINE) -> spawn_x(route.shore.pier.spawn),
+        (from == SHORELINE && to == HOME_APHRODITE) || (from == HOME_APHRODITE && to == SHORELINE) -> route.home_spawn,
         (from == EAST_STREET && to == ELBRIDGE) || (from == ELBRIDGE && to == EAST_STREET) -> route.street,
         (from == DECK && to == CAPTAIN) || (from == CAPTAIN && to == DECK) -> route.captain,
         (from == DECK && to == HULL) || (from == HULL && to == DECK) -> route.hull,
         (from == ELBRIDGE || from == RUINS) && to == DECK -> route.ship,
         from == CAPTAIN && (to == ELBRIDGE || to == RUINS) -> route.ship,
         _ -> 0
+    }
+}
+
+machine spawn_x(
+    x: f64
+) -> u16 {
+    let value: u64 = |motion|::quantize(x);
+    match value > 0 && value < 65536 {
+        true -> value as u16,
+        false -> 0
+    }
+}
+
+public machine arrival_layer(
+    route: @Passage,
+    from: u64,
+    to: u64,
+    rear: bool
+) -> u16 {
+    match rear && ((from == SHORELINE && to == RUINS) || (from == RUINS && to == SHORELINE)) {
+        true -> spawn_x(route.shore.beach.spawn),
+        false -> arrival(route, from, to)
+    }
+}
+
+public machine rear_arrival(
+    from: u64,
+    to: u64,
+    rear: bool
+) -> bool {
+    (from == HOME_APHRODITE && to == SHORELINE) || (rear && ((from == SHORELINE && to == RUINS) || (from == RUINS && to == SHORELINE)))
+}
+
+machine set_bounds(
+    door: @mutable Door,
+    rectangle: |coast|::Trigger
+) {
+    door.left = |floats|::F32::from_f64(rectangle.left);
+    door.right = |floats|::F32::from_f64(rectangle.right);
+    door.bottom = |floats|::F32::from_f64(rectangle.bottom);
+    door.top = |floats|::F32::from_f64(rectangle.top);
+}
+
+machine crossing(
+    route: @Passage,
+    rear: bool
+) -> |coast|::Crossing {
+    match rear {
+        true -> route.shore.beach,
+        false -> route.shore.pier
+    }
+}
+
+public machine layered(
+    route: @Passage
+) -> bool {
+    route.zone == RUINS || route.zone == SHORELINE
+}
+
+public machine select_layer(
+    route: @mutable Passage,
+    rear: bool
+) -> bool {
+    let side: |coast|::Crossing = crossing(route, rear);
+    transition layered(route) && side.ground != 0 {
+        true -> {
+            route.rear = rear;
+            route.west = |floats|::F32::from_f64(side.west);
+            route.east = |floats|::F32::from_f64(side.east);
+            route.edge.destination = match route.zone == RUINS {
+                true -> SHORELINE as u16,
+                false -> RUINS as u16
+            };
+            set_bounds(@mutable route.edge, side.docks);
+            transition {
+                _ -> (route.west + 128.0 < route.east && side.floor > 0.0)
+            }
+        },
+        false -> false
+    }
+}
+
+public machine restore(
+    route: @mutable Passage,
+    rear: bool
+) {
+    route.pending = layered(route) && !select_layer(route, rear) && select_layer(route, false);
+}
+
+public machine floor(
+    route: @Passage
+) -> f32 {
+    let side: |coast|::Crossing = crossing(route, route.rear);
+    |floats|::F32::from_f64(side.floor)
+}
+
+public machine depth(
+    route: @Passage
+) -> f32 {
+    let side: |coast|::Crossing = crossing(route, route.rear);
+    |floats|::F32::from_f64(side.depth)
+}
+
+public machine bridge_x(
+    route: @Passage
+) -> f32 {
+    let side: |coast|::Crossing = crossing(route, route.rear);
+    |floats|::F32::from_f64(|coast|::bridge_arrival(@side))
+}
+
+public machine bridge_near(
+    route: @Passage,
+    x: f32,
+    y: f32
+) -> bool {
+    let side: |coast|::Crossing = crossing(route, route.rear);
+    let px: f64 = |floats|::F64::from_f32(x);
+    let py: f64 = |floats|::F64::from_f32(y);
+    route.zone == SHORELINE && px >= side.bridge.left && px <= side.bridge.right && py >= side.bridge.bottom && py <= side.bridge.top
+}
+
+public machine cross_bridge(
+    route: @mutable Passage,
+    x: f32,
+    y: f32
+) -> bool {
+    let rear: bool = !route.rear;
+    bridge_near(route, x, y) && select_layer(route, rear)
+}
+
+public machine home_near(
+    route: @Passage,
+    x: f32,
+    y: f32
+) -> bool {
+    (route.zone == HOME_APHRODITE || (route.zone == SHORELINE && route.rear)) && near(@route.home, x, y)
+}
+
+public machine edge_exit(
+    route: @Passage,
+    left: bool,
+    right: bool,
+    x: f32,
+    y: f32
+) -> u16 {
+    let west: bool = route.edge.destination == EAST_STREET as u16 || route.zone == SHORELINE;
+    // The submerged right portal overlaps a wall. Test the front of
+    // Squally's collision box so the wall cannot obscure the portal.
+    let contact: f32 = match route.zone == RUINS && route.rear {
+        true -> x + 64.0,
+        false -> x
+    };
+    match left != right && left == west && near(@route.edge, contact, y) {
+        true -> route.edge.destination,
+        false -> 0
     }
 }
 
