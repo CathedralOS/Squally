@@ -79,6 +79,8 @@ public data Slot [copy] {
     grotto_chest: bool;
     clearing_chest: bool;
     arcane_hint: bool;
+    installed_wheels: u8;
+    repair_started: bool;
     flooded_chest: bool;
     tunnel_stone: bool;
     siege_stone: bool;
@@ -164,6 +166,7 @@ machine extended_size(
     progress: Slot
 ) -> u64 {
     match {
+        progress.repair_started || progress.installed_wheels != 0 -> 172,
         progress.mages_spoken || upper_fields_bits(progress) != 0 || progress.flooded_chest || progress.tunnel_stone || progress.siege_stone -> 170,
         progress.island_loot != 0 -> 168,
         |forest_duel|::played(progress.matu_match) -> 164,
@@ -820,6 +823,7 @@ machine landing_record(
 {
     landing_fields(progress, bytes, size);
     let tag: @[u8] = match size {
+        172 -> "SQHP",
         170 -> "SQHO",
         168 -> "SQHN",
         164 -> "SQHM",
@@ -996,6 +1000,7 @@ machine hall_record(
     let coins: u8 = progress.hall_vase_coins;
     write_tag(bytes, "----");
     transition {
+        progress.installed_wheels > wheels(progress.flooded_chest, progress.grotto_chest, progress.clearing_chest) -> 0,
         progress.fields_stone > 2 -> 0,
         size >= 168 && (size == 168 || progress.island_loot != 0) && !|drops|::valid(progress.island_loot) -> 0,
         size >= 164 && (bytes.length < 164 || !|forest_duel|::encode(progress.matu_match, @mutable bytes[150..164])) -> 0,
@@ -1120,6 +1125,7 @@ public machine record_size(
         tag == "SQPZ" -> 78,
         tag == "SQH1" -> 80,
         tag == "SQH2" -> 82,
+        tag == "SQHP" -> 172,
         tag == "SQHO" -> 170,
         tag == "SQHN" -> 168,
         tag == "SQHM" -> 164,
@@ -1252,6 +1258,13 @@ machine save_warp(
                                                                         false -> 0
                                                                     };
                                                                     bytes[169] = 255 - bytes[168];
+                                                                    match bytes.length >= 172 {
+                                                                        true -> {
+                                                                            bytes[170] = progress.installed_wheels;
+                                                                            bytes[171] = 255 - bytes[170];
+                                                                        },
+                                                                        false -> {}
+                                                                    };
                                                                 },
                                                                 false -> {}
                                                             }
@@ -1325,6 +1338,50 @@ machine upper_path(
         bytes.length >= 138 && warp_flags(bytes) == 56 -> siege_progress(bytes, 32),
         bytes.length >= 138 && warp_flags(bytes) == 40 -> false,
         _ -> (warp_flags(bytes) & 32) != 0
+    }
+}
+
+public machine wheels(
+    flooded: bool,
+    grotto: bool,
+    clearing: bool
+) -> u8 {
+    let a: u8 = match flooded {
+        true -> 1,
+        false -> 0
+    };
+    let b: u8 = match grotto {
+        true -> 1,
+        false -> 0
+    };
+    let c: u8 = match clearing {
+        true -> 1,
+        false -> 0
+    };
+    a + b + c
+}
+
+machine installed(
+    bytes: @[u8]
+) -> u8 {
+    match bytes.length == 172 {
+        true -> bytes[170],
+        false -> 0
+    }
+}
+
+machine valid_repair(
+    bytes: @[u8]
+) -> bool {
+    match {
+        bytes.length == 170 -> @bytes[0..4] == "SQHO",
+        bytes.length == 172 ->
+            @bytes[0..4] == "SQHP" && bytes[171] == 255 - bytes[170] && bytes[170] <= wheels(
+                siege_progress(bytes, 8),
+                siege_progress(bytes, 16),
+                siege_progress(bytes, 64)
+            ),
+        _ -> false
     }
 }
 
@@ -1473,7 +1530,7 @@ machine fields_record(
                 || warp_flags(bytes) == 136 || warp_flags(bytes) == 56 || warp_flags(bytes) == 40 || tunnel_flags(warp_flags(bytes)) || siege_flags(warp_flags(bytes))
                 || lake_flags(warp_flags(bytes)) || lake_checkpoint(bytes) || (bytes[136] >= 33 && bytes[136] <= 42) || fields_stone(bytes) != 0
                 || (bytes[134] & 4) != 0)),
-        bytes.length == 148 || bytes.length == 150 || bytes.length == 164 || bytes.length == 168 || bytes.length == 170 ->
+        bytes.length == 148 || bytes.length == 150 || bytes.length == 164 || bytes.length == 168 || bytes.length == 170 || bytes.length == 172 ->
             ((valid_matu_match(bytes) || (bytes.length == 148 && @bytes[0..4] == "SQHK") || (bytes.length == 150 && @bytes[0..4] == "SQHL" && |pockets|::valid(bytes[148])
                 && bytes[149] == 255 - bytes[148])) && bytes[146] == 255 - bytes[144] && bytes[147] == 255 - bytes[145] && ((bytes.length >= 150
                 && lake_reward(bytes) == 0) || |chest_pool|::valid(lake_reward(bytes))) && bytes[143] == 255 - bytes[142] && (bytes[142] == 0
@@ -1684,6 +1741,8 @@ public machine decode(
                         grotto_chest: siege_progress(bytes, 16),
                         clearing_chest: siege_progress(bytes, 64),
                         arcane_hint: siege_progress(bytes, 128),
+                        installed_wheels: installed(bytes),
+                        repair_started: bytes.length == 172,
                         flooded_chest: siege_progress(bytes, 8),
                         tunnel_stone: siege_progress(bytes, 4),
                         siege_stone: siege_progress(bytes, 2),
@@ -1811,10 +1870,7 @@ public machine decode(
                         island: (court & 15) == 5,
                         chest: chest,
                         cavern_iou: bytes.length >= 26 && (bytes[24] & 1) != 0,
-                        island_chest: match bytes.length >= 30 {
-                            true -> island_mask(bytes),
-                            false -> 0
-                        },
+                        island_chest: island_mask(bytes),
                         arrived: (challenges & 128) != 0,
                         town: match {
                             (guard & 64) != 0 -> 2,
@@ -1891,6 +1947,8 @@ public machine decode(
                         grotto_chest: false,
                         clearing_chest: false,
                         arcane_hint: false,
+                        installed_wheels: 0,
+                        repair_started: false,
                         flooded_chest: false,
                         tunnel_stone: false,
                         siege_stone: false,
@@ -1998,6 +2056,8 @@ public machine decode(
                 grotto_chest: false,
                 clearing_chest: false,
                 arcane_hint: false,
+                installed_wheels: 0,
+                repair_started: false,
                 flooded_chest: false,
                 tunnel_stone: false,
                 siege_stone: false,
@@ -2132,10 +2192,11 @@ machine summit_prize(
 
 machine island_mask(
     bytes: @[u8]
-) -> u16
-    requires bytes.length >= 30
-{
-    (bytes[26] as u16) | ((bytes[27] as u16) * 256)
+) -> u16 {
+    match bytes.length >= 30 {
+        true -> (bytes[26] as u16) | ((bytes[27] as u16) * 256),
+        false -> 0
+    }
 }
 
 machine trail_mask(
@@ -2509,9 +2570,9 @@ machine valid_matu_match(
 ) -> bool {
     bytes.length >= 164 && ((bytes.length == 164 && @bytes[0..4] == "SQHM" && |forest_duel|::played(matu_record(bytes))) || (bytes.length >= 168
         && bytes[166] == 255 - bytes[164] && bytes[167] == 255 - bytes[165] && ((bytes.length == 168 && @bytes[0..4] == "SQHN" && |drops|::valid(island_reward(bytes)))
-        || (bytes.length == 170 && @bytes[0..4] == "SQHO" && bytes[168] > 0 && ((bytes[168] & 32) == 0 || warp_flags(bytes) == 56) && bytes[169] == 255 - bytes[168]
-        && (island_reward(bytes) == 0 || |drops|::valid(island_reward(bytes))))))) && (bytes[148] == 0 || |pockets|::valid(bytes[148])) && bytes[149] == 255 - bytes[148]
-        && |forest_duel|::intact(@bytes[150..164])
+        || (bytes.length >= 170 && valid_repair(bytes) && (bytes.length == 172 || bytes[168] > 0) && ((bytes[168] & 32) == 0 || warp_flags(bytes) == 56)
+        && bytes[169] == 255 - bytes[168] && (island_reward(bytes) == 0 || |drops|::valid(island_reward(bytes))))))) && (bytes[148] == 0 || |pockets|::valid(bytes[148]))
+        && bytes[149] == 255 - bytes[148] && |forest_duel|::intact(@bytes[150..164])
 }
 
 machine island_reward(

@@ -1,0 +1,164 @@
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {squally_engine}/src/rendering/sprites.omg;
+use {squally_engine}/src/animation.omg;
+
+public data Repair {
+    actor: u64;
+    x: f32;
+    y: f32;
+    installed: u8;
+    collected: u8;
+    started: bool;
+    pending: bool;
+    remaining: f32;
+    wheels: [|sprites|::SpriteHandle; 3];
+    images: [|sprites|::SpriteHandle; 7];
+    loaded: u64;
+}
+
+public machine bind(
+    ram: @mutable Repair,
+    actor: u64,
+    x: f32,
+    y: f32,
+    rig: @|animation|::Rig,
+    parts: @[u8]
+) -> bool {
+    transition ram.actor == 0 && actor > 0 && actor <= 8 && rig.clip_count == 2 && rig.count <= 40 && parts.length == 3 {
+        true -> {
+            let a: u64 = parts[0] as u64;
+            let b: u64 = parts[1] as u64;
+            let c: u64 = parts[2] as u64;
+            transition a < 40 && b < 40 && c < 40 && a < rig.count && b < rig.count && c < rig.count && a != b && b != c && a != c {
+                true -> {
+                    ram.actor = actor;
+                    ram.x = x;
+                    ram.y = y + 160.0;
+                    ram.wheels[0] = rig.sprites[a];
+                    ram.wheels[1] = rig.sprites[b];
+                    ram.wheels[2] = rig.sprites[c];
+                    transition {
+                        _ -> true
+                    }
+                },
+                false -> false
+            }
+        },
+        false -> false
+    }
+}
+
+public machine image(
+    ram: @mutable Repair,
+    sprite: |sprites|::SpriteHandle
+) -> bool {
+    transition ram.actor > 0 && ram.loaded < 7 && sprite.index != 0 {
+        true -> {
+            ram.images[ram.loaded] = sprite;
+            ram.loaded = ram.loaded + 1;
+            transition {
+                _ -> true
+            }
+        },
+        false -> false
+    }
+}
+
+public machine near(
+    ram: @Repair,
+    x: f32,
+    y: f32
+) -> bool {
+    ram.actor > 0 && ram.installed < 3 && x >= ram.x - 256.0 && x <= ram.x + 256.0 && y <= ram.y + 144.0 && y + 128.0 >= ram.y - 144.0
+}
+
+// Each source chest is one-shot. Its loot flag survives installation, so the
+// inventory is the difference between collected wheels and installed wheels.
+public machine install(
+    ram: @mutable Repair
+) -> bool {
+    ram.pending = ram.pending || !ram.started;
+    ram.started = true;
+    transition ram.collected > ram.installed && ram.collected <= 3 {
+        true -> {
+            ram.installed = ram.collected;
+            ram.pending = true;
+            ram.remaining = match ram.installed == 3 {
+                true -> 4.0,
+                false -> 0.0
+            };
+            transition {
+                _ -> true
+            }
+        },
+        false -> false
+    }
+}
+
+public machine tick(
+    ram: @mutable Repair,
+    dt: f32
+) {
+    ram.remaining = match ram.remaining > dt {
+        true -> ram.remaining - dt,
+        false -> 0.0
+    };
+}
+
+public machine rolling(
+    ram: @Repair
+) -> bool {
+    ram.remaining > 0.0 && ram.remaining <= 2.5
+}
+
+public machine pose(
+    ram: @Repair,
+    scene: @mutable |nodes|::NodeArena,
+    root: u64,
+    first: u64,
+    count: u64
+)
+    terminates?
+{
+    let elapsed: f32 = match rolling(ram) {
+        true -> 2.5 - ram.remaining,
+        false -> 0.0
+    };
+    match root > 0 && root < 4096 {
+        true -> {
+            scene.nodes[root].position.x = (ram.x - 6400.0 * elapsed * elapsed) * 0.5;
+        },
+        false -> {}
+    };
+    transition {
+        _ -> visibility(ram, scene, first, count)
+    }
+
+    machine visibility(
+        ram: @Repair,
+        scene: @mutable |nodes|::NodeArena,
+        index: u64,
+        count: u64
+    )
+        terminates?
+    {
+        transition index > 0 && index < 4096 && count > 0 && count <= 40 {
+            true -> {
+                let sprite: u64 = scene.nodes[index].sprite.index;
+                let gone: bool = ram.installed == 3 && ram.remaining == 0.0;
+                let missing: bool = (ram.installed < 1 && sprite == ram.wheels[0].index) || (ram.installed < 2 && sprite == ram.wheels[1].index)
+                    || (ram.installed < 3 && sprite == ram.wheels[2].index);
+                match gone || missing {
+                    true -> {
+                        scene.nodes[index].opacity = 0;
+                    },
+                    false -> {}
+                };
+                transition {
+                    _ -> visibility(ram, scene, index + 1, count - 1)
+                }
+            },
+            false -> {}
+        }
+    }
+}
