@@ -14,6 +14,9 @@ use src/Objects/Platformer/ItemPools/DropPools/EndianForest/DropPoolEFGorgon.omg
 use src/Objects/Platformer/ItemPools/DropPools/EndianForest/DropPoolEFGeneric.omg as drops;
 
 const REPAIR_NOT_STARTED: u8 = 255;
+const AFTER_FIGHT: u8 = 1;
+const RETURNED_TO_QUEEN: u8 = 2;
+const PORTAL_DECK: u8 = 4;
 
 public data Slot [copy] {
     x: u16;
@@ -78,6 +81,8 @@ public data Slot [copy] {
     elriel_rescued: bool;
     grogg_loot: u8;
     gorgon_loot: u8;
+    after_fight: bool;
+    returned_to_queen: bool;
     liana_hat: u8;
     wind_book: bool;
     torches: u8;
@@ -172,6 +177,7 @@ machine extended_size(
     progress: Slot
 ) -> u64 {
     match {
+        progress.after_fight || progress.returned_to_queen -> 180,
         progress.gorgon_loot != 0 -> 178,
         progress.ogre_puzzle != 0 || progress.cyclops_puzzle != 0 -> 176,
         progress.repair_started || progress.installed_wheels != 0 -> 172,
@@ -640,7 +646,7 @@ machine ledge_record(
 {
     transition {
         extended_size(progress) < 50 -> x,
-        bytes.length < 50 || (progress.metal != 0 && !|rare|::valid(progress.metal)) || (progress.high_ledge && progress.zone != 41 && progress.zone != 39 && progress.zone != 38 && progress.zone != 36 && progress.zone != 33 && progress.zone != 34 && progress.zone != 11 && progress.zone != 23 && progress.zone != 21 && progress.zone != 22 && progress.zone != 26 && progress.zone != 28) -> {
+        bytes.length < 50 || (progress.metal != 0 && !|rare|::valid(progress.metal)) || (progress.high_ledge && progress.zone != 41 && progress.zone != 39 && progress.zone != 38 && progress.zone != 36 && progress.zone != 33 && progress.zone != 34 && progress.zone != 11 && progress.zone != 23 && progress.zone != 21 && progress.zone != 22 && progress.zone != 26 && progress.zone != 28 && !(progress.zone == 13 && (progress.after_fight || progress.returned_to_queen))) -> {
             write_tag(bytes, "----");
             transition {
                 _ -> 0
@@ -653,7 +659,7 @@ machine ledge_record(
             };
             let upper: u8 = match {
                 progress.zone == 25 -> 64,
-                !progress.high_ledge || progress.zone == 41 || progress.zone == 39 || progress.zone == 38 || progress.zone == 36 || progress.zone == 33 || progress.zone == 34 || progress.zone == 11 || progress.zone == 26 || progress.zone == 28 ->
+                !progress.high_ledge || progress.zone == 13 || progress.zone == 41 || progress.zone == 39 || progress.zone == 38 || progress.zone == 36 || progress.zone == 33 || progress.zone == 34 || progress.zone == 11 || progress.zone == 26 || progress.zone == 28 ->
                     0,
                 progress.zone == 21 || progress.zone == 22 -> 8,
                 _ -> 2
@@ -831,6 +837,7 @@ machine landing_record(
 {
     landing_fields(progress, bytes, size);
     let tag: @[u8] = match size {
+        180 -> "SQHS",
         178 -> "SQHR",
         176 -> "SQHQ",
         172 -> "SQHP",
@@ -1010,6 +1017,7 @@ machine hall_record(
     let coins: u8 = progress.hall_vase_coins;
     write_tag(bytes, "----");
     transition {
+        size == 180 && progress.gorgon_loot == 0 -> 0,
         progress.gorgon_loot != 0 && !|gorgon_pool|::valid(progress.gorgon_loot) -> 0,
         progress.ogre_puzzle != 0 && !|puzzle_pool|::valid(progress.ogre_puzzle) -> 0,
         progress.cyclops_puzzle != 0 && !|puzzle_pool|::valid(progress.cyclops_puzzle) -> 0,
@@ -1138,6 +1146,7 @@ public machine record_size(
         tag == "SQPZ" -> 78,
         tag == "SQH1" -> 80,
         tag == "SQH2" -> 82,
+        tag == "SQHS" -> 180,
         tag == "SQHR" -> 178,
         tag == "SQHQ" -> 176,
         tag == "SQHP" -> 172,
@@ -1316,10 +1325,25 @@ machine save_repairs(
                     bytes[173] = 255 - bytes[172];
                     bytes[174] = progress.cyclops_puzzle;
                     bytes[175] = 255 - bytes[174];
-                    transition size == 178 && bytes.length >= 178 {
+                    transition size >= 178 && bytes.length >= 178 {
                         true -> {
                             bytes[176] = progress.gorgon_loot;
                             bytes[177] = 255 - bytes[176];
+                            transition size == 180 && bytes.length >= 180 {
+                                true -> {
+                                    // Returning to the Queen also completes Sarude's skippable conversation.
+                                    let quest: u8 = match progress.returned_to_queen {
+                                        true -> AFTER_FIGHT | RETURNED_TO_QUEEN,
+                                        false -> AFTER_FIGHT
+                                    };
+                                    bytes[178] = quest | match progress.zone == 13 && progress.high_ledge {
+                                        true -> PORTAL_DECK,
+                                        false -> 0
+                                    };
+                                    bytes[179] = 255 - bytes[178];
+                                },
+                                false -> {}
+                            }
                         },
                         false -> {}
                     }
@@ -1410,6 +1434,21 @@ machine installed(
     }
 }
 
+machine save_town_flags(
+    bytes: @[u8]
+) -> u8 {
+    match bytes.length == 180 {
+        true -> bytes[178],
+        false -> 0
+    }
+}
+
+machine valid_gorgon(
+    bytes: @[u8]
+) -> bool {
+    bytes.length >= 178 && bytes[176] != 0 && bytes[177] == 255 - bytes[176] && |gorgon_pool|::valid(bytes[176])
+}
+
 machine valid_repair(
     bytes: @[u8]
 ) -> bool {
@@ -1423,7 +1462,10 @@ machine valid_repair(
                     // Both puzzles are optional before fighting Gorgon.
                     transition {
                         bytes.length == 176 -> (@bytes[0..4] == "SQHQ" && (bytes[172] != 0 || bytes[174] != 0)),
-                        bytes.length == 178 -> (@bytes[0..4] == "SQHR" && bytes[176] != 0 && bytes[177] == 255 - bytes[176] && |gorgon_pool|::valid(bytes[176])),
+                        bytes.length == 178 -> (@bytes[0..4] == "SQHR" && valid_gorgon(bytes)),
+                        bytes.length == 180 ->
+                            (@bytes[0..4] == "SQHS" && valid_gorgon(bytes) && bytes[179] == 255 - bytes[178] && (bytes[178] & AFTER_FIGHT) != 0
+                                && bytes[178] <= (AFTER_FIGHT | RETURNED_TO_QUEEN | PORTAL_DECK)),
                         _ -> false
                     }
                 },
@@ -1511,6 +1553,7 @@ machine valid_warp_room(
     let flags: u8 = warp_flags(bytes);
     // SQHG used the low five bits for the return map, including map 16.
     match {
+        zone != 13 && (save_town_flags(bytes) & PORTAL_DECK) != 0 -> false,
         bytes.length >= 138 && cavern_flags(flags) -> zone == 34,
         bytes.length >= 138 && flags == 136 -> zone == 42,
         flags >= 128 -> zone == 32,
@@ -1579,7 +1622,7 @@ machine fields_record(
                 || warp_flags(bytes) == 136 || warp_flags(bytes) == 56 || warp_flags(bytes) == 40 || tunnel_flags(warp_flags(bytes)) || siege_flags(warp_flags(bytes))
                 || lake_flags(warp_flags(bytes)) || lake_checkpoint(bytes) || (bytes[136] >= 33 && bytes[136] <= 42) || fields_stone(bytes) != 0
                 || (bytes[134] & 4) != 0)),
-        bytes.length == 148 || bytes.length == 150 || bytes.length == 164 || bytes.length == 168 || bytes.length == 170 || bytes.length == 172 || bytes.length == 176 || bytes.length == 178 ->
+        bytes.length == 148 || bytes.length == 150 || bytes.length == 164 || bytes.length == 168 || bytes.length == 170 || bytes.length == 172 || bytes.length == 176 || bytes.length == 178 || bytes.length == 180 ->
             ((valid_matu_match(bytes) || (bytes.length == 148 && @bytes[0..4] == "SQHK") || (bytes.length == 150 && @bytes[0..4] == "SQHL" && |pockets|::valid(bytes[148])
                 && bytes[149] == 255 - bytes[148])) && bytes[146] == 255 - bytes[144] && bytes[147] == 255 - bytes[145] && ((bytes.length >= 150
                 && lake_reward(bytes) == 0) || |chest_pool|::valid(lake_reward(bytes))) && bytes[143] == 255 - bytes[142] && (bytes[142] == 0
@@ -1797,7 +1840,9 @@ public machine decode(
                         grogg_spoken: (throne_flags(bytes) & 32) != 0,
                         elriel_rescued: (throne_flags(bytes) & 64) != 0,
                         grogg_loot: boss_rewards(bytes) & 31,
-                        gorgon_loot: match bytes.length == 178 {
+                        after_fight: (save_town_flags(bytes) & AFTER_FIGHT) != 0,
+                        returned_to_queen: (save_town_flags(bytes) & RETURNED_TO_QUEEN) != 0,
+                        gorgon_loot: match bytes.length >= 178 {
                             true -> bytes[176],
                             false -> 0
                         },
@@ -1895,7 +1940,8 @@ public machine decode(
                         },
                         chiron_match: history,
                         cow: (rescue & 1) != 0,
-                        high_ledge: upper_path(bytes) || (rescue & 10) != 0 || (hall & 4) != 0 || (bytes.length >= 94 && (bytes[92] & 64) != 0),
+                        high_ledge: (save_town_flags(bytes) & PORTAL_DECK) != 0 || upper_path(bytes) || (rescue & 10) != 0 || (hall & 4) != 0
+                            || (bytes.length >= 94 && (bytes[92] & 64) != 0),
                         water_spell: (rescue & 4) != 0 || @bytes[0..4] == "SQPS",
                         waterfall_loot: match bytes.length >= 48 {
                             true -> waterfall_mask(bytes),
@@ -2010,6 +2056,8 @@ public machine decode(
                         elriel_rescued: false,
                         grogg_loot: 0,
                         gorgon_loot: 0,
+                        after_fight: false,
+                        returned_to_queen: false,
                         liana_hat: 0,
                         wind_book: false,
                         torches: 0,
@@ -2122,6 +2170,8 @@ public machine decode(
                 elriel_rescued: false,
                 grogg_loot: 0,
                 gorgon_loot: 0,
+                after_fight: false,
+                returned_to_queen: false,
                 liana_hat: 0,
                 wind_book: false,
                 torches: 0,

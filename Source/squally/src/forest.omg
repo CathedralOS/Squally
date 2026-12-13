@@ -34,6 +34,9 @@ use src/sarude.omg;
 use src/swing.omg;
 use src/Objects/Platformer/Traps/SpikedLog/SpikedLog.omg as logs;
 use src/Scenes/Platformer/Quests/EndianForest/SaveTown/FightGorgon.omg as gorgon;
+use src/Scenes/Platformer/Quests/EndianForest/SaveTown/AfterFight.omg as after;
+use src/Scenes/Platformer/Quests/EndianForest/SaveTown/ReturnToQueenAgain.omg as return_again;
+use src/Scenes/Platformer/Quests/EndianForest/SaveTown/PortalRoute.omg as portal_route;
 use src/Scenes/Platformer/Quests/EndianForest/SaveTown/TalkToMages.omg as mages;
 use src/welcome.omg;
 use src/Objects/Platformer/Decor/MagicWall.omg as magic;
@@ -103,6 +106,9 @@ public data Level {
     cast: |gauntlet|::Cast;
     puzzle: |logic|::Puzzle;
     siege: |mages|::Scene;
+    after_fight: |after|::AfterFight;
+    mage_portal: |portal_route|::Route;
+    return_to_queen_again: |return_again|::Audience;
     ambush: |gorgon|::Encounter;
     hint: |arcane|::Hint;
     wall: |magic|::Wall;
@@ -344,7 +350,8 @@ public machine place_resident(
     level: @mutable Level,
     bytes: @[u8],
     at: u64,
-    wheels: @[u8]
+    wheels: @[u8],
+    defending_mage: bool
 ) -> bool
     terminates?
     requires bytes.length >= 14 && at <= bytes.length - 14
@@ -368,15 +375,21 @@ public machine place_resident(
                     level.residents[i].flipped = style >= 32768;
                     level.residents[i].playback.appearance.scale = |floats|::F32::from_u16(style & 32767) / 1024.0;
                     level.resident_count = i + 1;
-                    transition anchor.index > 0 && (((kind == 176 || kind == 177) && |gorgon|::resident(@mutable level.ambush, i + 1, kind == 176))
-                            || kind == 174 || kind == 32 || (kind == 55 && |pocket|::attach(@mutable level.pocket, anchor, x)) || ((kind >= 38 && kind <= 41)
-                            && bind_challenger(@mutable level.challenge, i, kind)) || (kind == 33 && (level.residents[i].rig.clip_count == 1 || level.residents[i].rig.clip_count == 2
-                            || (level.grogg.speech.right > 0.0 && level.residents[i].rig.clip_count == 5)) && |welcome|::attach(
-                            @mutable level.greeting,
+                    transition anchor.index > 0 && (!defending_mage || (level.residents[i].rig.clip_count == 3 && |after|::bind_mage(
+                            @mutable level.after_fight,
+                            i + 1,
+                            x
+                        ))) && (((kind == 176 || kind == 177) && |gorgon|::resident(@mutable level.ambush, i + 1, kind == 176)) || kind == 174
+                            || kind == 32 || (kind == 55 && |pocket|::attach(@mutable level.pocket, anchor, x)) || ((kind >= 38 && kind <= 41)
+                            && bind_challenger(@mutable level.challenge, i, kind)) || (kind == 33 && (defending_mage || level.residents[i].rig.clip_count == 1
+                            || level.residents[i].rig.clip_count == 2 || (level.grogg.speech.right > 0.0 && level.residents[i].rig.clip_count == 5))
+                            && |welcome|::attach(@mutable level.greeting, anchor, i, y))) && |animation|::bind_parts(
+                            @level.residents[i].rig,
+                            @mutable level.scene,
+                            @mutable level.residents[i].playback,
                             anchor,
-                            i,
-                            y
-                        ))) && |animation|::bind_parts(@level.residents[i].rig, @mutable level.scene, @mutable level.residents[i].playback, anchor, false) {
+                            false
+                        ) {
                         true -> (kind != 174 || |repair|::bind(@mutable level.ram, i + 1, x, y, @level.residents[i].rig, wheels)),
                         false -> false
                     }
@@ -1406,6 +1419,8 @@ public machine load_profile(
     level.pocket.notice = 0.0;
     level.helper.following = false;
     level.helper.x = 0.0;
+    level.after_fight.departing = false;
+    level.return_to_queen_again.notice = 0.0;
     patrols(level, 0, 0.0, true);
     update_portal(level, 0.0);
     level.profile = profile;
@@ -1561,6 +1576,10 @@ public machine tick(
     patrols(level, 0, dt, false);
     tick_exit(level, dt);
     advance_siege(level, dt);
+    level.return_to_queen_again.notice = match level.return_to_queen_again.notice > dt {
+        true -> level.return_to_queen_again.notice - dt,
+        false -> 0.0
+    };
     |addition|::tick(@mutable level.addition, dt);
     |guano|::tick(@mutable level.cell, level.position.x, level.battle.won, dt);
     transition {
@@ -1578,7 +1597,7 @@ public machine tick(
             |interactions|::update(@mutable level.objects, @mutable level.scene, idle, dt, false);
             debris_physics(level, dt);
         },
-        level.greeting.page != 0 || level.puzzle.page != 0 -> {},
+        level.after_fight.speaking || level.return_to_queen_again.page != 0 || level.greeting.page != 0 || level.puzzle.page != 0 -> {},
         level.battle.active -> {
             |training|::tick(@mutable level.battle, dt);
             shaman_gate(level);
@@ -1780,6 +1799,8 @@ machine update_patrol(
             |pacing|::reset_patrol(@mutable level.residents[i].patrol, i, left);
             |pacing|::pace(@mutable level.residents[i].patrol, @mutable level.scene, 0.0);
         },
+        |after|::is_mage(@level.after_fight, i + 1) ->
+            |after|::walk(@mutable level.after_fight, i + 1, @mutable level.residents[i].patrol, @mutable level.scene, dt),
         level.spellbook.actor == i + 1 -> |spellbook|::walk(@mutable level.spellbook, @mutable level.residents[i].patrol, @mutable level.scene, dt),
         level.rescue.actor == i + 1 -> |elriel|::walk(@mutable level.rescue, @mutable level.residents[i].patrol, @mutable level.scene, dt),
         level.warning.actor == i + 1 -> |prison|::tick(@mutable level.warning, @mutable level.residents[i].patrol, @mutable level.scene, dt),
@@ -1800,6 +1821,7 @@ public machine animate_residents(
         true -> {
             let cinematic: bool = level.warning.actor == i + 1 && |prison|::hijacked(@level.warning);
             let flipped: bool = match {
+                level.after_fight.departing && |after|::is_mage(@level.after_fight, i + 1) -> level.residents[i].patrol.left,
                 level.guard.actor == i + 1 -> level.position.x < level.guard.x,
                 level.ambush.struck && level.ambush.commander == i + 1 -> level.position.x < level.residents[i].patrol.home,
                 _ -> |look|::left(@level.residents[i].patrol, level.position.x, level.residents[i].face_squally, cinematic)
@@ -1809,6 +1831,7 @@ public machine animate_residents(
                 level.opening.active && i == level.greeting.resident -> 1,
                 level.bridge.lever == i + 1 -> |bridges|::clip(@level.bridge),
                 level.residents[i].patrol.walking -> 1,
+                level.formation.loot != 0 && |after|::is_mage(@level.after_fight, i + 1) -> 2,
                 _ -> 0
             };
             match level.ambush.commander == i + 1 {
@@ -1828,6 +1851,7 @@ public machine animate_residents(
                 false -> |animation|::play(@level.residents[i].rig, @mutable level.scene, @mutable level.residents[i].playback, clip, ms, flipped)
             };
             let alpha: u8 = match {
+                |after|::is_mage(@level.after_fight, i + 1) -> |after|::opacity(@level.after_fight, i + 1),
                 level.ambush.wreck == i + 1 && !level.ambush.struck -> 0,
                 level.spellbook.actor == i + 1 && !level.spellbook.visible -> 0,
                 level.audience.elriel == i + 1 && !level.audience.rescued -> 0,
@@ -2293,8 +2317,9 @@ machine nearby(
 machine can_talk(
     level: @Level
 ) -> bool {
-    level.grounded && level.life.health > 0 && !level.battle.active && !level.encounter.active && level.greeting.resident < 8 && level.grogg.speech.right == 0.0
-        && (!level.ship.temple || level.ship.enabled) && (level.lycan.loaded == 0 || (level.on_gallery && level.pocket.remaining <= 0.0)) && |welcome|::available(
+    (level.after_fight.count == 0 || !level.after_fight.completed) && level.grounded && level.life.health > 0 && !level.battle.active && !level.encounter.active
+        && level.greeting.resident < 8 && level.grogg.speech.right == 0.0 && (!level.ship.temple || level.ship.enabled) && (level.lycan.loaded == 0
+        || (level.on_gallery && level.pocket.remaining <= 0.0)) && |welcome|::available(
         @level.greeting,
         level.residents[level.greeting.resident].patrol.x,
         level.position.x,
@@ -2409,7 +2434,10 @@ public machine leave_boss(
         true -> {
             |combat|::reset(@mutable level.formation);
             transition level.formation.gorgon {
-                true -> |approach|::reset(@mutable level.ambush.approach),
+                true -> {
+                    |approach|::reset(@mutable level.ambush.approach);
+                    level.after_fight.speaking = level.after_fight.thanks.index != 0 && !level.after_fight.completed;
+                },
                 false -> |dragon|::reset(@mutable level.opening, @mutable level.scene)
             }
         },
@@ -2455,7 +2483,7 @@ public machine use_action(
     terminates?
 {
     transition {
-        level.greeting.page != 0 || level.puzzle.page != 0 -> {},
+        level.after_fight.speaking || level.return_to_queen_again.page != 0 || level.greeting.page != 0 || level.puzzle.page != 0 -> {},
         |logic|::target (@level.puzzle, level.position.x, level.position.y) > 0 -> {
             let id: u64 = |logic|::target (@level.puzzle, level.position.x, level.position.y);
             level.left = false;
@@ -2494,6 +2522,7 @@ public machine use_action(
         },
         level.greeting.resident < 8 && can_talk(level) -> {
             level.greeting.page = match {
+                |return_again|::interact(@mutable level.return_to_queen_again) -> 0,
                 level.audience.rescued -> |liana|::start(@level.audience),
                 level.lycan.loaded == 4 && level.lycan.wind -> 3,
                 level.greeting.loaded == 9 && level.greeting.completed -> 4,
@@ -2521,6 +2550,10 @@ public machine use_action(
                 },
                 false -> {}
             }
+        },
+        |portal_route|::near(@level.mage_portal, level.after_fight.completed, level.position.x, level.position.y) -> {
+            level.requested = level.mage_portal.destination;
+            level.requested_x = 0;
         },
         _ -> enter_door(level)
     }
@@ -2591,7 +2624,8 @@ public machine crossing(
     level: @Level
 ) -> u16 {
     transition {
-        level.guard.speaking || level.arrival.speaking || level.greeting.page != 0 || level.encounter.active || level.battle.active -> 0,
+        level.after_fight.speaking || level.return_to_queen_again.page != 0 || level.guard.speaking || level.arrival.speaking || level.greeting.page != 0 || level.encounter.active || level.battle.active ->
+            0,
         level.requested != 0 -> level.requested,
         air_route(level, 0) -> level.air_routes[0].destination,
         air_route(level, 1) -> level.air_routes[1].destination,
@@ -2789,6 +2823,10 @@ public machine render(
         level.guard.speaking -> |hacking|::draw(pixels, arena, pool, level.guard.speech, 88, 18),
         level.arrival.speaking -> |hacking|::draw(pixels, arena, pool, level.arrival.speech, 88, 18),
         level.warning.phase == 3 -> |hacking|::draw(pixels, arena, pool, level.warning.speech, 88, 18),
+        level.after_fight.speaking -> |hacking|::draw(pixels, arena, pool, level.after_fight.thanks, 88, 18),
+        level.return_to_queen_again.page != 0 -> |hacking|::draw(pixels, arena, pool, |return_again|::panel(@level.return_to_queen_again), 88, 374),
+        |portal_route|::near(@level.mage_portal, level.after_fight.completed, level.position.x, level.position.y) ->
+            |hacking|::draw(pixels, arena, pool, level.after_fight.prompt, 376, 36),
         level.ambush.speaking -> |hacking|::draw(pixels, arena, pool, level.ambush.challenge, 88, 18),
         level.ram.actor > 0 && level.greeting.page > 0 -> |hacking|::draw(pixels, arena, pool, level.ram.images[0], 88, 18),
         level.ram.remaining > 2.5 -> |hacking|::draw(pixels, arena, pool, level.ram.images[4], 376, 36),
