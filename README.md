@@ -697,8 +697,16 @@ or wand. With Guano in the party, Shift-click Lycan for a separate
 roll of one or two crafting materials. Hold I and press Right to see
 both rewards.
 
-Lycan’s Hexus match, the floor above the vent, the chamber chest,
-the wind hall enemies and the treasure passage are pending.
+After receiving the gift, press H beside Lycan to play Hexus.
+V still starts a conversation. His 33-card deck includes all three
+zeroes, MOV, ADD, SHL and SHR. A shift affects every card in one
+row. SHL doubles each value and discards the high bit on overflow.
+SHR halves each value and rounds down. The first win awards three or four
+IOUs and a chance at a Tier 1 card. Rematches update the record
+without awarding another prize.
+
+The floor above the vent, the chamber chest, the wind hall enemies
+and the treasure passage are pending.
 
 Walking into the potion totem unlocks Quick Potion for this profile.
 Click the flask in the upper left or press P outside combat. The game
@@ -910,6 +918,11 @@ listed above) and his pickpocket roll in byte 109 using the same
 material IDs as Chiron. Zero means unclaimed. Bytes 110–111 hold
 their complements. Earlier profiles default both fields to zero.
 
+SQHB (126 bytes) adds Lycan’s Hexus record in bytes 112–125.
+It uses the same layout as Chiron’s record in bytes 54–67, with
+a separate prize and separate win, loss and draw counts. Profiles
+through SQHA start with no matches against Lycan.
+
 The lower wind tunnel, drops from the upper street, the docks,
 the rest of Sullen Forest, the rest of Elriel’s quest,
 the palace’s other exits, wind editing, foreground cells with
@@ -977,7 +990,7 @@ audio, inventory and other menu destinations are pending.
 
 The Omega tests cover profile selection, map decoding, slopes, jump and
 landing, camera bounds, respawn, save validation, clip changes, looping,
-rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 316 scenarios.
+rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 318 scenarios.
 A nonzero exit identifies the failed trip. Codes 1000–1005 indicate a setup,
 startup probe or cleanup failure. Each run uses
 isolated packs and saves. It exercises menu paths, slot isolation, restoration across launches,
@@ -1097,7 +1110,9 @@ cross the upper bridge in both directions, jump to the first IOU,
 recall and verify that reopening the gallery chest after a restart
 keeps the same roll. They also exercise the chest inventory page.
 Trips 314–316 load an SQH9 profile, collect Lycan’s gift, revisit
-him after a restart and send Guano to pick his pocket.
+him after a restart and send Guano to pick his pocket. Trips
+317–318 play two matches across a restart and check that the second
+loss is recorded alongside the original gift and pocket roll.
 Temple road trips test dialogue movement locks, stone activation, autosave
 and local recall after a restart. The rear passage trips check both
 bridge endpoints, the IOU autosave, reloading and recall across layers.
