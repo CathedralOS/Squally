@@ -765,8 +765,13 @@ bypass that fighter’s curse. Repeat for the other fighter if needed.
 A fireball in flight takes priority over curse edits.
 
 Outside the editor, Escape saves the overworld position and returns to
-the menu. Battle results and rewards do not persist yet. Grogg’s flask,
-Elriel’s rescue, the east exit to Zone 2-8, the chamber chest, wind hall
+the menu. Defeating Grogg autosaves the result. Press Space or Enter
+to return to the throne room. The party earns 140 XP at level three
+or 175 XP at level two. Reaching 400 XP raises Squally to level four
+and refills his 22 HP and 11 MP. The reward includes one Copper, two
+Wood, one Honey, one Feather, 2–4 IOUs and up to one potion.
+
+Grogg’s flask, Elriel’s rescue, the east exit to Zone 2-8, the chamber chest, wind hall
 enemies and treasure passage are pending.
 
 Walking into the potion totem unlocks Quick Potion for this profile.
@@ -999,6 +1004,12 @@ drops in bits 2–3 for the two throne room vases. Bit 4 marks the
 current room as Zone 2-7 and bit 5 records Grogg’s completed speech.
 Byte 131 is the complement of byte 130.
 
+SQHF (134 bytes) records Grogg’s defeat after his speech. Byte 132
+stores 2–4 IOUs in bits 0–2. Bit 3 marks a health potion and bit 4 a
+mana potion. Drinking the potion clears its bit. The IOU count stays
+in the record so reloading restores the guaranteed items and XP once.
+Byte 133 complements byte 132. Older records start with Grogg alive.
+
 The lower wind tunnel, drops from the upper street, the docks,
 the rest of Sullen Forest, the rest of Elriel’s quest,
 the palace’s other exits, wind editing, foreground cells with
@@ -1072,7 +1083,7 @@ audio, inventory and other menu destinations are pending.
 
 The Omega tests cover profile selection, map decoding, slopes, jump and
 landing, camera bounds, respawn, save validation, clip changes, looping,
-rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 331 scenarios.
+rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 332 scenarios.
 A nonzero exit identifies the failed trip. Codes 1000–1005 indicate a setup,
 startup probe or cleanup failure. Each run uses
 isolated packs and saves. It exercises menu paths, slot isolation, restoration across launches,
@@ -1201,7 +1212,9 @@ from both sides of the bridge. Trips 324–326 lose the summit puzzle,
 solve it with the keyboard and replay it with the mouse after a
 restart, checking that the original reward survives. Trips 327–331
 cross the skull door both ways, climb to Grogg, advance the dialogue
-and reload to verify the conversation stays complete.
+and reload to verify the conversation stays complete. Trip 332 reloads
+a victory, walks past Grogg’s trigger and checks that the saved IOUs
+and mana potion survive.
 Temple road trips test dialogue movement locks, stone activation, autosave
 and local recall after a restart. The rear passage trips check both
 bridge endpoints, the IOU autosave, reloading and recall across layers.
