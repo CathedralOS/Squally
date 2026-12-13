@@ -96,9 +96,10 @@ The app reads `title.rgba`, `save-select.rgba`, `squally.sqa`, `dummy.sqa`, `orc
 `elbridge-rear.sqm`, `liana-entrance.sqm`, `liana.sqm`, `elbridge-upper.sqm`,
 `elbridge-east.sqm`, `zone-2-0.sqm`, `zone-2-0-chest.sqm`, `zone-2-0-trail.sqm`,
 `zone-2-1.sqm`, `zone-2-1-temple.sqm`, `zone-2-2.sqm`, `zone-2-3.sqm`, `zone-2-8.sqm`,
-`zone-2-4.sqm`, `zone-2-5.sqm`, `zone-2-6.sqm` and `zone-2-6-rear.sqm`
+`zone-2-4.sqm`, `zone-2-5.sqm`, `zone-2-6.sqm`, `zone-2-6-rear.sqm` and `zone-2-7.sqm`
 from its working directory. Game exit codes 30 through 59 identify a
-map decoding failure in the order listed above. Codes 60 through 69
+map decoding failure for the first 30 maps in order. Code 70 identifies
+Zone 2-7. Codes 60 through 69
 identify animation decoding failures in the order of the ten rig files.
 The Omega menu packer uses Windows GDI+ to resize PNG layers and draw
 English labels. It publishes each pack from a temporary file. Exit codes
@@ -147,7 +148,7 @@ ordered object references and fixed-point decimal attributes. Rebuild the
 maps and motion packs together with the forest commands above. The packer
 also reads English quest text from `Data/Strings` beside `Resources`.
 
-Regenerate all 30 maps together after updating the packer. SQM4 assigns
+Regenerate all 31 maps together after updating the packer. SQM4 assigns
 a texture ID on first use in zone order. Later layers reference that ID
 and retain their own transform. The loader checks dimensions and an
 eight-byte fingerprint before reusing a sprite handle. Keep all
@@ -162,7 +163,10 @@ and the Hexus boards, cards and lessons.
 
 Each pack is published from a temporary file. Exit codes 4 through 9
 identify failures for Squally, the dummy, the orc, the troll, Guano and the ogre
-in that order. Codes 10 through 30 identify the failed map in load order.
+in that order. Codes 10 through 34, 36 through 38 and 41 through 43
+identify the failed map in load order. Code 31 also covers the Orc
+Warrior rig. Codes 35, 39 and 40 cover the Goblin Warrior Pig,
+Goblin Shaman and Goblin Grunt Boar rigs.
 After correcting the source assets, rerun the forest packer to regenerate the full set.
 
 SQM4 uses the top two bits of each record tag to select its payload.
@@ -722,8 +726,14 @@ a row or press 1–6 from top to bottom. Esc cancels the selection.
 Each card in the chosen row doubles and keeps its low four bits.
 Press P to pass. The first win awards a card and IOUs.
 
-The skull door leads to Zone 2-7, which is still pending along with
-the chamber chest, wind hall enemies and treasure passage.
+Press V at the skull door to enter King Grogg’s throne room in Zone 2-7.
+The west door returns to the summit. Jump up the steps to the throne
+to start Grogg’s four lines of dialogue. Space or Enter advances a line.
+The last line saves the encounter so it won’t repeat on reload.
+
+The playable route currently stops at the forced combat trigger. The
+boss fight, Elriel’s rescue and the east exit to Zone 2-8 are pending,
+along with the chamber chest, wind hall enemies and treasure passage.
 
 Walking into the potion totem unlocks Quick Potion for this profile.
 Click the flask in the upper left or press P outside combat. The game
@@ -949,7 +959,11 @@ summit without playing Lycan. In that case his record stays empty.
 
 SQHD (130 bytes) adds the summit puzzle reward at byte 128 and its
 complement at 129. The reward persists even if the summit flags
-clear. Older profiles keep their existing format until they win.
+clear. SQHE (132 bytes) also accepts an empty reward when the player
+skipped the puzzle. Byte 130 holds mana drops in bits 0–1 and IOU
+drops in bits 2–3 for the two throne room vases. Bit 4 marks the
+current room as Zone 2-7 and bit 5 records Grogg’s completed speech.
+Byte 131 is the complement of byte 130.
 
 The lower wind tunnel, drops from the upper street, the docks,
 the rest of Sullen Forest, the rest of Elriel’s quest,
@@ -979,7 +993,7 @@ The horse’s SQAP rig also preserves the different draw order of each clip.
 The high trail lever uses an SQAL rig with Idle, PullBack and Reset clips.
 Draw order within a clip stays fixed. Nonlinear curves are pending.
 
-Omega preloads 30 map node arenas. Menus, rigs and maps share a
+Omega preloads 31 map node arenas. Menus, rigs and maps share a
 512 MiB sprite pool. Loading reuses a 32 MiB staging buffer. Movement,
 floor contact and the camera use logical map coordinates.
 
@@ -1018,7 +1032,7 @@ audio, inventory and other menu destinations are pending.
 
 The Omega tests cover profile selection, map decoding, slopes, jump and
 landing, camera bounds, respawn, save validation, clip changes, looping,
-rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 326 scenarios.
+rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 331 scenarios.
 A nonzero exit identifies the failed trip. Codes 1000–1005 indicate a setup,
 startup probe or cleanup failure. Each run uses
 isolated packs and saves. It exercises menu paths, slot isolation, restoration across launches,
@@ -1145,7 +1159,9 @@ Trips 319–323 ride the vent from an SQH9 save, jump across the gap,
 climb the summit steps, break the vase and recall to the upper stone
 from both sides of the bridge. Trips 324–326 lose the summit puzzle,
 solve it with the keyboard and replay it with the mouse after a
-restart, checking that the original reward survives.
+restart, checking that the original reward survives. Trips 327–331
+cross the skull door both ways, climb to Grogg, advance the dialogue
+and reload to verify the conversation stays complete.
 Temple road trips test dialogue movement locks, stone activation, autosave
 and local recall after a restart. The rear passage trips check both
 bridge endpoints, the IOU autosave, reloading and recall across layers.
