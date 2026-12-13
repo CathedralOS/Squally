@@ -1,3 +1,4 @@
+use src/xml.omg;
 use {omega}/language/core/authority/filesystem_authority.omg as fs;
 use {omega}/language/core/authority/presentation_authority.omg as presentation;
 
@@ -222,6 +223,30 @@ public boundary trait Native {
     machine GdiplusShutdown(
         token: u64
     )
+        reaches |presentation|::SurfacePresentation;
+    machine CryptStringToBinaryA(
+        input: @[u8; 16777216],
+        n: u32,
+        flags: u32,
+        output: @mutable [u8; 1048576],
+        count: @mutable u32,
+        skip: u64,
+        format: u64
+    ) -> i32
+        reaches |presentation|::SurfacePresentation;
+    machine SHCreateMemStream(
+        src: @[u8; 1048576],
+        n: u32
+    ) -> u64
+        reaches |presentation|::SurfacePresentation;
+    machine IUnknown_AtomicRelease(
+        stream: @mutable u64
+    )
+        reaches |presentation|::SurfacePresentation;
+    machine GdipLoadImageFromStream(
+        stream: u64,
+        image: @mutable u64
+    ) -> i32
         reaches |presentation|::SurfacePresentation;
     machine GdipLoadImageFromFile(
         path: @[u16; 1024],
@@ -962,4 +987,52 @@ public machine rim(
     let ok: bool = Native::GdipCreatePen1(color, thickness, 2, @mutable pen) == 0 && Native::GdipDrawRectangleI(c.context, pen, x, y, w, h) == 0;
     let released: bool = pen == 0 || Native::GdipDeletePen(pen) == 0;
     ok && released
+}
+
+// The wall plist embeds its PNG as base64. Reuse the canvas scratch buffers.
+public machine particle(
+    c: @mutable Canvas,
+    path: @[u8]
+) -> bool
+    reaches Native + |fs|::FilesystemContentRead + |presentation|::SurfacePresentation
+    terminates?
+{
+    transition append(@mutable c.root, c.prefix, path, 0) {
+        true -> {
+            let file: u64 = Native::CreateFileW(@c.root, 2147483648, 1, 0, 3, 128, 0);
+            mutable count: u32;
+            let ok: bool = file != 18446744073709551615 && Native::ReadFile(file, @mutable c.json, 65536, @mutable count, 0) == 1;
+            let closed: bool = file != 18446744073709551615 && Native::CloseHandle(file) == 1;
+            let end: u64 = count as u64;
+            let key: u64 = |xml|::find(@c.json[..], 0, end, "<key>textureImageData</key>");
+            let tag: u64 = |xml|::find(@c.json[..], key, end, "<string>");
+            let start: u64 = match tag < 65536 {
+                true -> tag + 8,
+                false -> end
+            };
+            let stop: u64 = |xml|::find(@c.json[..], start, end, "</string>");
+            mutable size: u32 = 1048576;
+            transition ok && closed && start < stop && stop < end && end < 65536 && insert(@mutable c.pixels[..], @c.json[start..stop], 0, 0)
+                    && Native::CryptStringToBinaryA(@c.pixels, (stop - start) as u32, 1, @mutable c.json, @mutable size, 0, 0) != 0 && size > 0
+                    && size <= 1048576 {
+                true -> {
+                    mutable stream: u64 = Native::SHCreateMemStream(@c.json, size);
+                    mutable image: u64;
+                    let drawn: bool = stream != 0 && Native::GdipLoadImageFromStream(stream, @mutable image) == 0 && begin(c, 64, 64, 0) && Native::GdipDrawImageRectI(
+                        c.context,
+                        image,
+                        0,
+                        0,
+                        64,
+                        64
+                    ) == 0;
+                    let disposed: bool = image == 0 || Native::GdipDisposeImage(image) == 0;
+                    Native::IUnknown_AtomicRelease(@mutable stream);
+                    drawn && disposed
+                },
+                false -> false
+            }
+        },
+        false -> false
+    }
 }
