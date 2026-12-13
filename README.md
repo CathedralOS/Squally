@@ -729,7 +729,10 @@ Press P to pass. The first win awards a card and IOUs.
 Press V at the skull door to enter King Grogg’s throne room in Zone 2-7.
 The west door returns to the summit. Jump up the steps to the throne
 to start Grogg’s four lines of dialogue. Space or Enter advances a line.
-The last line saves the encounter so it won’t repeat on reload.
+The last line saves the conversation and starts Grogg’s dragon attack.
+The fireball launches after 0.2 seconds and can hit Squally or Guano.
+An overworld hit signals the encounter without deducting health.
+Reloading skips the completed speech and opening animation.
 
 The playable route currently stops at the forced combat trigger. The
 boss fight, Elriel’s rescue and the east exit to Zone 2-8 are pending,
@@ -982,6 +985,10 @@ goblin use SQA3 to change draw order between clips while reusing part
 textures. The importer resolves each SCML file ID within its folder
 before assigning a shared texture index to the rider and mount.
 The Warrior uses SQAB to keep AttackThrow and ThrowItem separate.
+Grogg’s SQAG rig stores Idle, AttackDragon, Attack, Death and ThrowItem.
+Each pose uses signed 13.3 offsets to accommodate the falling rider
+and a 16-bit opacity that includes inherited bone alpha. Older rigs
+retain signed 10.6 offsets and fully opaque parts.
 The guild, prison and gauntlet maps embed SQAI rigs for stationary residents
 and SQAW rigs for pacing characters. Idle and Walk share part textures.
 Residents wait 0.5 to 4 seconds before their first walk. A conversation
