@@ -734,6 +734,11 @@ The fireball launches after 0.2 seconds and can hit Squally or Guano.
 An overworld hit signals the encounter without deducting health.
 Reloading skips the completed speech and opening animation.
 
+A hit or the force-combat trigger initializes the party once. The packer
+pairs Grogg and his two group-a shamans from Zone_2_7 with the five
+spawn markers in Combat_TempleBoss by team and spawn order. Regenerate
+the forest pack before running a build that expects these records.
+
 The playable route currently stops at the forced combat trigger. The
 boss fight, Elriel’s rescue and the east exit to Zone 2-8 are pending,
 along with the chamber chest, wind hall enemies and treasure passage.
