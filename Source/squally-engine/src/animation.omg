@@ -20,8 +20,8 @@ data Frame {
 data Clip {
     order: [u8; 32];
     length: f32;
-    count: u64;
-    keys: [Frame; 16];
+    first: u64;
+    end: u64;
 }
 
 // A single set of part textures is shared by all instances of the rig.
@@ -37,6 +37,9 @@ public data Rig {
     sprites: [|sprites|::SpriteHandle; 32];
     equipment: [bool; 32];
     clips: [Clip; 8];
+    // Each clip owns a half-open interval of the rig's frame arena.
+    keys: [Frame; 128];
+    used: u64;
 }
 
 public data Appearance [copy] {
@@ -72,8 +75,10 @@ public machine load(
     transition bytes.length >= 6 {
         true -> {
             let tag: @[u8] = @bytes[0..4];
-            rig.wide = tag == "SQAG";
+            rig.used = 0;
+            rig.wide = tag == "SQAG" || tag == "SQAV";
             rig.clip_count = match {
+                tag == "SQAV" -> 1,
                 rig.wide || tag == "SQAB" -> 5,
                 tag == "SQAT" -> 8,
                 tag == "SQAC" -> 7,
@@ -142,9 +147,15 @@ machine clips(
             let duration: u16 = word(bytes, at);
             let count: u16 = word(bytes, at + 2);
             rig.clips[c].length = |floats|::F32::from_u16(duration);
-            rig.clips[c].count = count as u64;
-            transition count > 0 && count <= 16 && duration > 0 {
-                true -> order(rig, bytes, at + 4, c, 0),
+            transition count > 0 && rig.used <= 128 && (count as u64) <= 128 - rig.used && duration > 0 {
+                true -> {
+                    rig.clips[c].first = rig.used;
+                    rig.used = rig.used + (count as u64);
+                    rig.clips[c].end = rig.used;
+                    transition {
+                        _ -> order(rig, bytes, at + 4, c, 0)
+                    }
+                },
                 false -> false
             }
         },
@@ -161,8 +172,9 @@ machine clips(
         terminates?
         requires c < 8
     {
+        let start: u64 = rig.clips[c].first;
         transition {
-            i == rig.count -> frame(rig, bytes, at, c, 0, -1.0),
+            i == rig.count -> frame(rig, bytes, at, c, start, -1.0),
             i < 32 && !rig.wide && bytes.length >= 4 && @bytes[0..4] != "SQA3" && @bytes[0..4] != "SQAB" && @bytes[0..4] != "SQAP" -> {
                 rig.clips[c].order[i] = i as u8;
                 transition {
@@ -205,11 +217,11 @@ machine clips(
         requires c < 8
     {
         transition {
-            k == rig.clips[c].count -> clips(rig, bytes, at, c + 1),
-            k < 16 && bytes.length >= 2 && at <= bytes.length - 2 -> {
+            k == rig.clips[c].end -> clips(rig, bytes, at, c + 1),
+            k < 128 && bytes.length >= 2 && at <= bytes.length - 2 -> {
                 let time: f32 = |floats|::F32::from_u16(word(bytes, at));
-                rig.clips[c].keys[k].time = time;
-                transition time > previous && time < rig.clips[c].length && (k != 0 || time == 0.0) {
+                rig.keys[k].time = time;
+                transition time > previous && time < rig.clips[c].length && (k != rig.clips[c].first || time == 0.0) {
                     true -> part(rig, bytes, at + 2, c, k, 0),
                     false -> false
                 }
@@ -227,11 +239,11 @@ machine clips(
         i: u64
     ) -> bool
         terminates?
-        requires c < 8 && k < 16
+        requires c < 8 && k < 128
     {
         transition {
             i == rig.count -> {
-                let time: f32 = rig.clips[c].keys[k].time;
+                let time: f32 = rig.keys[k].time;
                 transition {
                     _ -> frame(rig, bytes, at, c, k + 1, time)
                 }
@@ -252,7 +264,7 @@ machine clips(
                     sy: |floats|::F32::from_u16(word(bytes, at + 6)) / 4096.0,
                     angle: |floats|::F32::from_u16(word(bytes, at + 8)) / 100.0
                 };
-                rig.clips[c].keys[k].parts[i] = pose;
+                rig.keys[k].parts[i] = pose;
                 transition {
                     !rig.wide -> part(rig, bytes, at + 10, c, k, i + 1),
                     bytes.length >= 12 && at <= bytes.length - 12 -> part(rig, bytes, at + 12, c, k, i + 1),
@@ -337,7 +349,7 @@ public machine play(
 )
     terminates?
 {
-    transition clip < 8 && clip < rig.clip_count && rig.clips[clip].length > 0.0 && state.span.length == rig.count {
+    transition clip < 8 && clip < rig.clip_count && rig.clips[clip].first < 128 && rig.clips[clip].length > 0.0 && state.span.length == rig.count {
         true -> {
             let duration: f32 = rig.clips[clip].length;
             let elapsed: f32 = match
@@ -349,7 +361,7 @@ public machine play(
             let loops: u32 in |numeric_policy|::Saturating = |floats|::U32::from_f32(elapsed / duration);
             state.elapsed = elapsed - duration * |floats|::F32::from_u32(loops as - |numeric_policy|::Saturating);
             transition {
-                _ -> find(rig, scene, state.span.first.index, clip, state.elapsed, flipped, state.appearance, 0)
+                _ -> find(rig, scene, state.span.first.index, clip, state.elapsed, flipped, state.appearance, rig.clips[clip].first)
             }
         },
         false -> {}
@@ -366,18 +378,23 @@ public machine play(
         k: u64
     )
         terminates?
-        requires c < 8 && k < 16
+        requires c < 8 && k < 128
     {
-        let start: f32 = rig.clips[c].keys[k].time;
-        transition k + 1 < rig.clips[c].count && k < 15 {
+        let start: f32 = rig.keys[k].time;
+        transition k + 1 < rig.clips[c].end && k < 127 {
             true -> {
-                let next: f32 = rig.clips[c].keys[k + 1].time;
+                let next: f32 = rig.keys[k + 1].time;
                 transition time >= next {
                     true -> find(rig, scene, first, c, time, flipped, style, k + 1),
                     false -> apply(rig, scene, first, c, k, k + 1, (time - start) / (next - start), flipped, style, 0)
                 }
             },
-            false -> apply(rig, scene, first, c, k, 0, (time - start) / (rig.clips[c].length - start), flipped, style, 0)
+            false -> {
+                transition rig.clips[c].first < 128 {
+                    true -> apply(rig, scene, first, c, k, rig.clips[c].first, (time - start) / (rig.clips[c].length - start), flipped, style, 0),
+                    false -> {}
+                }
+            }
         }
     }
 }
@@ -395,11 +412,11 @@ machine apply(
     i: u64
 )
     terminates?
-    requires c < 8 && k < 16 && next < 16
+    requires c < 8 && k < 128 && next < 128
 {
     transition i < rig.count && i < 32 && first > 0 && first < 4096 && first + i < 4096 && first + i <= scene.count {
         true -> {
-            let part: Pose = interpolate(rig.clips[c].keys[k].parts[i], rig.clips[c].keys[next].parts[i], t);
+            let part: Pose = interpolate(rig.keys[k].parts[i], rig.keys[next].parts[i], t);
             let index: u64 = first + i;
             let scale: f32 = style.scale;
             let sign: f32 = match flipped {
