@@ -1964,7 +1964,7 @@ machine interact(
             let broken: bool = |interactions|::broken(@level.objects, level.cow.cage);
             |animals|::tick(@mutable level.cow, @mutable level.scene, broken, dt);
             |vase|::tick(@mutable level.vases, @mutable level.scene, @mutable level.life, @level.objects.frames, actor, level.seed, dt);
-            vase_physics(level, dt);
+            debris_physics(level, dt);
             |iou|::collect(@mutable level.coins, @mutable level.scene, actor, dt);
             |scrappy|::tick(@mutable level.encounter, @mutable level.scene, actor.x, actor.y, actor.facing_left, dt);
             keep_below_roof(level);
@@ -2245,7 +2245,7 @@ machine draw_scene(
     }
 }
 
-// A broken vase has a 113 x 92 collision box. Its deck is independent
+// A broken object lands on a deck independently
 // of the player's current route through a multi-storey room.
 machine support(
     level: @Level,
@@ -2267,70 +2267,126 @@ machine support(
     }
 }
 
-machine vase_step(
+// One fixed step of the original collision object. Dimensions are half
+// extents in world units. Node positions are in half-resolution pixels.
+machine debris_step(
     level: @mutable Level,
-    i: u64,
-    id: u64
+    motion: @mutable |interactions|::Motion,
+    id: u64,
+    w: f32,
+    h: f32
 )
     terminates?
+    requires id < 4096
 {
-    transition i < 8 && id > 0 && id < 4096 {
-        true -> {
-            let dt: f32 = 1.0 / 60.0;
-            let vx: f32 = level.vases.items[i].vx * 0.75;
-            let vy: f32 = clamp(level.vases.items[i].vy - level.gravity * dt, -840.0, 720.0);
-            let old: f32 = level.scene.nodes[id].position.x * 2.0;
-            let y: f32 = level.scene.nodes[id].position.y * 2.0;
-            let next: f32 = old + vx * dt;
-            let blocked: bool = next + 56.5 >= level.width || ground(level, next + 56.5) > y - 46.0;
-            let x: f32 = match blocked {
-                true -> old,
-                false -> next
-            };
-            let left: f32 = support(level, x - 56.5, y - 46.0);
-            let center: f32 = support(level, x, y - 46.0);
-            let right: f32 = support(level, x + 56.5, y - 46.0);
-            let floor: f32 = match {
-                left >= center && left >= right -> left,
-                right > center -> right,
-                _ -> center
-            };
-            let roof: f32 = ceiling(level, x, 0);
-            let hit: bool = vy > 0.0 && y + 46.0 <= roof && y + 46.0 + vy * dt >= roof;
-            let landed: bool = vy <= 0.0 && y + vy * dt <= floor + 46.0;
-            level.scene.nodes[id].position.x = x * 0.5;
-            level.scene.nodes[id].position.y = match {
-                landed -> (floor + 46.0) * 0.5,
-                hit -> (roof - 46.0) * 0.5,
-                _ -> (y + vy * dt) * 0.5
-            };
-            level.vases.items[i].flying = !landed;
-            level.vases.items[i].vx = match blocked || landed {
-                true -> 0.0,
-                false -> vx
-            };
-            level.vases.items[i].vy = match landed || hit {
-                true -> 0.0,
-                false -> vy
-            };
-        },
-        false -> {}
+    let dt: f32 = 1.0 / 60.0;
+    let vx: f32 = motion.vx * 0.75;
+    let vy: f32 = clamp(motion.vy - level.gravity * dt, -840.0, 720.0);
+    let old: f32 = level.scene.nodes[id].position.x * 2.0;
+    let y: f32 = level.scene.nodes[id].position.y * 2.0;
+    let next: f32 = old + vx * dt;
+    let edge: f32 = match vx < 0.0 {
+        true -> next - w,
+        false -> next + w
+    };
+    let blocked: bool = edge <= 0.0 || edge >= level.width || ground(level, edge) > y - h;
+    let drift: f32 = match blocked {
+        true -> old,
+        false -> next
+    };
+    // Resolve player overlap on the lightweight object only, including
+    // when the player walks into a piece that has already landed.
+    let p: Point = level.position;
+    let reach: f32 = 64.0 + w;
+    let overlap: bool = p.y - 176.0 < y + h && p.y + 112.0 > y - h && drift > p.x - reach && drift < p.x + reach;
+    let shove: f32 = match {
+        !overlap -> drift,
+        drift < p.x -> p.x - reach,
+        _ -> p.x + reach
+    };
+    let candidate: f32 = clamp(shove, w, level.width - w);
+    let x: f32 = match overlap && (ground(level, candidate - w) > y - h || ground(level, candidate + w) > y - h) {
+        true -> drift,
+        false -> candidate
+    };
+    let left: f32 = support(level, x - w, y - h);
+    let center: f32 = support(level, x, y - h);
+    let right: f32 = support(level, x + w, y - h);
+    let floor: f32 = match {
+        left >= center && left >= right -> left,
+        right > center -> right,
+        _ -> center
+    };
+    let roof: f32 = ceiling(level, x, 0);
+    let hit: bool = vy > 0.0 && y + h <= roof && y + h + vy * dt >= roof;
+    let landed: bool = vy <= 0.0 && y + vy * dt <= floor + h;
+    level.scene.nodes[id].position.x = x * 0.5;
+    level.scene.nodes[id].position.y = match {
+        landed -> (floor + h) * 0.5,
+        hit -> (roof - h) * 0.5,
+        _ -> (y + vy * dt) * 0.5
+    };
+    motion.flying = !landed;
+    motion.vx = match blocked || landed {
+        true -> 0.0,
+        false -> vx
+    };
+    motion.vy = match landed || hit {
+        true -> 0.0,
+        false -> vy
+    };
+}
+
+// Integrate locally so that a mutable arena entry never aliases the
+// scene or level geometry during collision queries.
+machine integrate(
+    level: @mutable Level,
+    id: u64,
+    w: f32,
+    h: f32,
+    initial: |interactions|::Motion,
+    dt: f32
+) -> |interactions|::Motion
+    terminates?
+{
+    transition {
+        id == 0 || id >= 4096 || level.width < w * 2.0 -> initial,
+        !initial.flying && (level.scene.nodes[id].position.x * 2.0 < level.position.x - w - 64.0 || level.scene.nodes[id].position.x * 2.0 > level.position.x + w + 64.0) ->
+            initial,
+        _ -> {
+            mutable motion: |interactions|::Motion = initial;
+            let time: f32 = initial.remainder + dt;
+            transition time >= 1.0 / 60.0 && id < 4096 {
+                true -> {
+                    debris_step(level, @mutable motion, id, w, h);
+                    motion.remainder = 0.0;
+                    transition {
+                        _ -> integrate(level, id, w, h, motion, time - 1.0 / 60.0)
+                    }
+                },
+                false -> {
+                    motion.remainder = time;
+                    transition {
+                        _ -> motion
+                    }
+                }
+            }
+        }
     }
 }
 
-// CollisionObject applies horizontal damping once per update. Keep its
-// cadence stable even when the final slice of a rendered frame is short.
-public machine vase_physics(
+public machine debris_physics(
     level: @mutable Level,
     dt: f32
 )
     terminates?
 {
     transition {
-        level.vases.present != 0 && dt > 0.0 -> advance(level, dt, 0),
+        dt > 0.0 && level.vases.present != 0 -> vases(level, dt, 0),
+        dt > 0.0 -> cages(level, dt, 0),
         _ -> {}
     }
-    machine advance(
+    machine vases(
         level: @mutable Level,
         dt: f32,
         i: u64
@@ -2338,41 +2394,57 @@ public machine vase_physics(
         terminates?
     {
         transition {
-            i >= 8 -> {},
-            level.vases.items[i].flying -> {
+            i >= 8 -> cages(level, dt, 0),
+            level.vases.items[i].shattered -> {
                 let id: u64 = level.vases.items[i].body.index;
-                let time: f32 = level.vases.items[i].remainder + dt;
-                integrate(level, i, id, time);
+                let before: |interactions|::Motion = level.vases.items[i].motion;
+                let after: |interactions|::Motion = integrate(level, id, 56.5, 46.0, before, dt);
+                level.vases.items[i].motion = after;
                 transition {
-                    _ -> advance(level, dt, i + 1)
+                    _ -> vases(level, dt, i + 1)
                 }
             },
-            _ -> advance(level, dt, i + 1)
+            _ -> vases(level, dt, i + 1)
         }
     }
-    machine integrate(
+    machine cages(
         level: @mutable Level,
-        i: u64,
-        id: u64,
-        time: f32
+        dt: f32,
+        i: u64
     )
         terminates?
     {
-        transition i < 8 && level.vases.items[i].flying && time >= 1.0 / 60.0 {
-            true -> {
-                vase_step(level, i, id);
+        transition {
+            i >= level.objects.count || i >= 64 -> {},
+            level.objects.entries[i].broken -> {
+                let id: u64 = level.objects.entries[i].first.index;
+                part(level, i, id, 0, 16.0, dt);
+                part(level, i, id, 1, 56.0, dt);
+                part(level, i, id, 2, 16.0, dt);
                 transition {
-                    _ -> integrate(level, i, id, time - 1.0 / 60.0)
+                    _ -> cages(level, dt, i + 1)
                 }
             },
-            false -> {
-                transition i < 8 {
-                    true -> {
-                        level.vases.items[i].remainder = time;
-                    },
-                    false -> {}
-                }
-            }
+            _ -> cages(level, dt, i + 1)
+        }
+    }
+    machine part(
+        level: @mutable Level,
+        i: u64,
+        id: u64,
+        j: u64,
+        h: f32,
+        dt: f32
+    )
+        terminates?
+    {
+        transition i < 64 && j < 3 && id > 0 && id < 4094 {
+            true -> {
+                let before: |interactions|::Motion = level.objects.entries[i].parts[j];
+                let after: |interactions|::Motion = integrate(level, id + j, 80.0, h, before, dt);
+                level.objects.entries[i].parts[j] = after;
+            },
+            false -> {}
         }
     }
 }
