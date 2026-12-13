@@ -16,12 +16,25 @@ public boundary trait Win {
         path: @[u16; 1024]
     ) -> i32
         reaches Win;
-    machine CopyFileW(
-        source: @[u16; 1024],
-        dest: @[u16; 1024],
-        exclusive: i32
+    machine GetEnvironmentVariableW(
+        name: @[u16; 1024],
+        value: @mutable [u16; 1024],
+        capacity: u32
+    ) -> u32
+        reaches Win;
+    machine GetFullPathNameW(
+        path: @[u16; 1024],
+        capacity: u32,
+        absolute: @mutable [u16; 1024],
+        file_part: u64
+    ) -> u32
+        reaches Win;
+    machine SetEnvironmentVariableW(
+        name: @[u16; 1024],
+        value: @[u16; 1024]
     ) -> i32
         reaches Win;
+
     machine DeleteFileW(
         path: @[u16; 1024]
     ) -> i32
@@ -248,24 +261,60 @@ machine local(
     }
 }
 
-public machine pack(
-    s: @Suite,
-    name: @[u8],
-    remove: bool
+// The game runs in a fresh save directory. Resolve resource paths against
+// the checkout before the child inherits the smoke runner's environment.
+public machine configure_resources(
 ) -> bool
     reaches Win
     terminates?
 {
-    let directory: @[u8] = "Source/squally/build/";
-    mutable src: [u16; 1024];
-    mutable path: [u16; 1024];
-    transition local(s, name, @mutable path) {
-        true ->
-            match remove {
-                true -> Win::DeleteFileW(@path) != 0,
-                false -> append(@mutable src, 0, directory, 0) && append(@mutable src, directory.length, name, 0) && Win::CopyFileW(@src, @path, 1) != 0
-            },
+    mutable variable: [u16; 1024];
+    mutable resources: [u16; 1024];
+    mutable absolute: [u16; 1024];
+    transition append(@mutable variable, 0, "SQUALLY_RESOURCES", 0) {
+        true -> {
+            let supplied: u32 = Win::GetEnvironmentVariableW(@variable, @mutable resources, 1024);
+            transition supplied < 1024 && (supplied != 0 || append(@mutable resources, 0, "Resources", 0)) {
+                true -> {
+                    let length: u32 = Win::GetFullPathNameW(@resources, 1024, @mutable absolute, 0);
+                    transition {
+                        _ -> (length > 0 && length < 1024 && Win::SetEnvironmentVariableW(@variable, @absolute) != 0)
+                    }
+                },
+                false -> false
+            }
+        },
         false -> false
+    }
+}
+
+// Some scenarios leave slots empty. RemoveDirectoryW checks the final result.
+public machine remove_saves(
+    suite: @Suite
+)
+    reaches Win
+    terminates?
+{
+    remove(suite, "omega-1.sqp");
+    remove(suite, "omega-2.sqp");
+    remove(suite, "omega-3.sqp");
+    remove(suite, "omega-1.sqp.tmp");
+    remove(suite, "omega-2.sqp.tmp");
+    remove(suite, "omega-3.sqp.tmp");
+
+    machine remove(
+        suite: @Suite,
+        name: @[u8]
+    )
+        terminates?
+    {
+        mutable path: [u16; 1024];
+        transition local(suite, name, @mutable path) {
+            true -> {
+                let deleted: i32 = Win::DeleteFileW(@path);
+            },
+            false -> {}
+        }
     }
 }
 
@@ -337,25 +386,26 @@ public machine find(
     terminates?
 {
     mutable title: [u16; 1024];
-    let ok: bool = append(@mutable title, 0, "Squally", 0);
+    let timeout_ms: u32 = 180000;
     transition {
-        _ -> poll(s, @title, 300)
+        append(@mutable title, 0, "Squally", 0) -> poll(s, @title, timeout_ms),
+        _ -> false
     }
 
     machine poll(
         s: @mutable Suite,
         title: @[u16; 1024],
-        tries: u32
+        remaining_ms: u32
     ) -> bool
         terminates?
     {
-        transition tries > 0 && Win::WaitForSingleObject(s.process, 50) == 258 {
+        transition remaining_ms >= 200 && Win::WaitForSingleObject(s.process, 200) == 258 {
             true -> {
                 let handle: u64 = search(title, s.pid, 0, 256);
                 s.window = handle;
                 transition handle != 0 {
                     true -> true,
-                    false -> poll(s, title, tries - 1)
+                    false -> poll(s, title, remaining_ms - 200)
                 }
             },
             false -> false

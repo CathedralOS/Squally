@@ -1,62 +1,289 @@
 use {omega}/language/core/math/math.omg;
 use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/numeric/numeric_policy.omg as numeric;
 use {squally_engine}/src/nodes/node_arena.omg as nodes;
 use {squally_engine}/src/rendering/sprites.omg;
 
+// HexusShrine dimensions are in Tiled world pixels. Only scene nodes use
+// the software renderer's half-resolution coordinates.
+const SCENE_SCALE: f32 = 0.5;
+const INTERACT_WIDTH: f32 = 112.0;
+const INTERACT_HEIGHT: f32 = 148.0;
+const PLAYER_HALF_WIDTH: f32 = 64.0;
+const PLAYER_HALF_HEIGHT: f32 = 112.0;
+const ICON_HEIGHT: f32 = 192.0;
+const FLOAT_DISTANCE: f32 = 16.0;
+const FLOAT_SECONDS: f32 = 2.0;
+const PI: f64 = 3.141592653589793f64;
+const PARTICLE_HEIGHT: f32 = 96.0;
+const PARTICLE_TEXTURE_SIZE: f32 = 64.0;
+const RAIN_EMITTERS: u64 = 5;
+
+public data Artwork [copy] {
+    base: |sprites|::SpriteHandle;
+    glow: |sprites|::SpriteHandle;
+    jigsaw: |sprites|::SpriteHandle;
+    completed: |sprites|::SpriteHandle;
+    rain: [|sprites|::SpriteHandle; 5];
+}
+
+data Rain {
+    node: |nodes|::NodeHandle;
+    age: f32;
+    lifetime: f32;
+    start_x: f32;
+    start_y: f32;
+    acceleration_x: f32;
+    acceleration_y: f32;
+    finish_size: f32;
+    start_alpha: f32;
+    seed: u64;
+}
+
 public data Shrine {
     base: |nodes|::NodeHandle;
-    glow: |nodes|::NodeHandle;
     icon: |nodes|::NodeHandle;
-    open: |sprites|::SpriteHandle;
-    complete: |sprites|::SpriteHandle;
+    glow: |nodes|::NodeHandle;
+    jigsaw: |nodes|::NodeHandle;
+    complete: |nodes|::NodeHandle;
+    rain: [Rain; 5];
     x: f32;
     y: f32;
     elapsed: f32;
 }
 
-public machine attach(s: @mutable Shrine, scene: @mutable |nodes|::NodeArena, node: |nodes|::Node, kind: u16) -> bool {
-    mutable overhead: |nodes|::Node = node;
-    overhead.position.y = node.position.y + 96.0;
+machine sprite(
+    scene: @mutable |nodes|::NodeArena,
+    parent: |nodes|::NodeHandle,
+    texture: |sprites|::SpriteHandle
+) -> |nodes|::NodeHandle {
+    mutable child: |nodes|::Node;
+    child.parent = parent;
+    child.sprite = texture;
+    child.opacity = 255;
     transition {
-        kind == 89 && s.base.index == 0 -> {
-            s.x = node.position.x * 2.0;
-            s.y = node.position.y * 2.0;
-            s.base = |nodes|::insert(scene,node);
-            transition { _ -> (s.base.index > 0) }
-        },
-        kind == 90 && s.base.index > 0 -> {
-            s.glow = |nodes|::insert(scene,overhead);
-            transition { _ -> (s.glow.index > 0) }
-        },
-        kind == 91 && s.glow.index > 0 -> {
-            s.open = node.sprite;
-            s.icon = |nodes|::insert(scene,overhead);
-            transition { _ -> (s.icon.index > 0) }
-        },
-        kind == 92 && s.icon.index > 0 -> {
-            s.complete = node.sprite;
-            transition { _ -> (s.complete.index > 0) }
-        },
-        _ -> false
+        _ -> |nodes|::insert(scene, child)
     }
 }
 
-public machine near(s: @Shrine, x: f32, y: f32) -> bool {
-    s.complete.index > 0 && x >= s.x - 120.0 && x <= s.x + 120.0 && y >= s.y - 186.0 && y <= s.y + 186.0
+public machine create(
+    shrine: @mutable Shrine,
+    scene: @mutable |nodes|::NodeArena,
+    x: f32,
+    y: f32,
+    art: Artwork
+) -> bool
+    terminates?
+{
+    // Reserve the entire subtree before inserting its first node. Slot zero
+    // is the null parent in NodeArena.
+    let required: u64 = 5 + RAIN_EMITTERS;
+    transition shrine.base.index == 0 && scene.count < scene.nodes.length - required && art.base.index > 0 && art.glow.index > 0 && art.jigsaw.index > 0
+            && art.completed.index > 0 && art.rain[0].index > 0 && art.rain[1].index > 0 && art.rain[2].index > 0 && art.rain[3].index > 0 && art.rain[4].index > 0 {
+        true -> {
+            mutable base: |nodes|::Node;
+            base.position.x = x * SCENE_SCALE;
+            base.position.y = y * SCENE_SCALE;
+            base.sprite = art.base;
+            base.opacity = 255;
+            shrine.x = x;
+            shrine.y = y;
+            shrine.base = |nodes|::insert(scene, base);
+            mutable icon: |nodes|::Node;
+            icon.parent = shrine.base;
+            icon.position.y = ICON_HEIGHT * SCENE_SCALE;
+            shrine.icon = |nodes|::insert(scene, icon);
+            shrine.glow = sprite(scene, shrine.icon, art.glow);
+            shrine.jigsaw = sprite(scene, shrine.icon, art.jigsaw);
+            shrine.complete = sprite(scene, shrine.icon, art.completed);
+            start_rain(shrine, scene, art, 0);
+            refresh_puzzle_state(shrine, scene, false);
+            transition {
+                _ -> true
+            }
+        },
+        false -> false
+    }
 }
 
-public machine tick(s: @mutable Shrine, scene: @mutable |nodes|::NodeArena, won: bool, dt: f32) {
-    let a: u64 = s.icon.index;
-    let b: u64 = s.glow.index;
-    transition a > 0 && a < 4096 && b > 0 && b < 4096 {
+public machine near(
+    shrine: @Shrine,
+    player_x: f32,
+    player_y: f32
+) -> bool {
+    let reach_x: f32 = INTERACT_WIDTH * 0.5 + PLAYER_HALF_WIDTH;
+    let reach_y: f32 = INTERACT_HEIGHT * 0.5 + PLAYER_HALF_HEIGHT;
+    shrine.complete.index > 0 && |math|::abs_f32(player_x - shrine.x) <= reach_x && |math|::abs_f32(player_y - shrine.y) <= reach_y
+}
+
+public machine refresh_puzzle_state(
+    shrine: @Shrine,
+    scene: @mutable |nodes|::NodeArena,
+    won: bool
+) {
+    let glow: u64 = shrine.glow.index;
+    let jigsaw: u64 = shrine.jigsaw.index;
+    let completed: u64 = shrine.complete.index;
+    transition glow > 0 && glow < scene.nodes.length && jigsaw > 0 && jigsaw < scene.nodes.length && completed > 0 && completed < scene.nodes.length {
         true -> {
-            let t: f32 = s.elapsed + dt;
-            s.elapsed = match t >= 4.0 { true -> t - 4.0, false -> t };
-            let y: f32 = s.y * 0.5 + 92.0 + 4.0 * |floats|::F32::from_f64(|math|::cos(|floats|::F64::from_f32(s.elapsed) * 1.5707963267948966f64));
-            scene.nodes[a].position.y = y;
-            scene.nodes[b].position.y = y;
-            scene.nodes[b].opacity = match won { true -> 0, false -> 255 };
-            scene.nodes[a].sprite = match won { true -> s.complete, false -> s.open };
+            let undefeated: u8 = match won {
+                true -> 0,
+                false -> 255
+            };
+            scene.nodes[glow].opacity = undefeated;
+            scene.nodes[jigsaw].opacity = undefeated;
+            scene.nodes[completed].opacity = 255 - undefeated;
+        },
+        false -> {}
+    }
+}
+
+public machine tick(
+    shrine: @mutable Shrine,
+    scene: @mutable |nodes|::NodeArena,
+    won: bool,
+    dt: f32
+)
+    terminates?
+{
+    let icon: u64 = shrine.icon.index;
+    transition icon > 0 && icon < scene.nodes.length {
+        true -> {
+            // Both containers follow the same repeating EaseSineInOut.
+            let elapsed: f32 = shrine.elapsed + dt;
+            let period: f32 = 2.0 * FLOAT_SECONDS;
+            let cycles: u32 in |numeric|::Saturating = |floats|::U32::from_f32(elapsed / period);
+            shrine.elapsed = elapsed - |floats|::F32::from_u32(cycles as - |numeric|::Saturating) * period;
+            let phase: f64 = PI * |floats|::F64::from_f32(shrine.elapsed / FLOAT_SECONDS);
+            let drop: f32 = FLOAT_DISTANCE * 0.5 * (1.0 - |floats|::F32::from_f64(|math|::cos(phase)));
+            scene.nodes[icon].position.y = (ICON_HEIGHT - drop) * SCENE_SCALE;
+            refresh_puzzle_state(shrine, scene, won);
+            transition {
+                _ -> advance_rain(shrine, scene, dt, 0)
+            }
+        },
+        false -> {}
+    }
+}
+
+// HackerRainOrange1 through HackerRainOrange5 each emit a single particle.
+// The layer's texture is pre-tinted with the plist start color at load time.
+machine start_rain(
+    shrine: @mutable Shrine,
+    scene: @mutable |nodes|::NodeArena,
+    art: Artwork,
+    layer: u64
+)
+    terminates?
+{
+    transition layer < RAIN_EMITTERS {
+        true -> {
+            shrine.rain[layer].node = sprite(scene, shrine.base, art.rain[layer]);
+            shrine.rain[layer].seed = art.rain[layer].index;
+            reset(@mutable shrine.rain[layer]);
+            // HexusShrine::onEnter accelerates emitters 2 and 4 by a second.
+            shrine.rain[layer].age = match layer == 1 || layer == 3 {
+                true -> 1.0,
+                false -> 0.0
+            };
+            pose(@shrine.rain[layer], scene);
+            transition {
+                _ -> start_rain(shrine, scene, art, layer + 1)
+            }
+        },
+        false -> {}
+    }
+}
+
+machine sample(
+    particle: @mutable Rain,
+    variance: f32
+) -> f32 {
+    // Numerical Recipes LCG, reduced before multiplication to keep it in u64.
+    particle.seed = ((particle.seed % 4294967296) * 1664525 + 1013904223) % 4294967296;
+    let unit: f32 = |floats|::F32::from_u64(particle.seed) / 4294967296.0;
+    transition {
+        _ -> ((unit * 2.0 - 1.0) * variance)
+    }
+}
+
+machine reset(
+    particle: @mutable Rain
+) {
+    let horizontal: f32 = sample(particle, 64.0);
+    let vertical: f32 = sample(particle, 16.0);
+    let radial: f32 = sample(particle, 16.0);
+    let tangent: f32 = sample(particle, 64.0);
+    let distance: f32 = |math|::sqrt_f32(horizontal * horizontal + vertical * vertical);
+    let lifetime: f32 = 2.0 + sample(particle, 0.25);
+    let size: f32 = 192.0 + sample(particle, 32.0);
+    let alpha: f32 = 1.0 + sample(particle, 0.2363014);
+    particle.lifetime = lifetime;
+    particle.start_x = horizontal;
+    particle.start_y = vertical;
+    particle.finish_size = size;
+    particle.start_alpha = match alpha > 1.0 {
+        true -> 1.0,
+        false -> alpha
+    };
+    particle.acceleration_x = match distance > 0.0 {
+        true -> (horizontal * radial - vertical * tangent) / distance,
+        false -> 0.0
+    };
+    particle.acceleration_y = match distance > 0.0 {
+        true -> (vertical * radial + horizontal * tangent) / distance,
+        false -> 0.0
+    };
+}
+
+machine pose(
+    particle: @Rain,
+    scene: @mutable |nodes|::NodeArena
+) {
+    let index: u64 = particle.node.index;
+    transition index > 0 && index < scene.nodes.length && particle.lifetime > 0.0 {
+        true -> {
+            let progress: f32 = particle.age / particle.lifetime;
+            let displacement: f32 = 0.5 * particle.age * particle.age;
+            let size: f32 = 1.0 + (particle.finish_size - 1.0) * progress;
+            let alpha: u8 in |numeric|::Saturating = |floats|::U8::from_f32(255.0 * particle.start_alpha * (1.0 - progress));
+            scene.nodes[index].position.x = SCENE_SCALE * (particle.start_x + particle.acceleration_x * displacement);
+            scene.nodes[index].position.y = SCENE_SCALE * (PARTICLE_HEIGHT + particle.start_y + particle.acceleration_y * displacement);
+            scene.nodes[index].sprite_scale = SCENE_SCALE * size / PARTICLE_TEXTURE_SIZE;
+            scene.nodes[index].opacity = alpha as - |numeric|::Saturating;
+        },
+        false -> {}
+    }
+}
+
+machine advance_rain(
+    shrine: @mutable Shrine,
+    scene: @mutable |nodes|::NodeArena,
+    dt: f32,
+    layer: u64
+)
+    terminates?
+{
+    transition layer < RAIN_EMITTERS {
+        true -> {
+            let age: f32 = shrine.rain[layer].age + dt;
+            let lifetime: f32 = shrine.rain[layer].lifetime;
+            match age >= lifetime {
+                true -> {
+                    reset(@mutable shrine.rain[layer]);
+                    shrine.rain[layer].age = match age - lifetime < shrine.rain[layer].lifetime {
+                        true -> age - lifetime,
+                        false -> 0.0
+                    };
+                },
+                false -> {
+                    shrine.rain[layer].age = age;
+                }
+            };
+            pose(@shrine.rain[layer], scene);
+            transition {
+                _ -> advance_rain(shrine, scene, dt, layer + 1)
+            }
         },
         false -> {}
     }

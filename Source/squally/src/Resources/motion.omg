@@ -1,12 +1,14 @@
-use src/xml.omg;
-use src/drawing.omg as d;
-use src/packets.omg;
+use {squally_engine}/src/animation.omg;
+use {squally_engine}/src/rendering/sprites.omg;
+use src/Resources/xml.omg;
+use src/Resources/drawing.omg as d;
+use src/Resources/packets.omg;
 use {omega}/language/core/float/float_operations.omg as floats;
 use {omega}/language/core/numeric/numeric_policy.omg;
 use {omega}/language/core/authority/filesystem_authority.omg as fs;
 use {omega}/language/core/authority/presentation_authority.omg as presentation;
 
-data Transform [copy] {
+public data Transform [copy] {
     x: f64;
     y: f64;
     angle: f64;
@@ -27,7 +29,7 @@ data Part [copy] {
 }
 
 // All references are indices or spans into this import's SCML buffer.
-// Keep one pose live and write its quantized values before the next key.
+// Keep one pose live while filling each rig key.
 public data Catalog {
     files: [|xml|::Span; 128];
     ends: [u64; 128];
@@ -454,14 +456,15 @@ machine poses(
 machine locate(
     s: @Scratch,
     file: u64,
+    seen: u64,
     i: u64
 ) -> u64
     terminates?
 {
     transition {
         i >= s.total -> 40,
-        i < 40 && s.base[i] == file -> i,
-        i < 40 -> locate(s, file, i + 1),
+        i < 40 && s.base[i] == file && (seen & (1 << i)) == 0 -> i,
+        i < 40 -> locate(s, file, seen, i + 1),
         _ -> 40
     }
 }
@@ -479,7 +482,7 @@ machine permutation(
         i == s.total -> true,
         i < 40 && at < out.length -> {
             let file: u64 = s.parts[i].file;
-            let id: u64 = locate(s, file, 0);
+            let id: u64 = locate(s, file, seen, 0);
             transition id < 40 && (seen & (1 << id)) == 0 {
                 true -> {
                     s.order[i] = file;
@@ -596,12 +599,7 @@ machine images(
         i < 40 && s.parts[i].file < 128 -> {
             let part: Part = s.parts[i];
             let file: u64 = s.parts[i].file;
-            let name: |xml|::Span = |xml|::attr(@s.source[..], s.catalog.files[file], " name=\"");
-            let ready: bool = match {
-                part.wand -> |d|::append(@mutable c.root, dir, "../../Items/Equipment/Weapons/Wands/WoodenWand.png", 0),
-                name.start < name.end && name.end <= 1048576 -> |d|::append(@mutable c.root, dir, @s.source[name.start..name.end], 0),
-                _ -> false
-            };
+            let ready: bool = image_path(s, c, dir, part, file);
             mutable image: u64;
             let ok: bool = ready && |d|::Native::GdipLoadImageFromFile(@c.root, @mutable image) == 0 && bitmap(s, out, image, part.wand);
             let closed: bool = image == 0 || |d|::Native::GdipDisposeImage(image) == 0;
@@ -616,7 +614,7 @@ machine images(
     }
 }
 
-machine animation(
+machine find_animation(
     src: @[u8],
     start: u64,
     end: u64,
@@ -627,7 +625,7 @@ machine animation(
     let node: |xml|::Span = |xml|::tag(src, start, end, "<animation ");
     transition {
         node.start == end || |xml|::equals(src, |xml|::attr(src, node, " name=\""), name) -> node,
-        _ -> animation(src, node.end, end, name)
+        _ -> find_animation(src, node.end, end, name)
     }
 }
 
@@ -688,7 +686,7 @@ machine clip(
     reaches |d|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
     terminates?
 {
-    let node: |xml|::Span = animation(@s.source[..], 0, length, name);
+    let node: |xml|::Span = find_animation(@s.source[..], 0, length, name);
     let end: u64 = |xml|::find(@s.source[..], node.end, length, "</animation>");
     let last: u64 = |xml|::find(@s.source[..], node.end, end, "</mainline>");
     let duration: u64 = |xml|::integer(@s.source[..], node, " length=\"", 65536);
@@ -765,36 +763,16 @@ public machine build(
     terminates?
 {
     let base: u64 = c.prefix;
-    s.total = 0;
+    configure(s, path, format, hero, flipped);
     s.used = 4;
-    s.hero = hero;
-    // Project the distant airship before packing its offsets into signed 10.6 coordinates.
-    s.scale = match path == "Objects/Transportation/Airship1/" || path == "Objects/Transportation/Airship2/" {
-        true -> 0.25,
-        false -> 1.0
-    };
-    s.wide = format == "SQAG" || format == "SQAV";
-    s.permute = s.wide || format == "SQA3" || format == "SQAB" || format == "SQAP";
     transition base < 1024 && path.length < 1024 && format.length == 4 && |d|::insert(out, format, 0, 0) && |d|::append(@mutable c.root, base, path, 0) {
         true -> {
             let dir: u64 = base + path.length;
             let n: u64 = read(s, c, dir);
             let end: u64 = |xml|::find(@s.source[..], 0, n, "<entity ");
-            s.flipped = flipped;
             transition {
                 n == 0 || end >= n || !index_files(@mutable s.catalog, @s.source[..], end) || !clip(s, out, c, dir, n, initial_clip) -> 0,
-                format == "SQAI" || format == "SQAV" -> s.used,
-                format == "SQAL" && clip(s, out, c, dir, n, "PullBack") && clip(s, out, c, dir, n, "Reset") -> s.used,
-                format == "SQAL" -> 0,
-                format == "SQAP" && clip(s, out, c, dir, n, match path == "Objects/Traps/Ram/" { true -> "Run", false -> "Walk" }) -> s.used,
-                format == "SQAP" -> 0,
-                s.permute && clip(s, out, c, dir, n, match { path == "Entities/Helpers/EndianForest/Guano/" -> "Walk", format == "SQAG" -> "AttackDragon", path == "Entities/Enemies/EndianForest/OrcSwordsman/" || path == "Entities/Enemies/EndianForest/Ogre/" || path == "Entities/Enemies/EndianForest/GoblinWarriorPig/" || path == "Entities/Enemies/EndianForest/GoblinShaman/" || path == "Entities/Enemies/EndianForest/GoblinGruntBoar/" -> "AttackCast", path == "Entities/Enemies/EndianForest/OrcBomber/" -> "AttackDropTimeBomb", format == "SQAB" -> "AttackThrow", _ -> "ThrowItem" }) && clip(s, out, c, dir, n, "Attack") && clip(s, out, c, dir, n, "Death") && ((format != "SQAB" && format != "SQAG") || clip(s, out, c, dir, n, match path == "Entities/Enemies/EndianForest/OrcBomber/" { true -> "AttackThrow", false -> "ThrowItem" })) ->
-                    s.used,
-                s.permute || !clip(s, out, c, dir, n, "Walk") -> 0,
-                format == "SQAW" -> s.used,
-                hero && clip(s, out, c, dir, n, "Jump") && clip(s, out, c, dir, n, "AttackOverworldPunch") && ((format != "SQAS" && format != "SQAC" && format != "SQAT") || (clip(s, out, c, dir, n, "Swim") && clip(s, out, c, dir, n, "SwimVertical"))) && ((format != "SQAC" && format != "SQAT") || clip(s, out, c, dir, n, "AttackPunch")) && (format != "SQAT" || clip(s, out, c, dir, n, match path == "Entities/Enemies/EndianForest/OrcBomber/" { true -> "AttackThrow", false -> "ThrowItem" })) ->
-                    s.used,
-                !hero && clip(s, out, c, dir, n, "AttackCast") && clip(s, out, c, dir, n, "Death") -> s.used,
+                build_remaining(s, out, c, dir, n, path, format, hero, 1) -> s.used,
                 _ -> 0
             }
         },
@@ -818,5 +796,370 @@ public machine part_index(
             }
         },
         _ -> 40
+    }
+}
+
+machine image_path(
+    s: @Scratch,
+    c: @mutable |d|::Canvas,
+    dir: u64,
+    part: Part,
+    file: u64
+) -> bool
+    terminates?
+    requires file < 128
+{
+    let name: |xml|::Span = |xml|::attr(@s.source[..], s.catalog.files[file], " name=\"");
+    transition {
+        part.wand -> |d|::append(@mutable c.root, dir, "../../Items/Equipment/Weapons/Wands/WoodenWand.png", 0),
+        name.start < name.end && name.end <= 1048576 -> |d|::append(@mutable c.root, dir, @s.source[name.start..name.end], 0),
+        _ -> false
+    }
+}
+
+machine configure(
+    s: @mutable Scratch,
+    path: @[u8],
+    format: @[u8],
+    hero: bool,
+    flipped: bool
+) {
+    s.total = 0;
+    s.flipped = flipped;
+    s.hero = hero;
+    // Project the distant airship at quarter scale.
+    s.scale = match path == "Objects/Transportation/Airship1/" || path == "Objects/Transportation/Airship2/" {
+        true -> 0.25,
+        false -> 1.0
+    };
+    s.wide = format == "SQAG" || format == "SQAV";
+    s.permute = s.wide || format == "SQA3" || format == "SQAB" || format == "SQAP";
+}
+
+machine clip_name<'resource>(
+    path: @'resource[u8],
+    format: @[u8],
+    hero: bool,
+    index: u64
+) -> @'resource[u8] {
+    transition {
+        format == "SQAL" && index == 1 -> "PullBack",
+        format == "SQAL" -> "Reset",
+        format == "SQAP" && path == "Objects/Traps/Ram/" -> "Run",
+        format == "SQA3" || format == "SQAB" || format == "SQAG" -> {
+            transition {
+                index == 1 ->
+                    (
+                        match {
+                            path == "Entities/Helpers/EndianForest/Guano/" -> "Walk",
+                            format == "SQAG" -> "AttackDragon",
+                            path == "Entities/Enemies/EndianForest/Cyclops/" || path == "Entities/Enemies/EndianForest/OrcSwordsman/" || path == "Entities/Enemies/EndianForest/Ogre/" || path == "Entities/Enemies/EndianForest/GoblinWarriorPig/" || path == "Entities/Enemies/EndianForest/GoblinShaman/" || path == "Entities/Enemies/EndianForest/GoblinGruntBoar/" ->
+                                "AttackCast",
+                            path == "Entities/Enemies/EndianForest/OrcBomber/" -> "AttackDropTimeBomb",
+                            format == "SQAB" -> "AttackThrow",
+                            _ -> "ThrowItem"
+                        }
+                    ),
+                index == 2 -> "Attack",
+                index == 3 -> "Death",
+                path == "Entities/Enemies/EndianForest/OrcBomber/" -> "AttackThrow",
+                _ -> "ThrowItem"
+            }
+        },
+        index == 1 -> "Walk",
+        index == 2 && hero -> "Jump",
+        index == 2 -> "AttackCast",
+        index == 3 && hero -> "AttackOverworldPunch",
+        index == 3 -> "Death",
+        index == 4 -> "Swim",
+        index == 5 -> "SwimVertical",
+        index == 6 -> "AttackPunch",
+        _ -> "ThrowItem"
+    }
+}
+
+machine build_remaining(
+    s: @mutable Scratch,
+    out: @mutable [u8],
+    c: @mutable |d|::Canvas,
+    dir: u64,
+    length: u64,
+    path: @[u8],
+    format: @[u8],
+    hero: bool,
+    index: u64
+) -> bool
+    reaches |d|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    transition {
+        index == |animation|::clip_count(format) -> true,
+        index < 8 && clip(s, out, c, dir, length, clip_name(path, format, hero, index)) ->
+            build_remaining(s, out, c, dir, length, path, format, hero, index + 1),
+        _ -> false
+    }
+}
+
+machine upload_part(
+    canvas: @mutable |d|::Canvas,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32],
+    flipped: bool
+) -> |sprites|::SpriteHandle
+    reaches |d|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    mutable image: u64;
+    mutable width: u32;
+    mutable height: u32;
+    let opened: bool = |d|::Native::GdipLoadImageFromFile(@canvas.root, @mutable image) == 0 && |d|::Native::GdipGetImageWidth(image, @mutable width) == 0
+        && |d|::Native::GdipGetImageHeight(image, @mutable height) == 0;
+    let columns: u64 = width as u64;
+    let rows: u64 = height as u64;
+    let size: u64 = pixel_end(0, columns, rows);
+    let decoded: bool = opened && size > 0 && size <= 16777216 && pixels(@mutable canvas.pixels[..], 0, image, 0, 0, columns, rows, flipped);
+    let closed: bool = image == 0 || |d|::Native::GdipDisposeImage(image) == 0;
+    transition decoded && closed && columns <= 4096 && rows <= 4096 && size <= 16777216 {
+        true -> |sprites|::upload(arena, pool, columns as u16, rows as u16, @canvas.pixels[0..size]),
+        false -> (|sprites|::SpriteHandle { index: 0 })
+    }
+}
+
+machine load_parts(
+    scratch: @mutable Scratch,
+    rig: @mutable |animation|::Rig,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32],
+    canvas: @mutable |d|::Canvas,
+    directory: u64
+) -> bool
+    reaches |d|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let index: u64 = scratch.total;
+    transition {
+        index == scratch.count -> {
+            rig.count = index;
+            transition {
+                _ -> (index > 0)
+            }
+        },
+        index < 40 && scratch.parts[index].file < 128 -> {
+            let part: Part = scratch.parts[index];
+            let file: u64 = scratch.parts[index].file;
+            let shared: u64 = locate(scratch, file, 0, 0);
+            let sprite: |sprites|::SpriteHandle = match {
+                shared < 40 && rig.equipment[shared] == part.wand -> rig.sprites[shared],
+                image_path(scratch, canvas, directory, part, file) -> upload_part(canvas, arena, pool, scratch.flipped),
+                _ -> |sprites|::SpriteHandle { index: 0 }
+            };
+            rig.sprites[index] = sprite;
+            rig.equipment[index] = part.wand;
+            scratch.base[index] = file;
+            scratch.total = index + 1;
+            transition {
+                sprite.index > 0 -> load_parts(scratch, rig, arena, pool, canvas, directory),
+                _ -> false
+            }
+        },
+        _ -> false
+    }
+}
+
+public machine project_pose(
+    transform: Transform,
+    scale: f64,
+    flipped: bool
+) -> |animation|::Pose
+    terminates?
+{
+    let sign: f64 = match flipped {
+        true -> -1.0,
+        false -> 1.0
+    };
+    |animation|::Pose {
+        x: |floats|::F32::from_f64(transform.x * scale),
+        y: |floats|::F32::from_f64(transform.y * scale * sign),
+        sx: |floats|::F32::from_f64(transform.sx * scale),
+        sy: |floats|::F32::from_f64(transform.sy * scale),
+        angle: |floats|::F32::from_f64(degrees(transform.angle * sign)),
+        opacity: |floats|::F32::from_f64(transform.alpha * 255.0)
+    }
+}
+
+machine store_poses(
+    scratch: @mutable Scratch,
+    rig: @mutable |animation|::Rig,
+    clip_index: u64,
+    frame: u64,
+    index: u64,
+    seen: u64
+) -> bool
+    terminates?
+    requires clip_index < 8 && frame < 128
+{
+    transition {
+        index == scratch.total -> true,
+        index < 40 -> {
+            let part: Part = scratch.parts[index];
+            let first: bool = frame == rig.clips[clip_index].first;
+            let source: u64 = match {
+                !first -> rig.clips[clip_index].order[index] as u64,
+                scratch.permute -> locate(scratch, part.file, seen, 0),
+                _ -> index
+            };
+            transition source < 40 && scratch.base[source] == part.file && (seen & (1 << source)) == 0 && part.pose.alpha >= 0.0 && part.pose.alpha <= 1.0 {
+                true -> {
+                    rig.clips[clip_index].order[index] = (source % 40) as u8;
+                    rig.keys[frame].parts[index] = project_pose(part.pose, scratch.scale, scratch.flipped);
+                    transition {
+                        _ -> store_poses(scratch, rig, clip_index, frame, index + 1, seen | (1 << (source % 40)))
+                    }
+                },
+                false -> false
+            }
+        },
+        _ -> false
+    }
+}
+
+machine load_frames(
+    scratch: @mutable Scratch,
+    rig: @mutable |animation|::Rig,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32],
+    canvas: @mutable |d|::Canvas,
+    directory: u64,
+    clip_index: u64,
+    start: u64,
+    end: u64,
+    duration: u64,
+    previous: u64
+) -> bool
+    reaches |d|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+    requires clip_index < 8
+{
+    let key: |xml|::Span = |xml|::tag(@scratch.source[..], start, end, "<key ");
+    let frame: u64 = rig.used;
+    let first: bool = frame == rig.clips[clip_index].first;
+    transition {
+        key.start == end && !first && previous < 65535 -> {
+            let length: u64 = match duration > previous {
+                true -> duration,
+                false -> previous + 1
+            };
+            rig.clips[clip_index].length = |floats|::F32::from_u64(length);
+            rig.clips[clip_index].end = frame;
+            rig.clip_count = clip_index + 1;
+            transition {
+                _ -> true
+            }
+        },
+        key.start < end && frame < 128 -> {
+            let time: u64 = |xml|::integer(@scratch.source[..], key, " time=\"", 0);
+            let stop: u64 = |xml|::find(@scratch.source[..], key.end, end, "</key>");
+            scratch.count = 0;
+            transition stop < end && ((first && time == 0) || (!first && time > previous)) && collect(scratch, key.end, stop, 0, 0) && (scratch.total > 0
+                    || load_parts(scratch, rig, arena, pool, canvas, directory)) && scratch.count == scratch.total && store_poses(
+                    scratch,
+                    rig,
+                    clip_index,
+                    frame,
+                    0,
+                    0
+                ) {
+                true -> {
+                    rig.keys[frame].time = |floats|::F32::from_u64(time);
+                    rig.used = frame + 1;
+                    transition {
+                        _ -> load_frames(scratch, rig, arena, pool, canvas, directory, clip_index, stop, end, duration, time)
+                    }
+                },
+                false -> false
+            }
+        },
+        _ -> false
+    }
+}
+
+machine load_clips(
+    scratch: @mutable Scratch,
+    rig: @mutable |animation|::Rig,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32],
+    canvas: @mutable |d|::Canvas,
+    directory: u64,
+    length: u64,
+    path: @[u8],
+    format: @[u8],
+    name: @[u8]
+) -> bool
+    reaches |d|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let clip_index: u64 = rig.clip_count;
+    let node: |xml|::Span = find_animation(@scratch.source[..], 0, length, name);
+    let end: u64 = |xml|::find(@scratch.source[..], node.end, length, "</animation>");
+    let mainline_end: u64 = |xml|::find(@scratch.source[..], node.end, end, "</mainline>");
+    let duration: u64 = |xml|::integer(@scratch.source[..], node, " length=\"", 65536);
+    transition clip_index < 8 && mainline_end < end && end < length && duration < 65536 && timelines(scratch, mainline_end, end, 0) {
+        true -> {
+            rig.clips[clip_index].first = rig.used;
+            let next: u64 = clip_index + 1;
+            let hero: bool = scratch.hero;
+            transition {
+                !load_frames(scratch, rig, arena, pool, canvas, directory, clip_index, node.end, mainline_end, duration, 0) -> false,
+                next == |animation|::clip_count(format) -> true,
+                _ -> load_clips(scratch, rig, arena, pool, canvas, directory, length, path, format, clip_name(path, format, hero, next))
+            }
+        },
+        false -> false
+    }
+}
+
+public machine load(
+    scratch: @mutable Scratch,
+    rig: @mutable |animation|::Rig,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32],
+    canvas: @mutable |d|::Canvas,
+    path: @[u8],
+    format: @[u8],
+    initial_clip: @[u8],
+    hero: bool,
+    flipped: bool
+) -> bool
+    reaches |d|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let base: u64 = canvas.prefix;
+    configure(scratch, path, format, hero, flipped);
+    rig.count = 0;
+    rig.used = 0;
+    rig.clip_count = 0;
+    rig.wide = scratch.wide;
+    transition base < 1024 && path.length < 1024 && |animation|::clip_count(format) > 0 && |d|::append(@mutable canvas.root, base, path, 0) {
+        true -> {
+            let directory: u64 = base + path.length;
+            let length: u64 = read(scratch, canvas, directory);
+            let end: u64 = |xml|::find(@scratch.source[..], 0, length, "<entity ");
+            transition {
+                _ ->
+                    (end < length && index_files(@mutable scratch.catalog, @scratch.source[..], end) && load_clips(
+                        scratch,
+                        rig,
+                        arena,
+                        pool,
+                        canvas,
+                        directory,
+                        length,
+                        path,
+                        format,
+                        initial_clip
+                    ))
+            }
+        },
+        false -> false
     }
 }
