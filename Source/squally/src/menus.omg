@@ -2,133 +2,6 @@ use {squally_engine}/src/nodes/node_arena.omg as nodes;
 use {squally_engine}/src/rendering/sprites.omg;
 use {omega}/language/core/float/float_operations.omg as floats;
 
-data Button [copy] {
-    node: |nodes|::NodeHandle;
-    normal: |sprites|::SpriteHandle;
-    hover: |sprites|::SpriteHandle;
-    width: u16;
-    height: u16;
-    x: u16;
-    y: u16;
-}
-
-public data Menu {
-    save_select: bool;
-    buttons: [Button; 10];
-    empty: [Button; 3];
-    enabled: [bool; 3];
-    backdrop: |nodes|::NodeHandle;
-    dialog: |nodes|::NodeHandle;
-    prompts: [|sprites|::SpriteHandle; 4];
-    confirming: u64; // One-based slot number, zero while closed.
-    rows: [|sprites|::SpriteHandle; 3];
-    hovered: u64;
-    pressed: u64;
-}
-
-// The title has 14 layers and the selector has 11. Each has five
-// normal/hover pairs in the same order as its actions. SQS3 then adds
-// row variants (21-23), trash pairs (24-29), backdrop and dialog (30-31),
-// Cancel/Accept pairs (32-35) and alternate dialog textures (36-38).
-// Each record has little-endian u16 width, height, center X and center Y,
-// then width * height straight RGBA pixels. Centers use 1920x1080 Y-up.
-public machine load(menu: @mutable Menu, scene: @mutable |nodes|::NodeArena, arena: @mutable |sprites|::SpriteArena, pool: @mutable [u32], bytes: @[u8]) -> bool terminates? {
-    let tag: @[u8] = match menu.save_select { true -> "SQS3", false -> "SQT1" };
-    transition bytes.length >= 4 && @bytes[0..4] == tag {
-        true -> record(menu, scene, arena, pool, bytes, 4, 0),
-        false -> false
-    }
-
-    machine record(menu: @mutable Menu, scene: @mutable |nodes|::NodeArena, arena: @mutable |sprites|::SpriteArena, pool: @mutable [u32], bytes: @[u8], at: u64, n: u64) -> bool terminates? {
-        let records: u64 = match menu.save_select { true -> 39, false -> 24 };
-        transition {
-            n == records -> (at == bytes.length),
-            n < records && bytes.length >= 8 && at <= bytes.length - 8 && at < 33554432 -> header(menu, scene, arena, pool, bytes, at, n),
-            _ -> false
-        }
-    }
-
-    machine header(menu: @mutable Menu, scene: @mutable |nodes|::NodeArena, arena: @mutable |sprites|::SpriteArena, pool: @mutable [u32], bytes: @[u8], at: u64, n: u64) -> bool terminates?
-    requires n < 39 && bytes.length >= 8 && at <= bytes.length - 8 && at < 33554432 {
-        let w: u16 = (bytes[at] as u16) | ((bytes[at + 1] as u16) * 256);
-        let h: u16 = (bytes[at + 2] as u16) | ((bytes[at + 3] as u16) * 256);
-        let x: u16 = (bytes[at + 4] as u16) | ((bytes[at + 5] as u16) * 256);
-        let y: u16 = (bytes[at + 6] as u16) | ((bytes[at + 7] as u16) * 256);
-        let end: u64 = at + 8 + (w as u64) * (h as u64) * 4;
-        transition end <= bytes.length && end > at + 8 && x <= 1920 && y <= 1080 {
-            true -> {
-                let sprite: |sprites|::SpriteHandle = |sprites|::upload(arena, pool, w, h, @bytes[at + 8..end]);
-                transition sprite.index != 0 && attach(menu, scene, n, sprite, x, y, w, h) {
-                    true -> record(menu, scene, arena, pool, bytes, end, n + 1),
-                    false -> false
-                }
-            },
-            false -> false
-        }
-    }
-}
-
-machine attach(menu: @mutable Menu, scene: @mutable |nodes|::NodeArena, n: u64, sprite: |sprites|::SpriteHandle, x: u16, y: u16, w: u16, h: u16) -> bool
-requires n < 39 && y <= 1080 {
-    // Map the normal/hover pairs to button indices. Static art and
-    // alternate row or dialog textures have no button.
-    let pair: u64 = match {
-        !menu.save_select && n >= 14 -> n - 14,
-        menu.save_select && n >= 11 && n < 21 -> n - 11,
-        n >= 24 && n < 30 -> n - 14,
-        n >= 32 && n < 36 -> n - 16,
-        _ -> 20
-    };
-    transition {
-        menu.save_select && n >= 21 && n < 24 -> {
-            menu.rows[n - 21] = sprite;
-            transition { _ -> true }
-        },
-        n >= 36 -> {
-            menu.prompts[n - 35] = sprite;
-            transition { _ -> true }
-        },
-        pair < 20 && pair % 2 == 1 -> {
-            menu.buttons[pair / 2].hover = sprite;
-            transition { _ -> true }
-        },
-        _ -> {
-            mutable node: |nodes|::Node;
-            node.sprite = sprite;
-            node.opacity = match n >= 24 { true -> 0, false -> 255 };
-            node.sprite_scale = match n == 30 { true -> 1100.0, false -> 1.0 };
-            node.render_at_camera = true;
-            node.position.x = |floats|::F32::from_u16(x) * 0.5 - 480.0;
-            node.position.y = |floats|::F32::from_u16(y) * 0.5 - 270.0;
-            let handle: |nodes|::NodeHandle = |nodes|::insert(scene, node);
-            transition {
-                handle.index == 0 -> false,
-                n == 30 -> {
-                    menu.backdrop = handle;
-                    transition { _ -> true }
-                },
-                n == 31 -> {
-                    menu.dialog = handle;
-                    menu.prompts[0] = sprite;
-                    transition { _ -> true }
-                },
-                pair < 20 -> {
-                    let i: u64 = pair / 2;
-                    menu.buttons[i].node = handle;
-                    menu.buttons[i].normal = sprite;
-                    menu.buttons[i].width = w;
-                    menu.buttons[i].height = h;
-                    menu.buttons[i].x = x / 2;
-                    menu.buttons[i].y = 540 - (y / 2);
-                    transition { _ -> true }
-                },
-                _ -> true
-            }
-        }
-    }
-}
-// Zero means the pointer is outside all controls. Button numbers match
-// the normal/hover pairs in the pack, in the Rust title menu order.
 public data Action [copy] {
     case None;
     case SaveSelect;
@@ -143,33 +16,205 @@ public data Action [copy] {
     case Developer;
 }
 
-machine hit(menu: @Menu, x: u64, y: u64, i: u64) -> u64 terminates? {
-    let end: u64 = match menu.confirming != 0 { true -> 10, false -> 8 };
+public data ButtonArt [copy] {
+    normal: |sprites|::SpriteHandle;
+    hover: |sprites|::SpriteHandle;
+}
+
+data Button [copy] {
+    node: |nodes|::NodeHandle;
+    art: ButtonArt;
+    action: Action;
+    width: u16;
+    height: u16;
+    x: u16;
+    y: u16;
+}
+
+public data Menu {
+    tree: |nodes|::NodeHandle;
+    buttons: [Button; 10];
+    count: u64;
+    empty: ButtonArt;
+    occupied_row: ButtonArt;
+    unavailable: |sprites|::SpriteHandle;
+    slots: [u64; 3];
+    trash: [u64; 3];
+    enabled: [bool; 3];
+    backdrop: |nodes|::NodeHandle;
+    dialog: |nodes|::NodeHandle;
+    cancel_button: |nodes|::NodeHandle;
+    accept_button: |nodes|::NodeHandle;
+    prompts: [|sprites|::SpriteHandle; 3];
+    failed: |sprites|::SpriteHandle;
+    confirming: u64;
+    hovered: u64;
+    pressed: u64;
+}
+
+// C++ menu positions are screen-space centers with the origin at bottom left.
+public machine place(
+    scene: @mutable |nodes|::NodeArena,
+    sprite: |sprites|::SpriteHandle,
+    x: u16,
+    y: u16,
+    visible: bool
+) -> |nodes|::NodeHandle {
+    mutable node: |nodes|::Node;
+    node.sprite = sprite;
+    node.opacity = match visible {
+        true -> 255,
+        false -> 0
+    };
+    node.sprite_scale = 1.0;
+    node.render_at_camera = true;
+    node.position.x = |floats|::F32::from_u16(x) * 0.5 - 480.0;
+    node.position.y = |floats|::F32::from_u16(y) * 0.5 - 270.0;
     transition {
-        i >= end || i >= 10 || x >= 960 || y >= 540 -> 0,
-        i >= 5 && i < 8 && !menu.enabled[i - 5] -> hit(menu, x, y, i + 1),
+        sprite.index == 0 -> (|nodes|::NodeHandle { index: 0 }),
+        _ -> |nodes|::insert(scene, node)
+    }
+}
+
+machine dialog_control(
+    action: Action
+) -> bool {
+    action in Action::Cancel || action in Action::Accept
+}
+
+public machine add_button(
+    menu: @mutable Menu,
+    scene: @mutable |nodes|::NodeArena,
+    arena: @|sprites|::SpriteArena,
+    art: ButtonArt,
+    x: u16,
+    y: u16,
+    action: Action
+) -> bool {
+    let index: u64 = menu.count;
+    let normal: u64 = art.normal.index;
+    let visible: bool = !dialog_control(action) && !(action in Action::Delete);
+    transition index < 10 && normal > 0 && normal < 4096 && normal <= arena.count && art.hover.index > 0 && art.hover.index <= arena.count && y <= 1080 {
+        true -> {
+            let handle: |nodes|::NodeHandle = place(scene, art.normal, x, y, visible);
+            menu.buttons[index] = Button {
+                node: handle,
+                art: art,
+                action: action,
+                width: arena.sprites[normal].width,
+                height: arena.sprites[normal].height,
+                x: x / 2,
+                y: 540 - y / 2
+            };
+            menu.count = index + 1;
+            transition {
+                handle.index == 0 -> false,
+                _ -> register(menu, index, handle, action)
+            }
+        },
+        false -> false
+    }
+
+    machine register(
+        menu: @mutable Menu,
+        index: u64,
+        handle: |nodes|::NodeHandle,
+        action: Action
+    ) -> bool {
+        transition action {
+            Action::Slot { profile } -> {
+                transition profile < 3 {
+                    true -> {
+                        menu.slots[profile] = index;
+                        transition {
+                            _ -> true
+                        }
+                    },
+                    false -> false
+                }
+            },
+            Action::Delete { profile } -> {
+                transition profile < 3 {
+                    true -> {
+                        menu.trash[profile] = index;
+                        transition {
+                            _ -> true
+                        }
+                    },
+                    false -> false
+                }
+            },
+            Action::Cancel -> {
+                menu.cancel_button = handle;
+                transition {
+                    _ -> true
+                }
+            },
+            Action::Accept -> {
+                menu.accept_button = handle;
+                transition {
+                    _ -> true
+                }
+            },
+            _ -> true
+        }
+    }
+}
+
+machine active(
+    menu: @Menu,
+    action: Action
+) -> bool {
+    transition {
+        menu.confirming != 0 -> dialog_control(action),
+        dialog_control(action) -> false,
         _ -> {
-            let cx: u64 = menu.buttons[i].x as u64;
-            let cy: u64 = menu.buttons[i].y as u64;
-            let w: u64 = menu.buttons[i].width as u64;
-            let h: u64 = menu.buttons[i].height as u64;
-            transition x + w / 2 >= cx && x < cx + (w + 1) / 2 && y + h / 2 >= cy && y < cy + (h + 1) / 2 {
-                true -> (i + 1),
-                false -> hit(menu, x, y, i + 1)
+            transition action {
+                Action::Delete { profile } -> (profile < 3 && menu.enabled[profile]),
+                _ -> true
             }
         }
     }
 }
 
-machine highlight(menu: @Menu, scene: @mutable |nodes|::NodeArena, id: u64, on: bool) {
+machine hit(
+    menu: @Menu,
+    x: u64,
+    y: u64,
+    index: u64
+) -> u64
+    terminates?
+{
+    transition {
+        index >= menu.count || index >= 10 || x >= 960 || y >= 540 -> 0,
+        !active(menu, menu.buttons[index].action) -> hit(menu, x, y, index + 1),
+        _ -> {
+            let center_x: u64 = menu.buttons[index].x as u64;
+            let center_y: u64 = menu.buttons[index].y as u64;
+            let width: u64 = menu.buttons[index].width as u64;
+            let height: u64 = menu.buttons[index].height as u64;
+            transition x + width / 2 >= center_x && x < center_x + (width + 1) / 2 && y + height / 2 >= center_y && y < center_y + (height + 1) / 2 {
+                true -> (index + 1),
+                false -> hit(menu, x, y, index + 1)
+            }
+        }
+    }
+}
+
+machine highlight(
+    menu: @Menu,
+    scene: @mutable |nodes|::NodeArena,
+    id: u64,
+    on: bool
+) {
     transition id > 0 && id <= 10 {
         true -> {
             let index: u64 = menu.buttons[id - 1].node.index;
             transition index > 0 && index <= scene.count && index < 4096 {
                 true -> {
                     scene.nodes[index].sprite = match on {
-                        true -> menu.buttons[id - 1].hover,
-                        false -> menu.buttons[id - 1].normal
+                        true -> menu.buttons[id - 1].art.hover,
+                        false -> menu.buttons[id - 1].art.normal
                     };
                 },
                 false -> {}
@@ -179,22 +224,32 @@ machine highlight(menu: @Menu, scene: @mutable |nodes|::NodeArena, id: u64, on: 
     }
 }
 
-public machine pointer(menu: @mutable Menu, scene: @mutable |nodes|::NodeArena, x: u64, y: u64, down: bool, up: bool) -> Action terminates? {
-    let first: u64 = match menu.confirming != 0 { true -> 8, false -> 0 };
-    let id: u64 = hit(menu, x, y, first);
+public machine pointer(
+    menu: @mutable Menu,
+    scene: @mutable |nodes|::NodeArena,
+    x: u64,
+    y: u64,
+    down: bool,
+    up: bool
+) -> Action
+    terminates?
+{
+    let id: u64 = hit(menu, x, y, 0);
     highlight(menu, scene, menu.hovered, false);
     highlight(menu, scene, id, true);
     menu.hovered = id;
     transition {
         down -> {
             menu.pressed = id;
-            transition { _ -> Action::None }
+            transition {
+                _ -> Action::None
+            }
         },
         up -> {
             let old: u64 = menu.pressed;
             menu.pressed = 0;
-            transition old == id {
-                true -> action(id, menu.save_select),
+            transition old == id && id > 0 && id <= 10 {
+                true -> menu.buttons[id - 1].action,
                 false -> Action::None
             }
         },
@@ -202,102 +257,120 @@ public machine pointer(menu: @mutable Menu, scene: @mutable |nodes|::NodeArena, 
     }
 }
 
-machine action(id: u64, save_select: bool) -> Action {
-    transition save_select {
-        true -> {
-            transition {
-                id >= 1 && id <= 3 -> Action::Slot { profile: id - 1 },
-                id == 4 || id == 5 -> Action::Title,
-                id >= 6 && id <= 8 -> Action::Delete { profile: id - 6 },
-                id == 9 -> Action::Cancel,
-                id == 10 -> Action::Accept,
-                _ -> Action::None
-            }
-        },
-        false -> title_action(id)
-    }
-}
-
-machine title_action(id: u64) -> Action {
-    transition id {
-        1 -> Action::SaveSelect,
-        2 -> Action::Tutorials,
-        3 -> Action::Options,
-        4 -> Action::Exit,
-        5 -> Action::Developer,
-        _ -> Action::None
-    }
-}
-
-public machine reset(menu: @mutable Menu, scene: @mutable |nodes|::NodeArena) {
+public machine reset(
+    menu: @mutable Menu,
+    scene: @mutable |nodes|::NodeArena
+) {
     highlight(menu, scene, menu.hovered, false);
     menu.hovered = 0;
     menu.pressed = 0;
 }
 
-public machine occupied(menu: @mutable Menu, scene: @mutable |nodes|::NodeArena, profile: u64, unavailable: bool) {
-    transition profile < 3 && menu.save_select {
+machine update_slot(
+    menu: @mutable Menu,
+    scene: @mutable |nodes|::NodeArena,
+    profile: u64,
+    art: ButtonArt,
+    deletable: bool
+) {
+    transition profile < 3 && menu.slots[profile] < 10 && menu.trash[profile] < 10 {
         true -> {
-            remember(menu, profile);
-            menu.enabled[profile] = !unavailable;
-            show(scene, menu.buttons[profile + 5].node, !unavailable);
-            menu.buttons[profile].normal = match unavailable { true -> menu.rows[2], false -> menu.rows[0] };
-            menu.buttons[profile].hover = match unavailable { true -> menu.rows[2], false -> menu.rows[1] };
-            highlight(menu, scene, profile + 1, menu.hovered == profile + 1);
+            let slot: u64 = menu.slots[profile];
+            let trash: u64 = menu.trash[profile];
+            transition slot < 10 && trash < 10 {
+                true -> {
+                    menu.enabled[profile] = deletable;
+                    menu.buttons[slot].art = art;
+                    show(scene, menu.buttons[trash].node, deletable);
+                    highlight(menu, scene, slot + 1, menu.hovered == slot + 1);
+                },
+                false -> {}
+            }
         },
         false -> {}
     }
 }
 
-machine remember(menu: @mutable Menu, profile: u64)
-requires profile < 3 {
-    transition menu.empty[profile].node.index == 0 {
-        true -> { menu.empty[profile] = menu.buttons[profile]; },
+public machine occupied(
+    menu: @mutable Menu,
+    scene: @mutable |nodes|::NodeArena,
+    profile: u64,
+    unavailable: bool
+) {
+    let art: ButtonArt = match unavailable {
+        true -> ButtonArt { normal: menu.unavailable, hover: menu.unavailable },
+        false -> menu.occupied_row
+    };
+    update_slot(menu, scene, profile, art, !unavailable);
+}
+
+machine show(
+    scene: @mutable |nodes|::NodeArena,
+    node: |nodes|::NodeHandle,
+    visible: bool
+) {
+    let index: u64 = node.index;
+    transition index > 0 && index < 4096 && index <= scene.count {
+        true -> {
+            scene.nodes[index].opacity = match visible {
+                true -> 255,
+                false -> 0
+            };
+        },
         false -> {}
     }
 }
 
-machine show(scene: @mutable |nodes|::NodeArena, node: |nodes|::NodeHandle, visible: bool) {
-    let i: u64 = node.index;
-    transition i > 0 && i < 4096 && i <= scene.count {
-        true -> { scene.nodes[i].opacity = match visible { true -> 255, false -> 0 }; },
-        false -> {}
-    }
-}
-
-machine modal(menu: @mutable Menu, scene: @mutable |nodes|::NodeArena, visible: bool) {
+machine modal(
+    menu: @mutable Menu,
+    scene: @mutable |nodes|::NodeArena,
+    visible: bool
+) {
     reset(menu, scene);
     show(scene, menu.backdrop, visible);
     show(scene, menu.dialog, visible);
-    show(scene, menu.buttons[8].node, visible);
-    show(scene, menu.buttons[9].node, visible);
+    show(scene, menu.cancel_button, visible);
+    show(scene, menu.accept_button, visible);
 }
 
-public machine confirm(menu: @mutable Menu, scene: @mutable |nodes|::NodeArena, profile: u64, failed: bool) {
-    let i: u64 = menu.dialog.index;
-    transition profile < 3 && menu.enabled[profile] && i > 0 && i <= scene.count && i < 4096 {
+public machine confirm(
+    menu: @mutable Menu,
+    scene: @mutable |nodes|::NodeArena,
+    profile: u64,
+    failed: bool
+) {
+    let index: u64 = menu.dialog.index;
+    transition profile < 3 && menu.enabled[profile] && index > 0 && index <= scene.count && index < 4096 {
         true -> {
             menu.confirming = profile + 1;
-            scene.nodes[i].sprite = match failed { true -> menu.prompts[3], false -> menu.prompts[profile] };
+            scene.nodes[index].sprite = match failed {
+                true -> menu.failed,
+                false -> menu.prompts[profile]
+            };
             modal(menu, scene, true);
         },
         false -> {}
     }
 }
 
-public machine cancel(menu: @mutable Menu, scene: @mutable |nodes|::NodeArena) {
+public machine cancel(
+    menu: @mutable Menu,
+    scene: @mutable |nodes|::NodeArena
+) {
     menu.confirming = 0;
     modal(menu, scene, false);
 }
 
-public machine deleted(menu: @mutable Menu, scene: @mutable |nodes|::NodeArena, profile: u64) {
+public machine deleted(
+    menu: @mutable Menu,
+    scene: @mutable |nodes|::NodeArena,
+    profile: u64
+) {
     transition profile < 3 && menu.confirming == profile + 1 && menu.enabled[profile] {
         true -> {
             cancel(menu, scene);
-            menu.enabled[profile] = false;
-            show(scene, menu.buttons[profile + 5].node, false);
-            menu.buttons[profile] = menu.empty[profile];
-            highlight(menu, scene, profile + 1, false);
+            let art: ButtonArt = menu.empty;
+            update_slot(menu, scene, profile, art, false);
         },
         false -> {}
     }

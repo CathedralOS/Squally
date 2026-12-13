@@ -35,16 +35,12 @@ git clone git@github.com:CathedralOS/Squally.git
 cd Squally
 ```
 
-Copy `Resources/Private` into the checkout as described below. If you already have a complete resource tree, you can set `SQUALLY_RESOURCES` to its `Resources` directory instead. The forest packer also needs `Data/Strings` alongside that directory.
+Copy `Resources/Private` into the checkout as described below. To use an existing resource tree, set `SQUALLY_RESOURCES` to its `Resources` directory. The game reads `Data/Strings` from the same parent directory as `Resources`.
 
-Build the game, pack the menus and maps, then launch from the game’s build directory.
+Build Squally and launch it from the build directory.
 
 ```sh
 omega build Source/squally/build.omg
-omega build Source/tools/menus/build.omg
-./Source/tools/menus/build/omega-program.exe
-omega build Source/tools/forest/build.omg
-./Source/tools/forest/build/omega-program.exe
 cd Source/squally/build
 ./omega-program.exe
 ```
