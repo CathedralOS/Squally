@@ -429,6 +429,16 @@ the palace resumes at Marcel’s first line. Advance through his last
 line to receive the Wind Spellbook and the objective to head north.
 Returning to Liana afterward repeats her shopping reminder.
 
+Once you have the book, press G on a map with wind columns. Left and
+Right adjust the horizontal speed. Up and Down adjust the vertical
+speed. Each axis accepts −1, 0 or 1. Press 0 to stop both axes, Enter
+to apply the values for 12 seconds or Escape to cancel. The editor
+starts with the original downward example. Reopening it during an
+edit shows the active values. The override affects the current map’s
+columns and clears when the map reloads. The game keeps the spellbook
+in your save. The two displayed instructions control the simulation
+through these fixed values.
+
 Press V at the next crossing east of the Bard to reach the uphill road.
 Chiron stops you at the gate until you speak with Queen Liana. Space
 or Enter dismisses his warning. After the audience, walk right through
@@ -1045,7 +1055,7 @@ in the cage. Earlier formats start with Grogg alive.
 
 The lower wind tunnel, drops from the upper street, the seagull puzzle,
 the rest of Sullen Forest, the northern gate, quick warp to the guild,
-the palace’s other exits, wind editing, foreground cells with
+the palace’s other exits, foreground cells with
 depth fading, deck editing, general inventory and other pickpocket
 targets are pending.
 Combat takes place at the encounter point. Enemy patrols and loot for earlier encounters are pending.
@@ -1118,7 +1128,7 @@ audio, inventory and other menu destinations are pending.
 
 The Omega tests cover profile selection, map decoding, slopes, jump and
 landing, camera bounds, respawn, save validation, clip changes, looping,
-rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 348 scenarios.
+rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 350 scenarios.
 A nonzero exit identifies the failed trip. Codes 1000–1005 indicate a setup,
 startup probe or cleanup failure. Each run uses
 isolated packs and saves. It exercises menu paths, slot isolation, restoration across launches,
@@ -1258,7 +1268,9 @@ check the palace path and return door across restarts. Trips 344–348
 return to Liana and stop after her thank-you line. Reloading keeps the
 hat and starts Marcel’s warning. The runner interrupts the last line,
 then finishes the conversation after another restart and checks that
-the spellbook persists and movement resumes.
+the spellbook persists and movement resumes. Trips 349–350 redirect a
+town downdraft east, reload the same spot and cancel a second edit.
+Only the first trip should move Squally sideways.
 Temple road trips test dialogue movement locks, stone activation, autosave
 and local recall after a restart. The rear passage trips check both
 bridge endpoints, the IOU autosave, reloading and recall across layers.
