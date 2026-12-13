@@ -4,10 +4,13 @@ use src/Entities/Platformer/StatsTables/StatsTables.omg as stats;
 use src/Objects/Platformer/ItemPools/DropPools/EndianForest/DropPoolEFGrogg.omg as boss_pool;
 use src/hacker_mode.omg as ui;
 
-public const PANEL_COUNT: u64 = 17;
+public const PANEL_COUNT: u64 = 21;
+// Tier2::item stores health and mana immediately after the 16 material bits.
+const RUINS_HEALTH: u32 = 65536;
+const RUINS_MANA: u32 = 131072;
 
 public data Hud {
-    images: [|sprites|::SpriteHandle; 17];
+    images: [|sprites|::SpriteHandle; 21];
     loaded: u64;
     x: f32;
     y: f32;
@@ -26,6 +29,10 @@ public data State {
 // Each chest can supply one of each potion. Keep the opened marker and
 // every other item intact when consuming one copy.
 public data Stock [copy] {
+    ruins_water_chest: u32;
+    ruins_back_chest: u32;
+    helper: bool;
+    timeline: bool;
     rear: u16;
     island: u16;
     temple: u16;
@@ -118,9 +125,34 @@ public machine count(
         true -> e + 1,
         false -> e
     };
-    match |boss_pool|::potion(stock.gorgon) == bit {
+    let with_gorgon: u64 = match |boss_pool|::potion(stock.gorgon) == bit {
         true -> with_grogg + 1,
         false -> with_grogg
+    };
+    let ruins_bit: u32 = match mana {
+        true -> RUINS_MANA,
+        false -> RUINS_HEALTH
+    };
+    let water: u64 = match (stock.ruins_water_chest & ruins_bit) != 0 {
+        true -> 1,
+        false -> 0
+    };
+    let back: u64 = match (stock.ruins_back_chest & ruins_bit) != 0 {
+        true -> 1,
+        false -> 0
+    };
+    with_gorgon + water + back
+}
+
+machine maximum(
+    stock: Stock
+) -> |stats|::Vitals {
+    match stock.helper {
+        true -> |stats|::guano(stock.rank),
+        false -> |stats|::Vitals {
+                health: |stats|::health(stock.rank),
+                mana: |stats|::mana(stock.rank)
+            }
     }
 }
 
@@ -130,8 +162,56 @@ machine message(
 ) -> u64 {
     match {
         count(stock, mana) == 0 -> 5,
-        (mana && stock.mp >= |stats|::mana(stock.rank)) || (!mana && stock.hp >= |stats|::health(stock.rank)) -> 6,
+        (mana && stock.mp >= maximum(stock).mana) || (!mana && stock.hp >= maximum(stock).health) -> 6,
         _ -> 4
+    }
+}
+
+public machine consume(
+    stock: Stock,
+    mana: bool
+) -> Stock {
+    let bit: u16 = match mana {
+        true -> 2048,
+        false -> 1024
+    };
+    let ruins_bit: u32 = match mana {
+        true -> RUINS_MANA,
+        false -> RUINS_HEALTH
+    };
+    mutable result: Stock = stock;
+    match {
+        (stock.rear & bit) != 0 -> {
+            result.rear = stock.rear & (65535 - bit);
+        },
+        (stock.island & bit) != 0 -> {
+            result.island = stock.island & (65535 - bit);
+        },
+        (stock.temple & bit) != 0 -> {
+            result.temple = stock.temple & (65535 - bit);
+        },
+        (stock.gallery & bit) != 0 -> {
+            result.gallery = stock.gallery & (65535 - bit);
+        },
+        (stock.lake & bit) != 0 -> {
+            result.lake = stock.lake & (65535 - bit);
+        },
+        |boss_pool|::potion(stock.grogg) == bit -> {
+            result.grogg = stock.grogg & 7;
+        },
+        |boss_pool|::potion(stock.gorgon) == bit -> {
+            result.gorgon = stock.gorgon & 7;
+        },
+        (stock.ruins_water_chest & ruins_bit) != 0 -> {
+            result.ruins_water_chest = stock.ruins_water_chest & (4294967295u32 - ruins_bit);
+        },
+        (stock.ruins_back_chest & ruins_bit) != 0 -> {
+            result.ruins_back_chest = stock.ruins_back_chest & (4294967295u32 - ruins_bit);
+        },
+        _ -> {}
+    };
+    transition {
+        _ -> result
     }
 }
 
@@ -139,43 +219,9 @@ machine drink(
     s: @mutable State,
     stock: Stock
 ) -> Stock {
-    let bit: u16 = match s.mana {
-        true -> 2048,
-        false -> 1024
-    };
-    mutable result: Stock = stock;
     transition s.open && (s.unlocked || s.combat) && stock.hp > 0 && message(stock, s.mana) == 4 {
         true -> {
-            let rear: bool = (stock.rear & bit) != 0;
-            result.rear = match rear {
-                true -> stock.rear & (65535 - bit),
-                false -> stock.rear
-            };
-            result.island = match rear {
-                true -> stock.island,
-                false -> stock.island & (65535 - bit)
-            };
-            result.temple = match rear || (stock.island & bit) != 0 {
-                true -> stock.temple,
-                false -> stock.temple & (65535 - bit)
-            };
-            result.gallery = match rear || (stock.island & bit) != 0 || (stock.temple & bit) != 0 {
-                true -> stock.gallery,
-                false -> stock.gallery & (65535 - bit)
-            };
-            result.lake = match ((stock.rear | stock.island | stock.temple | stock.gallery) & bit) != 0 {
-                true -> stock.lake,
-                false -> stock.lake & (65535 - bit)
-            };
-            result.grogg = match ((stock.rear | stock.island | stock.temple | stock.gallery | stock.lake) & bit) == 0 && |boss_pool|::potion(stock.grogg) == bit {
-                true -> stock.grogg & 7,
-                false -> stock.grogg
-            };
-            result.gorgon = match ((stock.rear | stock.island | stock.temple | stock.gallery | stock.lake) & bit) == 0 && |boss_pool|::potion(stock.grogg) != bit
-                    && |boss_pool|::potion(stock.gorgon) == bit {
-                true -> stock.gorgon & 7,
-                false -> stock.gorgon
-            };
+            mutable result: Stock = consume(stock, s.mana);
             result.hp = match s.mana || s.combat {
                 true -> stock.hp,
                 false -> |potion|::heal(stock.hp, stock.rank)
@@ -262,9 +308,11 @@ public machine draw(
 )
     terminates?
 {
-    let button: u64 = match s.hover || s.open {
-        true -> 1,
-        false -> 0
+    let button: u64 = match {
+        stock.timeline && (s.hover || s.open) -> 18,
+        stock.timeline -> 17,
+        s.hover || s.open -> 1,
+        _ -> 0
     };
     |ui|::draw(
         pixels,
@@ -277,7 +325,8 @@ public machine draw(
             false -> 84
         }
     );
-    transition s.open && stock.hp <= |stats|::health(stock.rank) && stock.mp <= |stats|::mana(stock.rank) {
+    let limits: |stats|::Vitals = maximum(stock);
+    transition s.open && stock.hp <= limits.health && stock.mp <= limits.mana {
         true -> {
             let selected: i32 = match s.mana {
                 true -> 276,
@@ -291,7 +340,7 @@ public machine draw(
                 pixels,
                 arena,
                 pool,
-                hud.images[match { stock.rank >= 5 && combat -> 16, stock.rank >= 5 -> 15, stock.rank >= 4 && combat -> 14, stock.rank >= 4 -> 13, stock.rank >= 3 && combat -> 12, stock.rank >= 3 -> 11, combat -> 8, _ -> 2 }],
+                hud.images[match { stock.timeline && stock.helper -> 20, stock.timeline -> 19, stock.rank >= 5 && combat -> 16, stock.rank >= 5 -> 15, stock.rank >= 4 && combat -> 14, stock.rank >= 4 -> 13, stock.rank >= 3 && combat -> 12, stock.rank >= 3 -> 11, combat -> 8, _ -> 2 }],
                 270,
                 140
             );
@@ -324,6 +373,26 @@ public machine draw(
                 504,
                 290
             );
+            match stock.timeline {
+                true -> {
+                    digit(digits, pixels, arena, pool, (limits.health / 10) as u64, 554, 214);
+                    digit(digits, pixels, arena, pool, (limits.health % 10) as u64, 571, 214);
+                    digit(
+                        digits,
+                        pixels,
+                        arena,
+                        pool,
+                        match limits.mana >= 10 {
+                            true -> 1,
+                            false -> 10
+                        },
+                        554,
+                        290
+                    );
+                    digit(digits, pixels, arena, pool, (limits.mana % 10) as u64, 571, 290);
+                },
+                false -> {}
+            };
             transition status < 8 {
                 true -> |ui|::draw(pixels, arena, pool, hud.images[status], 290, 354),
                 false -> {}

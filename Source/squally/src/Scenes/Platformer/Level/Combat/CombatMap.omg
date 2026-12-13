@@ -20,10 +20,13 @@ public data Scenery [copy] {
     torch: bool;
 }
 
+use src/Scenes/Platformer/Inventory/Items/Consumables/ThrowPotion.omg as potion;
 public data Formation {
+    bottles: [|sprites|::SpriteHandle; 2];
     desert: bool;
     tigress: bool;
     tiger_man: bool;
+    lion_man: bool;
     first_strike: bool;
     arrow: |sprites|::SpriteHandle;
     defend_aura: |sprites|::SpriteHandle;
@@ -119,6 +122,7 @@ machine select_pair(
             f.gorgon = false;
             f.tigress = tigress;
             f.tiger_man = tiger_man;
+            f.lion_man = false;
             f.first_strike = first_strike;
             f.points[2].source = leader;
             f.points[3].source = ally;
@@ -129,10 +133,27 @@ machine select_pair(
     }
 }
 
+public machine select_lions(
+    f: @mutable Formation,
+    leader: u16,
+    ally: u16,
+    second_ally: u16,
+    first_strike: bool
+) {
+    transition !f.engaged && leader != 0 && ally != 0 && second_ally != 0 && leader != ally && second_ally != leader && second_ally != ally {
+        true -> {
+            select_pair(f, false, false, leader, ally, first_strike);
+            f.lion_man = true;
+            f.points[4].source = second_ally;
+        },
+        false -> {}
+    }
+}
+
 public machine complete(
     f: @Formation
 ) -> bool {
-    match f.desert {
+    match f.desert && !f.lion_man {
         true -> f.count == 4 && f.points[0].bound && f.points[1].bound && f.points[2].bound && f.points[3].bound,
         false -> f.count == 5
     }
@@ -164,6 +185,7 @@ public machine engage(
             };
             f.helper_present = joined;
             match {
+                f.lion_man -> |timeline|::start_lions(@mutable f.timeline, rank, f.first_strike),
                 f.tiger_man -> |timeline|::start_tiger(@mutable f.timeline, rank, f.first_strike),
                 f.desert -> |timeline|::start_desert(@mutable f.timeline, rank, f.tigress, f.first_strike),
                 f.gorgon -> |timeline|::start_gorgon(@mutable f.timeline, rank),
@@ -224,6 +246,35 @@ public machine advance(
     };
 }
 
+public machine can_throw(
+    f: @Formation,
+    target: u64,
+    mana: bool,
+    available: u64
+) -> bool {
+    f.engaged && |timeline|::can_throw(@f.timeline, @f.fighters, target, mana, available)
+}
+
+public machine throw_potion(
+    f: @mutable Formation,
+    target: u64,
+    mana: bool,
+    bottle: |sprites|::SpriteHandle,
+    available: u64
+) -> bool {
+    let actor: u64 = f.timeline.actor;
+    transition actor < 2 && bottle.index > 0 && can_throw(f, target, mana, available) {
+        true -> {
+            f.bottles[actor] = bottle;
+            |timeline|::throw_potion(@mutable f.timeline, target, mana);
+            transition {
+                _ -> true
+            }
+        },
+        false -> false
+    }
+}
+
 // ThrowFlamingWeapon uses 0.5 seconds per 256 world units, fireballs 0.3,
 // including the depth difference between the two spawn platforms.
 public machine tick(
@@ -239,8 +290,19 @@ public machine tick(
         true -> {
             let action: |timeline|::Cast = f.timeline.entries[i].action;
             let j: u64 = action.target;
-            transition action.launch > 0.0 && j < 5 {
-                true -> {
+            transition {
+                i < 2 && j < 2 && i != j && |timeline|::throwing(action) -> {
+                    let dx: f32 = f.points[j].x - f.points[i].x;
+                    let dy: f32 = f.points[j].floor - f.points[i].floor;
+                    let dz: f32 = f.points[j].depth - f.points[i].depth;
+                    let flight: f32 = |math|::sqrt_f32(dx * dx + dy * dy + dz * dz) * |potion|::SECONDS_PER_256 / 256.0;
+                    f.timeline.entries[i].action.impact = |potion|::RELEASE + match {
+                        flight > |potion|::RECOVERY -> |potion|::RECOVERY,
+                        flight > 0.0 -> flight,
+                        _ -> |potion|::FLIGHT
+                    };
+                },
+                action.launch > 0.0 && j < 5 -> {
                     let a: Spawn = f.points[i];
                     let b: Spawn = f.points[j];
                     let dx: f32 = b.x - a.x + 96.0;
@@ -265,7 +327,7 @@ public machine tick(
                         false -> action.recover
                     };
                 },
-                false -> {}
+                _ -> {}
             }
         },
         false -> {}
