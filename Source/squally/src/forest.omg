@@ -4,6 +4,7 @@ use src/Objects/Platformer/ItemPools/DropPools/EndianForest/DropPoolEFGrogg.omg 
 use src/Objects/Platformer/Liquids/Water.omg as water;
 use src/Objects/Platformer/Interactables/HexusShrine/HexusShrine.omg as shrine;
 use src/Objects/Platformer/Interactables/Lights/Torch.omg as torch;
+use src/Objects/Platformer/Interactables/Puzzles/LogicPuzzleController.omg as logic;
 use src/Objects/Platformer/Physics/Lifts/CartLift.omg as lifts;
 use src/Objects/Platformer/Physics/Wind/Wind.omg as wind;
 use src/Scenes/Platformer/Inventory/Items/Consumables/ThrowPotion.omg as potion;
@@ -86,6 +87,7 @@ public data Resident {
 }
 
 public data Level {
+    puzzle: |logic|::Puzzle;
     cart: |lifts|::CartLift;
     arrival: |arrival|::State;
     guard: |exit_guard|::State;
@@ -563,6 +565,8 @@ public machine load(
                     _ -> record(level, catalog, arena, pool, bytes, at + 14)
                 }
             },
+            kind == 148 && |logic|::describe(@mutable level.puzzle, w, h, word(bytes, at + 6), |floats|::F32::from_u16(word(bytes, at + 8))) ->
+                record(level, catalog, arena, pool, bytes, at + 14),
             kind == 146 && level.cart.travel == 0.0 && w > 96 && h > 0 -> {
                 // CartLift pads each end of the track by 48 world units.
                 level.cart.travel = |floats|::F32::from_u16(w) - 96.0;
@@ -920,6 +924,7 @@ machine spawn(
     terminates?
 {
     transition {
+        kind >= 149 && kind <= 155 -> |logic|::image(@mutable level.puzzle, @mutable level.scene, node, kind),
         kind == 147 -> |lifts|::bind(@mutable level.cart, @mutable level.scene, node, level.width, level.height),
         kind == 143 -> |tornado|::image(@mutable level.shrine_gate, node.sprite),
         kind == 142 -> |gusts|::image(@mutable level.wind.panels, node.sprite),
@@ -1351,6 +1356,7 @@ public machine load_profile(
 )
     terminates?
 {
+    |logic|::tick(@mutable level.puzzle, @mutable level.scene, 0.0, true);
     |lifts|::reset(@mutable level.cart);
     |training|::reset(@mutable level.battle, won);
     shaman_gate(level);
@@ -1546,7 +1552,7 @@ public machine tick(
             |interactions|::update(@mutable level.objects, @mutable level.scene, idle, dt, false);
             debris_physics(level, dt);
         },
-        level.greeting.page != 0 -> {},
+        level.greeting.page != 0 || level.puzzle.page != 0 -> {},
         level.battle.active -> {
             |training|::tick(@mutable level.battle, dt);
             shaman_gate(level);
@@ -1939,6 +1945,7 @@ machine move_player(
 )
     terminates?
 {
+    |logic|::tick(@mutable level.puzzle, @mutable level.scene, dt, false);
     waves(level, dt, 0);
     let dx: f32 = match level.encounter.active || level.left == level.right {
         true -> 0.0,
@@ -1967,7 +1974,8 @@ machine move_player(
     };
     |wind|::drift(@mutable level.wind, level.position.x, level.position.y, dt);
     let target: f32 = clamp(level.position.x + (dx + level.wind.drift) * dt, 64.0, limit - 64.0);
-    let wanted: f32 = |logs|::side(@level.corridor.logs, level.position.x, target, level.position.y, 0);
+    let gate: f32 = |logic|::side(@level.puzzle, level.position.x, target, level.position.y - 176.0, 0);
+    let wanted: f32 = |logs|::side(@level.corridor.logs, level.position.x, gate, level.position.y, 0);
     let next: f32 = |exit_guard|::contact(@mutable level.guard, level.position.x, wanted, level.position.y, dt);
     // A walker can step up 48 units. A rising jump must clear the lip
     // before a one-way tread can become its floor and cancel its velocity.
@@ -2020,7 +2028,8 @@ machine move_player(
         on_top -> platform (level, x, 0) + 176.0,
         _ -> ground(level, x) + 176.0
     };
-    let ledge: f32 = |temple|::floor(@level.temple_frames, x, level.position.y - 176.0, base_floor - 176.0, 0);
+    let tread: f32 = |logic|::floor(@level.puzzle, x, base_floor - 176.0, 0);
+    let ledge: f32 = |temple|::floor(@level.temple_frames, x, level.position.y - 176.0, tread, 0);
     let support: f32 = |lifts|::advance(@mutable level.cart, @mutable level.scene, dt, x, level.position.y - 176.0, ledge);
     let floor: f32 = |logs|::vertical(@level.corridor.logs, x, level.position.y, support + 176.0, false, 0);
     let launch: bool = level.jump && level.grounded && !level.encounter.active;
@@ -2350,7 +2359,14 @@ public machine use_action(
     terminates?
 {
     transition {
-        level.greeting.page != 0 -> {},
+        level.greeting.page != 0 || level.puzzle.page != 0 -> {},
+        |logic|::target (@level.puzzle, level.position.x, level.position.y) > 0 -> {
+            let id: u64 = |logic|::target (@level.puzzle, level.position.x, level.position.y);
+            level.left = false;
+            level.right = false;
+            level.jump = false;
+            |logic|::interact(@mutable level.puzzle, id);
+        },
         |bridges|::near(@level.bridge, level.position.x, level.position.y) -> |bridges|::pull(@mutable level.bridge),
         |treasure|::near(@level.chest, level.position.x, level.position.y) -> |treasure|::open(@mutable level.chest, @mutable level.scene, level.seed),
         |pocket|::near(@level.pocket, level.position.x) && level.pocket.remaining <= 0.0 -> {
@@ -2596,6 +2612,7 @@ public machine render(
     |training|::overlay(@level.battle, hp, level.life.mana, pixels, arena, pool);
     let page: u64 = |scrappy|::page(@level.encounter);
     let door: u64 = nearby(level, 0);
+    let torch_hint: |sprites|::SpriteHandle = |logic|::hint(@level.puzzle, |logic|::target (@level.puzzle, level.position.x, level.position.y));
     transition {
         level.addition.editing || (!level.battle.active && !level.challenge.active && |addition|::near(@level.addition, level.position.x, level.position.y)) ->
             |addition|::overlay(@level.addition, pixels, arena, pool),
@@ -2629,6 +2646,8 @@ public machine render(
                 376,
                 36
             ),
+        level.puzzle.page > 0 && level.puzzle.page <= 3 -> |hacking|::draw(pixels, arena, pool, level.puzzle.hints[3 + level.puzzle.page], 88, 374),
+        torch_hint.index > 0 -> |hacking|::draw(pixels, arena, pool, torch_hint, 376, 36),
         door < 8 -> {
             mutable hint: |renderer|::Draw;
             hint.sprite = match {
