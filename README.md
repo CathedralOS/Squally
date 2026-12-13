@@ -603,8 +603,8 @@ seven pulses, half a second apart. After casting, the riders counter
 with slashes for 3–5 damage. The pair awards 40 XP at level 3 or 50
 at level 2, plus materials and IOUs. Press V at the west end of the upper
 stairs to visit the sky dock. Walk left to return to the stairs.
-The distant ship is visible before travel unlocks. Boarding, Dudly
-and the skull gate quest are still pending.
+The distant ship is visible before travel unlocks. The skull door at
+the far right opens after Elriel’s rescue. Boarding and Dudly are pending.
 
 At the east end of the upper stairs, press Tab by the yellow stone door.
 Use 0–9 to change the addend in `add zcx, 2`. The editor previews the
@@ -778,8 +778,13 @@ Elriel walks to the east exit. The objective changes to returning to
 the queen in Elbridge. If you leave before finishing, you
 can break the cage again on your next visit.
 
-Grogg’s flask, the east exit to Zone 2-8, the chamber chest, wind hall
-enemies and treasure passage are pending.
+The east skull door starts rising when the cage breaks. After the
+conversation, press V by the door to reach the sky dock in Zone 2-8.
+Press V again at the dock’s skull door to return to the throne room.
+Both crossings autosave and preserve health and mana.
+
+Grogg’s flask, the chamber chest, wind hall enemies and treasure
+passage are pending.
 
 Walking into the potion totem unlocks Quick Potion for this profile.
 Click the flask in the upper left or press P outside combat. The game
@@ -1092,7 +1097,7 @@ audio, inventory and other menu destinations are pending.
 
 The Omega tests cover profile selection, map decoding, slopes, jump and
 landing, camera bounds, respawn, save validation, clip changes, looping,
-rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 334 scenarios.
+rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 337 scenarios.
 A nonzero exit identifies the failed trip. Codes 1000–1005 indicate a setup,
 startup probe or cleanup failure. Each run uses
 isolated packs and saves. It exercises menu paths, slot isolation, restoration across launches,
@@ -1225,7 +1230,8 @@ and reload to verify the conversation stays complete. Trip 332 reloads
 a victory, walks past Grogg’s trigger and checks that the saved IOUs
 and mana potion survive. Trips 333–334 break the cage, check the
 rescue autosave and verify that a second punch after a restart no
-longer opens dialogue.
+longer opens dialogue. Trips 335–337 check the east door autosave,
+the return trip and a locked door before Elriel’s rescue.
 Temple road trips test dialogue movement locks, stone activation, autosave
 and local recall after a restart. The rear passage trips check both
 bridge endpoints, the IOU autosave, reloading and recall across layers.
