@@ -12,12 +12,13 @@ use {omega}/language/core/numeric/numeric_policy.omg as numeric;
 use {squally_engine}/src/animation.omg;
 use {squally_engine}/src/rendering/camera.omg;
 
+use src/Scenes/Platformer/Level/Combat/Attacks/Debuffs/Fear/Fear.omg as fear;
 use src/Scenes/Platformer/Level/Combat/Attacks/Buffs/Inversion/Inversion.omg as inversion;
 use src/Scenes/Platformer/Level/Combat/Attacks/Buffs/SharpenedBlade/SharpenedBlade.omg as sharpened;
 use src/Scenes/Platformer/Inventory/Items/Consumables/ThrowPotion.omg as potion;
 public data Scene {
     bottle: |nodes|::NodeHandle;
-    effects: [|nodes|::NodeHandle; 8];
+    effects: [|nodes|::NodeHandle; 64];
     arena: |nodes|::NodeArena;
     orb: |nodes|::NodeHandle;
     mouth: |nodes|::NodeHandle;
@@ -123,6 +124,18 @@ machine bind_effects(
     terminates?
 {
     transition {
+        formation.dark_tiger && index == 64 -> true,
+        formation.dark_tiger && index < 64 -> {
+            mutable particle: |nodes|::Node;
+            particle.sprite = formation.fear_particles[0];
+            particle.opacity = 0;
+            particle.additive = true;
+            scene.effects[index] = |nodes|::insert(@mutable scene.arena, particle);
+            transition {
+                scene.effects[index].index > 0 -> bind_effects(scene, formation, index + 1),
+                _ -> false
+            }
+        },
         !formation.desert || formation.tiger_man || (formation.lion_man && index == 2) || index == 8 -> true,
         index < 8 -> {
             mutable node: |nodes|::Node;
@@ -161,6 +174,74 @@ machine fade_in(
     transition {
         alpha < 255 -> alpha as u8,
         _ -> 255
+    }
+}
+
+// Speed.plist emits 32 particles per second at each affected fighter's feet.
+// Derive variance from the particle and emission cycle, independent of combat RNG.
+machine speed_variance(
+    seed: u64
+) -> f32
+    requires seed <= 4096
+{
+    let random: u64 = (seed * 2654435761) % 65536;
+    |floats|::F32::from_u16(random as u16) / 32768.0 - 1.0
+}
+
+machine fear_effects(
+    scene: @mutable Scene,
+    formation: @|combat|::Formation,
+    index: u64
+)
+    terminates?
+{
+    transition index < 64 {
+        true -> {
+            let handle: u64 = scene.effects[index].index;
+            let actor: u64 = match index < 32 {
+                true -> 0,
+                false -> 1
+            };
+            match handle > 0 && handle < 4096 && actor < 2 {
+                true -> {
+                    let remaining: f32 = formation.timeline.fear[actor].remaining;
+                    let elapsed: f32 = |fear|::DURATION - remaining - |floats|::F32::from_u16((index % 32) as u16) / 32.0;
+                    scene.arena.nodes[handle].opacity = 0;
+                    match elapsed >= 0.0 && remaining > 0.0 && formation.fighters[actor].health > 0 {
+                        true -> {
+                            let seconds: u16 in |numeric|::Saturating = |floats|::U16::from_f32(elapsed);
+                            let cycle: u16 = seconds as - |numeric|::Saturating;
+                            let age: f32 = elapsed - |floats|::F32::from_u16(cycle);
+                            let frame: u16 in |numeric|::Saturating = |floats|::U16::from_f32(age * 8.0);
+                            let step: u16 = frame as - |numeric|::Saturating;
+                            match cycle < 12 && step < 8 {
+                                true -> {
+                                    let seed: u64 = index + (cycle as u64) * 64 + 1;
+                                    let spawn: |combat|::Spawn = formation.points[actor];
+                                    let start: f32 = 30.0 + 20.0 * speed_variance(seed * 3);
+                                    let finish: f32 = 40.0 + 25.0 * speed_variance(seed * 5);
+                                    scene.arena.nodes[handle].sprite = formation.fear_particles[step as u64];
+                                    scene.arena.nodes[handle].position = |nodes|::Vec3 {
+                                        x: spawn.x * 0.5 + 64.0 * speed_variance(seed),
+                                        y: spawn.floor * 0.5 + 8.0 * speed_variance(seed * 2) + 128.0 * age,
+                                        z: spawn.depth * 0.5
+                                    };
+                                    scene.arena.nodes[handle].sprite_scale = (start + (finish - start) * age) / 128.0;
+                                    scene.arena.nodes[handle].opacity = fade_in((1.0 - age) * 0.25);
+                                },
+                                false -> {}
+                            };
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+            transition {
+                _ -> fear_effects(scene, formation, index + 1)
+            }
+        },
+        false -> {}
     }
 }
 
@@ -381,9 +462,10 @@ machine animate_group(
                 true -> pose(s, f, boss, 4, ms),
                 false -> {}
             };
-            match !f.tiger_man {
-                true -> effects(s, f, 0),
-                false -> {}
+            match {
+                f.dark_tiger -> fear_effects(s, f, 0),
+                !f.tiger_man -> effects(s, f, 0),
+                _ -> {}
             };
         },
         f.gorgon -> {

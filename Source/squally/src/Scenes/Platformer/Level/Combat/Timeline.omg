@@ -19,6 +19,9 @@ use src/Scenes/Platformer/Components/Entities/Enemies/Combat/UnderflowRuins/Tige
 use src/Scenes/Platformer/Level/Combat/Attacks/Buffs/SharpenedBlade/SharpenedBlade.omg as sharpened;
 use src/Scenes/Platformer/Components/Entities/Enemies/Combat/UnderflowRuins/LionManCombatBehavior.omg as lion;
 
+use src/Scenes/Platformer/Components/Entities/Enemies/Combat/UnderflowRuins/DarkTigerCombatBehavior.omg as dark_tiger;
+use src/Scenes/Platformer/Level/Combat/Attacks/Debuffs/Fear/Fear.omg as fear;
+const CAST_FEAR: u64 = 12;
 const BROKEN_BLADE: u64 = 12;
 use src/Scenes/Platformer/Inventory/Items/Consumables/ThrowPotion.omg as potion;
 const THROW_HEALTH: u64 = 16;
@@ -70,6 +73,8 @@ public data Timeline {
     desert: bool;
     tigress: bool;
     tiger_man: bool;
+    dark_tiger: bool;
+    fear: [|fear|::Debuff; 2];
     lion_man: bool;
     sharpened: [|sharpened|::Buff; 5];
     broken_blade: [|broken_blade|::Debuff; 2];
@@ -171,6 +176,17 @@ public machine start_tiger(
     start_pair(t, first_strike, |tiger|::SPEED, |stats|::tiger_man());
 }
 
+public machine start_dark_tigers(
+    t: @mutable Timeline,
+    rank: u16,
+    first_strike: bool
+) {
+    initialize(t, rank, first_strike);
+    t.desert = true;
+    t.dark_tiger = true;
+    start_pair(t, first_strike, |dark_tiger|::SPEED, |stats|::dark_tiger());
+}
+
 public machine start_lions(
     t: @mutable Timeline,
     rank: u16,
@@ -231,6 +247,9 @@ machine initialize(
     t.desert = false;
     t.tigress = false;
     t.tiger_man = false;
+    t.dark_tiger = false;
+    mutable clear_fear: [|fear|::Debuff; 2];
+    t.fear = clear_fear;
     t.lion_man = false;
     mutable clear_sharpened: [|sharpened|::Buff; 5];
     t.sharpened = clear_sharpened;
@@ -381,6 +400,31 @@ machine blade_target(
     }
 }
 
+machine fear_target(
+    t: @Timeline,
+    fighters: @[|stats|::Vitals; 5],
+    mana: u16,
+    fighter: u64
+) -> u64 {
+    let partner: u64 = match fighter == 2 {
+        true -> 3,
+        false -> 2
+    };
+    transition partner < 5 {
+        true -> {
+            let ally: Entry = t.entries[partner];
+            let pending: bool = ally.staged && ally.action.label == CAST_FEAR;
+            let alive: bool = fighters[partner].health > 0;
+            transition {
+                |dark_tiger|::can_cast(mana, alive, fighters[0].health, t.fear[0], pending && ally.action.target == 0) -> 0,
+                |dark_tiger|::can_cast(mana, alive, fighters[1].health, t.fear[1], pending && ally.action.target == 1) -> 1,
+                _ -> NO_TARGET
+            }
+        },
+        false -> NO_TARGET
+    }
+}
+
 machine desert_action(
     t: @Timeline,
     fighters: @[|stats|::Vitals; 5],
@@ -394,11 +438,16 @@ machine desert_action(
     let pending: bool = (t.entries[2].staged && t.entries[2].action.label == ARROW_RAIN) || (t.entries[3].staged && t.entries[3].action.label == ARROW_RAIN);
     let lion_man: bool = t.lion_man && (fighter == FIRST_LION || fighter == SECOND_LION);
     let tiger_man: bool = t.tiger_man || (t.lion_man && fighter == TIGER_ALLY);
+    let frightened: u64 = match t.dark_tiger {
+        true -> fear_target(t, fighters, mp, fighter),
+        false -> NO_TARGET
+    };
     let blade: u64 = match tiger_man {
         true -> blade_target(t, fighters, mp),
         false -> NO_TARGET
     };
     let delay: f32 = match {
+        t.dark_tiger -> |dark_tiger|::CAST_TIME,
         lion_man -> |lion|::CAST_TIME,
         tiger_man -> |tiger|::CAST_TIME,
         t.tigress -> |tigress|::CAST_TIME,
@@ -415,6 +464,11 @@ machine desert_action(
             attack.label = SHARPENED_BLADE;
             attack.cost = |sharpened|::COST;
         },
+        frightened < 2 -> {
+            attack.target = frightened;
+            attack.label = CAST_FEAR;
+            attack.cost = |fear|::COST;
+        },
         blade < 2 -> {
             attack.target = blade;
             attack.clip = 1;
@@ -426,7 +480,7 @@ machine desert_action(
             attack.label = INVERSION;
             attack.cost = |inversion|::COST;
         },
-        !t.lion_man && !t.tiger_man && !t.tigress && |lioness|::cast_arrow_rain(mp, pending, t.rain.remaining > 0) -> {
+        !t.dark_tiger && !t.lion_man && !t.tiger_man && !t.tigress && |lioness|::cast_arrow_rain(mp, pending, t.rain.remaining > 0) -> {
             attack.label = ARROW_RAIN;
             attack.cost = |rain|::COST;
         },
@@ -598,6 +652,8 @@ public machine desert_hack(
 ) -> u64 {
     match {
         !t.desert || t.won || t.lost -> NO_EDIT,
+        fighters[0].health > 0 && t.fear[0].remaining > 0.0 && !t.fear[0].bypassed -> 0,
+        fighters[1].health > 0 && t.fear[1].remaining > 0.0 && !t.fear[1].bypassed -> 1,
         fighters[0].health > 0 && t.broken_blade[0].remaining > 0.0 && !t.broken_blade[0].bypassed -> 0,
         fighters[1].health > 0 && t.broken_blade[1].remaining > 0.0 && !t.broken_blade[1].bypassed -> 1,
         fighters[FIRST_LION].health > 0 && t.sharpened[FIRST_LION].remaining > 0.0 && !t.sharpened[FIRST_LION].bypassed -> FIRST_LION,
@@ -617,6 +673,10 @@ machine edit_desert(
         key == 27 || key == 9 -> {
             t.editing = false;
         },
+        t.dark_tiger && t.affected < 2 && key == 13 && t.typed == 3 -> {
+            t.fear[t.affected].bypassed = true;
+            t.editing = false;
+        },
         (t.tiger_man || t.lion_man) && t.affected < 2 && key == 13 && t.typed == 3 -> {
             t.broken_blade[t.affected].bypassed = true;
             t.editing = false;
@@ -625,7 +685,7 @@ machine edit_desert(
             t.sharpened[t.affected].bypassed = true;
             t.editing = false;
         },
-        t.tiger_man || t.lion_man -> {
+        t.dark_tiger || t.tiger_man || t.lion_man -> {
             t.typed = |hacking|::edit(t.typed, key, 78, 79, 80);
         },
         t.affected == 0 && key == 13 && t.typed == 1 -> {
@@ -905,7 +965,10 @@ machine apply(
         (t.tiger_man || t.lion_man) && t.actor >= 2 && a.label == BROKEN_BLADE && j < 2 -> {
             t.broken_blade[j] = |broken_blade|::cast();
         },
-        t.desert && !t.tiger_man && !t.lion_man && t.actor >= 2 && a.label == ARROW_RAIN -> {
+        t.dark_tiger && t.actor >= 2 && a.label == CAST_FEAR && j < 2 -> {
+            t.fear[j] = |fear|::cast();
+        },
+        t.desert && !t.dark_tiger && !t.tiger_man && !t.lion_man && t.actor >= 2 && a.label == ARROW_RAIN -> {
             t.rain = |rain|::cast();
         },
         t.tigress && t.actor >= 2 && a.label == INVERSION && j < 5 -> {
@@ -928,6 +991,7 @@ machine apply(
             let hp: u16 = v[j].health;
             let damage: u16 = match {
                 t.lion_man && t.actor >= 2 && t.actor < 5 -> |sharpened|::damage(t.sharpened[t.actor], a.damage),
+                t.dark_tiger && t.actor < 2 -> |fear|::damage(t.fear[t.actor], a.damage),
                 (t.tiger_man || t.lion_man) && t.actor < 2 -> |broken_blade|::damage(t.broken_blade[t.actor], a.damage),
                 t.gorgon && j == GORGON -> |stone_skin|::damage(a.damage, t.stone_skin, t.stone_skin_bypassed, t.multiply),
                 _ -> a.damage
@@ -1071,6 +1135,8 @@ machine advance_desert(
 {
     |sharpened|::advance(@mutable t.sharpened[FIRST_LION], dt);
     |sharpened|::advance(@mutable t.sharpened[SECOND_LION], dt);
+    |fear|::advance(@mutable t.fear[0], dt);
+    |fear|::advance(@mutable t.fear[1], dt);
     |broken_blade|::advance(@mutable t.broken_blade[0], dt);
     |broken_blade|::advance(@mutable t.broken_blade[1], dt);
     |inversion|::advance(@mutable t.inversion[2], dt);
