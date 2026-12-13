@@ -1,3 +1,9 @@
+use {squally_engine}/src/animation.omg;
+use {squally_engine}/src/rendering/sprites.omg;
+use {omega}/language/core/numeric/numeric_policy.omg as numeric;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+
 // Actors and triggers retain Tiled bounds in the local coordinates of their layer.
 public data Bounds [copy] {
     x: f32;
@@ -99,6 +105,10 @@ public data Chase [copy] {
     elapsed: f32;
     steps: u16;
     frames: f32;
+    page: u64;
+    flash: f32;
+    complete: bool;
+    pending: bool;
     caught: bool;
     escaped: bool;
 }
@@ -172,6 +182,233 @@ public machine tick(
                 },
                 _ -> {}
             }
+        },
+        false -> {}
+    }
+}
+
+public data Cast {
+    cards: [|sprites|::SpriteHandle; 4];
+    pages: u64;
+    bolts: [|sprites|::SpriteHandle; 23];
+    frames: u64;
+    lightning: |nodes|::NodeHandle;
+    ghost: |nodes|::NodeHandle;
+    shaman: |nodes|::NodeHandle;
+    floating: |animation|::Playback;
+    idle: |animation|::Playback;
+}
+
+public machine bind(
+    actors: @mutable Cast,
+    scene: @mutable |nodes|::NodeArena,
+    ghost: @|animation|::Rig,
+    shaman: @|animation|::Rig,
+    rear: bool
+) -> bool
+    terminates?
+{
+    mutable root: |nodes|::Node;
+    root.position.x = -2048.0;
+    actors.lightning = |nodes|::insert(scene, root);
+    actors.ghost = |nodes|::insert(scene, root);
+    actors.floating.appearance.scale = 0.3;
+    transition {
+        actors.lightning.index == 0 || actors.ghost.index == 0 || !|animation|::bind_parts(ghost, scene, @mutable actors.floating, actors.ghost, false) -> false,
+        rear -> true,
+        _ -> {
+            actors.shaman = |nodes|::insert(scene, root);
+            actors.idle.appearance.scale = 0.5;
+            transition {
+                _ -> (actors.shaman.index > 0 && |animation|::bind_parts(shaman, scene, @mutable actors.idle, actors.shaman, false))
+            }
+        }
+    }
+}
+
+public machine animate(
+    actors: @mutable Cast,
+    scene: @mutable |nodes|::NodeArena,
+    c: @Course,
+    chase: @Chase,
+    ghost: @|animation|::Rig,
+    shaman: @|animation|::Rig,
+    road: f32,
+    floor: f32,
+    ms: f32
+)
+    terminates?
+{
+    float_ghost(actors, scene, c, chase, ghost, road, ms);
+    let target: u64 = actors.shaman.index;
+    show_shaman(actors, scene, c, chase, shaman, floor, ms, target);
+}
+machine float_ghost(
+    actors: @mutable Cast,
+    scene: @mutable |nodes|::NodeArena,
+    c: @Course,
+    chase: @Chase,
+    ghost: @|animation|::Rig,
+    road: f32,
+    ms: f32
+)
+    terminates?
+{
+    let id: u64 = actors.ghost.index;
+    transition id > 0 && id < 4096 {
+        true -> {
+            transition chase.x > 0.0 && !chase.escaped {
+                true -> {
+                    scene.nodes[id].position.x = (chase.x - c.origin) * 0.5;
+                    scene.nodes[id].position.y = (road + 252.0) * 0.5;
+                    |animation|::play(ghost, scene, @mutable actors.floating, 0, ms, true);
+                },
+                false -> {
+                    scene.nodes[id].position.x = -2048.0;
+                }
+            }
+        },
+        false -> {}
+    }
+}
+machine show_shaman(
+    actors: @mutable Cast,
+    scene: @mutable |nodes|::NodeArena,
+    c: @Course,
+    chase: @Chase,
+    shaman: @|animation|::Rig,
+    floor: f32,
+    ms: f32,
+    target: u64
+)
+    terminates?
+{
+    transition target > 0 && target < 4096 {
+        true -> {
+            transition (chase.page == 0 || (chase.page == 1 && chase.flash < shaman.clips[3].length)) && chase.x == 0.0 && !chase.escaped {
+                true -> {
+                    scene.nodes[target].position.x = c.victim.x * 0.5;
+                    scene.nodes[target].position.y = (floor + 102.0) * 0.5;
+                    let clip: u64 = match chase.page == 1 {
+                        true -> 3,
+                        false -> 0
+                    };
+                    |animation|::play(shaman, scene, @mutable actors.idle, clip, ms, true);
+                },
+                false -> {
+                    scene.nodes[target].position.x = -2048.0;
+                }
+            }
+        },
+        false -> {}
+    }
+}
+
+public machine restore(
+    done: bool
+) -> Chase {
+    mutable state: Chase;
+    state.complete = done;
+    state.escaped = done;
+    transition {
+        _ -> state
+    }
+}
+
+public machine encounter(
+    state: @mutable Chase,
+    c: @Course,
+    x: f32,
+    y: f32,
+    dt: f32
+)
+    terminates?
+{
+    transition {
+        state.complete || state.page != 0 -> {},
+        state.x > 0.0 -> {
+            tick(state, c, x, y, dt);
+            state.page = match {
+                state.caught -> 2,
+                state.escaped -> 3,
+                _ -> 0
+            };
+        },
+        overlaps(c.start, x, y) -> {
+            state.page = 1;
+            state.flash = 0.0;
+        },
+        _ -> {}
+    }
+}
+
+public machine confirm(
+    state: @mutable Chase,
+    front: @Course
+) {
+    transition state.page {
+        1 -> {
+            state.x = front.pursuer.x;
+            state.destination = front.exit.x;
+            state.page = 0;
+        },
+        2 -> {
+            state.page = 5;
+            state.flash = 0.0;
+        },
+        3 -> {
+            state.page = 4;
+        },
+        4 -> {
+            state.page = 0;
+            state.complete = true;
+            state.pending = true;
+        },
+        _ -> {}
+    }
+}
+
+public machine strike(
+    scene: @mutable |nodes|::NodeArena,
+    id: u64,
+    frames: @[|sprites|::SpriteHandle; 23],
+    state: @Chase,
+    x: f32,
+    y: f32
+) {
+    let raw: u16 in |numeric|::Saturating = |floats|::U16::from_f32(state.flash / 60.0);
+    let index: u16 = raw as - |numeric|::Saturating;
+    transition {
+        id == 0 || id >= 4096 -> {},
+        (state.page == 1 || state.page == 5) && index < 23 -> {
+            scene.nodes[id].position.x = x * 0.5;
+            scene.nodes[id].position.y = y * 0.5;
+            scene.nodes[id].sprite = frames[index as u64];
+            scene.nodes[id].sprite_scale = 0.5;
+            scene.nodes[id].opacity = 255;
+        },
+        _ -> {
+            scene.nodes[id].opacity = 0;
+        }
+    }
+}
+
+// Both the speaker and the target must fit in the software viewport.
+public machine frame(
+    scene: @mutable |nodes|::NodeArena,
+    eye: u64,
+    state: @Chase,
+    c: @Course,
+    x: f32
+) {
+    transition eye > 0 && eye < 4096 && state.page != 0 {
+        true -> {
+            let other: f32 = match
+            state.page {
+                1 -> c.victim.x, 2 -> state.x - c.origin, _ -> x
+            }
+            ;
+            scene.nodes[eye].position.x = (x + other) * 0.25;
         },
         false -> {}
     }
