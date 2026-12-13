@@ -712,9 +712,14 @@ shelf with the second life stone. R recalls you to the last stone
 activated in this room, including from the rear stairs. There is a
 brown vase east of the skull door.
 
+Press V at the summit shrine to start Hexus puzzle D. Space closes
+the overflow lesson. Click a Shift Left card or press 2, then click
+a row or press 1–6 from top to bottom. Esc cancels the selection.
+Each card in the chosen row doubles and keeps its low four bits.
+Press P to pass. The first win awards a card and IOUs.
+
 The skull door leads to Zone 2-7, which is still pending along with
-the summit Hexus shrine, chamber chest, wind hall enemies and
-treasure passage.
+the chamber chest, wind hall enemies and treasure passage.
 
 Walking into the potion totem unlocks Quick Potion for this profile.
 Click the flask in the upper left or press P outside combat. The game
@@ -938,6 +943,10 @@ in Zone 2-6 with the gallery bit clear. Bit 3 selects the second
 life stone instead of the landing stone. A profile can reach the
 summit without playing Lycan. In that case his record stays empty.
 
+SQHD (130 bytes) adds the summit puzzle reward at byte 128 and its
+complement at 129. The reward persists even if the summit flags
+clear. Older profiles keep their existing format until they win.
+
 The lower wind tunnel, drops from the upper street, the docks,
 the rest of Sullen Forest, the rest of Elriel’s quest,
 the palace’s other exits, wind editing, foreground cells with
@@ -1005,7 +1014,7 @@ audio, inventory and other menu destinations are pending.
 
 The Omega tests cover profile selection, map decoding, slopes, jump and
 landing, camera bounds, respawn, save validation, clip changes, looping,
-rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 323 scenarios.
+rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 326 scenarios.
 A nonzero exit identifies the failed trip. Codes 1000–1005 indicate a setup,
 startup probe or cleanup failure. Each run uses
 isolated packs and saves. It exercises menu paths, slot isolation, restoration across launches,
@@ -1130,7 +1139,9 @@ him after a restart and send Guano to pick his pocket. Trips
 loss is recorded alongside the original gift and pocket roll.
 Trips 319–323 ride the vent from an SQH9 save, jump across the gap,
 climb the summit steps, break the vase and recall to the upper stone
-from both sides of the bridge.
+from both sides of the bridge. Trips 324–326 lose the summit puzzle,
+solve it with the keyboard and replay it with the mouse after a
+restart, checking that the original reward survives.
 Temple road trips test dialogue movement locks, stone activation, autosave
 and local recall after a restart. The rear passage trips check both
 bridge endpoints, the IOU autosave, reloading and recall across layers.
