@@ -662,6 +662,10 @@ before attacking again to encourage another curse instead. A shaman
 without enough mana can slash for 3–5 damage. Victory awards 75 XP
 at level 2 or 60 at level 3, plus a single forest loot roll.
 
+Temple doors have a 192-unit interaction area centered on the opening.
+The top of each frame is a one-way ledge. Jump through it from below
+or land on it from above, even when the door is locked.
+
 After the fight press V at the up-arrow door to enter the lower
 landing in Zone 2-6. V at the landing door returns to the shaman
 chamber. HP and MP carry across both ways. The empty cage between the
