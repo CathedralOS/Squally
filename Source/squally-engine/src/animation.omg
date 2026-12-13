@@ -9,6 +9,7 @@ public data Pose [copy] {
     sx: f32;
     sy: f32;
     angle: f32;
+    opacity: f32;
 }
 
 data Frame {
@@ -28,7 +29,9 @@ data Clip {
 // SQAT adds ThrowItem to SQAC.
 // SQAC adds AttackPunch to SQAS.
 // SQAS extends SQA2 with Swim and SwimVertical. SQA2 uses a common part order. SQA3 supplies a permutation per clip.
+// SQAG uses signed 13.3 offsets and a normalized 16-bit opacity per part.
 public data Rig {
+    wide: bool;
     count: u64;
     clip_count: u64;
     sprites: [|sprites|::SpriteHandle; 32];
@@ -49,16 +52,38 @@ public data Playback {
     elapsed: f32;
 }
 
-machine word(bytes: @[u8], at: u64) -> u16
-requires bytes.length >= 2 && at <= bytes.length - 2 {
+machine word(
+    bytes: @[u8],
+    at: u64
+) -> u16
+    requires bytes.length >= 2 && at <= bytes.length - 2
+{
     (bytes[at] as u16) | ((bytes[at + 1] as u16) * 256)
 }
 
-public machine load(rig: @mutable Rig, arena: @mutable |sprites|::SpriteArena, pool: @mutable [u32], bytes: @[u8]) -> bool terminates? {
+public machine load(
+    rig: @mutable Rig,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32],
+    bytes: @[u8]
+) -> bool
+    terminates?
+{
     transition bytes.length >= 6 {
         true -> {
             let tag: @[u8] = @bytes[0..4];
-            rig.clip_count = match { tag == "SQAB" -> 5, tag == "SQAT" -> 8, tag == "SQAC" -> 7, tag == "SQAS" -> 6, tag == "SQAL" -> 3, tag == "SQAI" -> 1, tag == "SQAW" || tag == "SQAP" -> 2, tag == "SQA2" || tag == "SQA3" -> 4, _ -> 0 };
+            rig.wide = tag == "SQAG";
+            rig.clip_count = match {
+                rig.wide || tag == "SQAB" -> 5,
+                tag == "SQAT" -> 8,
+                tag == "SQAC" -> 7,
+                tag == "SQAS" -> 6,
+                tag == "SQAL" -> 3,
+                tag == "SQAI" -> 1,
+                tag == "SQAW" || tag == "SQAP" -> 2,
+                tag == "SQA2" || tag == "SQA3" -> 4,
+                _ -> 0
+            };
             rig.count = word(bytes, 4) as u64;
             transition rig.clip_count > 0 && rig.count > 0 && rig.count <= 32 {
                 true -> texture(rig, arena, pool, bytes, 6, 0),
@@ -68,7 +93,16 @@ public machine load(rig: @mutable Rig, arena: @mutable |sprites|::SpriteArena, p
         false -> false
     }
 
-    machine texture(rig: @mutable Rig, arena: @mutable |sprites|::SpriteArena, pool: @mutable [u32], bytes: @[u8], at: u64, i: u64) -> bool terminates? {
+    machine texture(
+        rig: @mutable Rig,
+        arena: @mutable |sprites|::SpriteArena,
+        pool: @mutable [u32],
+        bytes: @[u8],
+        at: u64,
+        i: u64
+    ) -> bool
+        terminates?
+    {
         transition {
             i == rig.count -> clips(rig, bytes, at, 0),
             i < 32 && bytes.length >= 6 && at <= bytes.length - 6 && at < 33554432 -> {
@@ -93,7 +127,14 @@ public machine load(rig: @mutable Rig, arena: @mutable |sprites|::SpriteArena, p
     }
 }
 
-machine clips(rig: @mutable Rig, bytes: @[u8], at: u64, c: u64) -> bool terminates? {
+machine clips(
+    rig: @mutable Rig,
+    bytes: @[u8],
+    at: u64,
+    c: u64
+) -> bool
+    terminates?
+{
     transition {
         // SQAI contains Idle alone. SQAW adds Walk for pacing characters.
         c == rig.clip_count -> (at == bytes.length),
@@ -110,23 +151,41 @@ machine clips(rig: @mutable Rig, bytes: @[u8], at: u64, c: u64) -> bool terminat
         _ -> false
     }
 
-    machine order(rig: @mutable Rig, bytes: @[u8], at: u64, c: u64, i: u64) -> bool terminates?
-    requires c < 8 {
+    machine order(
+        rig: @mutable Rig,
+        bytes: @[u8],
+        at: u64,
+        c: u64,
+        i: u64
+    ) -> bool
+        terminates?
+        requires c < 8
+    {
         transition {
             i == rig.count -> frame(rig, bytes, at, c, 0, -1.0),
-            i < 32 && bytes.length >= 4 && @bytes[0..4] != "SQA3" && @bytes[0..4] != "SQAB" && @bytes[0..4] != "SQAP" -> {
+            i < 32 && !rig.wide && bytes.length >= 4 && @bytes[0..4] != "SQA3" && @bytes[0..4] != "SQAB" && @bytes[0..4] != "SQAP" -> {
                 rig.clips[c].order[i] = i as u8;
-                transition { _ -> order(rig, bytes, at, c, i + 1) }
+                transition {
+                    _ -> order(rig, bytes, at, c, i + 1)
+                }
             },
             i < 32 && at < bytes.length && (bytes[at] as u64) < rig.count && fresh(@rig.clips[c], i, bytes[at]) -> {
                 rig.clips[c].order[i] = bytes[at];
-                transition { _ -> order(rig, bytes, at + 1, c, i + 1) }
+                transition {
+                    _ -> order(rig, bytes, at + 1, c, i + 1)
+                }
             },
             _ -> false
         }
     }
 
-    machine fresh(clip: @Clip, n: u64, id: u8) -> bool terminates? {
+    machine fresh(
+        clip: @Clip,
+        n: u64,
+        id: u8
+    ) -> bool
+        terminates?
+    {
         transition {
             n == 0 -> true,
             n <= 32 && clip.order[n - 1] != id -> fresh(clip, n - 1, id),
@@ -134,8 +193,17 @@ machine clips(rig: @mutable Rig, bytes: @[u8], at: u64, c: u64) -> bool terminat
         }
     }
 
-    machine frame(rig: @mutable Rig, bytes: @[u8], at: u64, c: u64, k: u64, previous: f32) -> bool terminates?
-    requires c < 8 {
+    machine frame(
+        rig: @mutable Rig,
+        bytes: @[u8],
+        at: u64,
+        c: u64,
+        k: u64,
+        previous: f32
+    ) -> bool
+        terminates?
+        requires c < 8
+    {
         transition {
             k == rig.clips[c].count -> clips(rig, bytes, at, c + 1),
             k < 16 && bytes.length >= 2 && at <= bytes.length - 2 -> {
@@ -150,30 +218,61 @@ machine clips(rig: @mutable Rig, bytes: @[u8], at: u64, c: u64) -> bool terminat
         }
     }
 
-    machine part(rig: @mutable Rig, bytes: @[u8], at: u64, c: u64, k: u64, i: u64) -> bool terminates?
-    requires c < 8 && k < 16 {
+    machine part(
+        rig: @mutable Rig,
+        bytes: @[u8],
+        at: u64,
+        c: u64,
+        k: u64,
+        i: u64
+    ) -> bool
+        terminates?
+        requires c < 8 && k < 16
+    {
         transition {
             i == rig.count -> {
                 let time: f32 = rig.clips[c].keys[k].time;
-                transition { _ -> frame(rig, bytes, at, c, k + 1, time) }
+                transition {
+                    _ -> frame(rig, bytes, at, c, k + 1, time)
+                }
             },
             i < 32 && bytes.length >= 10 && at <= bytes.length - 10 -> {
+                let units: f32 = match rig.wide {
+                    true -> 8.0,
+                    false -> 64.0
+                };
                 let pose: Pose = Pose {
-                    x: (|floats|::F32::from_u16(word(bytes, at)) - 32768.0) / 64.0,
-                    y: (|floats|::F32::from_u16(word(bytes, at + 2)) - 32768.0) / 64.0,
+                    opacity: match rig.wide && bytes.length >= 12 && at <= bytes.length - 12 {
+                        true -> |floats|::F32::from_u16(word(bytes, at + 10)) / 257.0,
+                        false -> 255.0
+                    },
+                    x: (|floats|::F32::from_u16(word(bytes, at)) - 32768.0) / units,
+                    y: (|floats|::F32::from_u16(word(bytes, at + 2)) - 32768.0) / units,
                     sx: |floats|::F32::from_u16(word(bytes, at + 4)) / 4096.0,
                     sy: |floats|::F32::from_u16(word(bytes, at + 6)) / 4096.0,
                     angle: |floats|::F32::from_u16(word(bytes, at + 8)) / 100.0
                 };
                 rig.clips[c].keys[k].parts[i] = pose;
-                transition { _ -> part(rig, bytes, at + 10, c, k, i + 1) }
+                transition {
+                    !rig.wide -> part(rig, bytes, at + 10, c, k, i + 1),
+                    bytes.length >= 12 && at <= bytes.length - 12 -> part(rig, bytes, at + 12, c, k, i + 1),
+                    _ -> false
+                }
             },
             _ -> false
         }
     }
 }
 
-public machine bind_parts(rig: @Rig, scene: @mutable |nodes|::NodeArena, playback: @mutable Playback, root: |nodes|::NodeHandle, ui: bool) -> bool terminates? {
+public machine bind_parts(
+    rig: @Rig,
+    scene: @mutable |nodes|::NodeArena,
+    playback: @mutable Playback,
+    root: |nodes|::NodeHandle,
+    ui: bool
+) -> bool
+    terminates?
+{
     transition scene.count < 4096 && rig.count > 0 && rig.count <= 32 && rig.count + scene.count < 4096 && root.index <= scene.count {
         true -> {
             playback.span.first.index = scene.count + 1;
@@ -181,12 +280,20 @@ public machine bind_parts(rig: @Rig, scene: @mutable |nodes|::NodeArena, playbac
             mutable node: |nodes|::Node;
             node.parent = root;
             node.render_at_camera = ui;
-            transition { _ -> insert(scene, node, rig.count) }
+            transition {
+                _ -> insert(scene, node, rig.count)
+            }
         },
         false -> false
     }
 
-    machine insert(scene: @mutable |nodes|::NodeArena, node: |nodes|::Node, remaining: u64) -> bool terminates? {
+    machine insert(
+        scene: @mutable |nodes|::NodeArena,
+        node: |nodes|::Node,
+        remaining: u64
+    ) -> bool
+        terminates?
+    {
         let h: |nodes|::NodeHandle = |nodes|::insert(scene, node);
         transition {
             h.index == 0 -> false,
@@ -196,37 +303,71 @@ public machine bind_parts(rig: @Rig, scene: @mutable |nodes|::NodeArena, playbac
     }
 }
 
-public machine interpolate(a: Pose, b: Pose, t: f32) -> Pose {
+public machine interpolate(
+    a: Pose,
+    b: Pose,
+    t: f32
+) -> Pose {
     let raw: f32 = b.angle - a.angle;
     let delta: f32 = match raw > 180.0 {
         true -> raw - 360.0,
-        false -> match raw < -180.0 { true -> raw + 360.0, false -> raw }
+        false ->
+            match raw < -180.0 {
+                true -> raw + 360.0,
+                false -> raw
+            }
     };
     Pose {
-        x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t,
-        sx: a.sx + (b.sx - a.sx) * t, sy: a.sy + (b.sy - a.sy) * t,
+        x: a.x + (b.x - a.x) * t,
+        y: a.y + (b.y - a.y) * t,
+        sx: a.sx + (b.sx - a.sx) * t,
+        sy: a.sy + (b.sy - a.sy) * t,
+        opacity: a.opacity + (b.opacity - a.opacity) * t,
         angle: a.angle + delta * t
     }
 }
 
-public machine play(rig: @Rig, scene: @mutable |nodes|::NodeArena, state: @mutable Playback, clip: u64, dt_ms: f32, flipped: bool) terminates? {
+public machine play(
+    rig: @Rig,
+    scene: @mutable |nodes|::NodeArena,
+    state: @mutable Playback,
+    clip: u64,
+    dt_ms: f32,
+    flipped: bool
+)
+    terminates?
+{
     transition clip < 8 && clip < rig.clip_count && rig.clips[clip].length > 0.0 && state.span.length == rig.count {
         true -> {
             let duration: f32 = rig.clips[clip].length;
-            let elapsed: f32 = match state.clip == clip {
-                true -> state.elapsed + dt_ms,
-                false -> 0.0
-            };
+            let elapsed: f32 = match
+            state.clip == clip {
+                true -> state.elapsed + dt_ms, false -> 0.0
+            }
+            ;
             state.clip = clip;
             let loops: u32 in |numeric_policy|::Saturating = |floats|::U32::from_f32(elapsed / duration);
             state.elapsed = elapsed - duration * |floats|::F32::from_u32(loops as - |numeric_policy|::Saturating);
-            transition { _ -> find(rig, scene, state.span.first.index, clip, state.elapsed, flipped, state.appearance, 0) }
+            transition {
+                _ -> find(rig, scene, state.span.first.index, clip, state.elapsed, flipped, state.appearance, 0)
+            }
         },
         false -> {}
     }
 
-    machine find(rig: @Rig, scene: @mutable |nodes|::NodeArena, first: u64, c: u64, time: f32, flipped: bool, style: Appearance, k: u64) terminates?
-    requires c < 8 && k < 16 {
+    machine find(
+        rig: @Rig,
+        scene: @mutable |nodes|::NodeArena,
+        first: u64,
+        c: u64,
+        time: f32,
+        flipped: bool,
+        style: Appearance,
+        k: u64
+    )
+        terminates?
+        requires c < 8 && k < 16
+    {
         let start: f32 = rig.clips[c].keys[k].time;
         transition k + 1 < rig.clips[c].count && k < 15 {
             true -> {
@@ -241,24 +382,48 @@ public machine play(rig: @Rig, scene: @mutable |nodes|::NodeArena, state: @mutab
     }
 }
 
-machine apply(rig: @Rig, scene: @mutable |nodes|::NodeArena, first: u64, c: u64, k: u64, next: u64, t: f32, flipped: bool, style: Appearance, i: u64) terminates?
-requires c < 8 && k < 16 && next < 16 {
+machine apply(
+    rig: @Rig,
+    scene: @mutable |nodes|::NodeArena,
+    first: u64,
+    c: u64,
+    k: u64,
+    next: u64,
+    t: f32,
+    flipped: bool,
+    style: Appearance,
+    i: u64
+)
+    terminates?
+    requires c < 8 && k < 16 && next < 16
+{
     transition i < rig.count && i < 32 && first > 0 && first < 4096 && first + i < 4096 && first + i <= scene.count {
         true -> {
             let part: Pose = interpolate(rig.clips[c].keys[k].parts[i], rig.clips[c].keys[next].parts[i], t);
             let index: u64 = first + i;
             let scale: f32 = style.scale;
-            let sign: f32 = match flipped { true -> -1.0, false -> 1.0 };
+            let sign: f32 = match flipped {
+                true -> -1.0,
+                false -> 1.0
+            };
             let source: u64 = (rig.clips[c].order[i] as u64) % 32;
             scene.nodes[index].sprite = rig.sprites[source];
-            scene.nodes[index].opacity = match (rig.equipment[source] && !style.equipped) || part.sx <= 0.0 || part.sy <= 0.0 { true -> 0, false -> 255 };
+            let alpha: u16 in |numeric_policy|::Saturating = |floats|::U16::from_f32(part.opacity + 0.5);
+            let opacity: u16 = alpha as - |numeric_policy|::Saturating;
+            scene.nodes[index].opacity = match {
+                (rig.equipment[source] && !style.equipped) || part.sx <= 0.0 || part.sy <= 0.0 -> 0,
+                opacity < 255 -> opacity as u8,
+                _ -> 255
+            };
             scene.nodes[index].position.x = sign * part.x * scale;
             scene.nodes[index].position.y = part.y * scale + style.offset_y;
             scene.nodes[index].flip_x = flipped;
             scene.nodes[index].rotation_deg = sign * part.angle;
             scene.nodes[index].sprite_scale = part.sx * scale;
             scene.nodes[index].scale_y = part.sy * scale;
-            transition { _ -> apply(rig, scene, first, c, k, next, t, flipped, style, i + 1) }
+            transition {
+                _ -> apply(rig, scene, first, c, k, next, t, flipped, style, i + 1)
+            }
         },
         false -> {}
     }
