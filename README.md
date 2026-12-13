@@ -771,7 +771,14 @@ or 175 XP at level two. Reaching 400 XP raises Squally to level four
 and refills his 22 HP and 11 MP. The reward includes one Copper, two
 Wood, one Honey, one Feather, 2–4 IOUs and up to one potion.
 
-Grogg’s flask, Elriel’s rescue, the east exit to Zone 2-8, the chamber chest, wind hall
+After defeating Grogg, head right to the tall cage. Face it and press
+Space to punch through the bars. Use Space or Enter to advance the
+conversation. Finishing the fourth line autosaves the rescue and
+Elriel walks to the east exit. The objective changes to returning to
+the queen in Elbridge. If you leave before finishing, you
+can break the cage again on your next visit.
+
+Grogg’s flask, the east exit to Zone 2-8, the chamber chest, wind hall
 enemies and treasure passage are pending.
 
 Walking into the potion totem unlocks Quick Potion for this profile.
@@ -1008,7 +1015,9 @@ SQHF (134 bytes) records Grogg’s defeat after his speech. Byte 132
 stores 2–4 IOUs in bits 0–2. Bit 3 marks a health potion and bit 4 a
 mana potion. Drinking the potion clears its bit. The IOU count stays
 in the record so reloading restores the guaranteed items and XP once.
-Byte 133 complements byte 132. Older records start with Grogg alive.
+Byte 133 complements byte 132. In SQHF, bit 6 of byte 130 records
+Elriel’s rescue. Existing SQHF records with this bit clear keep her
+in the cage. Earlier formats start with Grogg alive.
 
 The lower wind tunnel, drops from the upper street, the docks,
 the rest of Sullen Forest, the rest of Elriel’s quest,
@@ -1083,7 +1092,7 @@ audio, inventory and other menu destinations are pending.
 
 The Omega tests cover profile selection, map decoding, slopes, jump and
 landing, camera bounds, respawn, save validation, clip changes, looping,
-rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 332 scenarios.
+rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 334 scenarios.
 A nonzero exit identifies the failed trip. Codes 1000–1005 indicate a setup,
 startup probe or cleanup failure. Each run uses
 isolated packs and saves. It exercises menu paths, slot isolation, restoration across launches,
@@ -1214,7 +1223,9 @@ restart, checking that the original reward survives. Trips 327–331
 cross the skull door both ways, climb to Grogg, advance the dialogue
 and reload to verify the conversation stays complete. Trip 332 reloads
 a victory, walks past Grogg’s trigger and checks that the saved IOUs
-and mana potion survive.
+and mana potion survive. Trips 333–334 break the cage, check the
+rescue autosave and verify that a second punch after a restart no
+longer opens dialogue.
 Temple road trips test dialogue movement locks, stone activation, autosave
 and local recall after a restart. The rear passage trips check both
 bridge endpoints, the IOU autosave, reloading and recall across layers.
