@@ -1,0 +1,204 @@
+use {squally_engine}/src/rendering/sprites.omg;
+use {omega}/language/core/float/float_operations.omg as f;
+use {omega}/language/core/numeric/numeric_policy.omg as numeric;
+use {omega}/language/core/math/math.omg;
+
+public data Wall {
+    texture: |sprites|::SpriteHandle;
+    x: f32;
+    y: f32;
+    width: f32;
+    height: f32;
+    count: u64;
+    phase: f32;
+    cycle: u64;
+}
+
+public machine place(
+    wall: @mutable Wall,
+    x: u16,
+    y: u16,
+    width: u16,
+    height: u16
+) -> bool {
+    let count: u64 = (width as u64) * (height as u64) / 256;
+    transition count > 0 && count <= 4096 && wall.count == 0 {
+        true -> {
+            wall.count = count;
+            wall.x = |f|::F32::from_u16(x) * 0.5;
+            wall.y = |f|::F32::from_u16(y) * 0.5;
+            wall.width = |f|::F32::from_u16(width) * 0.5;
+            wall.height = |f|::F32::from_u16(height) * 0.5;
+            transition {
+                _ -> true
+            }
+        },
+        false -> false
+    }
+}
+
+public machine tick(
+    wall: @mutable Wall,
+    dt: f32
+) {
+    transition wall.count > 0 {
+        true -> {
+            let next: f32 = wall.phase + dt / 0.8553;
+            wall.phase = match next >= 1.0 {
+                true -> next - 1.0,
+                false -> next
+            };
+            wall.cycle = match next >= 1.0 {
+                true -> (wall.cycle % 65536) + 1,
+                false -> wall.cycle
+            };
+        },
+        false -> {}
+    }
+}
+
+machine pixel(
+    v: f32
+) -> u64 {
+    let raw: u16 in |numeric|::Saturating = |f|::U16::from_f32(v);
+    let value: u16 = raw as - |numeric|::Saturating;
+    value as u64
+}
+
+machine random(
+    seed: u64
+) -> u64 {
+    // MurmurHash3 finalizer over a 32-bit particle key.
+    let x: u64 = seed % 4294967296;
+    let y: u64 = (((x ^ (x / 65536)) % 4294967296) * 2246822507) % 4294967296;
+    let z: u64 = (((y ^ (y / 8192)) % 4294967296) * 3266489909) % 4294967296;
+    z ^ (z / 65536)
+}
+
+machine unit(
+    seed: u64
+) -> f32 {
+    |f|::F32::from_u64((seed / 65536) % 65536) / 65536.0
+}
+
+machine add(
+    channel: u32,
+    light: u32
+) -> u32
+    ensures result <= 255
+{
+    let sum: u32 = (channel % 256) + (light % 256);
+    match sum > 255 {
+        true -> 255,
+        false -> sum
+    }
+}
+
+// MagicWall.plist uses inverse source alpha and additive destination blending.
+machine stamp(
+    pixels: @mutable [u32],
+    pool: @[u32],
+    base: u64,
+    x: u64,
+    y: u64,
+    size: u64,
+    green: u32,
+    i: u64
+)
+    terminates?
+{
+    transition size > 0 && size <= 12 && i < 144 && i < size * size && base <= 4294967295 && x < 960 && y < 540 {
+        true -> {
+            let dx: u64 = (i % size) % 12;
+            let dy: u64 = (i / size) % 144;
+            let dst: u64 = (y + dy) * 960 + x + dx;
+            let src: u64 = base + ((dy * 64 + 32) / size) * 64 + (dx * 64 + 32) / size;
+            match x + dx < 960 && y + dy < 540 && dst < pixels.length && src < pool.length {
+                true -> {
+                    let alpha: u32 = pool[src] / 16777216;
+                    let light: u32 = alpha * (255 - alpha) / 255;
+                    let color: u32 = pixels[dst];
+                    pixels[dst] = add(color, light) | (add(color / 256, light * (green % 256) / 255) * 256) | (add(color / 65536, light / 60) * 65536);
+                },
+                false -> {}
+            };
+            transition {
+                _ -> stamp(pixels, pool, base, x, y, size, green, i + 1)
+            }
+        },
+        false -> {}
+    }
+}
+
+// Each particle gets a fresh trajectory on respawn, independent of frame rate.
+machine emit(
+    wall: @Wall,
+    pixels: @mutable [u32],
+    pool: @[u32],
+    base: u64,
+    left: f32,
+    bottom: f32,
+    i: u64
+)
+    terminates?
+{
+    transition i < wall.count && wall.count <= 4096 {
+        true -> {
+            let elapsed: f32 = wall.phase + |f|::F32::from_u64(i) / |f|::F32::from_u64(wall.count);
+            let age: f32 = match elapsed >= 1.0 {
+                true -> elapsed - 1.0,
+                false -> elapsed
+            };
+            let generation: u64 = (wall.cycle % 65536) + match elapsed >= 1.0 {
+                true -> 1,
+                false -> 0
+            };
+            let seed: u64 = random(generation * 4096 + i);
+            let second: u64 = random(seed);
+            let third: u64 = random(second);
+            let angle: f64 = |f|::F64::from_f32(unit(third)) * 6.283185307179586f64;
+            let drift: f32 = age * 4.2765;
+            let x: f32 = left + unit(seed) * wall.width + drift * |f|::F32::from_f64(|math|::cos(angle));
+            let y: f32 = bottom - unit(second) * wall.height + drift * |f|::F32::from_f64(|math|::sin(angle));
+            let initial: f32 = unit(random(third)) * 18.11 - 7.16;
+            let diameter: f32 = match initial > 0.0 {
+                true -> initial * (1.0 - age) + 8.0 * age,
+                false -> 8.0 * age
+            };
+            let green: u32 = (pixel(50.58 + (unit(random(random(third))) - 0.5) * (127.5 + 107.1 * age)) % 256) as u32;
+            match x >= 0.0 && y >= 0.0 && x < 966.0 && y < 546.0 {
+                true -> stamp(pixels, pool, base, pixel(x - diameter * 0.5), pixel(y - diameter * 0.5), pixel(diameter + 0.5), green, 0),
+                false -> {}
+            };
+            transition {
+                _ -> emit(wall, pixels, pool, base, left, bottom, i + 1)
+            }
+        },
+        false -> {}
+    }
+}
+
+public machine draw(
+    wall: @Wall,
+    pixels: @mutable [u32],
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32],
+    eye_x: f32,
+    eye_y: f32
+)
+    terminates?
+{
+    let id: u64 = wall.texture.index;
+    let left: f32 = 480.0 + wall.x - eye_x;
+    let bottom: f32 = 270.0 + eye_y - wall.y;
+    transition id > 0 && id < 4096 && id <= arena.count && left < 970.0 && left + wall.width > - 10.0 && bottom > - 10.0 && bottom - wall.height < 550.0 {
+        true -> {
+            let sprite: |sprites|::Sprite = arena.sprites[id];
+            transition sprite.width == 64 && sprite.height == 64 && sprite.columns == 0 {
+                true -> emit(wall, pixels, pool, sprite.offset as u64, left, bottom, 0),
+                false -> {}
+            }
+        },
+        false -> {}
+    }
+}
