@@ -96,7 +96,7 @@ The app reads `title.rgba`, `save-select.rgba`, `squally.sqa`, `dummy.sqa`, `orc
 `elbridge-rear.sqm`, `liana-entrance.sqm`, `liana.sqm`, `elbridge-upper.sqm`,
 `elbridge-east.sqm`, `zone-2-0.sqm`, `zone-2-0-chest.sqm`, `zone-2-0-trail.sqm`,
 `zone-2-1.sqm`, `zone-2-1-temple.sqm`, `zone-2-2.sqm`, `zone-2-3.sqm`, `zone-2-8.sqm`,
-`zone-2-4.sqm`, `zone-2-5.sqm`, `zone-2-6.sqm`, `zone-2-6-rear.sqm`, `zone-2-7.sqm`, `sky-dock-1.sqm` and `mages-warp.sqm`
+`zone-2-4.sqm`, `zone-2-5.sqm`, `zone-2-6.sqm`, `zone-2-6-rear.sqm`, `zone-2-7.sqm`, `sky-dock-1.sqm`, `mages-warp.sqm` and `zone-3-0.sqm`
 from its working directory. Game exit codes 30 through 59 identify a
 map decoding failure for the first 30 maps in order. Code 70 identifies
 Zone 2-7, code 71 identifies SkyDock_1 and code 72 identifies Mages_Warp. Codes 60 through 69
@@ -148,7 +148,7 @@ ordered object references and fixed-point decimal attributes. Rebuild the
 maps and motion packs together with the forest commands above. The packer
 also reads English quest text from `Data/Strings` beside `Resources`.
 
-Regenerate all 33 maps together after updating the packer. SQM4 assigns
+Regenerate all 34 maps together after updating the packer. SQM4 assigns
 a texture ID on first use in zone order. Later layers reference that ID
 and retain their own transform. The loader checks dimensions and an
 eight-byte fingerprint before reusing a sprite handle. Keep all
@@ -442,7 +442,14 @@ through these fixed values.
 In Elbridge, stand in the west downdraft at the foot of the cliff.
 Press G, 0, Up and Enter. Ride the reversed wind to the top, then move
 left onto the street by the smithy. Follow it west to the north gate.
-The street survives a restart. The gate does not yet lead out of town.
+Press V at the gate to enter the Fields of Strife. Walk right to leave
+the Fields and return to the upper street. Both crossings autosave.
+
+To reach the first life stone in the Fields, walk left until the wind
+pushes you back. Press G, 0 and Enter to stop both axes for 12 seconds.
+Keep moving left through the tunnel and down the slope. Pass through
+the stone to activate it, then press R to recall the party to it.
+The horizontal and diagonal currents resume when the edit expires.
 
 The Wind Spellbook also unlocks quick warp. Click the tornado below
 the potion icon or press T. Click Warp or press Enter to confirm.
@@ -1073,8 +1080,15 @@ Bit 7 distinguishes the shrine
 from the guild hall. Byte 135 complements byte 134. The spellbook is
 required for this record.
 
+SQHH (138 bytes) separates the quick warp return map from the location
+flags when visiting the Fields, remembering a return to the Fields or
+saving an active Fields stone. Byte 134 keeps the north street and shrine
+bits, adds bit 6 for the Fields and bit 0 for the first stone. Byte 136
+stores the full return map ID. Each is followed by its complement.
+
 The lower wind tunnel, drops from the upper street, the seagull puzzle,
-the rest of Sullen Forest, the northern gate, other shrine destinations,
+the rest of Sullen Forest, the Fields encounters and upper route,
+other shrine destinations,
 the palace’s other exits, foreground cells with
 depth fading, deck editing, general inventory and other pickpocket
 targets are pending.
@@ -1109,7 +1123,7 @@ The horse’s SQAP rig also preserves the different draw order of each clip.
 The high trail lever uses an SQAL rig with Idle, PullBack and Reset clips.
 Draw order within a clip stays fixed. Nonlinear curves are pending.
 
-Omega preloads 33 map node arenas. Menus, rigs and maps share a
+Omega preloads 34 map node arenas. Menus, rigs and maps share a
 512 MiB sprite pool. Loading reuses a 32 MiB staging buffer. Movement,
 floor contact and the camera use logical map coordinates.
 
@@ -1148,7 +1162,7 @@ audio, inventory and other menu destinations are pending.
 
 The Omega tests cover profile selection, map decoding, slopes, jump and
 landing, camera bounds, respawn, save validation, clip changes, looping,
-rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 357 scenarios.
+rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 364 scenarios.
 A nonzero exit identifies the failed trip. Codes 1000–1005 indicate a setup,
 startup probe or cleanup failure. Each run uses
 isolated packs and saves. It exercises menu paths, slot isolation, restoration across launches,
@@ -1294,7 +1308,9 @@ Only the first trip should move Squally sideways. Trips 351–355 cancel
 a quick warp, reach the shrine by keyboard, cross the Endian Forest
 gate in both directions, then use the tornado icon to return to town.
 Trips 356–357 reverse the wind, climb onto the north street, restart
-and walk west to the gate.
+and walk west to the gate. Trips 358–364 enter the Fields, quick warp to
+the shrine and back, revisit Elbridge, then stop the crosswind and
+check life stone recall across a restart.
 Temple road trips test dialogue movement locks, stone activation, autosave
 and local recall after a restart. The rear passage trips check both
 bridge endpoints, the IOU autosave, reloading and recall across layers.
