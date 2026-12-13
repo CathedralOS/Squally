@@ -1,3 +1,5 @@
+use src/Objects/Platformer/Combat/Projectiles/Fireball/Fireball.omg as fireball;
+use src/hacker_mode.omg as hacking;
 use src/Entities/Platformer/StatsTables/StatsTables.omg as stats;
 use src/Scenes/Platformer/Level/Combat/Attacks/Debuffs/CurseOfTongues/CurseOfTongues.omg as tongues;
 
@@ -18,11 +20,16 @@ public data Entry [copy] {
     speed: f32;
     bonus: f32;
     curse: f32;
+    bypassed: bool;
     staged: bool;
     action: Cast;
 }
 
 public data Timeline {
+    fire: |fireball|::Flight;
+    editing: bool;
+    affected: u64;
+    typed: u64;
     entries: [Entry; 5];
     limits: [|stats|::Vitals; 5];
     rank: u16;
@@ -70,6 +77,10 @@ public machine start(
     t.limits[3] = |stats|::goblin_shaman();
     t.limits[4] = |stats|::goblin_shaman();
     t.rank = rank;
+    mutable fresh: |fireball|::Flight;
+    t.fire = fresh;
+    t.editing = false;
+    t.typed = 0;
     t.seed = 1;
     t.choosing = false;
     t.casting = false;
@@ -166,6 +177,18 @@ machine enemy(
     }
 }
 
+public machine cursed(
+    t: @Timeline,
+    v: @[|stats|::Vitals; 5]
+) -> u64 {
+    match {
+        t.won || t.lost -> 2,
+        v[0].health > 0 && t.entries[0].curse > 0.0 && !t.entries[0].bypassed -> 0,
+        v[1].health > 0 && t.entries[1].curse > 0.0 && !t.entries[1].bypassed -> 1,
+        _ -> 2
+    }
+}
+
 public machine input(
     t: @mutable Timeline,
     v: @[|stats|::Vitals; 5],
@@ -174,7 +197,24 @@ public machine input(
     let i: u64 = t.actor;
     let target: u64 = t.target;
     let pound: bool = key == 81 && i == 0;
+    let index: u64 = cursed(t, v);
     transition {
+        |fireball|::active(@t.fire) -> |fireball|::input(@mutable t.fire, key),
+        t.editing && (key == 27 || key == 9) -> {
+            t.editing = false;
+        },
+        t.editing && key == 13 && t.typed == 3 && t.affected < 2 -> {
+            t.entries[t.affected].bypassed = true;
+            t.editing = false;
+        },
+        t.editing -> {
+            t.typed = |hacking|::edit(t.typed, key, 78, 79, 80);
+        },
+        key == 9 && index < 2 -> {
+            t.affected = index;
+            t.typed = 0;
+            t.editing = true;
+        },
         !t.choosing || i >= 2 -> {},
         key >= 49 && key <= 51 && v[key - 47].health > 0 -> {
             t.target = key - 47;
@@ -227,7 +267,7 @@ machine move(
     transition i < 5 {
         true -> {
             let e: Entry = t.entries[i];
-            let speed: f32 = |tongues|::speed(e.speed, e.curse, false) + e.bonus;
+            let speed: f32 = |tongues|::speed(e.speed, e.curse, e.bypassed) + e.bonus;
             let value: f32 = e.progress + dt * speed * 0.175;
             t.entries[i].progress = match {
                 v[i].health == 0 || value < 0.0 -> 0.0,
@@ -306,12 +346,16 @@ machine apply(
     v: @mutable [|stats|::Vitals; 5],
     a: Cast
 ) {
-    let j: u64 = a.target;
+    let j: u64 = match t.actor == 2 && a.launch > 0.0 && t.fire.returned {
+        true -> 2,
+        false -> a.target
+    };
     t.hit = true;
     transition {
         j >= 5 -> {},
         j < 5 && a.curse -> {
             t.entries[j].curse = |tongues|::duration();
+            t.entries[j].bypassed = false;
         },
         _ -> {
             let hp: u16 = v[j].health;
@@ -343,10 +387,25 @@ machine resolve(
     requires i < 5
 {
     let a: Cast = t.entries[i].action;
-    t.elapsed = t.elapsed + dt;
+    let dragon: bool = i == 2 && a.launch > 0.0;
+    let next: f32 = t.elapsed + dt;
+    let flight_dt: f32 = match {
+        !dragon || next < a.launch -> -1.0,
+        t.elapsed < a.launch -> next - a.launch,
+        _ -> dt
+    };
+    |fireball|::advance(@mutable t.fire, flight_dt);
+    t.elapsed = match dragon && t.fire.warning {
+        true -> a.launch + t.fire.age,
+        false -> next
+    };
+    let arrived: bool = match dragon {
+        true -> t.fire.finished,
+        false -> t.elapsed >= a.impact
+    };
     transition {
-        !t.hit && t.elapsed >= a.impact -> apply(t, v, a),
-        t.elapsed >= a.recover -> {
+        !t.hit && arrived -> apply(t, v, a),
+        t.hit && t.elapsed >= a.recover && (!dragon || t.fire.age - t.fire.impact_age >= 0.45) -> {
             t.casting = false;
             t.entries[i].progress = 0.0;
             t.entries[i].staged = false;
@@ -367,7 +426,7 @@ public machine tick(
 {
     let i: u64 = t.actor;
     transition {
-        t.choosing || t.won || t.lost || dt <= 0.0 -> {},
+        t.editing || |fireball|::paused(@t.fire) || t.choosing || t.won || t.lost || dt <= 0.0 -> {},
         t.casting && i < 5 -> resolve(t, v, i, dt),
         _ -> {
             move (t, v, dt, 0);
