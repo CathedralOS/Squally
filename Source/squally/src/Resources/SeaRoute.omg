@@ -15,6 +15,7 @@ public const HULL: u64 = |zones|::HULL;
 public const SHORELINE: u64 = |zones|::SHORELINE;
 public const HOME_APHRODITE: u64 = |zones|::HOME_APHRODITE;
 public const ZONE_1_0: u64 = |zones|::ZONE_1_0;
+public const ZONE_1_1: u64 = |zones|::ZONE_1_1;
 
 public data Door {
     destination: u16;
@@ -45,6 +46,7 @@ public data Passage {
     captain: u16;
     hull: u16;
     edge: Door;
+    edge_spawn: u16;
     cabin: Door;
     hold: Door;
 }
@@ -183,20 +185,41 @@ public machine resolve(
         map.zone == ZONE_1_0 -> {
             route.main_spawn = marker(map, "main", 1);
             route.water_spawn = marker(map, "water", 1);
+            route.edge_spawn = marker(map, "left", 1);
             transition {
                 _ ->
-                    (route.main_spawn != 0 && route.water_spawn != 0 && bind_door(
-                        @mutable route.home,
+                    (route.main_spawn != 0 && route.water_spawn != 0 && route.edge_spawn != 0 && bind_door(
+                        @mutable route.edge,
                         map,
-                        "portal",
-                        "UnderflowRuins/Home_Aphrodite",
-                        "main",
-                        HOME_APHRODITE,
+                        "edge-portal",
+                        "UnderflowRuins/Zone_1_1",
+                        "right",
+                        ZONE_1_1,
                         1
-                    ) && bind_door(@mutable route.water_exit, map, "edge-portal", "UnderflowRuins/Shoreline", "water", SHORELINE, 1) && |ruins|::resolve(
-                        @mutable route.ruins,
-                        map
-                    ) && select_ruins(route, |ruins|::MAIN))
+                    ) && bind_door(@mutable route.home, map, "portal", "UnderflowRuins/Home_Aphrodite", "main", HOME_APHRODITE, 1) && bind_door(
+                        @mutable route.water_exit,
+                        map,
+                        "edge-portal",
+                        "UnderflowRuins/Shoreline",
+                        "water",
+                        SHORELINE,
+                        1
+                    ) && |ruins|::resolve(@mutable route.ruins, map) && select_ruins(route, |ruins|::MAIN))
+            }
+        },
+        map.zone == ZONE_1_1 -> {
+            route.edge_spawn = marker(map, "right", 1);
+            transition {
+                _ ->
+                    (route.edge_spawn != 0 && walls(route, map, 1) && bind_door(
+                        @mutable route.edge,
+                        map,
+                        "edge-portal",
+                        "UnderflowRuins/Zone_1_0",
+                        "left",
+                        ZONE_1_0,
+                        1
+                    ))
             }
         },
         map.zone == DECK -> {
@@ -249,6 +272,7 @@ public machine arrival(
         (from == SHORELINE && to == RUINS) || (from == RUINS && to == SHORELINE) -> spawn_x(route.shore.pier.spawn),
         (from == SHORELINE && to == HOME_APHRODITE) || (from == HOME_APHRODITE && to == SHORELINE) -> route.home_spawn,
         (from == HOME_APHRODITE && to == ZONE_1_0) || (from == ZONE_1_0 && to == HOME_APHRODITE) -> route.main_spawn,
+        (from == ZONE_1_0 && to == ZONE_1_1) || (from == ZONE_1_1 && to == ZONE_1_0) -> route.edge_spawn,
         from == SHORELINE && to == ZONE_1_0 -> route.water_spawn,
         from == ZONE_1_0 && to == SHORELINE -> spawn_x(route.shore.water_spawn),
         (from == EAST_STREET && to == ELBRIDGE) || (from == ELBRIDGE && to == EAST_STREET) -> route.street,
@@ -287,8 +311,8 @@ public machine rear_arrival(
     to: u64,
     rear: bool
 ) -> bool {
-    (from == HOME_APHRODITE && to == ZONE_1_0) || ((from == HOME_APHRODITE || from == ZONE_1_0) && to == SHORELINE) || (rear && ((from == SHORELINE
-        && to == RUINS) || (from == RUINS && to == SHORELINE)))
+    ((from == HOME_APHRODITE || from == ZONE_1_1) && to == ZONE_1_0) || ((from == HOME_APHRODITE || from == ZONE_1_0) && to == SHORELINE) || (rear
+        && ((from == SHORELINE && to == RUINS) || (from == RUINS && to == SHORELINE)))
 }
 
 machine set_bounds(
@@ -470,7 +494,7 @@ public machine edge_exit(
     x: f32,
     y: f32
 ) -> u16 {
-    let west: bool = route.edge.destination == EAST_STREET as u16 || route.zone == SHORELINE;
+    let west: bool = route.edge.destination == EAST_STREET as u16 || route.zone == SHORELINE || route.zone == ZONE_1_1;
     // The submerged right portal overlaps a wall. Test the front of
     // Squally's collision box so the wall cannot obscure the portal.
     let contact: f32 = match route.zone == RUINS && route.rear {
@@ -480,13 +504,13 @@ public machine edge_exit(
     match {
         route.zone == SHORELINE && route.rear && right && !left && near(@route.water_exit, x + 64.0, y) -> route.water_exit.destination,
         route.zone == ZONE_1_0 && route.ruins.layer == |ruins|::WATER && left && !right && near(@route.water_exit, x, y) -> route.water_exit.destination,
+        route.zone == ZONE_1_0 && route.ruins.layer != |ruins|::MAIN -> 0,
         left != right && left == west && near(@route.edge, contact, y) -> route.edge.destination,
         _ -> 0
     }
 }
 
-// The docks contain several collision rectangles outside the playable
-// pier. Keep the nearest vertical solid on each side of the ship spawn.
+// Keep the nearest vertical solid on each side of the arrival marker.
 machine walls(
     route: @mutable Passage,
     map: @|tmx|::Map,
@@ -500,7 +524,10 @@ machine walls(
             let object: |tmx|::Object = map.objects[index];
             let left: f32 = |floats|::F32::from_f64(object.x);
             let right: f32 = |floats|::F32::from_f64(object.x + object.width);
-            let spawn: f32 = |floats|::F32::from_u16(route.ship);
+            let spawn: f32 = match map.zone == ZONE_1_1 {
+                true -> |floats|::F32::from_u16(route.edge_spawn),
+                false -> |floats|::F32::from_u16(route.ship)
+            };
             match |tmx|::typed(map, object, "collision") && |tmx|::named(map, object, "solid") && object.height > object.width {
                 true -> {
                     route.west = match right < spawn && right > route.west {
