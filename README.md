@@ -96,11 +96,11 @@ The app reads `title.rgba`, `save-select.rgba`, `squally.sqa`, `dummy.sqa`, `orc
 `elbridge-rear.sqm`, `liana-entrance.sqm`, `liana.sqm`, `elbridge-upper.sqm`,
 `elbridge-east.sqm`, `zone-2-0.sqm`, `zone-2-0-chest.sqm`, `zone-2-0-trail.sqm`,
 `zone-2-1.sqm`, `zone-2-1-temple.sqm`, `zone-2-2.sqm`, `zone-2-3.sqm`, `zone-2-8.sqm`,
-`zone-2-4.sqm`, `zone-2-5.sqm`, `zone-2-6.sqm`, `zone-2-6-rear.sqm`, `zone-2-7.sqm`, `sky-dock-1.sqm`, `mages-warp.sqm`, `zone-3-0.sqm`, `zone-3-1.sqm`, `zone-3-0-rear.sqm`, `zone-3-2.sqm`, `home-hut.sqm` and `zone-3-3.sqm`
+`zone-2-4.sqm`, `zone-2-5.sqm`, `zone-2-6.sqm`, `zone-2-6-rear.sqm`, `zone-2-7.sqm`, `sky-dock-1.sqm`, `mages-warp.sqm`, `zone-3-0.sqm`, `zone-3-1.sqm`, `zone-3-0-rear.sqm`, `zone-3-2.sqm`, `home-hut.sqm`, `zone-3-3.sqm` and `zone-3-4.sqm`
 from its working directory. Game exit codes 30 through 59 identify a
 map decoding failure for the first 30 maps in order. Code 70 identifies
 Zone 2-7, code 71 identifies SkyDock_1 and code 72 identifies Mages_Warp.
-Codes 73–78 identify the Fields, cavern, rear Fields, lake, hut and siege approach in that order. Codes 60 through 69
+Codes 73–79 identify the Fields, cavern, rear Fields, lake, hut, siege approach and wind tunnels in that order. Codes 60 through 69
 identify animation decoding failures in the order of the ten rig files.
 The Omega menu packer uses Windows GDI+ to resize PNG layers and draw
 English labels. It publishes each pack from a temporary file. Exit codes
@@ -149,7 +149,7 @@ ordered object references and fixed-point decimal attributes. Rebuild the
 maps and motion packs together with the forest commands above. The packer
 also reads English quest text from `Data/Strings` beside `Resources`.
 
-Regenerate all 39 maps together after updating the packer. SQM4 assigns
+Regenerate all 40 maps together after updating the packer. SQM4 assigns
 a texture ID on first use in zone order. Later layers reference that ID
 and retain their own transform. The loader checks dimensions and an
 eight-byte fingerprint before reusing a sprite handle. Keep all
@@ -525,8 +525,16 @@ To reach the life stone, stand just west of the overhang. Press B,
 1 and Enter, hold W for a second, then move right above the lip.
 The underside blocks a direct ascent from beneath the shield.
 Press R to recall to the stone after activating it.
-Gorgon's encounter, the army, the mage portal and travel to Zone 3-4
-are still pending.
+Continue east on either path to reach the wind tunnels in Zone 3-4.
+The upper exit leads to the grassy ledge and the lower exit to the
+passage under it. Walk back west on either level to return to the
+corresponding path in Zone 3-3. The first updraft starts at the lip
+of the ledge. Press G to change wind speed as in the wind hall.
+
+Follow the lower passage east to the life stone. R recalls you to
+the tunnel floor. Farther east, the floor drops into a flooded shaft.
+The spike hazards, quest machinery, Gorgon encounter, army, mage
+portal and exits to Zones 3-5 through 3-7 are still pending.
 
 The Wind Spellbook also unlocks quick warp. Click the tornado below
 the potion icon or press T. Click Warp or press Enter to confirm.
@@ -1168,8 +1176,9 @@ flags when visiting the Fields, remembering a return to the Fields or
 saving an active Fields stone. Byte 134 keeps the north street and shrine
 bits. Bit 6 marks the front Fields layer, bit 4 the cavern and bit 3
 the rear Fields layer. Bits 6 and 3 together mark the lake. Bits 4 and 3 mark the hut.
-Bits 6 and 4 mark the siege approach. Bit 5 selects the upper road,
-cavern walkway, lake island or ledge above the shield.
+Bits 6 and 4 mark the siege approach. Bits 6, 4 and 3 mark the wind
+tunnels. Bit 5 selects the upper road, cavern walkway, lake island,
+ledge above the shield or upper tunnel route.
 Bit 2 remembers a completed Perceptron encounter in SQHH and later.
 The low two bits store the active Fields stone (0, 1 or 2). In SQHG,
 the low five bits still belong to the return map. In SQHH and later,
@@ -1207,8 +1216,8 @@ cleared. The chest, Matu’s pocket and his Hexus record can all stay
 empty. Swimming under the island leaves the encounter available.
 
 SQHO (170 bytes) adds the mage briefing and the Zone 3-3 life stone
-in bits 0 and 1 of byte 168. Byte 169 holds the complement. Either
-can be earned first. The island reward may be zero in this format.
+in bits 0 and 1 of byte 168. Bit 2 marks the Zone 3-4 stone.
+Byte 169 holds the complement. These flags are independent. The island reward may be zero in this format.
 
 The lower wind tunnel, drops from the upper street, the seagull puzzle,
 the rest of Sullen Forest,
@@ -1264,7 +1273,7 @@ The loader needs space for one fully decoded sprite before compacting it.
 If the temporary offset table would exceed the pool, the sprite stays
 flat. Sprite handles, SQM4 files and save formats are unchanged.
 
-Swimmable water in Zones 2-0, 2-1, 2-2 and 3-2 uses one spring per 16 logical
+Swimmable water in Zones 2-0, 2-1, 2-2, 3-2 and 3-4 uses one spring per 16 logical
 units. The simulation runs at 60 Hz and interpolates between columns.
 Entering the water sends a narrower, stronger wave than leaving it.
 The first second suppresses player splashes during spawn. Background
@@ -1287,7 +1296,7 @@ audio, inventory and other menu destinations are pending.
 
 The Omega tests cover profile selection, map decoding, slopes, jump and
 landing, camera bounds, respawn, save validation, clip changes, looping,
-rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 428 scenarios.
+rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 436 scenarios.
 A nonzero exit identifies the failed trip. Codes 1000–1005 indicate a setup,
 startup probe or cleanup failure. Each run uses
 isolated packs and saves. It exercises menu paths, slot isolation, restoration across launches,
@@ -1459,6 +1468,8 @@ count, pocket loot and lake chest after returning outside.
 Trips 419–425 cross the lake boundary both ways, finish the mage
 briefing, revisit Sarude and cross the trigger again after reloading.
 Trips 426–428 climb over the shield and recall to the upper stone.
+Trips 429–436 follow both paths into the wind tunnels and back,
+activate the lower stone and verify recall under the overhang.
 Temple road trips test dialogue movement locks, stone activation, autosave
 and local recall after a restart. The rear passage trips check both
 bridge endpoints, the IOU autosave, reloading and recall across layers.
