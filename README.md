@@ -95,8 +95,8 @@ The app reads `title.rgba`, `save-select.rgba`, `squally.sqa`, `dummy.sqa`, `orc
 `gauntlet-4.sqm`, `mages-prison.sqm`, `elbridge.sqm`, `gramps.sqm`,
 `elbridge-rear.sqm`, `liana-entrance.sqm`, `liana.sqm`, `elbridge-upper.sqm`,
 `elbridge-east.sqm`, `zone-2-0.sqm`, `zone-2-0-chest.sqm`, `zone-2-0-trail.sqm`,
-`zone-2-1.sqm`, `zone-2-1-temple.sqm`, `zone-2-2.sqm`, `zone-2-3.sqm`, `zone-2-8.sqm`
-and `zone-2-4.sqm`
+`zone-2-1.sqm`, `zone-2-1-temple.sqm`, `zone-2-2.sqm`, `zone-2-3.sqm`, `zone-2-8.sqm`,
+`zone-2-4.sqm` and `zone-2-5.sqm`
 from its working directory. Game exit codes 30 through 56 identify a
 map decoding failure in the order listed above. Codes 60 through 65
 identify animation decoding failures for Squally, the dummy, Orc Grunt,
@@ -148,7 +148,7 @@ ordered object references and fixed-point decimal attributes. Rebuild the
 maps and motion packs together with the forest commands above. The packer
 also reads English quest text from `Data/Strings` beside `Resources`.
 
-Regenerate all 27 maps together after updating the packer. SQM4 assigns
+Regenerate all 28 maps together after updating the packer. SQM4 assigns
 a texture ID on first use in zone order. Later layers reference that ID
 and retain their own transform. The loader checks dimensions and an
 eight-byte fingerprint before reusing a sprite handle. Keep the 27
@@ -642,7 +642,14 @@ Press P to pass. Enter retries a loss or returns you to the gallery after
 a win. Only the first win awards a prize.
 
 The left edge of the lower hall returns you to the upper temple stairs.
-The upper exit, enemies and treasure passage are pending.
+Press V at the upper door to enter the shaman chamber. Press V under
+the down arrow to return to the gallery. Both crossings preserve HP
+and MP. The clay and gray vases on the lower floor use the same drop
+pool as the wind hall.
+
+The shamans, cage, chest and access to the higher ledge are pending.
+The up-arrow door stays closed until the shaman encounter is implemented.
+The wind hall enemies and treasure passage are also pending.
 
 Walking into the potion totem unlocks Quick Potion for this profile.
 Click the flask in the upper left or press P outside combat. The game
@@ -794,8 +801,8 @@ Entering the wind hall or saving its switch or either stone writes SQPZ
 Only one can be active. Bit 1 marks the current hall, bit 2 selects a
 raised floor, bit 4 selects the gallery above the middle floor and bit 5
 remembers the stone button. Byte 77 holds the complement.
-The hall uses room 10 with bit 1 set. Room 10 without that bit still
-loads the spellbook chamber. The rider roll may be zero in SQPZ.
+The hall uses room 10 with bit 1 set. Room 10 with neither bit 1 nor
+bit 6 set still loads the spellbook chamber. The rider roll may be zero in SQPZ.
 
 Collecting a wind hall IOU extends this record to SQH1 (80 bytes).
 Byte 78 uses bits 0, 1 and 2 for the floor, ledge and gallery IOUs.
@@ -812,6 +819,13 @@ mana and IOUs respectively, with their complements in bytes 84 and 85.
 Bits 0–7 correspond to map objects 982, 983, 986, 987, 988, 1016, 1017
 and 1022. A vase can appear in only one mask. Earlier saves start with
 both masks empty.
+
+Entering the shaman chamber or retaining a drop from it writes SQH4
+(88 bytes). Bit 6 of byte 76 selects the chamber in room 10, mutually
+exclusive with the wind hall location bits. In byte 86 the low four bits
+record mana and the high four record IOUs for objects 902, 903, 910 and
+911 in that order. Byte 87 holds the complement. Returning without a
+drop restores the shortest compatible record for existing progress.
 
 The lower wind tunnel, drops from the upper street, the docks,
 the rest of Sullen Forest, the rest of Elriel’s quest,
@@ -841,7 +855,7 @@ The horse’s SQAP rig also preserves the different draw order of each clip.
 The high trail lever uses an SQAL rig with Idle, PullBack and Reset clips.
 Draw order within a clip stays fixed. Nonlinear curves are pending.
 
-Omega preloads 27 map node arenas. Menus, rigs and maps share a
+Omega preloads 28 map node arenas. Menus, rigs and maps share a
 512 MiB sprite pool. Loading reuses a 32 MiB staging buffer. Movement,
 floor contact and the camera use logical map coordinates.
 
@@ -868,7 +882,7 @@ audio, inventory and other menu destinations are pending.
 
 The Omega tests cover profile selection, map decoding, slopes, jump and
 landing, camera bounds, respawn, save validation, clip changes, looping,
-rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 288 scenarios.
+rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 292 scenarios.
 A nonzero exit identifies the failed trip. Codes 1000–1005 indicate a setup,
 startup probe or cleanup failure. Each run uses
 isolated packs and saves. It exercises menu paths, slot isolation, restoration across launches,
@@ -974,6 +988,8 @@ Trips 282–284 spend two moves against Absorb, retry with the keyboard,
 replay with the mouse and check that the prize survives recall.
 Trips 285–288 smash the upper pair, reload the profile and verify that
 mixed mana and IOU claims survive another punch and recall.
+Trips 289–292 enter the shaman chamber, restart, return to the gallery,
+reenter and punch a vase with a saved IOU claim.
 Temple road trips test dialogue movement locks, stone activation, autosave
 and local recall after a restart. The rear passage trips check both
 bridge endpoints, the IOU autosave, reloading and recall across layers.
