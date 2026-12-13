@@ -472,7 +472,20 @@ Stand under the cart and jump as it nears the bottom on its way down.
 Ride it up and jump right near the top to reach the upper walkway.
 A restart on the walkway keeps the party upstairs. A restart on the
 moving cart puts the party on the lower path below it.
-The torch puzzle and far exit are pending.
+
+Press V beside a colored torch to switch it on or off. Each gate sinks
+when both torches above it are lit. Press V at the locked glass case
+and Enter to inspect its card. Space or Enter advances the clue, and
+Escape cancels inspection.
+
+Leave red on, light blue and purple, and extinguish green. The case
+unlocks after one second. Press V to collect the AND card. Hold I and
+press Right to check the reward. The case stays unlocked if the lights
+change again.
+
+Relight green, walk left off the walkway and return east below it.
+Jump from the blue gate to clear the dip at the green gate. The far
+exit to the rear layer is pending.
 
 The Wind Spellbook also unlocks quick warp. Click the tornado below
 the potion icon or press T. Click Warp or press Enter to confirm.
@@ -1115,6 +1128,12 @@ SQHI (142 bytes) extends SQHH after the Fields patrol is defeated.
 Bytes 138–139 store the little-endian generic drop roll and 140–141
 store their complements. The roll also records the victory.
 
+SQHJ (144 bytes) adds the torch state at byte 142 and its complement
+at 143. Bits 0 through 3 record changes from the red, blue, green and
+purple map defaults. Bit 4 remembers the solve event even during the
+opening delay. Bit 5 marks the AND card collected. Existing saves use
+the original torch defaults.
+
 The lower wind tunnel, drops from the upper street, the seagull puzzle,
 the rest of Sullen Forest, the upper Fields route and its encounters,
 other shrine destinations,
@@ -1191,7 +1210,7 @@ audio, inventory and other menu destinations are pending.
 
 The Omega tests cover profile selection, map decoding, slopes, jump and
 landing, camera bounds, respawn, save validation, clip changes, looping,
-rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 373 scenarios.
+rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 380 scenarios.
 A nonzero exit identifies the failed trip. Codes 1000–1005 indicate a setup,
 startup probe or cleanup failure. Each run uses
 isolated packs and saves. It exercises menu paths, slot isolation, restoration across launches,
@@ -1344,7 +1363,9 @@ shaft, edit Hot Potato, defeat both swordsmen and walk through the
 cleared encounter after restarting with the original loot roll.
 Trips 367–369 walk west, enter the cavern and return after a restart.
 Trips 370–373 reenter, reach the lift, ride up, jump onto the walkway
-and resume there after another restart.
+and resume there after another restart. Trips 374–380 inspect the
+locked display, solve the puzzle, take the AND card, reopen green and
+cross the four gates with the reward still recorded.
 Temple road trips test dialogue movement locks, stone activation, autosave
 and local recall after a restart. The rear passage trips check both
 bridge endpoints, the IOU autosave, reloading and recall across layers.
