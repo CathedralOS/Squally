@@ -60,7 +60,20 @@ public machine check()
     expect(|renderer|::blend(0x01010101, 0xFFFFFF, 127) == 0xFFFFFF);
     expect(|renderer|::blend(0x80FFFFFF, 0xFFFFFF, 255) == 0xFFFFFF);
 
-    packet_uploads();
+    // Even fully opaque additive draws must preserve the existing background.
+    mutable particle: |renderer|::Draw;
+    particle.sprite = bg;
+    particle.additive = true;
+    particle.opacity = 255;
+    mutable backdrop: [u32; 1] = [0xF08040];
+    let pixel: |renderer|::Size = |renderer|::Size { width: 1, height: 1 };
+    |renderer|::blit(@mutable backdrop[..], pixel, @arena, @pool[..], particle);
+    expect(backdrop[0] == 0xF080FF);
+    particle.flip_x = true;
+    backdrop[0] = 0x201000;
+    |renderer|::blit(@mutable backdrop[..], pixel, @arena, @pool[..], particle);
+    expect(backdrop[0] == 0x2010FF);
+    bgra_uploads();
     shared_pixels();
     clipping(@arena, @pool[..], h);
     layers(@arena, @pool[..], bg, h);
@@ -147,6 +160,19 @@ machine layers(
     |renderer|::render(@mutable frame[..], size, @scene, arena, pool, active);
     expect(frame[0] == 0 && frame[1] == 0x643219 && frame[2] == 0x32198C);
     expect(frame[3] == 0 && frame[4] == 0 && frame[5] == 0x32190D);
+    scene.nodes[3].additive = true;
+    mutable rain: [u32; 6];
+    |renderer|::render(@mutable rain[..], size, @scene, arena, pool, active);
+    expect(rain[2] == 0x3219FF);
+    // An explicit vertical scale exercises the transformed sprite path.
+    scene.nodes[3].scale_y = 1.0;
+    scene.nodes[3].opacity = 128;
+    mutable faded: [u32; 6];
+    |renderer|::render(@mutable faded[..], size, @scene, arena, pool, active);
+    expect(faded[2] == 0x190DFF);
+    scene.nodes[3].scale_y = 0.0;
+    scene.nodes[3].opacity = 255;
+    scene.nodes[3].additive = false;
     mutable split: [u32; 6];
     |renderer|::render_range(@mutable split[..], size, @scene, arena, pool, active, 0, 2);
     expect(split[1] == 0 && split[2] == 0x0000FF);
@@ -163,54 +189,32 @@ machine layers(
     expect(frame[2] == 0x0000FF);
 }
 
-machine packet_uploads()
+machine bgra_uploads()
     terminates?
     crashes? Trap
 {
     mutable arena: |sprites|::SpriteArena;
-    mutable pool: [u32; 10];
-    let solid: [u8; 10] = [1, 0, 32, 64, 128, 255, 2, 128, 1, 0];
-    let first: |sprites|::SpriteHandle = |sprites|::upload_packets(@mutable arena, @mutable pool[..], 3, 1, @solid[..]);
-    expect(first.index == 1 && arena.sprites[1].opaque && pool[2] == 0xFF204080);
-    // A two-pixel literal, an overlapping backreference and another literal.
-    let bytes: [u8; 20] = [
-        2,
-        0,
-        100,
-        50,
-        25,
-        128,
-        0,
-        255,
-        0,
-        255,
-        4,
-        128,
-        2,
-        0,
-        1,
-        0,
-        0,
-        0,
-        0,
-        0
-    ];
-    let previous: [u8; 4] = [1, 128, 1, 0];
-    let zero: [u8; 4] = [1, 128, 0, 0];
-    let empty: [u8; 2] = [0, 0];
-    let bad: |sprites|::SpriteHandle = |sprites|::upload_packets(@mutable arena, @mutable pool[..], 1, 1, @previous[..]);
-    let invalid: |sprites|::SpriteHandle = |sprites|::upload_packets(@mutable arena, @mutable pool[..], 1, 1, @zero[..]);
-    let stall: |sprites|::SpriteHandle = |sprites|::upload_packets(@mutable arena, @mutable pool[..], 1, 1, @empty[..]);
-    expect(bad.index == 0 && invalid.index == 0 && stall.index == 0);
-    let short: |sprites|::SpriteHandle = |sprites|::upload_packets(@mutable arena, @mutable pool[..], 7, 1, @bytes[0..19]);
-    let extra: |sprites|::SpriteHandle = |sprites|::upload_packets(@mutable arena, @mutable pool[..], 6, 1, @bytes[..]);
-    let over: |sprites|::SpriteHandle = |sprites|::upload_packets(@mutable arena, @mutable pool[..], 5, 1, @bytes[..]);
-    expect(short.index == 0 && extra.index == 0 && over.index == 0);
-    expect(arena.count == 1 && arena.used == 3 && pool[2] == 0xFF204080);
-    let last: |sprites|::SpriteHandle = |sprites|::upload_packets(@mutable arena, @mutable pool[..], 7, 1, @bytes[..]);
-    expect(last.index == 2 && arena.used == 10 && !arena.sprites[2].opaque);
-    expect(pool[3] == 0x8032190D && pool[4] == 0xFF00FF00 && pool[5] == pool[3] && pool[6] == pool[4]);
-    expect(pool[7] == pool[3] && pool[8] == pool[4] && pool[9] == 0);
+    mutable pool: [u32; 4];
+    let solid: [u8; 4] = [128, 64, 32, 255];
+    let first: |sprites|::SpriteHandle = |sprites|::upload_bgra(@mutable arena, @mutable pool[..], 1, 1, @solid[..]);
+    expect(first.index == 1 && arena.sprites[1].opaque && pool[0] == 0xFF204080);
+
+    let pixels: [u8; 12] = [25, 50, 100, 128, 0, 255, 0, 255, 255, 128, 64, 0];
+    let empty: |sprites|::SpriteHandle = |sprites|::upload_bgra(@mutable arena, @mutable pool[..], 0, 1, @pixels[0..0]);
+    let truncated: |sprites|::SpriteHandle = |sprites|::upload_bgra(@mutable arena, @mutable pool[..], 3, 1, @pixels[0..11]);
+    let extra: |sprites|::SpriteHandle = |sprites|::upload_bgra(@mutable arena, @mutable pool[..], 2, 1, @pixels[..]);
+    let overflow: |sprites|::SpriteHandle = |sprites|::upload_bgra(@mutable arena, @mutable pool[0..3], 3, 1, @pixels[..]);
+    expect(empty.index == 0 && truncated.index == 0 && extra.index == 0 && overflow.index == 0);
+    expect(arena.count == 1 && arena.used == 1 && pool[0] == 0xFF204080);
+
+    let mixed: |sprites|::SpriteHandle = |sprites|::upload_bgra(@mutable arena, @mutable pool[..], 3, 1, @pixels[..]);
+    expect(mixed.index == 2 && arena.used == 4 && arena.sprites[2].offset == 1 && !arena.sprites[2].opaque);
+    expect(pool[1] == 0x8032190D && pool[2] == 0xFF00FF00 && pool[3] == 0);
+
+    arena.count = 4095;
+    arena.used = 0;
+    let exhausted: |sprites|::SpriteHandle = |sprites|::upload_bgra(@mutable arena, @mutable pool[..], 1, 1, @pixels[0..4]);
+    expect(exhausted.index == 0 && arena.count == 4095 && arena.used == 0 && pool[0] == 0xFF204080);
 }
 
 machine shared_pixels()
@@ -254,6 +258,12 @@ machine shared_pixels()
     let size: |renderer|::Size = |renderer|::Size { width: 2, height: 2 };
     |renderer|::blit(@mutable frame[..], size, @arena, @pool[..], draw);
     expect(frame[0] == 0xFF0000 && frame[1] == 128 && frame[2] == frame[0] && frame[3] == frame[1]);
+    draw.additive = true;
+    frame[0] = 0x4080A0;
+    frame[1] = 0x1020A0;
+    |renderer|::blit(@mutable frame[..], size, @arena, @pool[..], draw);
+    expect(frame[0] == 0xFF80A0 && frame[1] == 0x1020FF);
+    draw.additive = false;
     draw.flip_x = true;
     draw.flip_y = true;
     draw.x = -128;
