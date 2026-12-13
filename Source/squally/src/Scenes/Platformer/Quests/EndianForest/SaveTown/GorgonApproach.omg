@@ -1,0 +1,199 @@
+use src/Resources/tmx.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/numeric/numeric_policy.omg as numeric;
+
+const WALK_DELAY: f32 = 0.25;
+const FLICKER_DELAY: f32 = 2.25;
+const FADE_DURATION: f32 = 0.25;
+const SQUALLY_SIZE: f32 = 128.0;
+const SQUALLY_SCALE: f32 = 0.92;
+const COLLISION_SCALE: f32 = 0.9;
+const CAPSULE_RADIUS: f32 = 8.0;
+
+data Route {
+    left: f32;
+    right: f32;
+    bottom: f32;
+    top: f32;
+    destination: f32;
+}
+
+public data Approach {
+    back: Route;
+    front: Route;
+    started: bool;
+    elapsed: f32;
+    destination: f32;
+}
+
+public machine reset(
+    approach: @mutable Approach
+) {
+    approach.started = false;
+    approach.elapsed = 0.0;
+    approach.destination = 0.0;
+}
+
+public machine resolve(
+    approach: @mutable Approach,
+    map: @|tmx|::Map
+) -> bool
+    terminates?
+{
+    reset(approach);
+    transition {
+        _ ->
+            (map.count < map.objects.length && resolve_route(@mutable approach.back, map, "walk-to-back", 1, false, false) && resolve_route(
+                @mutable approach.front,
+                map,
+                "walk-to-front",
+                1,
+                false,
+                false
+            ))
+    }
+}
+
+// A trigger broadcasts the event named by the corresponding marker's tag.
+// Either object can appear first in Tiled's layer order.
+machine resolve_route(
+    route: @mutable Route,
+    map: @|tmx|::Map,
+    event: @[u8],
+    index: u64,
+    found_trigger: bool,
+    found_marker: bool
+) -> bool
+    terminates?
+{
+    transition {
+        index > map.count -> (found_trigger && found_marker),
+        index < map.objects.length -> {
+            let object: |tmx|::Object = map.objects[index];
+            transition {
+                |tmx|::typed(map, object, "object") && |tmx|::named(map, object, "trigger") && |tmx|::has(map, object, "send-event", event) -> {
+                    route.left = |floats|::F32::from_f64(object.x);
+                    route.right = |floats|::F32::from_f64(object.x + object.width);
+                    route.bottom = |floats|::F32::from_f64(map.height - object.y - object.height);
+                    route.top = |floats|::F32::from_f64(map.height - object.y);
+                    transition {
+                        !found_trigger && route.left < route.right && route.bottom < route.top ->
+                            resolve_route(route, map, event, index + 1, true, found_marker),
+                        _ -> false
+                    }
+                },
+                |tmx|::typed(map, object, "object") && |tmx|::named(map, object, "cinematic-marker") && |tmx|::has(map, object, "tag", event) -> {
+                    let center: f64 = |tmx|::center(object);
+                    route.destination = |floats|::F32::from_f64(center);
+                    transition {
+                        !found_marker && center >= 0.0 && center <= map.width -> resolve_route(route, map, event, index + 1, found_trigger, true),
+                        _ -> false
+                    }
+                },
+                _ -> resolve_route(route, map, event, index + 1, found_trigger, found_marker)
+            }
+        },
+        _ -> false
+    }
+}
+
+// CollisionObject::createCapsulePolygon tapers both ends to a single point.
+// At the nearest point of the trigger, the sloped cap limits vertical reach.
+machine touches(
+    route: @Route,
+    x: f32,
+    y: f32
+) -> bool {
+    let half_width: f32 = SQUALLY_SIZE * SQUALLY_SCALE * COLLISION_SCALE * 0.5;
+    let gap: f32 = match {
+        x < route.left -> route.left - x,
+        x > route.right -> x - route.right,
+        _ -> 0.0
+    };
+    let reach: f32 = half_width - CAPSULE_RADIUS * (gap / half_width);
+    route.right > route.left && gap <= half_width && y + reach >= route.bottom && y - reach <= route.top
+}
+
+public machine trigger(
+    approach: @mutable Approach,
+    x: f32,
+    y: f32
+) -> bool {
+    transition {
+        approach.started -> false,
+        // The saved position is rounded to whole units at the cinematic marker.
+        approach.back.right > approach.back.left && x >= approach.back.destination - 1.0 && x <= approach.back.destination + 1.0 -> {
+            let destination: f32 = approach.back.destination;
+            transition {
+                _ -> start(approach, destination)
+            }
+        },
+        approach.front.right > approach.front.left && x >= approach.front.destination - 1.0 && x <= approach.front.destination + 1.0 -> {
+            let destination: f32 = approach.front.destination;
+            transition {
+                _ -> start(approach, destination)
+            }
+        },
+        touches(@approach.back, x, y) -> {
+            let destination: f32 = approach.back.destination;
+            transition {
+                _ -> start(approach, destination)
+            }
+        },
+        touches(@approach.front, x, y) -> {
+            let destination: f32 = approach.front.destination;
+            transition {
+                _ -> start(approach, destination)
+            }
+        },
+        _ -> false
+    }
+}
+
+machine start(
+    approach: @mutable Approach,
+    destination: f32
+) -> bool {
+    approach.started = true;
+    approach.elapsed = 0.0;
+    approach.destination = destination;
+    transition {
+        _ -> true
+    }
+}
+
+public machine tick(
+    approach: @mutable Approach,
+    dt: f32
+) {
+    transition approach.started && dt > 0.0 {
+        true -> {
+            approach.elapsed = approach.elapsed + dt;
+        },
+        false -> {}
+    }
+}
+
+public machine walking(
+    approach: @Approach
+) -> bool {
+    approach.started && approach.elapsed >= WALK_DELAY
+}
+
+public machine opacity(
+    approach: @Approach
+) -> u8 {
+    let phase: f32 = (approach.elapsed - FLICKER_DELAY) / FADE_DURATION;
+    // FightGorgon::flickerOutForceField runs five consecutive FadeTo actions.
+    let strength: f32 = match {
+        !approach.started || phase <= 0.0 -> 1.0,
+        phase < 1.0 -> 1.0 - phase,
+        phase < 2.0 -> phase - 1.0,
+        phase < 3.0 -> 3.0 - phase,
+        phase < 4.0 -> phase - 3.0,
+        phase < 5.0 -> 5.0 - phase,
+        _ -> 0.0
+    };
+    let alpha: u8 in |numeric|::Saturating = |floats|::U8::from_f32(255.0 * strength);
+    alpha as - |numeric|::Saturating
+}

@@ -3,6 +3,23 @@ use src/hacker_mode.omg as hacking;
 use src/Entities/Platformer/StatsTables/StatsTables.omg as stats;
 use src/Scenes/Platformer/Level/Combat/Attacks/Debuffs/CurseOfTongues/CurseOfTongues.omg as tongues;
 
+use src/Scenes/Platformer/Level/Combat/Attacks/Buffs/Haste/Haste.omg as haste;
+use src/Scenes/Platformer/Level/Combat/Attacks/Buffs/StoneSkin/StoneSkin.omg as stone_skin;
+use src/Scenes/Platformer/Components/Entities/Enemies/Combat/EndianForest/OrcBomberCombatBehavior.omg as bombers;
+use src/Objects/Platformer/Combat/Projectiles/TimeBomb/TimeBomb.omg as clock;
+
+const GORGON: u64 = 2;
+const FIRST_BOMBER: u64 = 3;
+const SECOND_BOMBER: u64 = 4;
+const CAST_STONE_SKIN_HASTE: u64 = 12;
+const SLASH: u64 = 13;
+const DROP_TIME_BOMB: u64 = 14;
+const THROW_FLAMING_WEAPON: u64 = 15;
+const WEAVE_DELAY: f32 = 0.25;
+const EDIT_HASTE: u64 = 2;
+const EDIT_STONE_SKIN: u64 = 3;
+const NO_EDIT: u64 = 4;
+
 public data Cast [copy] {
     target: u64;
     clip: u64;
@@ -26,6 +43,14 @@ public data Entry [copy] {
 }
 
 public data Timeline {
+    gorgon: bool;
+    bombs: |bombers|::Island;
+    haste: f32;
+    stone_skin: f32;
+    haste_bypassed: bool;
+    stone_skin_bypassed: bool;
+    multiply: bool;
+    follow_up: bool;
     fire: |fireball|::Flight;
     editing: bool;
     affected: u64;
@@ -56,26 +81,65 @@ machine entry(
     }
 }
 
-// Both Grogg's projectile and force-combat give the enemy first strike.
 public machine start(
     t: @mutable Timeline,
     rank: u16
 ) {
+    initialize(t, rank, false);
+}
+
+public machine start_gorgon(
+    t: @mutable Timeline,
+    rank: u16
+) {
+    initialize(t, rank, true);
+}
+
+machine initialize(
+    t: @mutable Timeline,
+    rank: u16,
+    gorgon: bool
+) {
+    mutable fresh_bombs: |bombers|::Island;
+    t.gorgon = gorgon;
+    t.haste = 0.0;
+    t.stone_skin = 0.0;
+    t.haste_bypassed = false;
+    t.stone_skin_bypassed = false;
+    t.multiply = false;
+    t.follow_up = false;
+    t.bombs = fresh_bombs;
     let level_speed: f32 = match {
         rank >= 3 -> 0.02,
         rank >= 2 -> 0.01,
         _ -> 0.0
     };
-    t.entries[0] = entry(0.575, 1.025 + level_speed);
-    t.entries[1] = entry(0.45, 1.01 + level_speed);
-    t.entries[2] = entry(0.725, 1.4);
-    t.entries[3] = entry(0.325, 1.275);
-    t.entries[4] = entry(0.2, 1.26);
     t.limits[0] = |stats|::Vitals { health: |stats|::health(rank), mana: |stats|::mana(rank) };
     t.limits[1] = |stats|::guano(rank);
-    t.limits[2] = |stats|::king_grogg();
-    t.limits[3] = |stats|::goblin_shaman();
-    t.limits[4] = |stats|::goblin_shaman();
+    // FightGorgon explicitly grants first strike to the player. Timeline.cpp
+    // assigns starting progress and a speed bonus by position on each team.
+    match gorgon {
+        true -> {
+            t.entries[0] = entry(0.725, 1.05 + level_speed);
+            t.entries[1] = entry(0.325, 1.025 + level_speed);
+            t.entries[GORGON] = entry(0.575, 1.20 + 0.025);
+            t.entries[FIRST_BOMBER] = entry(0.45, 1.25 + 0.01);
+            t.entries[SECOND_BOMBER] = entry(0.075, 1.25);
+            t.limits[GORGON] = |stats|::gorgon();
+            t.limits[FIRST_BOMBER] = |stats|::orc_bomber();
+            t.limits[SECOND_BOMBER] = |stats|::orc_bomber();
+        },
+        false -> {
+            t.entries[0] = entry(0.575, 1.025 + level_speed);
+            t.entries[1] = entry(0.45, 1.01 + level_speed);
+            t.entries[2] = entry(0.725, 1.4);
+            t.entries[3] = entry(0.325, 1.275);
+            t.entries[4] = entry(0.2, 1.26);
+            t.limits[2] = |stats|::king_grogg();
+            t.limits[3] = |stats|::goblin_shaman();
+            t.limits[4] = |stats|::goblin_shaman();
+        }
+    };
     t.rank = rank;
     mutable fresh: |fireball|::Flight;
     t.fire = fresh;
@@ -101,6 +165,76 @@ machine roll(
     }
 }
 
+machine bomb_pending(
+    caster: Entry,
+    target: u64
+) -> bool {
+    caster.staged && caster.action.label == DROP_TIME_BOMB && caster.action.target == target
+}
+
+machine gorgon_action(
+    timeline: @mutable Timeline,
+    fighters: @[|stats|::Vitals; 5],
+    actor: u64,
+    target: u64,
+    choice: u64
+) -> Cast
+    requires actor >= 2 && actor < 5 && target < 2
+{
+    let mana: u16 = fighters[actor].mana;
+    mutable action: Cast;
+    action.impact = 0.7;
+    action.recover = 1.7;
+    action.target = target;
+    // PlatformerAttack truncates a real roll over [min, max), e.g. [4, 6).
+    let damage_roll: u64 = roll(timeline);
+    let player_available: bool = fighters[0].health > 0 && timeline.bombs.player.seconds == 0 && !bomb_pending(timeline.entries[FIRST_BOMBER], 0)
+        && !bomb_pending(timeline.entries[SECOND_BOMBER], 0);
+    let helper_available: bool = fighters[1].health > 0 && timeline.bombs.helper.seconds == 0 && !bomb_pending(timeline.entries[FIRST_BOMBER], 1)
+        && !bomb_pending(timeline.entries[SECOND_BOMBER], 1);
+    match {
+        // CastStoneSkinHaste::isWorthUsing requires both buffs to be absent.
+        actor == GORGON && mana >= 12 && timeline.haste <= 0.0 && timeline.stone_skin <= 0.0 -> {
+            action.target = GORGON;
+            action.clip = 6;
+            action.label = CAST_STONE_SKIN_HASTE;
+            action.cost = 12;
+        },
+        actor == GORGON -> {
+            action.clip = 4;
+            action.label = SLASH;
+            action.damage = 4 + ((damage_roll % 2) as u16);
+        },
+        // VeryCommon and Reasonable have weights 0.75 and 0.25.
+        mana >= 12 && (player_available || helper_available) && choice % 4 < 3 -> {
+            action.target = match {
+                !player_available -> 1,
+                !helper_available -> 0,
+                _ -> target
+            };
+            action.clip = 1;
+            action.label = DROP_TIME_BOMB;
+            action.cost = 12;
+        },
+        mana >= 4 -> {
+            action.clip = 4;
+            action.label = THROW_FLAMING_WEAPON;
+            action.cost = 4;
+            action.launch = 0.7;
+            action.recover = 2.7;
+            action.damage = 5 + ((damage_roll % 2) as u16);
+        },
+        _ -> {
+            action.clip = 2;
+            action.label = SLASH;
+            action.damage = 3 + ((damage_roll % 2) as u16);
+        }
+    };
+    transition {
+        _ -> action
+    }
+}
+
 machine enemy(
     t: @mutable Timeline,
     v: @[|stats|::Vitals; 5],
@@ -118,6 +252,7 @@ machine enemy(
     let choice: |tongues|::Choice = |tongues|::choose(mp, t.entries[target].curse);
     let n: u16 = (roll(t) % 2) as u16;
     transition {
+        t.gorgon && target < 2 -> gorgon_action(t, v, i, target, pick),
         i == 2 && mp >= 12 && pick % 83 < 75 ->
             Cast {
                 target: target,
@@ -189,6 +324,62 @@ public machine cursed(
     }
 }
 
+public machine gorgon_hack(
+    t: @Timeline,
+    v: @[|stats|::Vitals; 5]
+) -> u64 {
+    match {
+        !t.gorgon || t.won || t.lost -> NO_EDIT,
+        v[0].health > 0 && t.bombs.player.seconds > 0 && t.bombs.player.edited <= 0.0 -> 0,
+        v[1].health > 0 && t.bombs.helper.seconds > 0 && t.bombs.helper.edited <= 0.0 -> 1,
+        v[GORGON].health == 0 -> NO_EDIT,
+        t.haste > 0.0 && !t.haste_bypassed -> EDIT_HASTE,
+        t.stone_skin > 0.0 && !t.stone_skin_bypassed -> EDIT_STONE_SKIN,
+        _ -> NO_EDIT
+    }
+}
+
+machine edit_gorgon(
+    t: @mutable Timeline,
+    key: u64
+) {
+    transition {
+        key == 9 || key == 27 -> {
+            t.editing = false;
+            t.multiply = t.multiply && t.stone_skin_bypassed;
+        },
+        key == 13 && t.typed == 3 -> {
+            t.editing = false;
+            transition {
+                t.affected == 0 -> |clock|::reverse(@mutable t.bombs.player),
+                t.affected == 1 -> |clock|::reverse(@mutable t.bombs.helper),
+                t.affected == EDIT_HASTE -> {
+                    t.haste_bypassed = true;
+                },
+                t.affected == EDIT_STONE_SKIN -> {
+                    t.stone_skin_bypassed = true;
+                },
+                _ -> {}
+            }
+        },
+        t.affected < 2 -> {
+            t.typed = |hacking|::edit(t.typed, key, 73, 78, 67);
+        },
+        _ -> {
+            t.multiply = t.affected == EDIT_STONE_SKIN && (
+                match t.typed == 0 || t.typed == 4 {
+                    true -> key == 77,
+                    false -> t.multiply
+                }
+            );
+            t.typed = match t.multiply {
+                true -> |hacking|::edit(t.typed, key, 77, 85, 76),
+                false -> |hacking|::edit(t.typed, key, 78, 79, 80)
+            };
+        }
+    }
+}
+
 public machine input(
     t: @mutable Timeline,
     v: @[|stats|::Vitals; 5],
@@ -198,8 +389,15 @@ public machine input(
     let target: u64 = t.target;
     let pound: bool = key == 81 && i == 0;
     let index: u64 = cursed(t, v);
+    let effect: u64 = gorgon_hack(t, v);
     transition {
         |fireball|::active(@t.fire) -> |fireball|::input(@mutable t.fire, key),
+        t.gorgon && t.editing -> edit_gorgon(t, key),
+        key == 9 && effect < NO_EDIT -> {
+            t.affected = effect;
+            t.typed = 0;
+            t.editing = true;
+        },
         t.editing && (key == 27 || key == 9) -> {
             t.editing = false;
         },
@@ -268,7 +466,11 @@ machine move(
         true -> {
             let e: Entry = t.entries[i];
             let speed: f32 = |tongues|::speed(e.speed, e.curse, e.bypassed) + e.bonus;
-            let value: f32 = e.progress + dt * speed * 0.175;
+            let bonus: f32 = match t.gorgon && i == GORGON {
+                true -> |haste|::bonus(t.haste, t.haste_bypassed),
+                false -> 0.0
+            };
+            let value: f32 = e.progress + dt * (speed + bonus) * 0.175;
             t.entries[i].progress = match {
                 v[i].health == 0 || value < 0.0 -> 0.0,
                 value > 1.0 -> 1.0,
@@ -336,6 +538,7 @@ machine ready(
             // TimelineEntry focuses the caster for one second before executing.
             t.elapsed = -1.0;
             t.hit = false;
+            t.follow_up = t.gorgon && i == GORGON && t.entries[GORGON].action.label == SLASH && v[0].health > 0 && v[1].health > 0;
         },
         _ -> ready(t, v, i + 1)
     }
@@ -353,14 +556,27 @@ machine apply(
     t.hit = true;
     transition {
         j >= 5 -> {},
+        j < 5 && t.gorgon && t.actor == GORGON && a.label == CAST_STONE_SKIN_HASTE -> {
+            t.haste = |haste|::duration();
+            t.stone_skin = |stone_skin|::duration();
+            t.haste_bypassed = false;
+            t.stone_skin_bypassed = false;
+            t.multiply = false;
+        },
+        t.gorgon && a.label == DROP_TIME_BOMB && j == 0 -> |clock|::apply(@mutable t.bombs.player),
+        t.gorgon && a.label == DROP_TIME_BOMB && j == 1 -> |clock|::apply(@mutable t.bombs.helper),
         j < 5 && a.curse -> {
             t.entries[j].curse = |tongues|::duration();
             t.entries[j].bypassed = false;
         },
         _ -> {
             let hp: u16 = v[j].health;
-            v[j].health = match hp > a.damage {
-                true -> hp - a.damage,
+            let damage: u16 = match t.gorgon && j == GORGON {
+                true -> |stone_skin|::damage(a.damage, t.stone_skin, t.stone_skin_bypassed, t.multiply),
+                false -> a.damage
+            };
+            v[j].health = match hp > damage {
+                true -> hp - damage,
                 false -> 0
             };
             let e: Entry = t.entries[j];
@@ -405,6 +621,17 @@ machine resolve(
     };
     transition {
         !t.hit && arrived -> apply(t, v, a),
+        t.hit && t.follow_up && t.elapsed >= a.impact + WEAVE_DELAY -> {
+            mutable second: Cast = a;
+            second.target = match a.target == 0 {
+                true -> 1,
+                false -> 0
+            };
+            second.damage = 4 + ((roll(t) % 2) as u16);
+            t.entries[i].action = second;
+            t.follow_up = false;
+            apply(t, v, second);
+        },
         t.hit && t.elapsed >= a.recover && (!dragon || t.fire.age - t.fire.impact_age >= 0.45) -> {
             t.casting = false;
             t.entries[i].progress = 0.0;
@@ -415,6 +642,49 @@ machine resolve(
         },
         _ -> {}
     }
+}
+
+machine expire_bomb(
+    t: @mutable Timeline,
+    fighters: @mutable [|stats|::Vitals; 5],
+    target: u64
+)
+    requires target < 2
+{
+    let damage: u16 = |bombers|::damage(@mutable t.bombs, true);
+    let health: u16 = fighters[target].health;
+    fighters[target].health = match health > damage {
+        true -> health - damage,
+        false -> 0
+    };
+}
+
+machine advance_effects(
+    t: @mutable Timeline,
+    fighters: @mutable [|stats|::Vitals; 5],
+    dt: f32
+)
+    terminates?
+{
+    let player_expired: bool = |clock|::advance(@mutable t.bombs.player, dt);
+    let helper_expired: bool = |clock|::advance(@mutable t.bombs.helper, dt);
+    match player_expired {
+        true -> expire_bomb(t, fighters, 0),
+        false -> {}
+    };
+    match helper_expired {
+        true -> expire_bomb(t, fighters, 1),
+        false -> {}
+    };
+    t.lost = fighters[0].health == 0 && fighters[1].health == 0;
+    t.haste = match t.haste > dt {
+        true -> t.haste - dt,
+        false -> 0.0
+    };
+    t.stone_skin = match t.stone_skin > dt {
+        true -> t.stone_skin - dt,
+        false -> 0.0
+    };
 }
 
 public machine tick(
@@ -430,7 +700,12 @@ public machine tick(
         t.casting && i < 5 -> resolve(t, v, i, dt),
         _ -> {
             move (t, v, dt, 0);
+            match t.gorgon {
+                true -> advance_effects(t, v, dt),
+                false -> {}
+            };
             transition {
+                t.lost -> {},
                 _ -> ready(t, v, 0)
             }
         }
