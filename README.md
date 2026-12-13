@@ -753,10 +753,21 @@ that window interrupts the attack and halves progress. A purple bar
 means Curse of Tongues is slowing that fighter. The camera follows the
 caster and target as Dragon Breath and Shadow Bolt cross the platforms.
 
-Escape saves the overworld position and returns to the menu. Battle
-results and rewards do not persist yet. The fireball tutorial, combat
-hacking, Grogg’s flask, Elriel’s rescue, the east exit to Zone 2-8,
-the chamber chest, wind hall enemies and treasure passage are pending.
+Scrappy pauses the first combat fireball after a quarter second. Press
+Space or Enter to continue, then Tab while the shot is airborne. Opening
+the editor early skips the warning. Press C to copy Stop fireball, or
+type 0 to stop it, -1 to reverse it toward Grogg, or 1 to resume normal
+flight. Enter applies the multiplier for up to three seconds. Tab or
+Escape cancels the edit. A reflected shot can damage Grogg.
+
+When a purple bar appears, press Tab, type NOP and press Enter to
+bypass that fighter’s curse. Repeat for the other fighter if needed.
+A fireball in flight takes priority over curse edits.
+
+Outside the editor, Escape saves the overworld position and returns to
+the menu. Battle results and rewards do not persist yet. Grogg’s flask,
+Elriel’s rescue, the east exit to Zone 2-8, the chamber chest, wind hall
+enemies and treasure passage are pending.
 
 Walking into the potion totem unlocks Quick Potion for this profile.
 Click the flask in the upper left or press P outside combat. The game
