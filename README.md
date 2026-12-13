@@ -96,10 +96,10 @@ The app reads `title.rgba`, `save-select.rgba`, `squally.sqa`, `dummy.sqa`, `orc
 `elbridge-rear.sqm`, `liana-entrance.sqm`, `liana.sqm`, `elbridge-upper.sqm`,
 `elbridge-east.sqm`, `zone-2-0.sqm`, `zone-2-0-chest.sqm`, `zone-2-0-trail.sqm`,
 `zone-2-1.sqm`, `zone-2-1-temple.sqm`, `zone-2-2.sqm`, `zone-2-3.sqm`, `zone-2-8.sqm`,
-`zone-2-4.sqm`, `zone-2-5.sqm`, `zone-2-6.sqm`, `zone-2-6-rear.sqm` and `zone-2-7.sqm`
+`zone-2-4.sqm`, `zone-2-5.sqm`, `zone-2-6.sqm`, `zone-2-6-rear.sqm`, `zone-2-7.sqm` and `sky-dock-1.sqm`
 from its working directory. Game exit codes 30 through 59 identify a
 map decoding failure for the first 30 maps in order. Code 70 identifies
-Zone 2-7. Codes 60 through 69
+Zone 2-7 and code 71 identifies SkyDock_1. Codes 60 through 69
 identify animation decoding failures in the order of the ten rig files.
 The Omega menu packer uses Windows GDI+ to resize PNG layers and draw
 English labels. It publishes each pack from a temporary file. Exit codes
@@ -148,7 +148,7 @@ ordered object references and fixed-point decimal attributes. Rebuild the
 maps and motion packs together with the forest commands above. The packer
 also reads English quest text from `Data/Strings` beside `Resources`.
 
-Regenerate all 31 maps together after updating the packer. SQM4 assigns
+Regenerate all 32 maps together after updating the packer. SQM4 assigns
 a texture ID on first use in zone order. Later layers reference that ID
 and retain their own transform. The loader checks dimensions and an
 eight-byte fingerprint before reusing a sprite handle. Keep all
@@ -163,7 +163,7 @@ and the Hexus boards, cards and lessons.
 
 Each pack is published from a temporary file. Exit codes 4 through 9
 identify failures for Squally, the dummy, the orc, the troll, Guano and the ogre
-in that order. Codes 10 through 34, 36 through 38 and 41 through 43
+in that order. Codes 10 through 34, 36 through 38 and 41 through 44
 identify the failed map in load order. Code 31 also covers the Orc
 Warrior rig. Codes 35, 39 and 40 cover the Goblin Warrior Pig,
 Goblin Shaman and Goblin Grunt Boar rigs.
@@ -604,7 +604,11 @@ with slashes for 3–5 damage. The pair awards 40 XP at level 3 or 50
 at level 2, plus materials and IOUs. Press V at the west end of the upper
 stairs to visit the sky dock. Walk left to return to the stairs.
 The distant ship is visible before travel unlocks. The skull door at
-the far right opens after Elriel’s rescue. Boarding and Dudly are pending.
+the far right opens after Elriel’s rescue. Press V under the ship to fly to Elbridge.
+Press V by Dudly to ask about boarding, then Enter to ask or 2 to leave.
+You can board without talking to him. At the Elbridge dock, walk left
+to the palace or press V at the ship to fly back. Before the rescue,
+Dudly turns you away in Elbridge and the ship stays offshore at the temple.
 
 At the east end of the upper stairs, press Tab by the yellow stone door.
 Use 0–9 to change the addend in `add zcx, 2`. The editor previews the
@@ -817,7 +821,10 @@ street, on the hill or after receiving directions or finishing the audience.
 Byte 18 stores the room in the low four bits (1 for the upper street,
 2 for the slope, 3 for Sullen Forest, 4 for its rear path, 5 for the island,
 6 for the high trail, 7 for the temple road, 8 for the temple passage,
-9 for the waterfall bank, 10 for Merlin’s sanctum, 11–15 for town and zero elsewhere).
+9 for the waterfall bank, 10 for Merlin’s sanctum, 11–15 for town).
+Room zero with the town flag (byte 16, bit 7) selects SkyDock_1 in
+SQPC and later saves. With the flag clear, zero still means outside town.
+The older SQP8 format has no room byte and still loads the town entrance.
 Bit 5 records directions until the
 audience replaces it with bit 4. Bits 6–7 store the forest checkpoint
 (0 for none, 1 for the first stone, 2 for the island). Byte 19 is the complement.
@@ -1024,7 +1031,7 @@ Byte 133 complements byte 132. In SQHF, bit 6 of byte 130 records
 Elriel’s rescue. Existing SQHF records with this bit clear keep her
 in the cage. Earlier formats start with Grogg alive.
 
-The lower wind tunnel, drops from the upper street, the docks,
+The lower wind tunnel, drops from the upper street, the seagull puzzle,
 the rest of Sullen Forest, the rest of Elriel’s quest,
 the palace’s other exits, wind editing, foreground cells with
 depth fading, deck editing, general inventory and other pickpocket
@@ -1043,6 +1050,8 @@ before assigning a shared texture index to the rider and mount.
 The Warrior uses SQAB to keep AttackThrow and ThrowItem separate.
 Guano’s SQA3 rig stores Idle, Walk, Attack and Death. Rebuild guano.sqa
 and the forest maps together to load the combat clips and camera targets.
+A rig shares 128 animation keys across its clips. The second airship’s
+SQAV rig uses 66 keys for one clip and preserves propeller opacity.
 Grogg’s SQAG rig stores Idle, AttackDragon, Attack, Death and ThrowItem.
 Each pose uses signed 13.3 offsets to accommodate the falling rider
 and a 16-bit opacity that includes inherited bone alpha. Older rigs
@@ -1058,7 +1067,7 @@ The horse’s SQAP rig also preserves the different draw order of each clip.
 The high trail lever uses an SQAL rig with Idle, PullBack and Reset clips.
 Draw order within a clip stays fixed. Nonlinear curves are pending.
 
-Omega preloads 31 map node arenas. Menus, rigs and maps share a
+Omega preloads 32 map node arenas. Menus, rigs and maps share a
 512 MiB sprite pool. Loading reuses a 32 MiB staging buffer. Movement,
 floor contact and the camera use logical map coordinates.
 
@@ -1097,7 +1106,7 @@ audio, inventory and other menu destinations are pending.
 
 The Omega tests cover profile selection, map decoding, slopes, jump and
 landing, camera bounds, respawn, save validation, clip changes, looping,
-rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 337 scenarios.
+rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 343 scenarios.
 A nonzero exit identifies the failed trip. Codes 1000–1005 indicate a setup,
 startup probe or cleanup failure. Each run uses
 isolated packs and saves. It exercises menu paths, slot isolation, restoration across launches,
@@ -1232,6 +1241,8 @@ and mana potion survive. Trips 333–334 break the cage, check the
 rescue autosave and verify that a second punch after a restart no
 longer opens dialogue. Trips 335–337 check the east door autosave,
 the return trip and a locked door before Elriel’s rescue.
+Trips 338–343 cross the unlocked gate, fly in both directions and
+check the palace path and return door across restarts.
 Temple road trips test dialogue movement locks, stone activation, autosave
 and local recall after a restart. The rear passage trips check both
 bridge endpoints, the IOU autosave, reloading and recall across layers.
