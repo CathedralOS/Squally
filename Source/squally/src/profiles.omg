@@ -1,4 +1,5 @@
 use src/Objects/Platformer/ItemPools/ChestPools/UnderflowRuins/ChestPoolURGeneric.omg as ruins_pool;
+use src/Objects/Platformer/ItemPools/HexusPools/UnderflowRuins/HexusPoolURGeneric.omg as ruins_prize;
 use src/Objects/Platformer/ItemPools/ChestPools/UnderflowRuins/ChestPoolURRare.omg as treasure;
 use src/Resources/SeaRoute.omg as sea;
 use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/EndianForest/EFHexusTier.omg as forest_duel;
@@ -135,6 +136,7 @@ public data Slot [copy] {
     ruins_stone: bool;
     pyramid_stone: bool;
     pyramid_vase: u8;
+    treasure_puzzle: u8;
     treasure_vase_mana: u8;
     treasure_vase_coins: u8;
     treasure_chest: u32;
@@ -257,6 +259,7 @@ machine extended_size(
     progress: Slot
 ) -> u64 {
     match {
+        progress.treasure_puzzle != 0 -> 226,
         progress.zone == |sea|::ZONE_1_2_A || progress.treasure_vase_mana != 0 || progress.treasure_vase_coins != 0 || progress.treasure_chest != 0 -> 224,
         progress.lion_man_loot != 0 -> 216,
         progress.zone == |sea|::ZONE_1_2 || progress.pyramid_stone || progress.pyramid_vase != 0 -> 210,
@@ -476,7 +479,7 @@ public machine encode(
                 _ -> 0
             }
         },
-        progress.treasure_vase_mana > TREASURE_VASES || progress.treasure_vase_coins > TREASURE_VASES || (progress.treasure_vase_mana & progress.treasure_vase_coins) != 0 || (progress.treasure_chest != 0 && !|treasure|::valid(progress.treasure_chest)) -> {
+        (progress.treasure_puzzle != 0 && !|ruins_prize|::valid(progress.treasure_puzzle)) || progress.treasure_vase_mana > TREASURE_VASES || progress.treasure_vase_coins > TREASURE_VASES || (progress.treasure_vase_mana & progress.treasure_vase_coins) != 0 || (progress.treasure_chest != 0 && !|treasure|::valid(progress.treasure_chest)) -> {
             write_tag(bytes, "----");
             transition {
                 _ -> 0
@@ -958,6 +961,7 @@ machine landing_record(
 {
     landing_fields(progress, bytes, size);
     let tag: @[u8] = match size {
+        226 -> "SQHZ",
         224 -> "SQHY",
         216 -> "SQHX",
         210 -> "SQHW",
@@ -1277,6 +1281,7 @@ public machine record_size(
         tag == "SQPZ" -> 78,
         tag == "SQH1" -> 80,
         tag == "SQH2" -> 82,
+        tag == "SQHZ" -> 226,
         tag == "SQHY" -> 224,
         tag == "SQHX" -> 216,
         tag == "SQHW" -> 210,
@@ -1665,7 +1670,14 @@ machine write_pyramid(
         },
         false -> {}
     };
-    match size == 224 && bytes.length >= 224 && progress.treasure_vase_coins <= TREASURE_VASES {
+    match size == 226 && bytes.length >= 226 {
+        true -> {
+            bytes[224] = progress.treasure_puzzle;
+            bytes[225] = 255 - progress.treasure_puzzle;
+        },
+        false -> {}
+    };
+    match size >= 224 && bytes.length >= 224 && progress.treasure_vase_coins <= TREASURE_VASES {
         true -> {
             let room: u8 = match progress.zone == |sea|::ZONE_1_2_A {
                 true -> TREASURE_ROOM,
@@ -1791,10 +1803,19 @@ machine lion_prior_clears(
     }
 }
 
+machine treasure_puzzle(
+    bytes: @[u8]
+) -> u8 {
+    match bytes.length == 226 {
+        true -> bytes[224],
+        false -> 0
+    }
+}
+
 machine treasure_flags(
     bytes: @[u8]
 ) -> u8 {
-    match bytes.length == 224 {
+    match bytes.length >= 224 {
         true -> bytes[216],
         false -> 0
     }
@@ -1803,7 +1824,7 @@ machine treasure_flags(
 machine treasure_roll(
     bytes: @[u8]
 ) -> u32 {
-    match bytes.length == 224 {
+    match bytes.length >= 224 {
         true -> ruins_mask(@bytes[218..224]),
         false -> 0
     }
@@ -1821,9 +1842,13 @@ machine valid_treasure(
     let mana: u8 = flags & TREASURE_VASES;
     let coins: u8 = (flags / TREASURE_COIN_UNIT) & TREASURE_VASES;
     let chest: u32 = treasure_roll(bytes);
-    @bytes[0..4] == "SQHY" && flags < 128 && (flags != 0 || chest != 0) && (mana & coins) == 0 && ((flags & TREASURE_ROOM) == 0 || (pyramid_room
-        && (bytes[208] & PYRAMID_LAYER_MASK) == 0)) && bytes[217] == 255 - flags && bytes[221] == 255 - bytes[218] && bytes[222] == 255 - bytes[219]
-        && bytes[223] == 255 - bytes[220] && (chest == 0 || |treasure|::valid(chest))
+    let valid_reward: bool = match bytes.length == 226 {
+        true -> @bytes[0..4] == "SQHZ" && |ruins_prize|::valid(bytes[224]) && bytes[225] == 255 - bytes[224],
+        false -> @bytes[0..4] == "SQHY" && (flags != 0 || chest != 0)
+    };
+    valid_reward && flags < 128 && (mana & coins) == 0 && ((flags & TREASURE_ROOM) == 0 || (pyramid_room && (bytes[208] & PYRAMID_LAYER_MASK) == 0))
+        && bytes[217] == 255 - flags && bytes[221] == 255 - bytes[218] && bytes[222] == 255 - bytes[219] && bytes[223] == 255 - bytes[220] && (chest == 0
+        || |treasure|::valid(chest))
 }
 
 // SQHW reserves voyage room zero for Zone_1_2. After leaving that map
@@ -1839,7 +1864,7 @@ machine valid_pyramid(
     let valid_record: bool = match {
         bytes.length == 210 -> @bytes[0..4] == "SQHW",
         bytes.length >= 216 ->
-            ((bytes.length == 216 && @bytes[0..4] == "SQHX" && lion_man_rewards(bytes) != 0) || (bytes.length == 224 && valid_treasure(bytes, here)))
+            ((bytes.length == 216 && @bytes[0..4] == "SQHX" && lion_man_rewards(bytes) != 0) || (bytes.length >= 224 && valid_treasure(bytes, here)))
                 && bytes[213] == 255 - bytes[210] && bytes[214] == 255 - bytes[211] && bytes[215] == 255 - bytes[212],
         _ -> false
     };
@@ -1916,7 +1941,7 @@ machine valid_repair(
                     transition {
                         bytes.length == 176 -> (@bytes[0..4] == "SQHQ" && (bytes[172] != 0 || bytes[174] != 0)),
                         bytes.length == 178 -> (@bytes[0..4] == "SQHR" && valid_gorgon(bytes)),
-                        bytes.length == 202 || bytes.length == 208 || bytes.length == 210 || bytes.length == 216 || bytes.length == 224 ->
+                        bytes.length == 202 || bytes.length == 208 || bytes.length == 210 || bytes.length == 216 || bytes.length == 224 || bytes.length == 226 ->
                             (((bytes.length == 202 && @bytes[0..4] == "SQHU") || (bytes.length >= 208 && ((bytes.length == 208 && @bytes[0..4] == "SQHV"
                                 && tiger_man_rewards(bytes) != 0) || (bytes.length >= 210 && valid_pyramid(bytes))) && bytes[205] == 255 - bytes[202]
                                 && bytes[206] == 255 - bytes[203] && bytes[207] == 255 - bytes[204])) && valid_gorgon(bytes) && bytes[179] == 255 - bytes[178]
@@ -2080,7 +2105,7 @@ machine fields_record(
                 || warp_flags(bytes) == 136 || warp_flags(bytes) == 56 || warp_flags(bytes) == 40 || tunnel_flags(warp_flags(bytes)) || siege_flags(warp_flags(bytes))
                 || lake_flags(warp_flags(bytes)) || lake_checkpoint(bytes) || (bytes[136] >= 33 && bytes[136] <= 42) || fields_stone(bytes) != 0
                 || (bytes[134] & 4) != 0)),
-        bytes.length == 148 || bytes.length == 150 || bytes.length == 164 || bytes.length == 168 || bytes.length == 170 || bytes.length == 172 || bytes.length == 176 || bytes.length == 178 || bytes.length == 180 || bytes.length == 192 || bytes.length == 202 || bytes.length == 208 || bytes.length == 210 || bytes.length == 216 || bytes.length == 224 ->
+        bytes.length == 148 || bytes.length == 150 || bytes.length == 164 || bytes.length == 168 || bytes.length == 170 || bytes.length == 172 || bytes.length == 176 || bytes.length == 178 || bytes.length == 180 || bytes.length == 192 || bytes.length == 202 || bytes.length == 208 || bytes.length == 210 || bytes.length == 216 || bytes.length == 224 || bytes.length == 226 ->
             ((valid_matu_match(bytes) || (bytes.length == 148 && @bytes[0..4] == "SQHK") || (bytes.length == 150 && @bytes[0..4] == "SQHL" && |pockets|::valid(bytes[148])
                 && bytes[149] == 255 - bytes[148])) && bytes[146] == 255 - bytes[144] && bytes[147] == 255 - bytes[145] && ((bytes.length >= 150
                 && lake_reward(bytes) == 0) || |chest_pool|::valid(lake_reward(bytes))) && bytes[143] == 255 - bytes[142] && (bytes[142] == 0
@@ -2343,6 +2368,7 @@ public machine decode(
                         talked_to_aphrodite: (save_town_flags(bytes) & TALKED_TO_APHRODITE) != 0,
                         ruins_stone: (save_town_flags(bytes) & RUINS_STONE) != 0,
                         pyramid_stone: bytes.length >= 210 && (bytes[208] & PYRAMID_STONE) != 0,
+                        treasure_puzzle: treasure_puzzle(bytes),
                         treasure_vase_mana: treasure_flags(bytes) & TREASURE_VASES,
                         treasure_vase_coins: (treasure_flags(bytes) / TREASURE_COIN_UNIT) & TREASURE_VASES,
                         treasure_chest: treasure_roll(bytes),
@@ -2585,6 +2611,7 @@ public machine decode(
                         ruins_stone: false,
                         pyramid_stone: false,
                         pyramid_vase: 0,
+                        treasure_puzzle: 0,
                         treasure_vase_mana: 0,
                         treasure_vase_coins: 0,
                         treasure_chest: 0,
@@ -2719,6 +2746,7 @@ public machine decode(
                 ruins_stone: false,
                 pyramid_stone: false,
                 pyramid_vase: 0,
+                treasure_puzzle: 0,
                 treasure_vase_mana: 0,
                 treasure_vase_coins: 0,
                 treasure_chest: 0,

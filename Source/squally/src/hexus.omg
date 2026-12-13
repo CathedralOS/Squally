@@ -1,3 +1,5 @@
+use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/UnderflowRuins/Puzzles/URPuzzleBBehavior.omg as puzzle_b;
+use src/Objects/Platformer/ItemPools/HexusPools/UnderflowRuins/HexusPoolURGeneric.omg as ruins_pool;
 use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/EndianForest/Puzzles/ForestPuzzle.omg as forest_puzzle;
 use src/Objects/Platformer/ItemPools/HexusPools/EndianForest/HexusPoolEFGeneric.omg as puzzle_pool;
 use src/hacker_mode.omg as ui;
@@ -7,6 +9,7 @@ use {squally_engine}/src/rendering/sprites.omg;
 const MOV: u64 = 3;
 const SHIFT_LEFT: u64 = 5;
 const SHIFT_RIGHT: u64 = 6;
+const FLIP_TWO: u64 = 7;
 const FIRST_ACTION: u64 = 11;
 const SECOND_ACTION: u64 = 64;
 const TARGET: u64 = 9;
@@ -38,7 +41,7 @@ public data Match {
     rows: [Row; 6];
     hand: [u64; 3];
     images: [|sprites|::SpriteHandle; 73];
-    // 0..3 guild opponents, 4..9 Endian Forest puzzles A through F.
+    // 0..3 guild opponents, 4..9 Endian Forest puzzles A through F, 10 Underflow Ruins B.
     tutorial: u64;
     // MOV stages the source handle before selecting a different destination.
     source: u64;
@@ -289,6 +292,21 @@ machine puzzle_f_deal(
     game.hand[2] = 8;
 }
 
+machine ruins_puzzle_b_deal(
+    game: @mutable Match
+) {
+    deal(game, 1, PLAYER_BINARY, 2, 2);
+    deal(game, 2, PLAYER_BINARY, 2, 2);
+    deal(game, 3, PLAYER_BINARY, 2, 2);
+    deal(game, 4, ENEMY_BINARY, 6, 3);
+    deal(game, 5, ENEMY_DECIMAL, 5, 4);
+    deal(game, 6, ENEMY_HEX, 6, 5);
+    game.cards[7] = Card { suit: SHIFT_LEFT, value: 0, face: FIRST_ACTION };
+    game.cards[8] = Card { suit: FLIP_TWO, value: 0, face: SECOND_ACTION };
+    game.hand[1] = 7;
+    game.hand[2] = 8;
+}
+
 machine staged_card(
     game: @Match
 ) -> Card {
@@ -303,13 +321,13 @@ machine choosing_row(
     game: @Match
 ) -> bool {
     let card: Card = staged_card(game);
-    game.page == TARGET && (card.suit == SHIFT_LEFT || card.suit == SHIFT_RIGHT)
+    game.page == TARGET && (card.suit == SHIFT_LEFT || card.suit == SHIFT_RIGHT || card.suit == FLIP_TWO)
 }
 
-machine shift_row(
+machine apply_row(
     game: @mutable Match,
     row: u64,
-    direction: u64,
+    operation: u64,
     column: u64,
     total: u64
 )
@@ -326,13 +344,14 @@ machine shift_row(
             let card_id: u64 = game.rows[row].cards[column];
             transition card_id > 0 && card_id < 32 {
                 true -> {
-                    let next: u64 = match direction == SHIFT_LEFT {
-                        true -> |duel|::shift_left(game.cards[card_id].value),
-                        false -> (game.cards[card_id].value % 16) / 2
+                    let next: u64 = match {
+                        operation == SHIFT_LEFT -> |duel|::shift_left(game.cards[card_id].value),
+                        operation == FLIP_TWO -> (game.cards[card_id].value % 16) ^ 2,
+                        _ -> (game.cards[card_id].value % 16) / 2
                     };
                     game.cards[card_id].value = next;
                     transition {
-                        _ -> shift_row(game, row, direction, column + 1, total + next)
+                        _ -> apply_row(game, row, operation, column + 1, total + (next % 16))
                     }
                 },
                 false -> {}
@@ -371,6 +390,7 @@ public machine begin(
         false -> 7
     };
     transition {
+        game.tutorial == |puzzle_b|::PUZZLE_B -> ruins_puzzle_b_deal(game),
         game.tutorial == |forest_puzzle|::PUZZLE_E -> puzzle_e_deal(game),
         game.tutorial == |forest_puzzle|::PUZZLE_F -> puzzle_f_deal(game),
         game.tutorial == |forest_puzzle|::PUZZLE_D -> summit_deal(game),
@@ -452,9 +472,10 @@ machine finish_round(
         game.enemy_lives == 0 -> {
             game.page = 12;
             game.first_win = game.tutorial >= |forest_puzzle|::PUZZLE_A && !game.won;
-            game.reward = match game.first_win {
-                true -> |puzzle_pool|::sample(game.seed),
-                false -> game.reward
+            game.reward = match {
+                !game.first_win -> game.reward,
+                game.tutorial == |puzzle_b|::PUZZLE_B -> |ruins_pool|::sample(game.seed),
+                _ -> |puzzle_pool|::sample(game.seed)
             };
             game.pending = game.pending || !game.won;
             game.won = true;
@@ -623,7 +644,7 @@ public machine input(
                 key == 27 -> {
                     game.page = 7;
                 },
-                key >= 49 && key <= 54 -> shift_row(game, key - 49, action.suit, 0, 0),
+                key >= 49 && key <= 54 -> apply_row(game, key - 49, action.suit, 0, 0),
                 _ -> {}
             }
         },
@@ -906,9 +927,10 @@ machine highlight(
 {
     transition {
         choosing_row(game) -> {
-            let shortcut: u64 = match i < 4 {
-                true -> 57 + i,
-                false -> 58 + i
+            let shortcut: u64 = match {
+                game.tutorial == |puzzle_b|::PUZZLE_B -> 26 + i,
+                i < 4 -> 57 + i,
+                _ -> 58 + i
             };
             |ui|::draw(pixels, arena, pool, game.images[14], 246, y);
             |ui|::draw(pixels, arena, pool, game.images[shortcut % 64], 348, y + 18);
@@ -1074,6 +1096,54 @@ public machine prize(
 )
     terminates?
 {
+    transition game.tutorial == |puzzle_b|::PUZZLE_B {
+        true -> ruins_prize(game, reward, pixels, arena, pool),
+        false -> forest_prize(game, reward, pixels, arena, pool)
+    }
+}
+
+machine ruins_prize(
+    game: @Match,
+    reward: u8,
+    pixels: @mutable [u32],
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32]
+)
+    terminates?
+{
+    let card: u64 = |ruins_pool|::card(reward) as u64;
+    let currency: u64 = match |ruins_pool|::coins(reward) {
+        6 -> 49,
+        7 -> 50,
+        _ -> 61
+    };
+    |ui|::draw(pixels, arena, pool, game.images[currency % 70], 329, 461);
+    transition {
+        card >= 1 && card <= 18 -> {
+            let suit: u64 = match {
+                card <= 6 -> 9,
+                card <= 12 -> 10,
+                _ -> 12
+            };
+            |ui|::draw(pixels, arena, pool, game.images[suit % 70], 487, 461);
+            number(game, pixels, arena, pool, (card - 1) % 6, 25, 615, 469);
+        },
+        card >= 19 && card <= 24 -> |ui|::draw(pixels, arena, pool, game.images[16 + card], 487, 461),
+        card >= 25 && card <= 27 -> |ui|::draw(pixels, arena, pool, game.images[32 + card], 487, 461),
+        card == 28 -> |ui|::draw(pixels, arena, pool, game.images[41], 487, 461),
+        _ -> {}
+    }
+}
+
+machine forest_prize(
+    game: @Match,
+    reward: u8,
+    pixels: @mutable [u32],
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32]
+)
+    terminates?
+{
     let card: u64 = (reward % 32) as u64;
     let coins: u64 = match reward / 32 == 3 {
         true -> 49,
@@ -1142,6 +1212,15 @@ machine puzzle_value(
     let value: u64 = game.cards[id].value;
     transition {
         !game.rows[row].shifted && game.changed != id -> {},
+        game.tutorial == |puzzle_b|::PUZZLE_B && (row == PLAYER_BINARY || row == ENEMY_BINARY) -> {
+            let label: u64 = |puzzle_b|::binary_label(value);
+            transition label > 0 && label < game.images.length {
+                true -> |ui|::draw(pixels, arena, pool, game.images[label], x + 4, y + 42),
+                false -> {}
+            }
+        },
+        game.tutorial == |puzzle_b|::PUZZLE_B && row == ENEMY_HEX && value == 12 -> |ui|::draw(pixels, arena, pool, game.images[60], x + 4, y + 42),
+        game.tutorial == |puzzle_b|::PUZZLE_B && row == ENEMY_HEX && value == 14 -> |ui|::draw(pixels, arena, pool, game.images[62], x + 4, y + 42),
         row == ENEMY_BINARY -> {
             let label: u64 = match value {
                 0 -> 72,
