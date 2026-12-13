@@ -4,6 +4,7 @@ use src/Objects/Platformer/ItemPools/DropPools/EndianForest/DropPoolEFGrogg.omg 
 use src/Objects/Platformer/Liquids/Water.omg as water;
 use src/Objects/Platformer/Interactables/HexusShrine/HexusShrine.omg as shrine;
 use src/Objects/Platformer/Interactables/Lights/Torch.omg as torch;
+use src/Objects/Platformer/Physics/Lifts/CartLift.omg as lifts;
 use src/Objects/Platformer/Physics/Wind/Wind.omg as wind;
 use src/Scenes/Platformer/Inventory/Items/Consumables/ThrowPotion.omg as potion;
 use src/guano.omg;
@@ -85,6 +86,7 @@ public data Resident {
 }
 
 public data Level {
+    cart: |lifts|::CartLift;
     arrival: |arrival|::State;
     guard: |exit_guard|::State;
     wind: |wind|::Field;
@@ -164,6 +166,7 @@ public data Level {
     on_gallery: bool;
     platforms: [Edge; 24];
     platform_count: u64;
+    corridor_end: f32;
     on_platform: bool;
     ceiling_count: u64;
     scene: |nodes|::NodeArena;
@@ -560,6 +563,14 @@ public machine load(
                     _ -> record(level, catalog, arena, pool, bytes, at + 14)
                 }
             },
+            kind == 146 && level.cart.travel == 0.0 && w > 96 && h > 0 -> {
+                // CartLift pads each end of the track by 48 world units.
+                level.cart.travel = |floats|::F32::from_u16(w) - 96.0;
+                level.cart.speed = |floats|::F32::from_u16(h);
+                transition {
+                    _ -> record(level, catalog, arena, pool, bytes, at + 14)
+                }
+            },
             kind == 144 && level.shrine_gate.entrance == 0 && w >= 64 && |floats|::F32::from_u16(w) <= level.width - 64.0 -> {
                 level.shrine_gate.entrance = w;
                 transition {
@@ -838,10 +849,15 @@ public machine load(
                             _ -> record(level, catalog, arena, pool, bytes, at + 14)
                         }
                     },
-                    kind == 70 && level.platform_count < 24 && high.x <= level.width && low.y > 0.0 && high.y > 0.0 && low.y <= level.height && high.y <= level.height -> {
+                    kind == 70 && word(bytes, at + 10) <= 1 && level.platform_count < 24 && high.x <= level.width && low.y > 0.0 && high.y > 0.0 && low.y <= level.height && high.y <= level.height -> {
                         level.platforms[level.platform_count].a = low;
                         level.platforms[level.platform_count].b = high;
                         level.platform_count = level.platform_count + 1;
+                        // Enclosed walkways have a separate roof and terminate at a wall.
+                        level.corridor_end = match word(bytes, at + 10) == 1 && high.x > level.corridor_end {
+                            true -> high.x,
+                            false -> level.corridor_end
+                        };
                         transition {
                             _ -> record(level, catalog, arena, pool, bytes, at + 14)
                         }
@@ -904,6 +920,7 @@ machine spawn(
     terminates?
 {
     transition {
+        kind == 147 -> |lifts|::bind(@mutable level.cart, @mutable level.scene, node, level.width, level.height),
         kind == 143 -> |tornado|::image(@mutable level.shrine_gate, node.sprite),
         kind == 142 -> |gusts|::image(@mutable level.wind.panels, node.sprite),
         kind == 130 && level.formation.panel_count < 38 -> {
@@ -1334,6 +1351,7 @@ public machine load_profile(
 )
     terminates?
 {
+    |lifts|::reset(@mutable level.cart);
     |training|::reset(@mutable level.battle, won);
     shaman_gate(level);
     level.portal.locked = match !level.battle.orc && !level.battle.troll && !level.battle.party && level.battle.x > 0.0 {
@@ -1941,6 +1959,7 @@ machine move_player(
     let limit: f32 = match {
         level.formation.loot == 0 && level.grogg.combat.left > 128.0 -> level.grogg.combat.left + 64.0,
         level.on_summit && level.summit_end > 128.0 -> level.summit_end,
+        level.on_platform && level.corridor_end > 128.0 -> level.corridor_end,
         level.switch_link.hatch.index > 0 && level.position.y > level.switch_link.door_y - 1280.0 -> level.switch_link.door_x + 100.0,
         level.bank > 128.0 && (level.bank_end == 0.0 || bank_x <= level.bank_end) && level.position.y < platform (level, bank_x, 0) -> level.bank,
         level.shaft_wall > 128.0 && level.shaft_wall < level.width -> level.shaft_wall,
@@ -2002,7 +2021,8 @@ machine move_player(
         _ -> ground(level, x) + 176.0
     };
     let ledge: f32 = |temple|::floor(@level.temple_frames, x, level.position.y - 176.0, base_floor - 176.0, 0);
-    let floor: f32 = |logs|::vertical(@level.corridor.logs, x, level.position.y, ledge + 176.0, false, 0);
+    let support: f32 = |lifts|::advance(@mutable level.cart, @mutable level.scene, dt, x, level.position.y - 176.0, ledge);
+    let floor: f32 = |logs|::vertical(@level.corridor.logs, x, level.position.y, support + 176.0, false, 0);
     let launch: bool = level.jump && level.grounded && !level.encounter.active;
     let gust: f32 = |wind|::acceleration(@level.wind, x, level.position.y, 0);
     let vy: f32 = match {
@@ -2011,7 +2031,7 @@ machine move_player(
         _ -> clamp(level.velocity_y + (gust - level.gravity) * dt, -840.0, 720.0)
     };
     let y: f32 = level.position.y + vy * dt;
-    let limit_y: f32 = match on_top {
+    let limit_y: f32 = match on_top && level.corridor_end == 0.0 {
         true -> level.height - 112.0,
         false -> ceiling(level, x, 0) - 112.0
     };
@@ -2086,16 +2106,37 @@ machine ceiling(
 ) -> f32
     terminates?
 {
+    transition {
+        _ -> nearest_roof(level, x, i, level.height)
+    }
+}
+
+// The cavern has both the walkway underside and the roof at the same x.
+machine nearest_roof(
+    level: @Level,
+    x: f32,
+    i: u64,
+    limit: f32
+) -> f32
+    terminates?
+{
     transition i < level.ceiling_count && i < 32 {
         true -> {
             let a: Point = level.ceilings[i].a;
             let b: Point = level.ceilings[i].b;
             transition x >= a.x && x <= b.x && b.x > a.x {
-                true -> (a.y + (b.y - a.y) * ((x - a.x) / (b.x - a.x))),
-                false -> ceiling(level, x, i + 1)
+                true -> {
+                    let y: f32 = a.y + (b.y - a.y) * ((x - a.x) / (b.x - a.x));
+                    transition {
+                        level.corridor_end == 0.0 -> y,
+                        y >= level.position.y && y < limit -> nearest_roof(level, x, i + 1, y),
+                        _ -> nearest_roof(level, x, i + 1, limit)
+                    }
+                },
+                false -> nearest_roof(level, x, i + 1, limit)
             }
         },
-        false -> level.height
+        false -> limit
     }
 }
 
