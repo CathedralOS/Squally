@@ -13,6 +13,11 @@ use src/Scenes/Platformer/Level/Combat/Attacks/Buffs/Inversion/Inversion.omg as 
 use src/Scenes/Platformer/Components/Entities/Enemies/Combat/UnderflowRuins/LionessCombatBehavior.omg as lioness;
 use src/Scenes/Platformer/Components/Entities/Enemies/Combat/UnderflowRuins/TigressCombatBehavior.omg as tigress;
 
+use src/Scenes/Platformer/Level/Combat/Attacks/Debuffs/BrokenBlade/BrokenBlade.omg as broken_blade;
+use src/Scenes/Platformer/Components/Entities/Enemies/Combat/UnderflowRuins/TigerManCombatBehavior.omg as tiger;
+
+const BROKEN_BLADE: u64 = 12;
+const NO_TARGET: u64 = 5;
 const ARROW_RAIN: u64 = 12;
 const INVERSION: u64 = 14;
 const GORGON: u64 = 2;
@@ -52,6 +57,8 @@ public data Entry [copy] {
 public data Timeline {
     desert: bool;
     tigress: bool;
+    tiger_man: bool;
+    broken_blade: [|broken_blade|::Debuff; 2];
     rain: |rain|::Rain;
     inversion: [|inversion|::Buff; 5];
     gorgon: bool;
@@ -136,6 +143,26 @@ public machine start_desert(
         true -> |stats|::tigress(),
         false -> |stats|::lioness()
     };
+    start_pair(t, first_strike, speed, enemy);
+}
+
+public machine start_tiger(
+    t: @mutable Timeline,
+    rank: u16,
+    first_strike: bool
+) {
+    initialize(t, rank, first_strike);
+    t.desert = true;
+    t.tiger_man = true;
+    start_pair(t, first_strike, |tiger|::SPEED, |stats|::tiger_man());
+}
+
+machine start_pair(
+    t: @mutable Timeline,
+    first_strike: bool,
+    speed: f32,
+    enemy: |stats|::Vitals
+) {
     t.limits[2] = enemy;
     t.limits[3] = enemy;
     t.limits[4] = |stats|::Vitals { health: 0, mana: 0 };
@@ -162,6 +189,9 @@ machine initialize(
     mutable empty_buffs: [|inversion|::Buff; 5];
     t.desert = false;
     t.tigress = false;
+    t.tiger_man = false;
+    mutable clear_blades: [|broken_blade|::Debuff; 2];
+    t.broken_blade = clear_blades;
     t.rain = empty_rain;
     t.inversion = empty_buffs;
     t.gorgon = false;
@@ -288,8 +318,28 @@ machine gorgon_action(
     }
 }
 
+machine blade_pending(
+    ally: Entry,
+    target: u64
+) -> bool {
+    ally.staged && ally.action.label == BROKEN_BLADE && ally.action.target == target
+}
+
+machine blade_target(
+    t: @Timeline,
+    fighters: @[|stats|::Vitals; 5],
+    mana: u16
+) -> u64 {
+    match {
+        |tiger|::can_cast(mana, fighters[0].health, t.broken_blade[0], blade_pending(t.entries[2], 0) || blade_pending(t.entries[3], 0)) -> 0,
+        |tiger|::can_cast(mana, fighters[1].health, t.broken_blade[1], blade_pending(t.entries[2], 1) || blade_pending(t.entries[3], 1)) -> 1,
+        _ -> NO_TARGET
+    }
+}
+
 machine desert_action(
     t: @Timeline,
+    fighters: @[|stats|::Vitals; 5],
     fighter: u64,
     target: u64,
     mp: u16,
@@ -298,9 +348,14 @@ machine desert_action(
     requires fighter < 5
 {
     let pending: bool = (t.entries[2].staged && t.entries[2].action.label == ARROW_RAIN) || (t.entries[3].staged && t.entries[3].action.label == ARROW_RAIN);
-    let delay: f32 = match t.tigress {
-        true -> |tigress|::CAST_TIME,
-        false -> |lioness|::CAST_TIME
+    let blade: u64 = match t.tiger_man {
+        true -> blade_target(t, fighters, mp),
+        false -> NO_TARGET
+    };
+    let delay: f32 = match {
+        t.tiger_man -> |tiger|::CAST_TIME,
+        t.tigress -> |tigress|::CAST_TIME,
+        _ -> |lioness|::CAST_TIME
     };
     mutable attack: Cast;
     attack.target = target;
@@ -308,12 +363,18 @@ machine desert_action(
     attack.impact = delay;
     attack.recover = delay + 1.0;
     match {
+        blade < 2 -> {
+            attack.target = blade;
+            attack.clip = 1;
+            attack.label = BROKEN_BLADE;
+            attack.cost = |broken_blade|::COST;
+        },
         t.tigress && |tigress|::cast_inversion(mp, t.inversion[fighter]) -> {
             attack.target = fighter;
             attack.label = INVERSION;
             attack.cost = |inversion|::COST;
         },
-        !t.tigress && |lioness|::cast_arrow_rain(mp, pending, t.rain.remaining > 0) -> {
+        !t.tiger_man && !t.tigress && |lioness|::cast_arrow_rain(mp, pending, t.rain.remaining > 0) -> {
             attack.label = ARROW_RAIN;
             attack.cost = |rain|::COST;
         },
@@ -350,7 +411,7 @@ machine enemy(
     let choice: |tongues|::Choice = |tongues|::choose(mp, t.entries[target].curse);
     let n: u16 = (roll(t) % 2) as u16;
     transition {
-        t.desert -> desert_action(t, i, target, mp, n),
+        t.desert -> desert_action(t, v, i, target, mp, n),
         t.gorgon && target < 2 -> gorgon_action(t, v, i, target, pick),
         i == 2 && mp >= 12 && pick % 83 < 75 ->
             Cast {
@@ -485,6 +546,8 @@ public machine desert_hack(
 ) -> u64 {
     match {
         !t.desert || t.won || t.lost -> NO_EDIT,
+        fighters[0].health > 0 && t.broken_blade[0].remaining > 0.0 && !t.broken_blade[0].bypassed -> 0,
+        fighters[1].health > 0 && t.broken_blade[1].remaining > 0.0 && !t.broken_blade[1].bypassed -> 1,
         t.rain.remaining > 0 && !t.rain.redirected -> 0,
         fighters[2].health > 0 && t.inversion[2].remaining > 0.0 && !t.inversion[2].bypassed -> 2,
         fighters[3].health > 0 && t.inversion[3].remaining > 0.0 && !t.inversion[3].bypassed -> 3,
@@ -499,6 +562,13 @@ machine edit_desert(
     transition {
         key == 27 || key == 9 -> {
             t.editing = false;
+        },
+        t.tiger_man && t.affected < 2 && key == 13 && t.typed == 3 -> {
+            t.broken_blade[t.affected].bypassed = true;
+            t.editing = false;
+        },
+        t.tiger_man -> {
+            t.typed = |hacking|::edit(t.typed, key, 78, 79, 80);
         },
         t.affected == 0 && key == 13 && t.typed == 1 -> {
             t.rain.redirected = true;
@@ -700,7 +770,10 @@ machine apply(
     t.hit = true;
     transition {
         j >= 5 -> {},
-        t.desert && t.actor >= 2 && a.label == ARROW_RAIN -> {
+        t.tiger_man && t.actor >= 2 && a.label == BROKEN_BLADE && j < 2 -> {
+            t.broken_blade[j] = |broken_blade|::cast();
+        },
+        t.desert && !t.tiger_man && t.actor >= 2 && a.label == ARROW_RAIN -> {
             t.rain = |rain|::cast();
         },
         t.desert && t.actor >= 2 && a.label == INVERSION && j < 5 -> {
@@ -721,9 +794,10 @@ machine apply(
         },
         _ -> {
             let hp: u16 = v[j].health;
-            let damage: u16 = match t.gorgon && j == GORGON {
-                true -> |stone_skin|::damage(a.damage, t.stone_skin, t.stone_skin_bypassed, t.multiply),
-                false -> a.damage
+            let damage: u16 = match {
+                t.tiger_man && t.actor < 2 -> |broken_blade|::damage(t.broken_blade[t.actor], a.damage),
+                t.gorgon && j == GORGON -> |stone_skin|::damage(a.damage, t.stone_skin, t.stone_skin_bypassed, t.multiply),
+                _ -> a.damage
             };
             v[j].health = match {
                 t.tigress -> |inversion|::apply(t.inversion[j], hp, t.limits[j].health, damage),
@@ -855,6 +929,8 @@ machine advance_desert(
 )
     terminates?
 {
+    |broken_blade|::advance(@mutable t.broken_blade[0], dt);
+    |broken_blade|::advance(@mutable t.broken_blade[1], dt);
     |inversion|::advance(@mutable t.inversion[2], dt);
     |inversion|::advance(@mutable t.inversion[3], dt);
     let damage: u16 = |rain|::advance(@mutable t.rain, dt);
