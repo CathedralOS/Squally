@@ -89,7 +89,7 @@ Start-Process ./Source/squally/build/omega-program.exe -WorkingDirectory ./Sourc
 ```
 
 The app reads `title.rgba`, `save-select.rgba`, `squally.sqa`, `dummy.sqa`, `orc.sqa`,
-`troll.sqa`, `guano.sqa`, `ogre.sqa`, `warrior.sqa`, `goblin.sqa`, `shaman.sqa`, `boar.sqa`,
+`troll.sqa`, `guano.sqa`, `ogre.sqa`, `warrior.sqa`, `goblin.sqa`, `shaman.sqa`, `boar.sqa`, `swordsman.sqa`,
 `zone-1-0.sqm`, `zone-1-1.sqm`, `zone-1-2.sqm`, `zone-1-3.sqm`, `mages-guild.sqm`,
 `gauntlet-entrance.sqm`, `gauntlet-1.sqm`, `gauntlet-2.sqm`, `gauntlet-3.sqm`,
 `gauntlet-4.sqm`, `mages-prison.sqm`, `elbridge.sqm`, `gramps.sqm`,
@@ -450,6 +450,20 @@ pushes you back. Press G, 0 and Enter to stop both axes for 12 seconds.
 Keep moving left through the tunnel and down the slope. Pass through
 the stone to activate it, then press R to recall the party to it.
 The horizontal and diagonal currents resume when the edit expires.
+
+West of the stone, stand in the next downdraft and use G, 0, Up and
+Enter to ride it above the ledge. Move left at the top to reach the
+two Orc Swordsmen. Each has 18 HP and 8 MP. Their first available
+cast spends 5 MP on Hot Potato. After a quarter second it drains 1 HP,
+then repeats once a second for six pulses total. Press Tab, type INC
+and press Enter to heal instead. Dealing damage transfers the effect
+with a fresh timer and resets the edit. Purple marks under each health
+bar show the remaining pulses.
+
+Left and Right select an opponent. Space punches and F spends 5 MP
+on Pound. Double Slash hits Squally and then Guano 100 ms later.
+The patrol awards 48 base XP plus a level adjustment. Its IOUs and
+materials are saved once, and the patrol stays defeated on return.
 
 The Wind Spellbook also unlocks quick warp. Click the tornado below
 the potion icon or press T. Click Warp or press Enter to confirm.
@@ -1086,8 +1100,12 @@ saving an active Fields stone. Byte 134 keeps the north street and shrine
 bits, adds bit 6 for the Fields and bit 0 for the first stone. Byte 136
 stores the full return map ID. Each is followed by its complement.
 
+SQHI (142 bytes) extends SQHH after the Fields patrol is defeated.
+Bytes 138–139 store the little-endian generic drop roll and 140–141
+store their complements. The roll also records the victory.
+
 The lower wind tunnel, drops from the upper street, the seagull puzzle,
-the rest of Sullen Forest, the Fields encounters and upper route,
+the rest of Sullen Forest, the upper Fields route and its encounters,
 other shrine destinations,
 the palace’s other exits, foreground cells with
 depth fading, deck editing, general inventory and other pickpocket
@@ -1099,7 +1117,7 @@ into a contiguous span of nodes. The title uses a mirrored, half-speed
 Idle with a wooden wand. In the forest, Jump plays while rising. Idle or
 Walk resumes on descent. SQAS adds Swim and SwimVertical to the four
 SQA2 clips and shares their part order. SQAC adds AttackPunch for combat.
-SQAT extends that rig with ThrowItem. The orc, troll, ogre, shaman and mounted
+SQAT extends that rig with ThrowItem. The orc grunt, swordsman, troll, ogre, shaman and mounted
 goblin use SQA3 to change draw order between clips while reusing part
 textures. The importer resolves each SCML file ID within its folder
 before assigning a shared texture index to the rider and mount.
@@ -1162,7 +1180,7 @@ audio, inventory and other menu destinations are pending.
 
 The Omega tests cover profile selection, map decoding, slopes, jump and
 landing, camera bounds, respawn, save validation, clip changes, looping,
-rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 364 scenarios.
+rotated pixels and tutorial interactions. The Windows smoke runner prints PASS or FAIL for each of 366 scenarios.
 A nonzero exit identifies the failed trip. Codes 1000–1005 indicate a setup,
 startup probe or cleanup failure. Each run uses
 isolated packs and saves. It exercises menu paths, slot isolation, restoration across launches,
@@ -1310,7 +1328,9 @@ gate in both directions, then use the tornado icon to return to town.
 Trips 356–357 reverse the wind, climb onto the north street, restart
 and walk west to the gate. Trips 358–364 enter the Fields, quick warp to
 the shrine and back, revisit Elbridge, then stop the crosswind and
-check life stone recall across a restart.
+check life stone recall across a restart. Trips 365–366 ride the second
+shaft, edit Hot Potato, defeat both swordsmen and walk through the
+cleared encounter after restarting with the original loot roll.
 Temple road trips test dialogue movement locks, stone activation, autosave
 and local recall after a restart. The rear passage trips check both
 bridge endpoints, the IOU autosave, reloading and recall across layers.
