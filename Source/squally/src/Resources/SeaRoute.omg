@@ -1,6 +1,7 @@
 use src/Resources/SeaZones.omg as zones;
 use src/Resources/RuinsRoute.omg as ruins;
 use src/Resources/tmx.omg;
+use src/Resources/xml.omg;
 use src/Resources/motion.omg;
 use src/Resources/Shoreline.omg as coast;
 use {omega}/language/core/float/float_operations.omg as floats;
@@ -19,6 +20,18 @@ public const ZONE_1_1: u64 = |zones|::ZONE_1_1;
 public const ZONE_1_2: u64 = |zones|::ZONE_1_2;
 public const ZONE_1_2_A: u64 = |zones|::ZONE_1_2_A;
 public const ZONE_1_3: u64 = |zones|::ZONE_1_3;
+
+public const ZONE_1_4: u64 = |zones|::ZONE_1_4;
+
+public data CameraControl {
+    left: f32;
+    right: f32;
+    bottom: f32;
+    top: f32;
+    x: f32;
+    y: f32;
+    zoom: f32;
+}
 
 public data Door {
     destination: u16;
@@ -42,6 +55,10 @@ public data Passage {
     home: Door;
     home_spawn: u16;
     treasure_spawn: u16;
+    colosseum_spawn: u16;
+    camera: CameraControl;
+    introduction_right: f32;
+    introduction_bottom: f32;
     bridge_prompt: |sprites|::SpriteHandle;
     west: f32;
     east: f32;
@@ -125,6 +142,67 @@ machine bind_door(
         },
         false -> false
     }
+}
+
+machine colosseum(
+    route: @mutable Passage,
+    map: @|tmx|::Map
+) -> bool
+    terminates?
+{
+    let trigger: u64 = |tmx|::find(map, "trigger", "gauntlet-introduction");
+    let control: u64 = |tmx|::find(map, "camera-control", "");
+    transition trigger > 0 && trigger < map.objects.length && control > 0 && control < map.objects.length {
+        true -> {
+            let introduction: |tmx|::Object = map.objects[trigger];
+            // Stop at first contact until the gauntlet quest takes over.
+            route.east = |floats|::F32::from_f64(introduction.x);
+            route.introduction_right = |floats|::F32::from_f64(introduction.x + introduction.width);
+            route.introduction_bottom = |floats|::F32::from_f64(map.height - introduction.y - introduction.height);
+            let volume: |tmx|::Object = map.objects[control];
+            let tag: |xml|::Span = |tmx|::prop(map, volume, "target");
+            transition tag.start < tag.end && tag.end <= map.bytes.length {
+                true -> {
+                    let target: u64 = |tmx|::find(map, "camera-target", @map.bytes[tag.start..tag.end]);
+                    transition target > 0 && target < map.objects.length {
+                        true -> {
+                            let focus: |tmx|::Object = map.objects[target];
+                            route.camera.left = |floats|::F32::from_f64(volume.x);
+                            route.camera.right = |floats|::F32::from_f64(volume.x + volume.width);
+                            route.camera.bottom = |floats|::F32::from_f64(map.height - volume.y - volume.height);
+                            route.camera.top = |floats|::F32::from_f64(map.height - volume.y);
+                            route.camera.x = |floats|::F32::from_f64(|tmx|::center(focus));
+                            route.camera.y = |floats|::F32::from_f64(|tmx|::anchor(map, focus));
+                            route.camera.zoom = |floats|::F32::from_f64(|xml|::value(@map.bytes[..], |tmx|::prop(map, focus, "zoom"), 1.0));
+                            transition {
+                                _ -> (route.camera.zoom > 0.0 && route.east > 128.0)
+                            }
+                        },
+                        false -> false
+                    }
+                },
+                false -> false
+            }
+        },
+        false -> false
+    }
+}
+
+public machine at_introduction(
+    route: @Passage,
+    x: f32,
+    y: f32
+) -> bool {
+    route.zone == ZONE_1_4 && x + 64.0 >= route.east && x - 64.0 <= route.introduction_right && y + 128.0 >= route.introduction_bottom
+}
+
+public machine focused(
+    route: @Passage,
+    x: f32,
+    y: f32
+) -> bool {
+    let radius: f32 = 128.0 * 0.92 * 0.90 * 0.5;
+    route.zone == ZONE_1_4 && x + radius >= route.camera.left && x - radius <= route.camera.right && y + 128.0 >= route.camera.bottom && y - 128.0 <= route.camera.top
 }
 
 public machine resolve(
@@ -243,12 +321,29 @@ public machine resolve(
                 _ -> (route.treasure_spawn != 0 && bind_door(@mutable route.home, map, "portal", "UnderflowRuins/Zone_1_2", "treasure-room", ZONE_1_2, 1))
             }
         },
+        map.zone == ZONE_1_4 -> {
+            route.colosseum_spawn = marker(map, "right", 1);
+            transition {
+                _ ->
+                    (route.colosseum_spawn != 0 && bind_door(@mutable route.edge, map, "edge-portal", "UnderflowRuins/Zone_1_3", "left", ZONE_1_3, 1)
+                        && colosseum(route, map))
+            }
+        },
         map.zone == ZONE_1_3 -> {
+            route.colosseum_spawn = marker(map, "left", 1);
             route.edge_spawn = marker(map, "right", 1);
             transition {
                 _ ->
                     (route.edge_spawn != 0 && bind_door(@mutable route.edge, map, "edge-portal", "UnderflowRuins/Zone_1_2", "left", ZONE_1_2, 1)
-                        && |ruins|::galleries(@mutable route.ruins, map) && select_ruins(route, |ruins|::PYRAMID_FRONT))
+                        && route.colosseum_spawn != 0 && bind_door(
+                        @mutable route.east_exit,
+                        map,
+                        "edge-portal",
+                        "UnderflowRuins/Zone_1_4",
+                        "right",
+                        ZONE_1_4,
+                        1
+                    ) && |ruins|::galleries(@mutable route.ruins, map) && select_ruins(route, |ruins|::PYRAMID_FRONT))
             }
         },
         map.zone == ZONE_1_2 -> {
@@ -324,6 +419,7 @@ public machine arrival(
         (from == ZONE_1_1 && to == ZONE_1_2) || (from == ZONE_1_2 && to == ZONE_1_1) -> route.home_spawn,
         (from == ZONE_1_2 && to == ZONE_1_3) || (from == ZONE_1_3 && to == ZONE_1_2) -> route.edge_spawn,
         (from == ZONE_1_2 && to == ZONE_1_2_A) || (from == ZONE_1_2_A && to == ZONE_1_2) -> route.treasure_spawn,
+        (from == ZONE_1_3 && to == ZONE_1_4) || (from == ZONE_1_4 && to == ZONE_1_3) -> route.colosseum_spawn,
         from == SHORELINE && to == ZONE_1_0 -> route.water_spawn,
         from == ZONE_1_0 && to == SHORELINE -> spawn_x(route.shore.water_spawn),
         (from == EAST_STREET && to == ELBRIDGE) || (from == ELBRIDGE && to == EAST_STREET) -> route.street,
@@ -362,8 +458,9 @@ public machine rear_arrival(
     to: u64,
     rear: bool
 ) -> bool {
-    (from == ZONE_1_2_A && to == ZONE_1_2) || ((from == HOME_APHRODITE || from == ZONE_1_1) && to == ZONE_1_0) || ((from == HOME_APHRODITE || from == ZONE_1_0)
-        && to == SHORELINE) || (rear && ((from == SHORELINE && to == RUINS) || (from == RUINS && to == SHORELINE)))
+    (from == ZONE_1_4 && to == ZONE_1_3) || (from == ZONE_1_2_A && to == ZONE_1_2) || ((from == HOME_APHRODITE || from == ZONE_1_1) && to == ZONE_1_0)
+        || ((from == HOME_APHRODITE || from == ZONE_1_0) && to == SHORELINE) || (rear && ((from == SHORELINE && to == RUINS) || (from == RUINS
+        && to == SHORELINE)))
 }
 
 machine set_bounds(
@@ -424,6 +521,7 @@ public machine select_layer(
     let side: |coast|::Crossing = crossing(route, rear);
     // In the pyramid the rear arrival is the treasure-room door, beyond both bridges.
     let layer: u8 = match {
+        rear && route.zone == ZONE_1_3 -> |ruins|::BACK_EAST,
         rear && route.zone == ZONE_1_2 -> |ruins|::PYRAMID_BACK,
         rear -> |ruins|::MAIN,
         _ -> |ruins|::WATER
@@ -554,7 +652,7 @@ public machine edge_exit(
     y: f32
 ) -> u16 {
     let west: bool = route.edge.destination == EAST_STREET as u16 || route.zone == SHORELINE || route.zone == ZONE_1_1 || route.zone == ZONE_1_2
-        || route.zone == ZONE_1_3;
+        || route.zone == ZONE_1_3 || route.zone == ZONE_1_4;
     // The submerged right portal overlaps a wall. Test the front of
     // Squally's collision box so the wall cannot obscure the portal.
     let contact: f32 = match route.zone == RUINS && route.rear {
@@ -565,8 +663,9 @@ public machine edge_exit(
         route.zone == SHORELINE && route.rear && right && !left && near(@route.water_exit, x + 64.0, y) -> route.water_exit.destination,
         route.zone == ZONE_1_0 && route.ruins.layer == |ruins|::WATER && left && !right && near(@route.water_exit, x, y) -> route.water_exit.destination,
         route.zone == ZONE_1_0 && route.ruins.layer != |ruins|::MAIN -> 0,
+        route.zone == ZONE_1_3 && route.ruins.layer == |ruins|::BACK_EAST && right && !left && near(@route.east_exit, x, y) -> route.east_exit.destination,
         (route.zone == ZONE_1_2 || route.zone == ZONE_1_3) && route.ruins.layer != |ruins|::PYRAMID_FRONT -> 0,
-        right && !left && near(@route.east_exit, x, y) -> route.east_exit.destination,
+        route.zone == ZONE_1_2 && right && !left && near(@route.east_exit, x, y) -> route.east_exit.destination,
         left != right && left == west && near(@route.edge, contact, y) -> route.edge.destination,
         _ -> 0
     }
