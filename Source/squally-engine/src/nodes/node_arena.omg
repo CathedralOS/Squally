@@ -2,6 +2,7 @@ use src/rendering/sprites.omg;
 
 public data NodeHandle [copy] {
     index: u64;
+    generation: u64;
 }
 
 public data Vec3 [copy] {
@@ -32,15 +33,55 @@ public data NodeArena {
     nodes: [Node; 4096];
     draw_order: [NodeHandle; 4096];
     count: u64;
+    generation: u64;
+}
+
+// Nodes are appended and released together. One generation per arena is
+// sufficient because a live node's slot is never reused before reset.
+public machine reset(
+    arena: @mutable NodeArena
+) -> bool {
+    transition arena.generation < 18446744073709551615 {
+        true -> {
+            arena.count = 0;
+            arena.generation = arena.generation + 1;
+            transition {
+                _ -> true
+            }
+        },
+        false -> false
+    }
+}
+
+public machine none(
+) -> NodeHandle {
+    NodeHandle { index: 0, generation: 0 }
+}
+
+public machine valid(
+    arena: @NodeArena,
+    handle: NodeHandle
+) -> bool {
+    handle.index > 0 && handle.index <= arena.count && handle.index < arena.nodes.length && handle.generation == arena.generation
+}
+
+public machine at(
+    arena: @NodeArena,
+    index: u64
+) -> NodeHandle {
+    match index > 0 && index <= arena.count && index < arena.nodes.length {
+        true -> NodeHandle { index: index, generation: arena.generation },
+        false -> none()
+    }
 }
 
 public machine insert(
     arena: @mutable NodeArena,
     node: Node
 ) -> NodeHandle {
-    transition arena.count < 4095 && node.parent.index <= arena.count {
+    transition arena.count < 4095 && (node.parent.index == 0 || valid(arena, node.parent)) {
         true -> append(arena, node),
-        false -> NodeHandle { index: 0 }
+        false -> none()
     }
 
     machine append(
@@ -50,7 +91,7 @@ public machine insert(
         requires arena.count < 4095
     {
         let next: u64 = arena.count + 1;
-        let handle: NodeHandle = NodeHandle { index: next };
+        let handle: NodeHandle = NodeHandle { index: next, generation: arena.generation };
         arena.nodes[next] = node;
         arena.draw_order[arena.count] = handle;
         arena.count = next;
@@ -68,20 +109,26 @@ public machine world_position(
 {
     mutable origin: Vec3;
     transition {
-        _ -> walk(arena, handle.index, origin, 0)
+        _ -> walk(arena, handle, origin, 0)
     }
 
     machine walk(
         arena: @NodeArena,
-        index: u64,
+        current: NodeHandle,
         sum: Vec3,
         depth: u64
     ) -> Vec3
         terminates?
     {
-        transition index > 0 && index <= arena.count && index < 4096 && depth < 256 {
-            true -> add_parent(arena, index, sum, depth),
-            false -> sum
+        transition {
+            current.index == 0 || depth >= 256 -> sum,
+            valid(arena, current) && current.index < 4096 && depth < 256 -> add_parent(arena, current.index, sum, depth),
+            _ -> {
+                mutable missing: Vec3;
+                transition {
+                    _ -> missing
+                }
+            }
         }
     }
 
@@ -102,7 +149,7 @@ public machine world_position(
             z: sum.z + node.position.z
         };
         transition {
-            _ -> walk(arena, node.parent.index, total, depth + 1)
+            _ -> walk(arena, node.parent, total, depth + 1)
         }
     }
 }
@@ -110,6 +157,14 @@ public machine world_position(
 public data HandleSpan [copy] {
     first: NodeHandle;
     length: u64;
+}
+
+public machine valid_span(
+    arena: @NodeArena,
+    span: HandleSpan
+) -> bool {
+    let first: u64 = span.first.index;
+    valid(arena, span.first) && first > 0 && first <= arena.count && arena.count < arena.nodes.length && span.length > 0 && span.length - 1 <= arena.count - first
 }
 
 // Collect the surviving draw entries around the anchor, leaving a gap for
@@ -122,7 +177,7 @@ public machine move_span(
 )
     terminates?
 {
-    transition span.length > 0 && span.length < 4096 && span.first.index > 0 && span.first.index < 4096 {
+    transition valid_span(arena, span) && valid(arena, anchor) && span.length < 4096 && span.first.index < 4096 {
         true -> validate(arena, span.first.index, span.length, anchor.index, after),
         false -> {}
     }
@@ -198,12 +253,14 @@ machine reorder(
         requires read < 4096
         requires write < 4096
     {
-        let id: u64 = a.draw_order[read].index;
+        let entry: NodeHandle = a.draw_order[read];
+        let id: u64 = entry.index;
         transition {
+            !valid(a, entry) -> {},
             id >= lo && id < hi -> scan(a, out, lo, hi, key, behind, read + 1, write),
             id == key -> splice(a, out, lo, hi, key, behind, read + 1, write, lo),
             _ -> {
-                out.entries[write] = NodeHandle { index: id };
+                out.entries[write] = entry;
                 transition {
                     _ -> scan(a, out, lo, hi, key, behind, read + 1, write + 1)
                 }
@@ -247,19 +304,19 @@ machine reorder(
     {
         transition {
             behind -> {
-                out.entries[write] = NodeHandle { index: key };
+                out.entries[write] = NodeHandle { index: key, generation: a.generation };
                 transition {
                     _ -> splice(a, out, lo, hi, 0, false, read, write + 1, cursor)
                 }
             },
             cursor < hi -> {
-                out.entries[write] = NodeHandle { index: cursor };
+                out.entries[write] = NodeHandle { index: cursor, generation: a.generation };
                 transition {
                     _ -> splice(a, out, lo, hi, key, false, read, write + 1, cursor + 1)
                 }
             },
             key > 0 -> {
-                out.entries[write] = NodeHandle { index: key };
+                out.entries[write] = NodeHandle { index: key, generation: a.generation };
                 transition {
                     _ -> scan(a, out, lo, hi, key, false, read, write + 1)
                 }

@@ -879,6 +879,21 @@ public machine scenery(
     terminates?
 {
     let image: u64 = open(c, path);
+    let ok: bool = sample_scenery(c, image, rotation);
+    let disposed: bool = image == 0 || Native::GdipDisposeImage(image) == 0;
+    ok && disposed
+}
+
+// Keep the original half-resolution sampling for both file and stream images.
+// The caller owns the image and any stream that backs it.
+machine sample_scenery(
+    c: @mutable Canvas,
+    image: u64,
+    rotation: f32
+) -> bool
+    reaches Native + |presentation|::SurfacePresentation
+    terminates?
+{
     mutable w: u32;
     mutable h: u32;
     mutable attributes: u64;
@@ -890,8 +905,7 @@ public machine scenery(
     c.source_width = w;
     c.source_height = h;
     let a: bool = attributes == 0 || Native::GdipDisposeImageAttributes(attributes) == 0;
-    let b: bool = image == 0 || Native::GdipDisposeImage(image) == 0;
-    ok && a && b
+    ok && a
 }
 
 machine reduce(
@@ -982,10 +996,55 @@ public machine rim(
     ok && released
 }
 
-// The wall plist embeds its PNG as base64. Reuse the canvas scratch buffers.
+// The particle designer exports the PNG as base64 under textureImageData.
+// ManaOrb's XML exceeds 64 KiB. The shared JSON scratch buffer holds 1 MiB.
+public machine particle_data(
+    bytes: @[u8]
+) -> |xml|::Span
+    terminates?
+{
+    let end: u64 = bytes.length;
+    let key: u64 = |xml|::find(bytes, 0, end, "<key>textureImageData</key>");
+    let tag: u64 = |xml|::find(bytes, key, end, "<string>");
+    transition {
+        tag < end && end - tag >= 8 -> {
+            let start: u64 = tag + 8;
+            let stop: u64 = |xml|::find(bytes, start, end, "</string>");
+            transition {
+                start < stop && stop < end -> |xml|::Span { start: start, end: stop },
+                _ -> |xml|::Span { start: 0, end: 0 }
+            }
+        },
+        _ -> |xml|::Span { start: 0, end: 0 }
+    }
+}
+
 public machine particle(
     c: @mutable Canvas,
     path: @[u8]
+) -> bool
+    reaches Native + |fs|::FilesystemContentRead + |presentation|::SurfacePresentation
+    terminates?
+{
+    embedded_texture(c, path, false, 0.0)
+}
+
+public machine particle_scenery(
+    c: @mutable Canvas,
+    path: @[u8],
+    rotation: f32
+) -> bool
+    reaches Native + |fs|::FilesystemContentRead + |presentation|::SurfacePresentation
+    terminates?
+{
+    embedded_texture(c, path, true, rotation)
+}
+
+machine embedded_texture(
+    c: @mutable Canvas,
+    path: @[u8],
+    as_scenery: bool,
+    rotation: f32
 ) -> bool
     reaches Native + |fs|::FilesystemContentRead + |presentation|::SurfacePresentation
     terminates?
@@ -994,37 +1053,54 @@ public machine particle(
         true -> {
             let file: u64 = Native::CreateFileW(@c.root, 2147483648, 1, 0, 3, 128, 0);
             mutable count: u32;
-            let ok: bool = file != 18446744073709551615 && Native::ReadFile(file, @mutable c.json, 65536, @mutable count, 0) == 1;
+            let ok: bool = file != 18446744073709551615 && Native::ReadFile(file, @mutable c.json, 1048576, @mutable count, 0) == 1;
             let closed: bool = file != 18446744073709551615 && Native::CloseHandle(file) == 1;
             let end: u64 = count as u64;
-            let key: u64 = |xml|::find(@c.json[..], 0, end, "<key>textureImageData</key>");
-            let tag: u64 = |xml|::find(@c.json[..], key, end, "<string>");
-            let start: u64 = match tag < 65536 {
-                true -> tag + 8,
-                false -> end
-            };
-            let stop: u64 = |xml|::find(@c.json[..], start, end, "</string>");
-            mutable size: u32 = 1048576;
-            transition ok && closed && start < stop && stop < end && end < 65536 && insert(@mutable c.pixels[..], @c.json[start..stop], 0, 0)
-                    && Native::CryptStringToBinaryA(@c.pixels, (stop - start) as u32, 1, @mutable c.json, @mutable size, 0, 0) != 0 && size > 0
-                    && size <= 1048576 {
-                true -> {
-                    mutable stream: u64 = Native::SHCreateMemStream(@c.json, size);
-                    mutable image: u64;
-                    let drawn: bool = stream != 0 && Native::GdipLoadImageFromStream(stream, @mutable image) == 0 && begin(c, 64, 64, 0) && Native::GdipDrawImageRectI(
-                        c.context,
-                        image,
-                        0,
-                        0,
-                        64,
-                        64
-                    ) == 0;
-                    let disposed: bool = image == 0 || Native::GdipDisposeImage(image) == 0;
-                    Native::IUnknown_AtomicRelease(@mutable stream);
-                    drawn && disposed
+            transition {
+                ok && closed && end > 0 && end <= c.json.length -> {
+                    let data_span: |xml|::Span = particle_data(@c.json[0..end]);
+                    transition {
+                        _ -> decode_particle(c, data_span, as_scenery, rotation)
+                    }
                 },
-                false -> false
+                _ -> false
             }
+        },
+        false -> false
+    }
+}
+
+machine decode_particle(
+    c: @mutable Canvas,
+    span: |xml|::Span,
+    as_scenery: bool,
+    rotation: f32
+) -> bool
+    reaches Native + |presentation|::SurfacePresentation
+    terminates?
+{
+    let start: u64 = span.start;
+    let stop: u64 = span.end;
+    mutable size: u32 = 1048576;
+    transition start < stop && stop <= 1048576 && insert(@mutable c.pixels[..], @c.json[start..stop], 0, 0) && Native::CryptStringToBinaryA(
+            @c.pixels,
+            (stop - start) as u32,
+            1,
+            @mutable c.json,
+            @mutable size,
+            0,
+            0
+        ) != 0 && size > 0 && size <= 1048576 {
+        true -> {
+            mutable stream: u64 = Native::SHCreateMemStream(@c.json, size);
+            mutable image: u64;
+            let drawn: bool = stream != 0 && Native::GdipLoadImageFromStream(stream, @mutable image) == 0 && match as_scenery {
+                true -> sample_scenery(c, image, rotation),
+                false -> begin(c, 64, 64, 0) && Native::GdipDrawImageRectI(c.context, image, 0, 0, 64, 64) == 0
+            };
+            let disposed: bool = image == 0 || Native::GdipDisposeImage(image) == 0;
+            Native::IUnknown_AtomicRelease(@mutable stream);
+            drawn && disposed
         },
         false -> false
     }
