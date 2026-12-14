@@ -1,3 +1,4 @@
+use src/Scenes/Platformer/Components/Objects/LockedPortal.omg as locked;
 use src/Scenes/Platformer/Level/PlatformerMap.omg as platformer_map;
 use src/Scenes/Platformer/Quests/UnderflowRuins/CureTown/LowerRope.omg as lower_rope;
 use {squally_engine}/src/nodes/node_arena.omg as nodes;
@@ -92,22 +93,8 @@ public data Door {
     prompt: |sprites|::SpriteHandle;
 }
 
-public data TownPortal {
-    left: f32;
-    right: f32;
-    bottom: f32;
-    top: f32;
-    depth: f32;
-    spawn: u16;
-    locked: bool;
-}
-
-public data Town {
-    well: TownPortal;
-}
-
 public data Passage {
-    town: Town;
+    fountain: |locked|::LockedPortal;
     cistern: |cistern|::Channel;
     junction: |junction|::Geometry;
     upper_exit: Door;
@@ -136,10 +123,8 @@ public data Passage {
     passage_exit: Door;
     passage_spawn: u16;
     medusa_dead: bool;
-    fountain_unlocked: bool;
     locked_prompt: |sprites|::SpriteHandle;
     unlock_prompt: |sprites|::SpriteHandle;
-    fountain_prompt: |sprites|::SpriteHandle;
     zone: u64;
     rear: bool;
     pending: bool;
@@ -240,39 +225,6 @@ machine bind_door(
                     }
                 },
                 _ -> bind_door(door, map, kind, path, name, destination, index + 1)
-            }
-        },
-        false -> false
-    }
-}
-
-// The fountain entrance has a persistent key interaction. Ordinary town
-// doors and their spawn markers are owned by PlatformerMap.
-machine fountain_door(
-    portal: @mutable TownPortal,
-    map: @|tmx|::Map
-) -> bool
-    terminates?
-{
-    let index: u64 = |tmx|::find(map, "portal", "UnderflowRuins/Town_Well");
-    transition index > 0 && index < map.objects.length {
-        true -> {
-            let door: |tmx|::Object = map.objects[index];
-            portal.left = |floats|::F32::from_f64(door.x);
-            portal.right = |floats|::F32::from_f64(door.x + door.width);
-            portal.bottom = |floats|::F32::from_f64(map.height - door.y - door.height);
-            portal.top = |floats|::F32::from_f64(map.height - door.y);
-            portal.depth = |floats|::F32::from_f64(door.z);
-            portal.spawn = marker(map, "left", 1);
-            portal.locked = |tmx|::contains (map, door, "components", "locked-portal");
-            transition {
-                _ ->
-                    (portal.spawn != 0 && |tmx|::has(map, door, "transition", "right") && (!portal.locked || |tmx|::has(
-                        map,
-                        door,
-                        "item-required",
-                        |fountain_key|::identifier()
-                    )))
             }
         },
         false -> false
@@ -1360,11 +1312,9 @@ public machine resolve(
         map.zone == TOWN_WELL -> {
             route.edge_spawn = marker(map, "left", 1);
             route.home_spawn = marker(map, "well", 1);
-            route.main_spawn = marker(map, "right", 1);
             transition {
                 _ ->
                     (route.edge_spawn != 0 && bind_door(@mutable route.east_exit, map, "edge-portal", "UnderflowRuins/Zone_3_0", "right", ZONE_3_0, 1)
-                        && route.main_spawn != 0 && bind_door(@mutable route.edge, map, "edge-portal", "UnderflowRuins/Town_Main", "left", ATHENS, 1)
                         && route.home_spawn != 0 && bind_door(@mutable route.home, map, "portal", "UnderflowRuins/Zone_2_0", "well", ZONE_2_0, 1))
             }
         },
@@ -1374,9 +1324,10 @@ public machine resolve(
             transition {
                 _ ->
                     (route.main_spawn != 0 && bind_door(@mutable route.edge, map, "edge-portal", "UnderflowRuins/Zone_1_5", "left", ZONE_1_5, 1)
-                        && |ruins|::athens(@mutable route.ruins, map) && select_ruins(route, |ruins|::ATHENS_FRONT) && fountain_door(
-                        @mutable route.town.well,
-                        map
+                        && |ruins|::athens(@mutable route.ruins, map) && select_ruins(route, |ruins|::ATHENS_FRONT) && |locked|::bind(
+                        @mutable route.fountain,
+                        @route.navigation.portals,
+                        |fountain_key|::identifier()
                     ))
             }
         },
@@ -1506,8 +1457,6 @@ public machine arrival(
         from == ZONE_3_7 && to == ZONE_3_2 -> route.main_spawn,
         (from == ZONE_3_1 && to == ZONE_3_5) || (from == ZONE_3_5 && to == ZONE_3_1) -> route.home_spawn,
         (from == TOWN_WELL && to == ZONE_3_0) || (from == ZONE_3_0 && to == TOWN_WELL) -> route.edge_spawn,
-        from == ATHENS && to == TOWN_WELL -> route.main_spawn,
-        from == TOWN_WELL && to == ATHENS -> route.town.well.spawn,
         (from == ZONE_1_5 && to == ATHENS) || (from == ATHENS && to == ZONE_1_5) -> route.main_spawn,
         (from == ZONE_1_4 && to == ZONE_1_5) || (from == ZONE_1_5 && to == ZONE_1_4) -> route.edge_spawn,
         from == SHORELINE && to == ZONE_1_0 -> route.water_spawn,
@@ -1733,45 +1682,55 @@ public machine cross_bridge(
     }
 }
 
+public machine restore_fountain(
+    route: @mutable Passage,
+    unlocked: bool
+) {
+    |locked|::restore(@mutable route.fountain, @mutable route.navigation.portals, unlocked);
+}
+
+public machine inventory_changed(
+    route: @mutable Passage,
+    has_key: bool
+) {
+    let identifier: @[u8] = match has_key {
+        true -> |fountain_key|::identifier(),
+        false -> ""
+    };
+    |locked|::inventory_changed(@mutable route.fountain, @route.navigation.portals, identifier);
+}
+
 public machine well_near(
     route: @Passage,
     x: f32,
     y: f32
 ) -> bool {
-    route.zone == ATHENS && route.ruins.layer == |ruins|::ATHENS_FRONT && route.town.well.spawn != 0 && x >= route.town.well.left && x <= route.town.well.right
-        && y >= route.town.well.bottom && y <= route.town.well.top
+    |locked|::near(@route.fountain, @route.navigation.portals, x, y, depth(route))
 }
 
 public machine well_prompt(
-    route: @Passage,
-    key: bool
+    route: @Passage
 ) -> |sprites|::SpriteHandle {
-    match {
-        route.fountain_unlocked || !route.town.well.locked -> route.fountain_prompt,
-        key -> route.unlock_prompt,
-        _ -> route.locked_prompt
+    match route.fountain.unlockable {
+        true -> route.unlock_prompt,
+        false -> route.locked_prompt
     }
 }
 
-// LockedPortal records the item presentation without consuming the key.
-// InteractObject handles unlocking and entering on separate key presses.
-public machine well_exit(
+public machine present_key(
     route: @mutable Passage,
     x: f32,
-    y: f32,
-    key: bool
-) -> u16 {
-    transition {
-        !well_near(route, x, y) -> 0,
-        route.fountain_unlocked || !route.town.well.locked -> TOWN_WELL as u16,
-        key -> {
-            route.fountain_unlocked = true;
+    y: f32
+) -> bool {
+    let z: f32 = depth(route);
+    transition |locked|::present(@mutable route.fountain, @mutable route.navigation.portals, x, y, z) {
+        true -> {
             route.pending = true;
             transition {
-                _ -> 0
+                _ -> true
             }
         },
-        _ -> 0
+        false -> false
     }
 }
 
@@ -1809,9 +1768,8 @@ public machine edge_exit(
     y: f32
 ) -> u16 {
     let west: bool = route.edge.destination == EAST_STREET as u16 || route.zone == SHORELINE || route.zone == ZONE_1_1 || route.zone == ZONE_1_2
-        || route.zone == ZONE_1_3 || route.zone == ZONE_1_4 || route.zone == ZONE_1_5 || route.zone == ATHENS || route.zone == TOWN_WELL || route.zone == ZONE_2_1
-        || route.zone == ZONE_2_4 || route.zone == ZONE_2_5 || route.zone == ZONE_2_6 || route.zone == ZONE_3_0 || route.zone == ZONE_3_1 || route.zone == ZONE_3_2
-        || route.zone == ZONE_3_7;
+        || route.zone == ZONE_1_3 || route.zone == ZONE_1_4 || route.zone == ZONE_1_5 || route.zone == ATHENS || route.zone == ZONE_2_1 || route.zone == ZONE_2_4
+        || route.zone == ZONE_2_5 || route.zone == ZONE_2_6 || route.zone == ZONE_3_0 || route.zone == ZONE_3_1 || route.zone == ZONE_3_2 || route.zone == ZONE_3_7;
     // The submerged right portal overlaps a wall. Test the front of
     // Squally's collision box so the wall cannot obscure the portal.
     let contact: f32 = match route.zone == RUINS && route.rear {
