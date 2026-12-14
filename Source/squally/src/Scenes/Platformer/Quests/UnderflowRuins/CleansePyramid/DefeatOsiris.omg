@@ -1,0 +1,138 @@
+use src/Resources/tmx.omg;
+use src/Resources/TempleRoute.omg as temple_route;
+use src/Objects/Platformer/Cinematic/Sarcophagus/Sarcophagus.omg as sarcophagus;
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {squally_engine}/src/rendering/sprites.omg;
+use {omega}/language/core/numeric/numeric_policy.omg as numeric;
+use {omega}/language/core/float/float_operations.omg as floats;
+
+public data Trigger [copy] {
+    left: f32;
+    right: f32;
+    bottom: f32;
+    top: f32;
+}
+public data State {
+    approaches: [Trigger; 2];
+    coffin: |sarcophagus|::Sarcophagus;
+    objective: |sprites|::SpriteHandle;
+    elapsed: f32;
+    awakening: bool;
+    engaged: bool;
+    completed: bool;
+}
+
+public machine resolve(
+    quest: @mutable State,
+    map: @|tmx|::Map,
+    index: u64,
+    count: u64
+) -> bool
+    terminates?
+{
+    transition {
+        index > map.count -> count == 2,
+        index >= map.objects.length -> false,
+        |tmx|::named(map, map.objects[index], "trigger") && |tmx|::has(map, map.objects[index], "send-event", "awaken-osiris") -> {
+            let trigger: |tmx|::Object = map.objects[index];
+            transition count < 2 && trigger.width > 0.0 && trigger.height > 0.0 {
+                true -> {
+                    quest.approaches[count] = Trigger {
+                        left: |floats|::F32::from_f64(trigger.x),
+                        right: |floats|::F32::from_f64(trigger.x + trigger.width),
+                        bottom: |floats|::F32::from_f64(map.height - trigger.y - trigger.height),
+                        top: |floats|::F32::from_f64(map.height - trigger.y)
+                    };
+                    transition {
+                        _ -> resolve(quest, map, index + 1, count + 1)
+                    }
+                },
+                false -> false
+            }
+        },
+        _ -> resolve(quest, map, index + 1, count)
+    }
+}
+
+machine inside(
+    trigger: Trigger,
+    x: f32,
+    y: f32
+) -> bool {
+    // The left trigger begins just above the floor. Test Squally's body, not his feet.
+    let half_size: f32 = 64.0 * 0.92;
+    x + half_size >= trigger.left && x - half_size <= trigger.right && y + half_size >= trigger.bottom && y - half_size <= trigger.top
+}
+
+public machine reset(
+    quest: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    defeated: bool
+) {
+    quest.completed = defeated;
+    quest.engaged = false;
+    quest.awakening = false;
+    quest.elapsed = 0.0;
+    |sarcophagus|::pose(@quest.coffin, scene, 0.0, defeated);
+}
+
+public machine enter(
+    quest: @mutable State,
+    layer: u8,
+    x: f32,
+    y: f32
+) -> bool {
+    transition !quest.completed && !quest.engaged && !quest.awakening && layer == |temple_route|::FRONT && quest.coffin.lid.index > 0 && (inside(
+            quest.approaches[0],
+            x,
+            y
+        ) || inside(quest.approaches[1], x, y)) {
+        true -> {
+            quest.awakening = true;
+            transition {
+                _ -> true
+            }
+        },
+        false -> false
+    }
+}
+
+public machine opacity(
+    quest: @State
+) -> u8 {
+    transition {
+        quest.completed || quest.elapsed <= 3.0 -> 0,
+        quest.elapsed >= 3.5 -> 255,
+        _ -> {
+            let alpha: u8 in |numeric|::Saturating = |floats|::U8::from_f32((quest.elapsed - 3.0) * 510.0 + 0.5);
+            transition {
+                _ -> alpha as - |numeric|::Saturating
+            }
+        }
+    }
+}
+
+// The fade starts when the lid reaches its apex. Combat begins 0.75 s after the fade.
+public machine tick(
+    quest: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    dt: f32
+) -> bool {
+    transition quest.awakening && dt > 0.0 {
+        true -> {
+            quest.elapsed = quest.elapsed + dt;
+            |sarcophagus|::pose(@quest.coffin, scene, quest.elapsed, false);
+            transition quest.elapsed >= 4.25 {
+                true -> {
+                    quest.awakening = false;
+                    quest.engaged = true;
+                    transition {
+                        _ -> true
+                    }
+                },
+                false -> false
+            }
+        },
+        false -> false
+    }
+}
