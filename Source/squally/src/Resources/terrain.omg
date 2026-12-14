@@ -45,7 +45,8 @@ public machine paint(
                 style == 16 -> true,
                 |stone|::supports(style) && poly.count == 0 && zoom(c.context, ratio) ->
                     |stone|::paint(c, style, (width * 2 * scale) as i32, (height * 2 * scale) as i32),
-                style >= 1 && style <= 28 && zoom(c.context, ratio) -> surface(c, poly, style, (width * 2 * scale) as i32, (height * 2 * scale) as i32),
+                ((style >= 1 && style <= 28) || style == |stone|::RUINS_GRAY_THICK) && zoom(c.context, ratio) ->
+                    surface(c, poly, style, (width * 2 * scale) as i32, (height * 2 * scale) as i32),
                 _ -> false
             }
         },
@@ -64,6 +65,7 @@ machine surface(
     terminates?
 {
     let texture: @[u8] = match style {
+        |stone|::RUINS_GRAY_THICK -> "Textures/RuinsGrayTexture.png",
         27 -> "Textures/ShipAltTexture.png",
         28 -> "Textures/ShipDarkTexture.png",
         26 -> "Objects/Physics/CartLift/Rail.png",
@@ -103,6 +105,7 @@ machine surface(
     let closed: bool = image == 0 || |d|::Native::GdipDisposeImage(image) == 0;
     transition {
         !filled || !freed || !closed -> false,
+        style == |stone|::RUINS_GRAY_THICK -> stone_edges(c, poly, 0),
         marble ->
             (border(c, poly, "Terrain/Marble/Left.png", w, h, 0) && border(c, poly, "Terrain/Marble/Right.png", w, h, 1) && border(
                 c,
@@ -126,6 +129,102 @@ machine surface(
         style == 1 -> border(c, poly, "Terrain/BlueGrass/Top.png", w, h, 5),
         style == 2 -> border(c, poly, "Terrain/BlueGrass/Bottom.png", w, h, 6),
         _ -> true
+    }
+}
+
+// The cistern uses interlocking rectilinear polygons with a slight
+// slope on each edge. Edges wind clockwise in bitmap coordinates.
+machine stone_edges(
+    canvas: @mutable |d|::Canvas,
+    poly: @Polygon,
+    index: u64
+) -> bool
+    reaches |d|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    transition {
+        index == poly.count -> true,
+        index < 512 && poly.count <= 512 -> {
+            let next: u64 = match index + 1 == poly.count {
+                true -> 0,
+                false -> index + 1
+            };
+            let start_x: f32 = poly.points[index * 2];
+            let start_y: f32 = poly.points[index * 2 + 1];
+            let end_x: f32 = poly.points[next * 2];
+            let end_y: f32 = poly.points[next * 2 + 1];
+            let dx: f32 = end_x - start_x;
+            let dy: f32 = end_y - start_y;
+            let vertical: bool = dy * dy > dx * dx;
+            let path: @[u8] = match {
+                vertical && dy > 0.0 -> "Terrain/RuinsGrayThick/Right.png",
+                vertical -> "Terrain/RuinsGrayThick/Left.png",
+                dx > 0.0 -> "Terrain/RuinsGrayThick/Top.png",
+                _ -> "Terrain/RuinsGrayThick/Bottom.png"
+            };
+            transition {
+                stone_strip(canvas, path, start_x, start_y, dx, dy, vertical) -> stone_edges(canvas, poly, index + 1),
+                _ -> false
+            }
+        },
+        _ -> false
+    }
+}
+
+machine edge_tiles(
+    context: u64,
+    image: u64,
+    x: f32,
+    y: f32,
+    dx: f32,
+    dy: f32,
+    vertical: bool,
+    width: f32,
+    height: f32,
+    offset: f32
+) -> bool
+    reaches |d|::Native + |presentation|::SurfacePresentation
+    terminates?
+{
+    let delta: f32 = match vertical {
+        true -> dy,
+        false -> dx
+    };
+    let length: f32 = match delta > 0.0 {
+        true -> delta,
+        false -> 0.0 - delta
+    };
+    let stride: f32 = match vertical {
+        true -> height,
+        false -> width
+    };
+    transition {
+        offset >= length -> true,
+        length > 0.0 && stride > 0.0 -> {
+            let span: f32 = match offset + stride > length {
+                true -> length - offset,
+                false -> stride
+            };
+            let ratio: f32 = (offset + span * 0.5) / length;
+            let w: f32 = match vertical {
+                true -> width,
+                false -> span + 1.0
+            };
+            let h: f32 = match vertical {
+                true -> span + 1.0,
+                false -> height
+            };
+            let inset: f32 = match !vertical && dx > 0.0 {
+                true -> 44.0,
+                false -> 0.0
+            };
+            transition {
+                stamp(context, image, x + ratio * dx - w * 0.5, y + ratio * dy - h * 0.5 + inset, w, h) ->
+                    edge_tiles(context, image, x, y, dx, dy, vertical, width, height, offset + stride),
+                _ -> false
+            }
+        },
+        _ -> false
     }
 }
 
@@ -386,5 +485,39 @@ machine strip(
         i == n -> true,
         i < n && stamp(g, image, x, h * -0.5, w, h) -> strip(g, image, span, h, margin, i + 1, n),
         _ -> false
+    }
+}
+
+machine stone_strip(
+    canvas: @mutable |d|::Canvas,
+    path: @[u8],
+    start_x: f32,
+    start_y: f32,
+    dx: f32,
+    dy: f32,
+    vertical: bool
+) -> bool
+    reaches |d|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let image: u64 = |d|::open(canvas, path);
+    mutable width: u32;
+    mutable height: u32;
+    let drawn: bool = image != 0 && |d|::Native::GdipGetImageWidth(image, @mutable width) == 0 && |d|::Native::GdipGetImageHeight(image, @mutable height) == 0
+        && width > 0 && height > 0 && edge_tiles(
+        canvas.context,
+        image,
+        start_x,
+        start_y,
+        dx,
+        dy,
+        vertical,
+        |f|::F32::from_u32(width),
+        |f|::F32::from_u32(height),
+        0.0
+    );
+    let freed: bool = image == 0 || |d|::Native::GdipDisposeImage(image) == 0;
+    transition {
+        _ -> drawn && freed
     }
 }
