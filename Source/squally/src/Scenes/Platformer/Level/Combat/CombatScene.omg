@@ -1,3 +1,4 @@
+use src/Scenes/Platformer/Components/Entities/Enemies/Combat/UnderflowRuins/MummyPriestCombatBehavior.omg as mummy;
 use {omega}/language/core/math/math.omg;
 use src/Resources/ActorRigs.omg as actor_rigs;
 use src/Scenes/Platformer/Level/Combat/CombatMap.omg as combat;
@@ -56,6 +57,19 @@ public machine build_lions(
     terminates?
 {
     formation.lion_man && build_group(scene, formation, lights, rigs, leader, ally, 0.5)
+}
+
+public machine build_mummies(
+    scene: @mutable Scene,
+    formation: @|combat|::Formation,
+    lights: @|torch|::Lights,
+    rigs: @[|animation|::Rig; 14],
+    priest: @|animation|::Rig,
+    warrior: @|animation|::Rig
+) -> bool
+    terminates?
+{
+    formation.mummy && build_group(scene, formation, lights, rigs, priest, warrior, 0.425)
 }
 
 public machine build_medusa(
@@ -125,7 +139,7 @@ machine supports(
     terminates?
 {
     transition {
-        formation.medusa -> actor(scene, formation.points[3], ally, 3, scale),
+        formation.mummy || formation.medusa -> actor(scene, formation.points[3], ally, 3, scale),
         formation.mermaid -> true,
         formation.minotaur -> actor(scene, formation.points[3], leader, 3, scale) && actor(scene, formation.points[4], leader, 4, scale),
         formation.lion_man -> actor(scene, formation.points[3], ally, 3, scale) && actor(scene, formation.points[4], leader, 4, scale),
@@ -155,12 +169,27 @@ machine bind_effects(
                 _ -> false
             }
         },
-        (formation.dark_tiger && index < 64) || (formation.minotaur && index < HEAL_START) -> {
+        ((formation.mummy || formation.dark_tiger) && index < 64) || (formation.minotaur && index < HEAL_START) -> {
             mutable particle: |nodes|::Node;
             particle.sprite = formation.fear_particles[0];
             particle.opacity = 0;
             particle.additive = true;
             scene.effects[index] = |nodes|::insert(@mutable scene.arena, particle);
+            transition {
+                scene.effects[index].index > 0 -> bind_effects(scene, formation, index + 1),
+                _ -> false
+            }
+        },
+        formation.mummy && index == 69 -> true,
+        formation.mummy && index >= 64 && index < 69 -> {
+            mutable overlay: |nodes|::Node;
+            overlay.sprite_scale = 0.5;
+            overlay.sprite = match {
+                index < 66 -> formation.defend_aura,
+                index == 68 -> formation.reflect_aura,
+                _ -> formation.chant_aura
+            };
+            scene.effects[index] = |nodes|::insert(@mutable scene.arena, overlay);
             transition {
                 scene.effects[index].index > 0 -> bind_effects(scene, formation, index + 1),
                 _ -> false
@@ -248,15 +277,18 @@ machine speed_effects(
     transition (index < 64 || (formation.minotaur && index < HEAL_START)) {
         true -> {
             let handle: u64 = scene.effects[index].index;
-            let actor: u64 = match formation.minotaur {
+            let actor: u64 = match formation.minotaur || formation.mummy {
                 true -> 2 + index / 32,
                 false -> index / 32
             };
             match handle > 0 && handle < 4096 && actor < 5 {
                 true -> {
-                    let remaining: f32 = match formation.minotaur {
-                        true -> |fear|::DURATION - scene.particle_age,
-                        false -> formation.timeline.fear[actor].remaining
+                    let remaining: f32 = match {
+                        formation.mummy && actor < 4 && (formation.timeline.defenses[actor].reflect > 0.0 || formation.timeline.defenses[actor].undying > 0.0) ->
+                            |fear|::DURATION - scene.particle_age,
+                        formation.mummy -> 0.0,
+                        formation.minotaur -> |fear|::DURATION - scene.particle_age,
+                        _ -> formation.timeline.fear[actor].remaining
                     };
                     let elapsed: f32 = |fear|::DURATION - remaining - |floats|::F32::from_u16((index % 32) as u16) / 32.0;
                     scene.arena.nodes[handle].opacity = 0;
@@ -292,6 +324,50 @@ machine speed_effects(
             };
             transition {
                 _ -> speed_effects(scene, formation, index + 1)
+            }
+        },
+        false -> {}
+    }
+}
+
+// One bubble and yellow Undying aura per mummy, plus the priest's blue Reflect aura.
+machine mummy_effects(
+    scene: @mutable Scene,
+    formation: @|combat|::Formation,
+    index: u64
+)
+    terminates?
+{
+    transition index >= 64 && index < 69 {
+        true -> {
+            let handle: u64 = scene.effects[index].index;
+            let actor: u64 = 2 + index % 2;
+            match actor < 4 && handle > 0 && handle < scene.arena.nodes.length {
+                true -> {
+                    let spawn: |combat|::Spawn = formation.points[actor];
+                    let effect: @|mummy|::Defense = @formation.timeline.defenses[actor];
+                    let reflect_age: f32 = |mummy|::REFLECT_DURATION - effect.reflect;
+                    let flash_age: f32 = 1.0 - effect.flash;
+                    scene.arena.nodes[handle].position = |nodes|::Vec3 {
+                        x: spawn.x * 0.5,
+                        y: spawn.floor * 0.5 + 54.4,
+                        z: spawn.depth * 0.5
+                    };
+                    scene.arena.nodes[handle].opacity = match {
+                        formation.fighters[actor].health == 0 -> 0,
+                        index < 66 && effect.reflect > 0.0 -> fade_in(reflect_age),
+                        index < 66 && effect.undying > 0.0 -> fade_in(|mummy|::UNDYING_DURATION - effect.undying),
+                        index < 66 -> 0,
+                        index == 68 && reflect_age >= 0.75 -> fade_in(1.0 - reflect_age),
+                        index == 68 -> fade_in(reflect_age),
+                        flash_age >= 0.75 -> fade_in(effect.flash),
+                        _ -> fade_in(flash_age)
+                    };
+                },
+                false -> {}
+            };
+            transition {
+                _ -> mummy_effects(scene, formation, index + 1)
             }
         },
         false -> {}
@@ -526,6 +602,19 @@ public machine animate_lions(
     animate_group(scene, formation, rigs, leader, ally, ms);
 }
 
+public machine animate_mummies(
+    scene: @mutable Scene,
+    formation: @|combat|::Formation,
+    rigs: @[|animation|::Rig; 14],
+    priest: @|animation|::Rig,
+    warrior: @|animation|::Rig,
+    ms: f32
+)
+    terminates?
+{
+    animate_group(scene, formation, rigs, priest, warrior, ms);
+}
+
 public machine animate_medusa(
     scene: @mutable Scene,
     formation: @|combat|::Formation,
@@ -555,6 +644,16 @@ machine animate_group(
     pose(s, f, @rigs[|actor_rigs|::SQUALLY], 0, ms);
     pose(s, f, boss, 2, ms);
     match {
+        f.mummy -> {
+            pose(s, f, ally, 3, ms);
+            let age: f32 = s.particle_age + ms * 0.001;
+            s.particle_age = match age >= |fear|::DURATION {
+                true -> 1.0,
+                false -> age
+            };
+            speed_effects(s, f, 0);
+            mummy_effects(s, f, 64);
+        },
         f.minotaur -> {
             pose(s, f, boss, 3, ms);
             pose(s, f, boss, 4, ms);
