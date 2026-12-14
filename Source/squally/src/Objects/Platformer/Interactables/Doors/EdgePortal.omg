@@ -1,3 +1,5 @@
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {squally_engine}/src/rendering/sprites.omg;
 use src/Objects/Platformer/Interactables/Doors/Portal.omg as portal;
 use {omega}/language/core/numeric/numeric_policy.omg as numeric;
 use {omega}/language/core/float/float_operations.omg as floats;
@@ -145,10 +147,8 @@ public machine update(
 {
     match hints.generation != arena.generation {
         true -> {
-            mutable fresh: Hints;
+            reset(hints);
             hints.generation = arena.generation;
-            hints.elapsed = 0.0;
-            hints.opacity = fresh.opacity;
         },
         false -> {}
     };
@@ -214,5 +214,227 @@ public machine arrow(
             }
         },
         false -> result
+    }
+}
+
+// Each edge owns five consecutive scene nodes. Reordering draw entries does
+// not change their handles. Keep the two arena generations independent.
+public data ArrowSpan [copy] {
+    owner: |portal|::Handle;
+    nodes: |nodes|::HandleSpan;
+}
+
+public data ArrowNodes {
+    spans: [ArrowSpan; 32];
+    count: u64;
+}
+
+const SCENE_SCALE: f32 = 0.5;
+
+public machine reset(
+    hints: @mutable Hints
+) {
+    mutable fresh: Hints;
+    hints.generation = 0;
+    hints.elapsed = 0.0;
+    hints.pulse = 0.0;
+    hints.opacity = fresh.opacity;
+}
+
+machine edge_count(
+    arena: @|portal|::Arena,
+    index: u64,
+    count: u64
+) -> u64
+    terminates?
+{
+    transition index < arena.count && index < arena.portals.length && count < arena.portals.length {
+        true ->
+            edge_count(
+                arena,
+                index + 1,
+                match arena.portals[index].edge {
+                    true -> count + 1,
+                    false -> count
+                }
+            ),
+        false -> count
+    }
+}
+
+public machine has_edges(
+    arena: @|portal|::Arena
+) -> bool
+    terminates?
+{
+    edge_count(arena, 0, 0) > 0
+}
+
+// decor() has already sampled EdgeArrow.png at half resolution. Only the
+// world transform changes units here. Keep the native sprite scale.
+machine place(
+    node: @mutable |nodes|::Node,
+    layout: Arrow
+) {
+    node.position.x = layout.x * SCENE_SCALE;
+    node.position.y = layout.y * SCENE_SCALE;
+    node.position.z = layout.z * SCENE_SCALE;
+    node.opacity = layout.opacity;
+    node.rotation_deg = layout.rotation_degrees;
+    node.flip_x = layout.flipped_x;
+}
+
+public machine bind(
+    arrows: @mutable ArrowNodes,
+    arena: @|portal|::Arena,
+    scene: @mutable |nodes|::NodeArena,
+    sprite: |sprites|::SpriteHandle,
+    player: |nodes|::NodeHandle
+) -> bool
+    terminates?
+{
+    let count: u64 = edge_count(arena, 0, 0);
+    transition {
+        arena.count > arena.portals.length || count > arrows.spans.length -> false,
+        count == 0 -> {
+            arrows.count = 0;
+            transition {
+                _ -> true
+            }
+        },
+        sprite.index == 0 || arena.generation == 0 || !|nodes|::valid(scene, player) -> false,
+        arrows.count > 0 && |nodes|::valid_span(scene, arrows.spans[0].nodes) -> arrows.count == count && |portal|::valid(arena, arrows.spans[0].owner),
+        count <= arrows.spans.length && scene.count < scene.nodes.length && count * ARROW_COUNT < scene.nodes.length - scene.count -> {
+            arrows.count = 0;
+            mutable hidden: Hints;
+            transition collect(arrows, arena, scene, sprite, 0) {
+                true -> {
+                    // Preserve TMX order and place the entire batch behind Squally.
+                    let batch: |nodes|::HandleSpan = |nodes|::HandleSpan {
+                        first: arrows.spans[0].nodes.first,
+                        length: count * ARROW_COUNT
+                    };
+                    |nodes|::move_span(scene, batch, player, false);
+                    sync(arrows, @hidden, arena, scene);
+                    transition {
+                        _ -> true
+                    }
+                },
+                false -> false
+            }
+        },
+        _ -> false
+    }
+}
+
+machine collect(
+    arrows: @mutable ArrowNodes,
+    arena: @|portal|::Arena,
+    scene: @mutable |nodes|::NodeArena,
+    sprite: |sprites|::SpriteHandle,
+    index: u64
+) -> bool
+    terminates?
+{
+    let next: u64 = arrows.count;
+    transition {
+        index >= arena.count -> true,
+        index < arena.portals.length && !arena.portals[index].edge -> collect(arrows, arena, scene, sprite, index + 1),
+        index < arena.portals.length && next < arrows.spans.length -> {
+            let owner: |portal|::Handle = |portal|::at(arena, index);
+            let before: u64 = scene.count;
+            transition before < scene.nodes.length && append_arrows(scene, sprite, 0) {
+                true -> {
+                    arrows.spans[next].owner = owner;
+                    arrows.spans[next].nodes.first = |nodes|::at(scene, before + 1);
+                    arrows.spans[next].nodes.length = ARROW_COUNT;
+                    arrows.count = next + 1;
+                    transition {
+                        _ -> collect(arrows, arena, scene, sprite, index + 1)
+                    }
+                },
+                false -> false
+            }
+        },
+        _ -> false
+    }
+}
+
+machine append_arrows(
+    scene: @mutable |nodes|::NodeArena,
+    sprite: |sprites|::SpriteHandle,
+    index: u64
+) -> bool
+    terminates?
+{
+    transition index < ARROW_COUNT {
+        true -> {
+            mutable node: |nodes|::Node;
+            node.sprite = sprite;
+            let handle: |nodes|::NodeHandle = |nodes|::insert(scene, node);
+            transition {
+                handle.index == 0 -> false,
+                _ -> append_arrows(scene, sprite, index + 1)
+            }
+        },
+        false -> true
+    }
+}
+
+public machine sync(
+    arrows: @ArrowNodes,
+    hints: @Hints,
+    arena: @|portal|::Arena,
+    scene: @mutable |nodes|::NodeArena
+)
+    terminates?
+{
+    refresh(arrows, hints, arena, scene, 0);
+}
+
+machine refresh(
+    arrows: @ArrowNodes,
+    hints: @Hints,
+    arena: @|portal|::Arena,
+    scene: @mutable |nodes|::NodeArena,
+    index: u64
+)
+    terminates?
+{
+    transition index < arrows.count && index < arrows.spans.length {
+        true -> {
+            let span: ArrowSpan = arrows.spans[index];
+            match span.nodes.length == ARROW_COUNT && |nodes|::valid_span(scene, span.nodes) {
+                true -> refresh_span(span, hints, arena, scene, 0),
+                false -> {}
+            };
+            transition {
+                _ -> refresh(arrows, hints, arena, scene, index + 1)
+            }
+        },
+        false -> {}
+    }
+}
+
+machine refresh_span(
+    span: ArrowSpan,
+    hints: @Hints,
+    arena: @|portal|::Arena,
+    scene: @mutable |nodes|::NodeArena,
+    index: u64
+)
+    terminates?
+{
+    let first: u64 = span.nodes.first.index;
+    transition first < scene.nodes.length && index < ARROW_COUNT && first + index < scene.nodes.length {
+        true -> {
+            // An invalid portal handle returns a transparent layout, even if
+            // the same slot is already occupied by a new map.
+            place(@mutable scene.nodes[first + index], arrow(hints, arena, span.owner, index));
+            transition {
+                _ -> refresh_span(span, hints, arena, scene, index + 1)
+            }
+        },
+        false -> {}
     }
 }
