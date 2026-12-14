@@ -37,6 +37,10 @@ const SAIL_ROUTE: u8 = 42;
 // The five Zone_1_0 floors occupy rooms 6 through 2, from water to depth -768.
 const PYRAMID_APPROACH: u8 = 1;
 const PYRAMID_ROOM: u8 = 0;
+// SQI3 keeps the room zero route and appends a separate pair of flags.
+// Older pyramid, treasure and gallery fields retain their previous meanings.
+const COLOSSEUM_ACTIVE: u8 = 1;
+const COLOSSEUM_STONE: u8 = 2;
 const TREASURE_ROOM: u8 = 64;
 const TREASURE_VASES: u8 = 7;
 const TREASURE_COIN_UNIT: u8 = 8;
@@ -143,6 +147,7 @@ public data Slot [copy] {
     ruins_layer: u8;
     ruins_stone: bool;
     pyramid_stone: bool;
+    colosseum_stone: bool;
     gallery_vase: u8;
     pyramid_vase: u8;
     treasure_puzzle: u8;
@@ -281,6 +286,7 @@ machine extended_size(
     progress: Slot
 ) -> u64 {
     match {
+        progress.zone == |sea|::ZONE_1_4 || progress.colosseum_stone -> 240,
         progress.gallery_vase != 0 -> 238,
         progress.last_stone != 0 && progress.talked_to_aphrodite -> 236,
         progress.dark_tiger_loot != 0 -> 234,
@@ -418,7 +424,7 @@ public machine encode(
         progress.town == 1 -> 32,
         _ -> 0
     };
-    let sailing: bool = progress.zone >= |sea|::ELBRIDGE && progress.zone <= |sea|::ZONE_1_3;
+    let sailing: bool = progress.zone >= |sea|::ELBRIDGE && progress.zone <= |sea|::ZONE_1_4;
     let here: u8 = match (progress.zone >= 11 && progress.zone <= 31) || (progress.zone >= 33 && progress.zone <= 42) || sailing {
         true -> 128,
         false -> 0
@@ -522,7 +528,7 @@ public machine encode(
                 _ -> 0
             }
         },
-        (progress.last_stone != 0 && !stone_map(progress.last_stone)) || (progress.dark_tiger_loot == 0 && progress.dark_tiger_prior_clears != 0) || progress.gallery_vase > 2 || progress.pyramid_vase > 2 || (progress.lion_man_loot == 0 && progress.lion_prior_clears != 0) || (progress.tiger_man_loot == 0 && progress.tiger_prior_clears != 0) || !valid_ruins_layer(progress.zone, progress.ruins_layer) || ((progress.zone == |sea|::ZONE_1_1 || progress.zone == |sea|::ZONE_1_2 || progress.zone == |sea|::ZONE_1_3 || progress.pyramid_stone || progress.pyramid_vase != 0 || progress.ruins_stone || progress.ruins_layer != 0 || progress.ruins_back_chest != 0) && !progress.talked_to_aphrodite) -> {
+        !valid_last_stone(progress.last_stone, progress.colosseum_stone) || (progress.dark_tiger_loot == 0 && progress.dark_tiger_prior_clears != 0) || progress.gallery_vase > 2 || progress.pyramid_vase > 2 || (progress.lion_man_loot == 0 && progress.lion_prior_clears != 0) || (progress.tiger_man_loot == 0 && progress.tiger_prior_clears != 0) || !valid_ruins_layer(progress.zone, progress.ruins_layer) || ((progress.zone == |sea|::ZONE_1_1 || progress.zone == |sea|::ZONE_1_2 || progress.zone == |sea|::ZONE_1_3 || progress.zone == |sea|::ZONE_1_4 || progress.colosseum_stone || progress.pyramid_stone || progress.pyramid_vase != 0 || progress.ruins_stone || progress.ruins_layer != 0 || progress.ruins_back_chest != 0) && !progress.talked_to_aphrodite) -> {
             write_tag(bytes, "----");
             transition {
                 _ -> 0
@@ -560,7 +566,8 @@ public machine encode(
                 progress.zone == |sea|::HOME_APHRODITE -> APHRODITE_HOME,
                 progress.zone == |sea|::ZONE_1_0 && progress.ruins_layer <= RUINS_DEEPEST_LAYER -> RUINS_WATER_ROOM - progress.ruins_layer,
                 progress.zone == |sea|::ZONE_1_1 -> PYRAMID_APPROACH,
-                progress.zone == |sea|::ZONE_1_2 || progress.zone == |sea|::ZONE_1_2_A || progress.zone == |sea|::ZONE_1_3 -> PYRAMID_ROOM,
+                progress.zone == |sea|::ZONE_1_2 || progress.zone == |sea|::ZONE_1_2_A || progress.zone == |sea|::ZONE_1_3 || progress.zone == |sea|::ZONE_1_4 ->
+                    PYRAMID_ROOM,
                 sailing -> ELBRIDGE_DOCKS + ((progress.zone - |sea|::ELBRIDGE) as u8),
                 (progress.zone >= 33 && progress.zone <= 42) -> 11,
                 progress.zone == 16 -> 1,
@@ -998,6 +1005,7 @@ machine landing_record(
 {
     landing_fields(progress, bytes, size);
     let tag: @[u8] = match size {
+        240 -> "SQI3",
         238 -> "SQI2",
         236 -> "SQI1",
         234 -> "SQI0",
@@ -1321,6 +1329,7 @@ public machine record_size(
         tag == "SQPZ" -> 78,
         tag == "SQH1" -> 80,
         tag == "SQH2" -> 82,
+        tag == "SQI3" -> 240,
         tag == "SQI2" -> 238,
         tag == "SQI1" -> 236,
         tag == "SQI0" -> 234,
@@ -1714,7 +1723,21 @@ machine write_pyramid(
         },
         false -> {}
     };
-    match size == 238 && bytes.length >= 238 {
+    match size == 240 && bytes.length >= 240 {
+        true -> {
+            let room: u8 = match progress.zone == |sea|::ZONE_1_4 {
+                true -> COLOSSEUM_ACTIVE,
+                false -> 0
+            };
+            bytes[238] = room | match progress.colosseum_stone {
+                true -> COLOSSEUM_STONE,
+                false -> 0
+            };
+            bytes[239] = 255 - bytes[238];
+        },
+        false -> {}
+    };
+    match size >= 238 && bytes.length >= 238 {
         true -> {
             bytes[236] = progress.gallery_vase;
             bytes[237] = 255 - bytes[236];
@@ -1879,15 +1902,47 @@ machine lion_prior_clears(
 machine gallery_vase(
     bytes: @[u8]
 ) -> u8 {
-    match bytes.length == 238 {
+    match bytes.length >= 238 {
         true -> bytes[236],
         false -> 0
     }
 }
-machine valid_stone_record(
+machine valid_last_stone(
+    zone: u8,
+    colosseum_stone: bool
+) -> bool {
+    zone == 0 || stone_map(zone) || (colosseum_stone && zone as u64 == |sea|::ZONE_1_4)
+}
+
+machine colosseum_flags(
     bytes: @[u8]
+) -> u8 {
+    match bytes.length == 240 {
+        true -> bytes[238],
+        false -> 0
+    }
+}
+
+machine valid_colosseum(
+    bytes: @[u8],
+    pyramid_room: bool
+) -> bool
+    requires bytes.length == 240
+{
+    let flags: u8 = bytes[238];
+    let active: bool = (flags & COLOSSEUM_ACTIVE) != 0;
+    let stone: bool = (flags & COLOSSEUM_STONE) != 0;
+    @bytes[0..4] == "SQI3" && flags != 0 && flags <= (COLOSSEUM_ACTIVE | COLOSSEUM_STONE) && bytes[239] == 255 - flags && bytes[236] <= 2 && bytes[237] == 255 - bytes[236]
+        && valid_last_stone(bytes[234], stone) && bytes[235] == 255 - bytes[234] && (!active || (pyramid_room && (bytes[208] & PYRAMID_LAYER_MASK) == 0
+        && (bytes[216] & TREASURE_ROOM) == 0))
+}
+
+machine valid_stone_record(
+    bytes: @[u8],
+    pyramid_room: bool
 ) -> bool {
     match {
+        bytes.length == 240 -> valid_colosseum(bytes, pyramid_room),
         bytes.length == 236 -> @bytes[0..4] == "SQI1" && stone_map(bytes[234]) && bytes[235] == 255 - bytes[234],
         bytes.length == 238 ->
             @bytes[0..4] == "SQI2" && (bytes[234] == 0 || stone_map(bytes[234])) && bytes[235] == 255 - bytes[234] && (bytes[236] == 1 || bytes[236] == 2)
@@ -1975,7 +2030,7 @@ machine valid_treasure(
     let chest: u32 = treasure_roll(bytes);
     let valid_reward: bool = match {
         bytes.length >= 234 ->
-            ((bytes.length == 234 && @bytes[0..4] == "SQI0" && dark_tiger_rewards(bytes) != 0) || valid_stone_record(bytes)) && (bytes[224] == 0
+            ((bytes.length == 234 && @bytes[0..4] == "SQI0" && dark_tiger_rewards(bytes) != 0) || valid_stone_record(bytes, pyramid_room)) && (bytes[224] == 0
                 || |ruins_prize|::valid(bytes[224])) && bytes[225] == 255 - bytes[224] && bytes[227] == 255 - bytes[226] && bytes[231] == 255 - bytes[228]
                 && bytes[232] == 255 - bytes[229] && bytes[233] == 255 - bytes[230],
         bytes.length == 226 -> @bytes[0..4] == "SQHZ" && |ruins_prize|::valid(bytes[224]) && bytes[225] == 255 - bytes[224],
@@ -2080,7 +2135,7 @@ machine valid_repair(
                     transition {
                         bytes.length == 176 -> (@bytes[0..4] == "SQHQ" && (bytes[172] != 0 || bytes[174] != 0)),
                         bytes.length == 178 -> (@bytes[0..4] == "SQHR" && valid_gorgon(bytes)),
-                        bytes.length == 202 || bytes.length == 208 || bytes.length == 210 || bytes.length == 216 || bytes.length == 224 || bytes.length == 226 || bytes.length == 234 || bytes.length == 236 || bytes.length == 238 ->
+                        bytes.length == 202 || bytes.length == 208 || bytes.length == 210 || bytes.length == 216 || bytes.length == 224 || bytes.length == 226 || bytes.length == 234 || bytes.length == 236 || bytes.length == 238 || bytes.length == 240 ->
                             (((bytes.length == 202 && @bytes[0..4] == "SQHU") || (bytes.length >= 208 && ((bytes.length == 208 && @bytes[0..4] == "SQHV"
                                 && tiger_man_rewards(bytes) != 0) || (bytes.length >= 210 && valid_pyramid(bytes))) && bytes[205] == 255 - bytes[202]
                                 && bytes[206] == 255 - bytes[203] && bytes[207] == 255 - bytes[204])) && valid_gorgon(bytes) && bytes[179] == 255 - bytes[178]
@@ -2244,7 +2299,7 @@ machine fields_record(
                 || warp_flags(bytes) == 136 || warp_flags(bytes) == 56 || warp_flags(bytes) == 40 || tunnel_flags(warp_flags(bytes)) || siege_flags(warp_flags(bytes))
                 || lake_flags(warp_flags(bytes)) || lake_checkpoint(bytes) || (bytes[136] >= 33 && bytes[136] <= 42) || fields_stone(bytes) != 0
                 || (bytes[134] & 4) != 0)),
-        bytes.length == 148 || bytes.length == 150 || bytes.length == 164 || bytes.length == 168 || bytes.length == 170 || bytes.length == 172 || bytes.length == 176 || bytes.length == 178 || bytes.length == 180 || bytes.length == 192 || bytes.length == 202 || bytes.length == 208 || bytes.length == 210 || bytes.length == 216 || bytes.length == 224 || bytes.length == 226 || bytes.length == 234 || bytes.length == 236 || bytes.length == 238 ->
+        bytes.length == 148 || bytes.length == 150 || bytes.length == 164 || bytes.length == 168 || bytes.length == 170 || bytes.length == 172 || bytes.length == 176 || bytes.length == 178 || bytes.length == 180 || bytes.length == 192 || bytes.length == 202 || bytes.length == 208 || bytes.length == 210 || bytes.length == 216 || bytes.length == 224 || bytes.length == 226 || bytes.length == 234 || bytes.length == 236 || bytes.length == 238 || bytes.length == 240 ->
             ((valid_matu_match(bytes) || (bytes.length == 148 && @bytes[0..4] == "SQHK") || (bytes.length == 150 && @bytes[0..4] == "SQHL" && |pockets|::valid(bytes[148])
                 && bytes[149] == 255 - bytes[148])) && bytes[146] == 255 - bytes[144] && bytes[147] == 255 - bytes[145] && ((bytes.length >= 150
                 && lake_reward(bytes) == 0) || |chest_pool|::valid(lake_reward(bytes))) && bytes[143] == 255 - bytes[142] && (bytes[142] == 0
@@ -2383,6 +2438,7 @@ public machine decode(
             let room: u8 = court & 15;
             let path: u8 = temple_path(bytes);
             let base_zone: u64 = match {
+                sailing && room == PYRAMID_ROOM && (colosseum_flags(bytes) & COLOSSEUM_ACTIVE) != 0 -> |sea|::ZONE_1_4,
                 sailing && room == PYRAMID_ROOM && path != 0 -> |sea|::ZONE_1_3,
                 sailing && room == PYRAMID_ROOM && (treasure_flags(bytes) & TREASURE_ROOM) != 0 -> |sea|::ZONE_1_2_A,
                 sailing && room == PYRAMID_ROOM -> |sea|::ZONE_1_2,
@@ -2505,6 +2561,7 @@ public machine decode(
                         tiger_prior_clears: tiger_prior_clears(bytes),
                         gallery_vase: gallery_vase(bytes),
                         last_stone: last_stone(bytes),
+                        colosseum_stone: (colosseum_flags(bytes) & COLOSSEUM_STONE) != 0,
                         dark_tiger_loot: dark_tiger_rewards(bytes),
                         dark_tiger_prior_clears: dark_tiger_order(bytes),
                         lion_man_loot: lion_man_rewards(bytes),
@@ -2759,6 +2816,7 @@ public machine decode(
                         ruins_layer: 0,
                         ruins_stone: false,
                         pyramid_stone: false,
+                        colosseum_stone: false,
                         gallery_vase: 0,
                         pyramid_vase: 0,
                         treasure_puzzle: 0,
@@ -2898,6 +2956,7 @@ public machine decode(
                 ruins_layer: 0,
                 ruins_stone: false,
                 pyramid_stone: false,
+                colosseum_stone: false,
                 gallery_vase: 0,
                 pyramid_vase: 0,
                 treasure_puzzle: 0,
