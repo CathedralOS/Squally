@@ -1,3 +1,4 @@
+use src/Resources/tmx.omg;
 use src/Resources/SeaZones.omg as zones;
 use src/Objects/Platformer/Interactables/Doors/LanternGate/EdgeLanternGate.omg as lantern;
 use src/Scenes/Platformer/Components/Entities/Collision/EntityHoverCollisionBehavior.omg as collision;
@@ -147,8 +148,6 @@ public data Exit {
     high: Point;
     destination: u16;
 
-    gallery_return: bool;
-    summit_return: bool;
     entry_x: u16;
     locked: bool;
     west: bool;
@@ -264,7 +263,8 @@ public data Level {
     audience: |liana|::Audience;
     spellbook: |spellbook|::State;
     shrine_gate: |tornado|::Shrine;
-    shaman_door: |nodes|::NodeHandle;
+    shaman_door: |temple|::Panel;
+    shaman_portal: |portal|::Handle;
     addition: |addition|::Door;
     cell: |guano|::Cell;
     helper: |guano|::Follower;
@@ -751,7 +751,7 @@ public machine apply_record(
                 false -> false
             }
         },
-        kind == 122 && word(bytes, at + 6) == 0 && word(bytes, at + 8) == 0 && word(bytes, at + 10) == 0 && word(bytes, at + 12) == 0 -> {
+        kind == |temple|::TEMPLE_LEDGE && word(bytes, at + 6) == 0 && word(bytes, at + 8) == 0 && word(bytes, at + 10) == 0 && word(bytes, at + 12) == 0 -> {
             transition |temple|::add(@mutable level.temple_frames, |floats|::F32::from_u16(w), |floats|::F32::from_u16(h), level.width, level.height) {
                 true -> true,
                 false -> false
@@ -899,13 +899,11 @@ public machine apply_record(
                         _ -> true
                     }
                 },
-                (kind == 30 || kind == 62) && low.y < high.y && high.x <= level.width && high.y <= level.height && level.door_count < 8 && doors_ready(level) && word(bytes, at + 10) > 0 && (word(bytes, at + 10) < 23 || (kind == 62 && (word(bytes, at + 10) == 28 || word(bytes, at + 10) == 29 || word(bytes, at + 10) == 33 || word(bytes, at + 10) == 35)) || (kind == 30 && ((word(bytes, at + 10) >= 25 && word(bytes, at + 10) <= 28) || (word(bytes, at + 10) >= 30 && word(bytes, at + 10) <= 33)))) && ((kind == 30 && (word(bytes, at + 12) == 0 || (word(bytes, at + 12) == 3 && word(bytes, at + 10) == 28) || (word(bytes, at + 12) == 2 && word(bytes, at + 10) == 26) || (word(bytes, at + 12) == 1 && word(bytes, at + 10) == 11))) || (kind == 62 && word(bytes, at + 12) >= 64)) -> {
+                (kind == 30 || kind == 62) && low.y < high.y && high.x <= level.width && high.y <= level.height && level.door_count < 8 && doors_ready(level) && word(bytes, at + 10) > 0 && (word(bytes, at + 10) < 23 || (kind == 62 && (word(bytes, at + 10) == 28 || word(bytes, at + 10) == 29 || word(bytes, at + 10) == 33 || word(bytes, at + 10) == 35)) || (kind == 30 && (word(bytes, at + 10) == |zones|::TEMPLE || word(bytes, at + 10) == |zones|::TEMPLE_4 || (word(bytes, at + 10) >= 31 && word(bytes, at + 10) <= 33)))) && ((kind == 30 && (word(bytes, at + 12) == 0 || (word(bytes, at + 12) == 1 && word(bytes, at + 10) == 11))) || (kind == 62 && word(bytes, at + 12) >= 64)) -> {
                     level.doors[level.door_count].entry_x = match kind == 62 {
                         true -> word(bytes, at + 12),
                         false -> 0
                     };
-                    level.doors[level.door_count].summit_return = word(bytes, at + 12) == 3;
-                    level.doors[level.door_count].gallery_return = word(bytes, at + 12) == 2;
 
                     level.doors[level.door_count].low = low;
                     level.doors[level.door_count].high = high;
@@ -1149,13 +1147,9 @@ machine spawn(
                 _ -> true
             }
         },
-        kind == 135 -> |boss_exit|::bind(@mutable level.boss_exit, @mutable level.scene, node, level.door_count),
-        kind == 116 && level.shaman_door.index == 0 -> {
-            level.shaman_door = |nodes|::insert(@mutable level.scene, node);
-            transition {
-                _ -> (level.shaman_door.index > 0)
-            }
-        },
+        kind == |temple|::BOSS_EXIT_PANEL -> |temple|::attach(@mutable level.boss_exit.panel, @mutable level.scene, node),
+        kind == |temple|::SHAMAN_PANEL -> |temple|::attach(@mutable level.shaman_door, @mutable level.scene, node),
+
         kind == 106 && level.addition.gate.index == 0 -> {
             level.addition.x = node.position.x * 2.0;
             level.addition.y = node.position.y * 2.0 - 32.0;
@@ -1434,7 +1428,13 @@ public machine load_profile(
     |logic|::tick(@mutable level.puzzle, @mutable level.scene, 0.0, true);
     |lifts|::reset(@mutable level.cart);
     |training|::reset(@mutable level.battle, won);
-    shaman_gate(level);
+    match level.battle.shamans {
+        true -> {
+            |portal|::restore_lock(@mutable level.passage.navigation.portals, level.shaman_portal, !won);
+            |temple|::restore(@mutable level.shaman_door, @mutable level.scene, won);
+        },
+        false -> {}
+    };
     |sea|::sync_training(@mutable level.passage, won);
 
     level.challenge.active = false;
@@ -1519,20 +1519,21 @@ machine update_portal(
     |mage_portal|::tick(@mutable level.mage_effect, @mutable level.scene, level.frost, open, dt);
 }
 
-// Only the leader in group-a sends shaman-death. Resolve it at victory
-// and restore the open passage from the saved party reward on reentry.
-machine shaman_gate(
-    level: @mutable Level
-) {
-    let id: u64 = level.shaman_door.index;
-    transition id > 0 && id < 4096 && level.battle.shamans {
-        true -> {
-            level.scene.nodes[id].opacity = match level.battle.won {
-                true -> 0,
-                false -> 255
-            };
+public machine bind_temple_doors(
+    level: @mutable Level,
+    map: @|tmx|::Map
+) -> bool
+    terminates?
+{
+    transition {
+        map.zone == |zones|::TEMPLE_5 -> {
+            level.shaman_portal = |portal|::listener(@level.passage.navigation.portals, "shaman-death", 0);
+            transition {
+                _ -> level.shaman_door.node.index != 0 && |portal|::valid(@level.passage.navigation.portals, level.shaman_portal)
+            }
         },
-        false -> {}
+        map.zone == |zones|::TEMPLE || map.zone == |zones|::TEMPLE_7 -> |boss_exit|::bind(@mutable level.boss_exit, @level.passage.navigation.portals, map),
+        _ -> true
     }
 }
 
@@ -1563,30 +1564,7 @@ public machine restore_exit(
     level.audience.rescued = level.audience.elriel != 0 && rescued;
     let rewarded: bool = level.audience.rescued && level.audience.hat != 0;
     |spellbook|::resume(@mutable level.spellbook, @mutable level.greeting, rewarded);
-    let i: u64 = level.boss_exit.door;
-    transition level.boss_exit.panel.index > 0 && i < 8 && i < level.door_count {
-        true -> {
-            |boss_exit|::restore(@mutable level.boss_exit, @mutable level.scene, rescued);
-            level.doors[i].locked = !rescued;
-        },
-        false -> {}
-    }
-}
-
-machine tick_exit(
-    level: @mutable Level,
-    dt: f32
-) {
-    let i: u64 = level.boss_exit.door;
-    transition level.boss_exit.panel.index > 0 && i < 8 && i < level.door_count {
-        true -> {
-            // The cage sends elriel-rescued before the first line opens.
-            let released: bool = level.rescue.completed || (level.rescue.cage > 0 && level.greeting.page >= 5);
-            |boss_exit|::tick(@mutable level.boss_exit, @mutable level.scene, released, dt);
-            level.doors[i].locked = !level.boss_exit.unlocked;
-        },
-        false -> {}
-    }
+    |boss_exit|::on_load(@mutable level.boss_exit, @mutable level.passage.navigation.portals, @mutable level.scene, rescued);
 }
 
 // Physics uses full logical pixels. The scene uses half-resolution artwork.
@@ -1649,7 +1627,13 @@ public machine tick(
         true -> |raise_bridge|::tick(@mutable level.raise_bridge, @mutable level.scene, dt),
         false -> {}
     };
-    tick_exit(level, dt);
+    // The cage sends elriel-rescued before the first line opens.
+    let released: bool = level.rescue.completed || (level.rescue.cage > 0 && level.greeting.page >= 5);
+    |boss_exit|::tick(@mutable level.boss_exit, @mutable level.passage.navigation.portals, @mutable level.scene, released, dt);
+    match level.battle.shamans {
+        true -> |temple|::tick(@mutable level.shaman_door, @mutable level.scene, level.battle.won, dt),
+        false -> {}
+    };
     advance_siege(level, dt);
     level.return_to_queen_again.notice = match level.return_to_queen_again.notice > dt {
         true -> level.return_to_queen_again.notice - dt,
@@ -1684,7 +1668,10 @@ public machine tick(
         level.horus.page != 0 || level.cure.page != 0 || level.raise_bridge.page != 0 || level.medusa.page != 0 || level.poseidon.page != 0 || level.rupert.page != 0 || level.hera.page != 0 || level.aphrodite.page != 0 || level.sail.page != 0 || level.after_fight.speaking || level.return_to_queen_again.page != 0 || level.greeting.page != 0 || level.puzzle.page != 0 -> {},
         level.battle.active -> {
             |training|::tick(@mutable level.battle, dt);
-            shaman_gate(level);
+            match level.battle.shamans && level.battle.won && !level.shaman_door.unlocked {
+                true -> |portal|::signal(@mutable level.passage.navigation.portals, "shaman-death"),
+                false -> {}
+            };
             level.battle.loot = match level.battle.party && level.battle.pending && level.battle.loot == 0 {
                 true -> |drops|::sample(level.seed),
                 false -> level.battle.loot
@@ -2417,9 +2404,11 @@ public machine spawn_floor(
 {
     let ridge: f32 = gallery(level, x, 0);
     let deck: f32 = platform (level, x, 0);
-    level.on_gallery = ridge > 0.0 && y >= ridge;
+    let top: f32 = summit(level, x);
+    level.on_summit = top > 0.0 && y >= top;
+    level.on_gallery = !level.on_summit && ridge > 0.0 && y >= ridge;
     transition {
-        _ -> level.on_gallery || (deck > 0.0 && y >= deck)
+        _ -> level.on_summit || level.on_gallery || (deck > 0.0 && y >= deck)
     }
 }
 
@@ -2870,10 +2859,8 @@ machine nearby(
         level.encounter.active || level.battle.active || level.life.health == 0 || |prison|::locked(@level.warning) -> 8,
         i < level.door_count && i < 8 -> {
             let p: Point = level.position;
-            transition !level.doors[i].locked && (level.doors[i].entry_x == 0 || level.warp_cooldown <= 0.0) && (level.doors[i].destination != 28
-                    || level.doors[i].entry_x > 0 || level.doors[i].summit_return || (level.battle.shamans && level.battle.won)) && (level.doors[i].destination != 26
-                    || level.doors[i].gallery_return || (level.addition.unlocked && level.addition.lift >= 5.0)) && (level.doors[i].destination == 27
-                    || level.doors[i].destination == 30 || level.challenge.opponent == 0 || level.challenge.won) && p.x >= level.doors[i].low.x
+            transition !level.doors[i].locked && (level.doors[i].entry_x == 0 || level.warp_cooldown <= 0.0) && (level.doors[i].destination != |zones|::TEMPLE_4
+                    || (level.addition.unlocked && level.addition.lift >= 5.0)) && (level.challenge.opponent == 0 || level.challenge.won) && p.x >= level.doors[i].low.x
                     && p.x <= level.doors[i].high.x && p.y >= level.doors[i].low.y && p.y <= level.doors[i].high.y {
                 true -> i,
                 false -> nearby(level, i + 1)
