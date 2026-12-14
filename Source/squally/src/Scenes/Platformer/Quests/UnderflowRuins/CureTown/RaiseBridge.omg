@@ -1,0 +1,191 @@
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {squally_engine}/src/rendering/sprites.omg;
+
+public const REMAINING_TOWNSPEOPLE: u64 = 1;
+public const SPEAK_TO_HERA: u64 = 2;
+public const RAISE_BRIDGE: u64 = 3;
+
+public data Span {
+    node: |nodes|::NodeHandle;
+    home: f32;
+    delta: f32;
+    duration: f32;
+}
+
+public data State {
+    spans: [Span; 7];
+    count: u64;
+    resident: u64;
+    root: |nodes|::NodeHandle;
+    x: f32;
+    y: f32;
+    visible: bool;
+    offered: u64;
+    page: u64;
+    elapsed: f32;
+    moving: bool;
+    raised: bool;
+    pending: bool;
+    hint: |sprites|::SpriteHandle;
+    cards: [|sprites|::SpriteHandle; 3];
+    objective: |sprites|::SpriteHandle;
+}
+
+public machine bind(
+    quest: @mutable State,
+    scene: @|nodes|::NodeArena,
+    index: u64,
+    node: |nodes|::NodeHandle,
+    delta: f32,
+    duration: f32
+) -> bool {
+    let id: u64 = node.index;
+    transition index < quest.spans.length && quest.spans[index].node.index == 0 && id > 0 && id <= scene.count && id < scene.nodes.length && duration > 0.0
+            && quest.count < quest.spans.length {
+        true -> {
+            quest.spans[index].node = node;
+            quest.spans[index].home = scene.nodes[id].position.y;
+            quest.spans[index].delta = delta * 0.5;
+            quest.spans[index].duration = duration;
+            quest.count = quest.count + 1;
+            transition {
+                _ -> true
+            }
+        },
+        false -> false
+    }
+}
+
+// BridgeBehavior starts all pieces together. The bridge index determines
+// the duration of each MoveTo, so the near end reaches its height first.
+machine position(
+    quest: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    index: u64,
+    animate: bool
+)
+    terminates?
+{
+    transition index < quest.spans.length {
+        true -> {
+            let id: u64 = quest.spans[index].node.index;
+            let duration: f32 = quest.spans[index].duration;
+            let moving: bool = animate && quest.raised && duration > quest.elapsed;
+            let fraction: f32 = match {
+                !quest.raised -> 1.0,
+                moving && duration > 0.0 -> 1.0 - quest.elapsed / duration,
+                _ -> 0.0
+            };
+            match id > 0 && id <= scene.count && id < scene.nodes.length {
+                true -> {
+                    scene.nodes[id].position.y = quest.spans[index].home + quest.spans[index].delta * fraction;
+                },
+                false -> {}
+            };
+            quest.moving = quest.moving || moving;
+            transition {
+                _ -> position(quest, scene, index + 1, animate)
+            }
+        },
+        false -> {}
+    }
+}
+
+public machine reset(
+    quest: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    ajax_cured: bool,
+    all_cured: bool,
+    hera_complete: bool,
+    raised: bool
+)
+    terminates?
+{
+    quest.visible = ajax_cured || hera_complete || raised;
+    quest.offered = match {
+        hera_complete || raised -> RAISE_BRIDGE,
+        !ajax_cured -> 0,
+        !all_cured -> REMAINING_TOWNSPEOPLE,
+        _ -> SPEAK_TO_HERA
+    };
+    quest.page = 0;
+    quest.raised = raised;
+    quest.pending = false;
+    quest.elapsed = 0.0;
+    quest.moving = false;
+    position(quest, scene, 0, false);
+}
+
+public machine tick(
+    quest: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    dt: f32
+)
+    terminates?
+{
+    let id: u64 = quest.root.index;
+    match id > 0 && id <= scene.count && id < scene.nodes.length {
+        true -> {
+            quest.x = scene.nodes[id].position.x * 2.0;
+            quest.y = scene.nodes[id].position.y * 2.0;
+        },
+        false -> {}
+    };
+    match quest.moving {
+        true -> {
+            quest.elapsed = quest.elapsed + dt;
+            quest.moving = false;
+            position(quest, scene, 0, true);
+        },
+        false -> {}
+    };
+}
+
+public machine near(
+    quest: @State,
+    x: f32,
+    y: f32
+) -> bool {
+    quest.visible && quest.offered != 0 && quest.page == 0 && x >= quest.x - 160.0 && x <= quest.x + 160.0 && y >= quest.y - 64.0 && y <= quest.y + 320.0
+}
+
+public machine talk(
+    quest: @mutable State
+) {
+    match quest.visible && quest.page == 0 {
+        true -> {
+            quest.page = quest.offered;
+        },
+        false -> {}
+    };
+}
+
+public machine advance(
+    quest: @mutable State
+) {
+    match quest.page != 0 {
+        true -> {
+            match quest.page == RAISE_BRIDGE && !quest.raised {
+                true -> {
+                    quest.raised = true;
+                    quest.pending = true;
+                    quest.moving = true;
+                    quest.elapsed = 0.0;
+                },
+                false -> {}
+            };
+            quest.page = 0;
+            quest.offered = 0;
+        },
+        false -> {}
+    };
+}
+
+public machine panel(
+    quest: @State
+) -> |sprites|::SpriteHandle {
+    match quest.page > 0 && quest.page <= quest.cards.length {
+        true -> quest.cards[quest.page - 1],
+        false -> |sprites|::SpriteHandle { index: 0 }
+    }
+}
