@@ -1,0 +1,189 @@
+use src/Resources/tmx.omg;
+use src/Scenes/Platformer/Components/Entities/Movement/EntityPacingBehavior.omg as pacing;
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {squally_engine}/src/rendering/sprites.omg;
+use {omega}/language/core/math/math.omg;
+use {omega}/language/core/numeric/numeric_policy.omg as numeric;
+use {omega}/language/core/float/float_operations.omg as floats;
+
+public const STAY_AWAY: u64 = 1;
+public const OH: u64 = 2;
+public const WHAT_HAPPENED: u64 = 3;
+public const MEDUSA: u64 = 4;
+public const SLAY: u64 = 5;
+public const NOT_A_CHANCE: u64 = 6;
+public const YES: u64 = 7;
+public const BETTER_OFF_IN_JAIL: u64 = 8;
+public const TAKE_THIS_KEY: u64 = 9;
+const IDLE: u64 = 0;
+const WALK: u64 = 1;
+const COWER: u64 = 2;
+const TALK_RADIUS: f32 = 192.0;
+// Hera's 160-unit collision height at the entity scale of 0.9.
+const HEIGHT: f32 = 144.0;
+
+public data State {
+    resident: u64;
+    x: f32;
+    y: f32;
+    active: bool;
+    completed: bool;
+    page: u64;
+    phase: f32;
+    turn_in: |nodes|::NodeHandle;
+    incomplete: |nodes|::NodeHandle;
+    hint: |sprites|::SpriteHandle;
+    cards: [|sprites|::SpriteHandle; 9];
+    reward: |sprites|::SpriteHandle;
+    objective: |sprites|::SpriteHandle;
+}
+
+public machine resolve(
+    map: @|tmx|::Map
+) -> u64
+    terminates?
+{
+    let index: u64 = |tmx|::find(map, "hera", "");
+    transition {
+        index > 0 && index < map.objects.length && |tmx|::typed(map, map.objects[index], "entity") && |tmx|::has(map, map.objects[index], "quest-line", "cure-town") && |tmx|::contains (map, map.objects[index], "quest", "talk-to-hera") ->
+            index,
+        _ -> 0
+    }
+}
+
+public machine reset(
+    quest: @mutable State,
+    arrived: bool,
+    completed: bool
+) {
+    quest.page = 0;
+    quest.active = arrived && !completed;
+    quest.completed = completed;
+    quest.phase = 0.0;
+}
+
+public machine near(
+    quest: @State,
+    x: f32,
+    y: f32
+) -> bool {
+    // Player positions use the collision center. Hera is anchored at her feet.
+    let feet: f32 = y - 176.0;
+    quest.active && quest.page == 0 && quest.resident > 0 && x >= quest.x - TALK_RADIUS && x <= quest.x + TALK_RADIUS && feet >= quest.y - HEIGHT
+        && feet <= quest.y + HEIGHT
+}
+
+public machine interact(
+    quest: @mutable State
+) -> bool {
+    transition {
+        quest.active && quest.resident > 0 && quest.page == 0 -> {
+            quest.page = STAY_AWAY;
+            transition {
+                _ -> true
+            }
+        },
+        _ -> false
+    }
+}
+
+public machine panel(
+    quest: @State
+) -> |sprites|::SpriteHandle {
+    transition {
+        quest.page > 0 && quest.page <= quest.cards.length -> quest.cards[quest.page - 1],
+        _ -> |sprites|::SpriteHandle { index: 0 }
+    }
+}
+
+// The key and objective are granted only on closing the last pretext.
+public machine confirm(
+    quest: @mutable State
+) -> bool {
+    transition {
+        quest.active && quest.page == TAKE_THIS_KEY -> {
+            quest.page = 0;
+            quest.active = false;
+            quest.completed = true;
+            transition {
+                _ -> true
+            }
+        },
+        quest.active && quest.page > 0 && quest.page < TAKE_THIS_KEY -> {
+            quest.page = quest.page + 1;
+            transition {
+                _ -> false
+            }
+        },
+        _ -> false
+    }
+}
+
+public machine clip(
+    quest: @State,
+    walking: bool
+) -> u64 {
+    match {
+        quest.active && quest.page <= STAY_AWAY -> COWER,
+        quest.page > 0 -> IDLE,
+        walking -> WALK,
+        _ -> IDLE
+    }
+}
+
+public machine patrol(
+    quest: @mutable State,
+    actor: @mutable |pacing|::Patrol,
+    scene: @mutable |nodes|::NodeArena,
+    player_x: f32,
+    dt: f32
+)
+    terminates?
+{
+    match quest.active {
+        true -> {
+            actor.walking = false;
+            actor.target = actor.x;
+            // The first response clears Cower and turns Hera toward Squally.
+            match quest.page > STAY_AWAY {
+                true -> {
+                    actor.left = player_x < actor.x;
+                },
+                false -> {}
+            };
+        },
+        false -> |pacing|::pace(actor, scene, dt)
+    };
+    quest.x = actor.x;
+    let elapsed: f32 = quest.phase + dt;
+    quest.phase = match elapsed >= 2.5 {
+        true -> elapsed - 2.5,
+        false -> elapsed
+    };
+    let angle: f64 = |floats|::F64::from_f32(quest.phase) * 2.0 * 3.141592653589793f64 / 2.5;
+    let height: f32 = (HEIGHT + 96.0) * 0.5 + 4.0 * (1.0 - |floats|::F32::from_f64(|math|::cos(angle)));
+    marker(scene, quest.turn_in.index, quest.active, height, dt);
+    marker(scene, quest.incomplete.index, quest.completed, height, dt);
+}
+
+machine marker(
+    scene: @mutable |nodes|::NodeArena,
+    index: u64,
+    visible: bool,
+    height: f32,
+    dt: f32
+) {
+    transition index > 0 && index <= scene.count && index < scene.nodes.length && dt >= 0.0 {
+        true -> {
+            let alpha: f32 = |floats|::F32::from_u16(scene.nodes[index].opacity as u16);
+            let next: f32 = match visible {
+                true -> alpha + dt * 510.0,
+                false -> alpha - dt * 510.0
+            };
+            let faded: u8 in |numeric|::Saturating = |floats|::U8::from_f32(next + 0.5);
+            scene.nodes[index].opacity = faded as - |numeric|::Saturating;
+            scene.nodes[index].position.y = height;
+        },
+        false -> {}
+    }
+}
