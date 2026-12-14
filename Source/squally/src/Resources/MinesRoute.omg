@@ -1,3 +1,4 @@
+use src/Resources/motion.omg;
 use src/Resources/MineCavern.omg as cavern;
 use src/Resources/SeaZones.omg as zones;
 use src/Resources/tmx.omg;
@@ -28,6 +29,10 @@ public data State {
     gate_left: f32;
     gate_right: f32;
     gate_bottom: f32;
+    hammer: |nodes|::NodeHandle;
+    shine: |nodes|::NodeHandle;
+    hammer_time: f32;
+    anvil_y: f32;
     sight: |ruins|::Damage;
 }
 
@@ -122,6 +127,102 @@ machine branch_floor(
     }
 }
 
+public machine animate_anvil(
+    state: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    dt: f32
+)
+    terminates?
+{
+    let hammer: u64 = state.hammer.index;
+    let glow: u64 = state.shine.index;
+    match hammer > 0 && hammer < scene.nodes.length && glow > 0 && glow < scene.nodes.length {
+        true -> {
+            let elapsed: f32 = state.hammer_time + dt;
+            state.hammer_time = match elapsed >= 6.0 {
+                true -> elapsed - 6.0,
+                false -> elapsed
+            };
+            let phase: f64 = |floats|::F64::from_f32(state.hammer_time) * 60.0;
+            let bob: f32 = 128.0 + 32.0 * |floats|::F32::from_f64(|motion|::sine_degrees(90.0 + phase));
+            let y: f32 = (state.anvil_y + bob) * 0.5;
+            scene.nodes[hammer].position.y = y;
+            scene.nodes[glow].position.y = y;
+        },
+        false -> {}
+    };
+}
+
+// Order the fixed platforms before the submerged floor so that the
+// bridge and the lift landings take precedence over the pool bottom.
+machine forge_ledge(
+    layer: @mutable |ruins|::Layer,
+    map: @|tmx|::Map,
+    id: u64,
+    name: @[u8]
+) -> bool
+    terminates?
+{
+    let index: u64 = |tmx|::by_id(map, id, 1);
+    let start: u64 = layer.count;
+    transition index > 0 && index < map.objects.length && start <= 10 {
+        true -> {
+            let block: |tmx|::Object = map.objects[index];
+            let top: f64 = map.height - block.y;
+            layer.points[start] = |contours|::Point { x: block.x, y: top };
+            layer.points[start + 1] = |contours|::Point { x: block.x + block.width, y: top };
+            layer.count = start + 2;
+            layer.platforms = true;
+            layer.depth = |floats|::F32::from_f64(block.z);
+            transition {
+                _ -> |tmx|::named(map, block, name) && block.width > 0.0
+            }
+        },
+        false -> false
+    }
+}
+
+machine forge(
+    path: @mutable |ruins|::Path,
+    map: @|tmx|::Map
+) -> bool
+    terminates?
+{
+    let water: u64 = |tmx|::by_id(map, 824, 1);
+    let wall: u64 = |tmx|::by_id(map, 885, 1);
+    mutable polygon: |contours|::Shape;
+    transition water > 0 && water < map.objects.length && wall > 0 && wall < map.objects.length && |tmx|::named(map, map.objects[water], "water")
+            && |contours|::polygon(@mutable polygon, map, map.objects[wall], false) && polygon.count == 6 {
+        true -> {
+            path.layers[0].count = 0;
+            path.layers[0].west = 0.0;
+            path.layers[0].east = |floats|::F32::from_f64(mine_edge(map, 850, false));
+            path.layers[1].count = 0;
+            path.layers[1].west = |floats|::F32::from_f64(mine_edge(map, 849, false));
+            path.layers[1].east = |floats|::F32::from_f64(polygon.p[1].x);
+            path.layers[1].waterline = |floats|::F32::from_f64(map.height - map.objects[water].y);
+            transition {
+                _ ->
+                    forge_ledge(@mutable path.layers[0], map, 850, "mines") && forge_ledge(@mutable path.layers[0], map, 786, "mines") && forge_ledge(
+                        @mutable path.layers[1],
+                        map,
+                        835,
+                        "mines"
+                    ) && forge_ledge(@mutable path.layers[1], map, 819, "mines") && forge_ledge(@mutable path.layers[1], map, 852, "solid") && |ruins|::pair(
+                        path,
+                        map,
+                        0,
+                        FRONT,
+                        REAR,
+                        "bridge-front-A",
+                        "bridge-back-A"
+                    )
+            }
+        },
+        false -> false
+    }
+}
+
 public machine branch(
     state: @mutable State,
     path: @mutable |ruins|::Path,
@@ -138,6 +239,7 @@ public machine branch(
                 mine_edge(map, 1901, false),
                 mine_edge(map, 1896, true)
             ) && |ruins|::pair(path, map, 0, FRONT, REAR, "bridge-front-A", "bridge-back-A")),
+        |zones|::MINES_2_5 -> forge(path, map),
         |zones|::MINES_2_3 -> |cavern|::tunnel(@mutable state.cave, path, map),
         |zones|::MINES_2_4 -> branch_floor(@mutable path.layers[0], map, 786, 0.0, map.width),
         |zones|::MINES_2_2 -> branch_floor(@mutable path.layers[0], map, 1884, 0.0, map.width),
