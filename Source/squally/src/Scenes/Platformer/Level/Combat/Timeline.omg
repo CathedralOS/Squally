@@ -21,6 +21,14 @@ use src/Scenes/Platformer/Components/Entities/Enemies/Combat/UnderflowRuins/Lion
 
 use src/Scenes/Platformer/Components/Entities/Enemies/Combat/UnderflowRuins/DarkTigerCombatBehavior.omg as dark_tiger;
 use src/Scenes/Platformer/Level/Combat/Attacks/Debuffs/Fear/Fear.omg as fear;
+use src/Scenes/Platformer/Components/Entities/Enemies/Combat/UnderflowRuins/MermaidCombatBehavior.omg as mermaid;
+use src/Scenes/Platformer/Level/Combat/Attacks/Debuffs/ManaDrain/ManaDrain.omg as mana_drain;
+use src/Scenes/Platformer/Components/Entities/Enemies/Combat/UnderflowRuins/MinotaurCombatBehavior.omg as minotaur;
+use src/Scenes/Platformer/Level/Combat/Attacks/Buffs/HealthLink/HealthLink.omg as health_link;
+use src/Scenes/Platformer/Inventory/Items/Consumables/Health/IncrementHealthFlask/IncrementHealth.omg as increment;
+public const THROW_FLASK: u64 = 12;
+const EDIT_HEALTH_LINK: u64 = 0;
+const CAST_MANA_DRAIN: u64 = 12;
 const CAST_FEAR: u64 = 12;
 const BROKEN_BLADE: u64 = 12;
 use src/Scenes/Platformer/Inventory/Items/Consumables/ThrowPotion.omg as potion;
@@ -74,6 +82,12 @@ public data Timeline {
     tigress: bool;
     tiger_man: bool;
     dark_tiger: bool;
+    mermaid: bool;
+    minotaur: bool;
+    linked_bypassed: bool;
+    spent_flask: [bool; 5];
+    healing: [|increment|::Buff; 5];
+    drains: [|mana_drain|::Debuff; 2];
     fear: [|fear|::Debuff; 2];
     lion_man: bool;
     sharpened: [|sharpened|::Buff; 5];
@@ -176,6 +190,35 @@ public machine start_tiger(
     start_pair(t, first_strike, |tiger|::SPEED, |stats|::tiger_man());
 }
 
+public machine start_minotaurs(
+    t: @mutable Timeline,
+    rank: u16,
+    first_strike: bool
+) {
+    initialize(t, rank, first_strike);
+    t.desert = true;
+    t.minotaur = true;
+    start_pair(t, first_strike, |minotaur|::SPEED, |stats|::minotaur());
+    t.limits[4] = |stats|::minotaur();
+    t.entries[4] = match first_strike {
+        true -> entry(0.075, |minotaur|::SPEED),
+        false -> entry(0.2, |minotaur|::SPEED + 0.01)
+    };
+}
+
+public machine start_mermaid(
+    t: @mutable Timeline,
+    rank: u16,
+    first_strike: bool
+) {
+    initialize(t, rank, first_strike);
+    t.desert = true;
+    t.mermaid = true;
+    start_pair(t, first_strike, |mermaid|::SPEED, |stats|::mermaid());
+    t.limits[3] = |stats|::Vitals { health: 0, mana: 0 };
+    t.entries[3] = entry(0.0, 0.0);
+}
+
 public machine start_dark_tigers(
     t: @mutable Timeline,
     rank: u16,
@@ -248,6 +291,15 @@ machine initialize(
     t.tigress = false;
     t.tiger_man = false;
     t.dark_tiger = false;
+    t.mermaid = false;
+    t.minotaur = false;
+    t.linked_bypassed = false;
+    mutable spent: [bool; 5];
+    mutable healing: [|increment|::Buff; 5];
+    t.spent_flask = spent;
+    t.healing = healing;
+    mutable clear_drains: [|mana_drain|::Debuff; 2];
+    t.drains = clear_drains;
     mutable clear_fear: [|fear|::Debuff; 2];
     t.fear = clear_fear;
     t.lion_man = false;
@@ -266,6 +318,7 @@ machine initialize(
     t.follow_up = false;
     t.bombs = fresh_bombs;
     let level_speed: f32 = match {
+        rank >= 6 -> 0.05,
         rank >= 5 -> 0.04,
         rank >= 4 -> 0.03,
         rank >= 3 -> 0.02,
@@ -438,6 +491,14 @@ machine desert_action(
     let pending: bool = (t.entries[2].staged && t.entries[2].action.label == ARROW_RAIN) || (t.entries[3].staged && t.entries[3].action.label == ARROW_RAIN);
     let lion_man: bool = t.lion_man && (fighter == FIRST_LION || fighter == SECOND_LION);
     let tiger_man: bool = t.tiger_man || (t.lion_man && fighter == TIGER_ALLY);
+    let patient: u64 = match t.minotaur {
+        true -> |minotaur|::flask_target(fighters, t.spent_flask[fighter]),
+        false -> NO_TARGET
+    };
+    let draining: u64 = match t.mermaid {
+        true -> |mermaid|::target (mp, fighters, @t.limits, @t.drains),
+        false -> NO_TARGET
+    };
     let frightened: u64 = match t.dark_tiger {
         true -> fear_target(t, fighters, mp, fighter),
         false -> NO_TARGET
@@ -447,6 +508,8 @@ machine desert_action(
         false -> NO_TARGET
     };
     let delay: f32 = match {
+        t.minotaur -> |minotaur|::CAST_TIME,
+        t.mermaid -> |mermaid|::CAST_TIME,
         t.dark_tiger -> |dark_tiger|::CAST_TIME,
         lion_man -> |lion|::CAST_TIME,
         tiger_man -> |tiger|::CAST_TIME,
@@ -464,6 +527,18 @@ machine desert_action(
             attack.label = SHARPENED_BLADE;
             attack.cost = |sharpened|::COST;
         },
+        patient >= 2 && patient < 5 -> {
+            attack.target = patient;
+            attack.label = THROW_FLASK;
+            attack.clip = 5;
+            attack.impact = |potion|::RELEASE + |potion|::FLIGHT;
+            attack.recover = |potion|::RELEASE + |potion|::RECOVERY;
+        },
+        draining < 2 -> {
+            attack.target = draining;
+            attack.label = CAST_MANA_DRAIN;
+            attack.cost = |mana_drain|::COST;
+        },
         frightened < 2 -> {
             attack.target = frightened;
             attack.label = CAST_FEAR;
@@ -480,7 +555,7 @@ machine desert_action(
             attack.label = INVERSION;
             attack.cost = |inversion|::COST;
         },
-        !t.dark_tiger && !t.lion_man && !t.tiger_man && !t.tigress && |lioness|::cast_arrow_rain(mp, pending, t.rain.remaining > 0) -> {
+        !t.minotaur && !t.mermaid && !t.dark_tiger && !t.lion_man && !t.tiger_man && !t.tigress && |lioness|::cast_arrow_rain(mp, pending, t.rain.remaining > 0) -> {
             attack.label = ARROW_RAIN;
             attack.cost = |rain|::COST;
         },
@@ -652,6 +727,12 @@ public machine desert_hack(
 ) -> u64 {
     match {
         !t.desert || t.won || t.lost -> NO_EDIT,
+        t.minotaur && !t.linked_bypassed -> EDIT_HEALTH_LINK,
+        t.minotaur && fighters[2].health > 0 && t.healing[2].hack_time > 0.0 && !t.healing[2].bypassed -> 2,
+        t.minotaur && fighters[3].health > 0 && t.healing[3].hack_time > 0.0 && !t.healing[3].bypassed -> 3,
+        t.minotaur && fighters[4].health > 0 && t.healing[4].hack_time > 0.0 && !t.healing[4].bypassed -> 4,
+        fighters[0].health > 0 && t.drains[0].remaining > 0 && !t.drains[0].bypassed -> 0,
+        fighters[1].health > 0 && t.drains[1].remaining > 0 && !t.drains[1].bypassed -> 1,
         fighters[0].health > 0 && t.fear[0].remaining > 0.0 && !t.fear[0].bypassed -> 0,
         fighters[1].health > 0 && t.fear[1].remaining > 0.0 && !t.fear[1].bypassed -> 1,
         fighters[0].health > 0 && t.broken_blade[0].remaining > 0.0 && !t.broken_blade[0].bypassed -> 0,
@@ -673,6 +754,18 @@ machine edit_desert(
         key == 27 || key == 9 -> {
             t.editing = false;
         },
+        t.minotaur && t.affected == EDIT_HEALTH_LINK && key == 13 && t.typed == 3 -> {
+            t.linked_bypassed = true;
+            t.editing = false;
+        },
+        t.minotaur && t.affected >= 2 && t.affected < 5 && key == 13 && t.typed == 3 -> {
+            t.healing[t.affected].bypassed = true;
+            t.editing = false;
+        },
+        t.mermaid && t.affected < 2 && key == 13 && t.typed == 3 -> {
+            t.drains[t.affected].bypassed = true;
+            t.editing = false;
+        },
         t.dark_tiger && t.affected < 2 && key == 13 && t.typed == 3 -> {
             t.fear[t.affected].bypassed = true;
             t.editing = false;
@@ -685,7 +778,7 @@ machine edit_desert(
             t.sharpened[t.affected].bypassed = true;
             t.editing = false;
         },
-        t.dark_tiger || t.tiger_man || t.lion_man -> {
+        t.minotaur || t.mermaid || t.dark_tiger || t.tiger_man || t.lion_man -> {
             t.typed = |hacking|::edit(t.typed, key, 78, 79, 80);
         },
         t.affected == 0 && key == 13 && t.typed == 1 -> {
@@ -918,6 +1011,7 @@ machine ready(
             t.entries[i].action.target = match {
                 target < 5 && v[target].health > 0 -> target,
                 i < 2 && throwing(t.entries[i].action) -> i,
+                t.minotaur && i >= 2 && t.entries[i].action.label == THROW_FLASK -> i,
                 i >= 2 && v[0].health > 0 -> 0,
                 i >= 2 -> 1,
                 v[2].health > 0 -> 2,
@@ -953,6 +1047,10 @@ machine apply(
     t.hit = true;
     transition {
         j >= 5 -> {},
+        t.minotaur && t.actor >= 2 && t.actor < 5 && j >= 2 && j < 5 && a.label == THROW_FLASK -> {
+            t.spent_flask[t.actor] = true;
+            t.healing[j] = |increment|::cast();
+        },
         j < 2 && a.label == THROW_HEALTH -> {
             v[j].health = |potion|::combat_restore(v[j].health, t.limits[j].health, false);
         },
@@ -965,10 +1063,13 @@ machine apply(
         (t.tiger_man || t.lion_man) && t.actor >= 2 && a.label == BROKEN_BLADE && j < 2 -> {
             t.broken_blade[j] = |broken_blade|::cast();
         },
+        t.mermaid && t.actor >= 2 && a.label == CAST_MANA_DRAIN && j < 2 -> {
+            t.drains[j] = |mana_drain|::cast();
+        },
         t.dark_tiger && t.actor >= 2 && a.label == CAST_FEAR && j < 2 -> {
             t.fear[j] = |fear|::cast();
         },
-        t.desert && !t.dark_tiger && !t.tiger_man && !t.lion_man && t.actor >= 2 && a.label == ARROW_RAIN -> {
+        t.desert && !t.minotaur && !t.mermaid && !t.dark_tiger && !t.tiger_man && !t.lion_man && t.actor >= 2 && a.label == ARROW_RAIN -> {
             t.rain = |rain|::cast();
         },
         t.tigress && t.actor >= 2 && a.label == INVERSION && j < 5 -> {
@@ -988,6 +1089,10 @@ machine apply(
             t.entries[j].bypassed = false;
         },
         _ -> {
+            match t.minotaur && t.actor < 2 && j >= 2 {
+                true -> |health_link|::share(v, a.damage, t.linked_bypassed),
+                false -> {}
+            };
             let hp: u16 = v[j].health;
             let damage: u16 = match {
                 t.lion_man && t.actor >= 2 && t.actor < 5 -> |sharpened|::damage(t.sharpened[t.actor], a.damage),
@@ -1135,6 +1240,18 @@ machine advance_desert(
 {
     |sharpened|::advance(@mutable t.sharpened[FIRST_LION], dt);
     |sharpened|::advance(@mutable t.sharpened[SECOND_LION], dt);
+    match t.minotaur {
+        true -> {
+            fighters[2].health = |increment|::advance(@mutable t.healing[2], fighters[2].health, t.limits[2].health, dt);
+            fighters[3].health = |increment|::advance(@mutable t.healing[3], fighters[3].health, t.limits[3].health, dt);
+            fighters[4].health = |increment|::advance(@mutable t.healing[4], fighters[4].health, t.limits[4].health, dt);
+        },
+        false -> {}
+    };
+    let player_mana: u16 = fighters[0].mana;
+    let helper_mana: u16 = fighters[1].mana;
+    fighters[0].mana = |mana_drain|::advance(@mutable t.drains[0], player_mana, dt);
+    fighters[1].mana = |mana_drain|::advance(@mutable t.drains[1], helper_mana, dt);
     |fear|::advance(@mutable t.fear[0], dt);
     |fear|::advance(@mutable t.fear[1], dt);
     |broken_blade|::advance(@mutable t.broken_blade[0], dt);
