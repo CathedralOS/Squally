@@ -1,0 +1,123 @@
+use src/Entities/Platformer/StatsTables/StatsTables.omg as stats;
+
+public const COST: u16 = 4;
+public const RESTORE_SECONDS: f32 = 0.65;
+
+public data Spell {
+    caster: u64;
+    remaining: u8;
+    delay: f32;
+    elapsed: f32;
+    bypassed: bool;
+    animation: f32;
+}
+
+public machine cast(
+    caster: u64,
+    rock_slide: bool,
+    regeneration: bool
+) -> Spell {
+    Spell {
+        caster: caster,
+        remaining: match regeneration {
+            true -> 5,
+            false -> 3
+        },
+        delay: match {
+            rock_slide -> 0.25,
+            regeneration -> 0.15,
+            _ -> 0.5
+        },
+        elapsed: 0.0,
+        bypassed: false,
+        animation: 0.0
+    }
+}
+
+// At platformer health values, rol edx,1 doubles health. Rejuvination
+// limits the change to 20. Regeneration instead sets the low four bits.
+public machine restored(
+    health: u16,
+    limit: u16,
+    regeneration: bool
+) -> u16 {
+    let amount: u16 = match {
+        regeneration -> 15 - health % 16,
+        health > 20 -> 20,
+        _ -> health
+    };
+    match {
+        health == 0 || health >= limit -> health,
+        limit - health > amount && health <= 65515 -> health + amount,
+        _ -> limit
+    }
+}
+
+// The map's 64-bit ror rdi,1 writes back edi. Bit zero rotates above
+// the stored low word. RockSlide caps the resulting loss at 20.
+public machine crushed(
+    health: u16
+) -> u16 {
+    match health > 40 {
+        true -> health - 20,
+        false -> health / 2
+    }
+}
+
+public machine advance(
+    spell: @mutable Spell,
+    fighters: @mutable [|stats|::Vitals; 5],
+    limits: @[|stats|::Vitals; 5],
+    rock_slide: bool,
+    regeneration: bool,
+    dt: f32
+)
+    terminates?
+{
+    let caster: u64 = spell.caster;
+    spell.animation = match spell.animation > dt {
+        true -> spell.animation - dt,
+        false -> 0.0
+    };
+    transition {
+        spell.remaining == 0 -> {},
+        !rock_slide && (caster >= 5 || (caster < 5 && fighters[caster].health == 0)) -> {
+            spell.remaining = 0;
+        },
+        dt < spell.delay -> {
+            spell.delay = spell.delay - dt;
+            spell.elapsed = spell.elapsed + dt;
+        },
+        _ -> {
+            let wait: f32 = spell.delay;
+            spell.elapsed = spell.elapsed + wait;
+            spell.remaining = spell.remaining - 1;
+            spell.delay = match rock_slide {
+                true -> 1.5,
+                false -> 1.0
+            };
+            match {
+                rock_slide && !spell.bypassed -> {
+                    let player: u16 = fighters[0].health;
+                    let helper: u16 = fighters[1].health;
+                    fighters[0].health = crushed(player);
+                    fighters[1].health = crushed(helper);
+                },
+                !rock_slide && caster >= 2 && caster < 4 -> {
+                    spell.animation = RESTORE_SECONDS;
+                    let health: u16 = fighters[caster].health;
+                    match spell.bypassed {
+                        true -> {},
+                        false -> {
+                            fighters[caster].health = restored(health, limits[caster].health, regeneration);
+                        }
+                    };
+                },
+                _ -> {}
+            };
+            transition {
+                _ -> advance(spell, fighters, limits, rock_slide, regeneration, dt - wait)
+            }
+        }
+    }
+}
