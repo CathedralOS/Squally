@@ -1,0 +1,399 @@
+use src/Resources/tmx.omg;
+use src/Resources/xml.omg;
+use src/Resources/contours.omg;
+use src/Resources/SeaZones.omg as zones;
+use src/Objects/Platformer/Interactables/Doors/Portal.omg as portal;
+use src/Objects/Platformer/Interactables/Spawns/PortalSpawn.omg as spawns;
+use {omega}/language/core/float/float_operations.omg as floats;
+
+public const COOLDOWN: f32 = 0.5;
+public const CAPACITY: u64 = 16;
+const CHEST_DEPTH: f64 = -64.0;
+const TRAIL_DEPTH: f64 = -256.0;
+
+public data Handle [copy] {
+    index: u64;
+    generation: u64;
+}
+
+// The TMX workspace is reused when the next scene loads.
+public data Key [copy] {
+    bytes: [u8; 64];
+    length: u64;
+}
+
+public data Endpoint [copy] {
+    id: u64;
+    group: u64;
+    x: f32;
+    y: f32;
+    z: f32;
+    width: f32;
+    height: f32;
+    source: Key;
+    target: Key;
+    event: Key;
+    save: Key;
+    relayer: bool;
+    no_warp_camera: bool;
+    gated: bool;
+}
+
+public data Arena {
+    count: u64;
+    generation: u64;
+    endpoints: [Endpoint; 16];
+}
+
+public machine supported(
+    zone: u64
+) -> bool {
+    zone == |zones|::FRONT_STREET || zone == |zones|::REAR_STREET || zone == |zones|::EAST_STREET || zone == |zones|::EAST_SLOPE || zone == |zones|::CHANNEL
+        || zone == |zones|::CHEST_PATH || zone == |zones|::HIGH_TRAIL || zone == |zones|::CHANNEL_EAST || zone == |zones|::REAR_TEMPLE || zone == |zones|::TEMPLE_6
+        || zone == |zones|::REAR_STAIRS || zone == |zones|::FIELDS || zone == |zones|::UPPER_FIELDS
+}
+
+machine missing(
+) -> Handle {
+    Handle { index: 0, generation: 0 }
+}
+
+public machine at(
+    arena: @Arena,
+    index: u64
+) -> Handle {
+    match index < arena.count && index < arena.endpoints.length {
+        true -> Handle { index: index, generation: arena.generation },
+        false -> missing()
+    }
+}
+
+public machine valid(
+    arena: @Arena,
+    handle: Handle
+) -> bool {
+    handle.generation != 0 && handle.generation == arena.generation && handle.index < arena.count && handle.index < arena.endpoints.length
+}
+
+public machine get(
+    arena: @Arena,
+    handle: Handle
+) -> Endpoint {
+    mutable empty: Endpoint;
+    match valid(arena, handle) && handle.index < arena.endpoints.length {
+        true -> arena.endpoints[handle.index],
+        false -> empty
+    }
+}
+
+machine bytes(
+    key: @Key
+) -> @[u8] {
+    transition {
+        key.length <= key.bytes.length -> @key.bytes[0..key.length],
+        _ -> ""
+    }
+}
+
+public machine source_key(
+    arena: @Arena,
+    handle: Handle
+) -> @[u8] {
+    transition {
+        valid(arena, handle) && handle.index < arena.endpoints.length -> bytes(@arena.endpoints[handle.index].source),
+        _ -> ""
+    }
+}
+
+public machine target_key(
+    arena: @Arena,
+    handle: Handle
+) -> @[u8] {
+    transition {
+        valid(arena, handle) && handle.index < arena.endpoints.length -> bytes(@arena.endpoints[handle.index].target),
+        _ -> ""
+    }
+}
+
+public machine listen_event(
+    arena: @Arena,
+    handle: Handle
+) -> @[u8] {
+    transition {
+        valid(arena, handle) && handle.index < arena.endpoints.length -> bytes(@arena.endpoints[handle.index].event),
+        _ -> ""
+    }
+}
+
+public machine save_key(
+    arena: @Arena,
+    handle: Handle
+) -> @[u8] {
+    transition {
+        valid(arena, handle) && handle.index < arena.endpoints.length -> bytes(@arena.endpoints[handle.index].save),
+        _ -> ""
+    }
+}
+
+public machine find(
+    arena: @Arena,
+    key: @[u8]
+) -> Handle
+    terminates?
+{
+    // An event is delivered in map order. The last matching listener
+    // determines Squally's final position.
+    last_listener(arena, key, arena.count)
+}
+
+machine last_listener(
+    arena: @Arena,
+    key: @[u8],
+    count: u64
+) -> Handle
+    terminates?
+{
+    transition {
+        count == 0 || count > arena.endpoints.length || key.length == 0 -> missing(),
+        source_key(arena, at(arena, count - 1)) == key -> at(arena, count - 1),
+        _ -> last_listener(arena, key, count - 1)
+    }
+}
+
+public machine near(
+    arena: @Arena,
+    x: f32,
+    y: f32
+) -> Handle
+    terminates?
+{
+    nearby(arena, x, y, 0)
+}
+
+machine nearby(
+    arena: @Arena,
+    x: f32,
+    y: f32,
+    index: u64
+) -> Handle
+    terminates?
+{
+    transition index < arena.count && index < arena.endpoints.length {
+        true -> {
+            mutable box: |portal|::Portal;
+            box.x = arena.endpoints[index].x;
+            box.y = arena.endpoints[index].y;
+            box.z = arena.endpoints[index].z;
+            box.width = arena.endpoints[index].width;
+            box.height = arena.endpoints[index].height;
+            transition {
+                |portal|::overlaps(@box, x, y, 0.0) -> at(arena, index),
+                _ -> nearby(arena, x, y, index + 1)
+            }
+        },
+        false -> missing()
+    }
+}
+
+machine copy_key(
+    key: @mutable Key,
+    value: @[u8],
+    offset: u64
+) -> bool
+    terminates?
+{
+    transition {
+        offset == value.length -> {
+            key.length = offset;
+            transition {
+                _ -> true
+            }
+        },
+        offset < value.length && offset < key.bytes.length -> {
+            key.bytes[offset] = value[offset];
+            transition {
+                _ -> copy_key(key, value, offset + 1)
+            }
+        },
+        _ -> false
+    }
+}
+
+machine read_key(
+    key: @mutable Key,
+    map: @|tmx|::Map,
+    object: |tmx|::Object,
+    name: @[u8]
+) -> bool
+    terminates?
+{
+    let span: |xml|::Span = |tmx|::prop(map, object, name);
+    transition {
+        span.start == span.end -> {
+            key.length = 0;
+            transition {
+                _ -> true
+            }
+        },
+        span.start < span.end && span.end <= map.bytes.length -> copy_key(key, @map.bytes[span.start..span.end], 0),
+        _ -> false
+    }
+}
+
+machine append(
+    arena: @mutable Arena,
+    map: @|tmx|::Map,
+    object: |tmx|::Object
+) -> bool
+    terminates?
+{
+    let index: u64 = arena.count;
+    mutable endpoint: Endpoint;
+    transition index < arena.endpoints.length && object.width > 0.0 && object.height > 0.0 && read_key(@mutable endpoint.source, map, object, "from")
+            && endpoint.source.length > 0 && read_key(@mutable endpoint.target, map, object, "to") && endpoint.target.length > 0 && read_key(
+            @mutable endpoint.event,
+            map,
+            object,
+            "listen-event"
+        ) && read_key(@mutable endpoint.save, map, object, "save-key") {
+        true -> {
+            endpoint.id = object.id;
+            endpoint.group = object.group;
+            endpoint.x = |floats|::F32::from_f64(|tmx|::center(object));
+            endpoint.y = |floats|::F32::from_f64(|tmx|::anchor(map, object));
+            endpoint.z = 0.0;
+            endpoint.width = |floats|::F32::from_f64(object.width);
+            endpoint.height = |floats|::F32::from_f64(object.height);
+            endpoint.relayer = |tmx|::has(map, object, "relayer", "true") || |tmx|::has(map, object, "relayer", "1");
+            endpoint.no_warp_camera = |tmx|::has(map, object, "no-warp-camera", "true") || |tmx|::has(map, object, "no-warp-camera", "1");
+            endpoint.gated = endpoint.event.length > 0 || endpoint.save.length > 0;
+            arena.endpoints[index] = endpoint;
+            arena.count = index + 1;
+            transition {
+                _ -> true
+            }
+        },
+        false -> false
+    }
+}
+
+// The road to the docks shares the front street's depth. Its top-only
+// terrain is expressed in the same local coordinates as each warp.
+machine street_outline(
+    map: @|tmx|::Map,
+    outline: @mutable |contours|::Shape,
+    index: u64
+) -> bool
+    terminates?
+{
+    transition {
+        index > map.count -> true,
+        index >= map.objects.length -> false,
+        index < map.objects.length && map.objects[index].z == 0.0 && |tmx|::typed(map, map.objects[index], "terrain") && |tmx|::has(map, map.objects[index], "top-only", "true") ->
+            |contours|::polygon(outline, map, map.objects[index], false),
+        _ -> street_outline(map, outline, index + 1)
+    }
+}
+
+machine surface(
+    outline: @|contours|::Shape,
+    x: f64,
+    index: u64,
+    highest: f64
+) -> f64
+    terminates?
+{
+    transition index > 0 && index < outline.count && index < outline.p.length {
+        true -> {
+            let start: |contours|::Point = outline.p[index - 1];
+            let end: |contours|::Point = outline.p[index];
+            transition {
+                start.x < end.x && x >= start.x && x <= end.x -> {
+                    let y: f64 = start.y + (end.y - start.y) * ((x - start.x) / (end.x - start.x));
+                    transition {
+                        _ ->
+                            surface(
+                                outline,
+                                x,
+                                index + 1,
+                                match y > highest {
+                                    true -> y,
+                                    false -> highest
+                                }
+                            )
+                    }
+                },
+                _ -> surface(outline, x, index + 1, highest)
+            }
+        },
+        false -> highest
+    }
+}
+
+machine owns(
+    map: @|tmx|::Map,
+    object: |tmx|::Object,
+    outline: @|contours|::Shape
+) -> bool
+    terminates?
+{
+    let x: f64 = |tmx|::center(object);
+    transition {
+        x < 0.0 || x > map.width -> false,
+        map.zone == |zones|::CHEST_PATH -> object.z == CHEST_DEPTH,
+        map.zone == |zones|::HIGH_TRAIL -> object.z == TRAIL_DEPTH,
+        |spawns|::local_depth(map.zone, object.z) != 0.0 -> false,
+        map.zone == |zones|::FRONT_STREET || map.zone == |zones|::EAST_STREET -> {
+            let floor: f64 = surface(outline, x, 1, -1.0);
+            let center: f64 = |tmx|::anchor(map, object);
+            let on_road: bool = floor >= 0.0 && center >= floor && center <= floor + object.height;
+            transition {
+                _ -> (on_road == (map.zone == |zones|::EAST_STREET))
+            }
+        },
+        _ -> true
+    }
+}
+
+machine collect(
+    arena: @mutable Arena,
+    map: @|tmx|::Map,
+    outline: @|contours|::Shape,
+    index: u64
+) -> bool
+    terminates?
+{
+    transition {
+        index > map.count -> true,
+        index >= map.objects.length -> false,
+        index < map.objects.length && |tmx|::typed(map, map.objects[index], "object") && |tmx|::named(map, map.objects[index], "warp") && owns (map, map.objects[index], outline) && !append(arena, map, map.objects[index]) ->
+            false,
+        _ -> collect(arena, map, outline, index + 1)
+    }
+}
+
+public machine load(
+    arena: @mutable Arena,
+    map: @|tmx|::Map
+) -> bool
+    terminates?
+{
+    arena.count = 0;
+    mutable outline: |contours|::Shape;
+    transition {
+        arena.generation == 18446744073709551615 -> false,
+        _ -> {
+            arena.generation = arena.generation + 1;
+            transition {
+                (map.zone == |zones|::FRONT_STREET || map.zone == |zones|::EAST_STREET) && !street_outline(map, @mutable outline, 1) -> false,
+                collect(arena, map, @outline, 1) -> true,
+                _ -> {
+                    arena.count = 0;
+                    transition {
+                        _ -> false
+                    }
+                }
+            }
+        }
+    }
+}
