@@ -13,6 +13,7 @@ use {squally_engine}/src/rendering/sprites.omg;
 use {omega}/language/core/float/float_operations.omg as floats;
 
 public data Navigation {
+    zone: u64;
     portals: |portal|::Arena;
     spawns: |spawns|::Arena;
     arrows: |edges|::Hints;
@@ -26,7 +27,7 @@ public data Navigation {
 public machine registered(
     zone: u64
 ) -> bool {
-    zone == |zones|::REAR_STREET || (zone >= |zones|::LAKE && zone <= |zones|::CLEARING) || (zone >= |warp_lock|::MAGES_GUILD && zone <= |zones|::MAGES_PRISON)
+    zone == |zones|::REAR_STREET || (zone >= |zones|::FIELDS && zone <= |zones|::CLEARING) || (zone >= |warp_lock|::MAGES_GUILD && zone <= |zones|::MAGES_PRISON)
         || zone == |ur_gate|::MAGES_WARP || zone == |zones|::EAST_STREET || (zone >= |zones|::ELBRIDGE && zone <= |zones|::MINES_TOWN)
 }
 
@@ -62,11 +63,12 @@ public machine load(
 ) -> bool
     terminates?
 {
+    nav.zone = map.zone;
     nav.default_spawn = initial_position(map);
     transition {
         !|portal|::load(@mutable nav.portals, map) || !|spawns|::load(@mutable nav.spawns, map) -> false,
-        map.zone >= |zones|::LAKE && map.zone <= |zones|::CLEARING -> {
-            disable_unregistered(@mutable nav.portals, 0);
+        map.zone >= |zones|::FIELDS && map.zone <= |zones|::CLEARING -> {
+            disable_unregistered(nav, 0);
             transition {
                 _ -> true
             }
@@ -78,20 +80,20 @@ public machine load(
 // Edge hints and collisions read the arena before a departure is resolved.
 // Leave exits to legacy scenes to their existing movement handlers.
 machine disable_unregistered(
-    portals: @mutable |portal|::Arena,
+    nav: @mutable Navigation,
     index: u64
 )
     terminates?
 {
-    transition index < portals.count && index < portals.portals.length {
+    transition index < nav.portals.count && index < nav.portals.portals.length {
         true -> {
-            let handle: |portal|::Handle = |portal|::at(portals, index);
-            match resolve_path(|portal|::map_path(portals, handle), 0) == 0 {
-                true -> |portal|::set_disabled(portals, handle, true),
+            let handle: |portal|::Handle = |portal|::at(@nav.portals, index);
+            match destination(nav, handle) == 0 {
+                true -> |portal|::set_disabled(@mutable nav.portals, handle, true),
                 false -> {}
             };
             transition {
-                _ -> disable_unregistered(portals, index + 1)
+                _ -> disable_unregistered(nav, index + 1)
             }
         },
         false -> {}
@@ -116,7 +118,7 @@ public machine sync(
     |edges|::sync(@nav.arrow_nodes, @nav.arrows, @nav.portals, scene);
 }
 
-// Town_Main is split across several scenes. Only a registered scene can receive a portal.
+// Resolve a shared file to its primary scene before choosing a spawn layer.
 machine resolve_path(
     path: @[u8],
     start: u64
@@ -126,26 +128,27 @@ machine resolve_path(
     let zone: u64 = |maps|::search(path, start);
     transition {
         zone == 0 || zone >= 65536 -> 0,
-        registered(zone) && zone != |zones|::REAR_STREET -> zone as u16,
+        registered(zone) && zone != |zones|::REAR_STREET && zone != |zones|::UPPER_FIELDS -> zone as u16,
         _ -> resolve_path(path, zone + 1)
     }
 }
 // Split scenes rebase their active layer to z=0. A matching spawn on
 // that layer takes precedence over the default scene for the same TMX.
-public machine street_destination(
+public machine split_destination(
     source: @Navigation,
-    rear: @Navigation,
+    alternate: @Navigation,
     zone: u64
 ) -> u64
     terminates?
 {
-    transition zone == |zones|::EAST_STREET && |portal|::valid(@source.portals, source.departure) {
+    transition zone != alternate.zone && registered(alternate.zone) && registered(zone) && |maps|::map_path(zone) == |maps|::map_path(alternate.zone)
+            && |portal|::valid(@source.portals, source.departure) {
         true -> {
             let key: @[u8] = |portal|::transition_key(@source.portals, source.departure);
-            let handle: |spawns|::Handle = |spawns|::find(@rear.spawns, key);
-            let spawn: |spawns|::Spawn = |spawns|::get(@rear.spawns, handle);
+            let handle: |spawns|::Handle = |spawns|::find(@alternate.spawns, key);
+            let spawn: |spawns|::Spawn = |spawns|::get(@alternate.spawns, handle);
             transition {
-                spawn.id != 0 && spawn.z == 0.0 -> |zones|::REAR_STREET,
+                spawn.id != 0 && spawn.z == 0.0 -> alternate.zone,
                 _ -> zone
             }
         },
@@ -161,6 +164,16 @@ public machine destination(
 {
     transition {
         !|portal|::valid(@nav.portals, handle) -> 0,
+        nav.zone == |zones|::FIELDS || nav.zone == |zones|::UPPER_FIELDS -> {
+            let door: |portal|::Portal = |portal|::get(@nav.portals, handle);
+            let target: u16 = resolve_path(|portal|::map_path(@nav.portals, handle), 0);
+            // Each copy of Zone_3_0 owns its rebased plane only. The wind-book
+            // gate to town still belongs to the original front-street route.
+            transition {
+                door.z != 0.0 || (target as u64) == |zones|::EAST_STREET -> 0,
+                _ -> target
+            }
+        },
         _ -> resolve_path(|portal|::map_path(@nav.portals, handle), 0)
     }
 }
