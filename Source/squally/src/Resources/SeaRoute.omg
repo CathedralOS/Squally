@@ -56,6 +56,9 @@ public const ZONE_3_7: u64 = |zones|::ZONE_3_7;
 public const ZONE_3_4: u64 = |zones|::ZONE_3_4;
 public const ZONE_3_6: u64 = |zones|::ZONE_3_6;
 public const ZONE_3_8: u64 = |zones|::ZONE_3_8;
+public const MINES_2_1: u64 = |zones|::MINES_2_1;
+public const MINES_2_2: u64 = |zones|::MINES_2_2;
+public const MINES_HOME_BURCH: u64 = |zones|::MINES_HOME_BURCH;
 public const MINES_2_0: u64 = |zones|::MINES_2_0;
 public const MINES_1_0: u64 = |zones|::MINES_1_0;
 public const MINES_1_1: u64 = |zones|::MINES_1_1;
@@ -118,6 +121,9 @@ public data Passage {
     crusher: |crusher|::State;
     mine_exit: Door;
     screaming_exit: Door;
+    branch_door: Door;
+    branch_spawn: u16;
+    tent_spawn: u16;
     screaming_spawn: u16;
     mine_spawn: u16;
     rear_west: Door;
@@ -665,6 +671,69 @@ public machine dungeon_near(
 
 const FROM_EAST: u8 = 2;
 
+machine cavern_exits(
+    route: @mutable Passage,
+    map: @|tmx|::Map
+) -> bool
+    terminates?
+{
+    route.edge_spawn = marker(map, "left-top", 1);
+    route.branch_spawn = marker(map, "door", 1);
+    transition {
+        _ ->
+            route.edge_spawn != 0 && route.branch_spawn != 0 && bind_door(
+                @mutable route.east_exit,
+                map,
+                "edge-portal",
+                "DataMines/Zone_2_1",
+                "right",
+                MINES_2_1,
+                1
+            ) && bind_door(@mutable route.branch_door, map, "portal", "DataMines/Zone_2_2", "door", MINES_2_2, 1)
+    }
+}
+
+machine branch_links(
+    route: @mutable Passage,
+    map: @|tmx|::Map
+) -> bool
+    terminates?
+{
+    transition |mines|::branch(@mutable route.mine, @mutable route.ruins, map) && select_ruins(route, |mines|::FRONT) {
+        true -> {
+            route.edge_spawn = marker(map, "right", 1);
+            route.branch_spawn = marker(map, "door", 1);
+            route.tent_spawn = marker(map, "tent", 1);
+            transition {
+                map.zone == MINES_2_1 ->
+                    (route.edge_spawn != 0 && bind_door(@mutable route.edge, map, "edge-portal", "DataMines/Zone_2_0", "left-top", MINES_2_0, 1)),
+                map.zone == MINES_2_2 ->
+                    (route.branch_spawn != 0 && route.tent_spawn != 0 && bind_door(
+                        @mutable route.edge,
+                        map,
+                        "edge-portal",
+                        "DataMines/Zone_2_0",
+                        "door",
+                        MINES_2_0,
+                        1
+                    ) && bind_door(@mutable route.branch_door, map, "portal", "DataMines/Home_Burch", "tent", MINES_HOME_BURCH, 1)),
+                map.zone == MINES_HOME_BURCH ->
+                    (route.tent_spawn != 0 && bind_door(@mutable route.branch_door, map, "portal", "DataMines/Zone_2_2", "tent", MINES_2_2, 1)),
+                _ -> false
+            }
+        },
+        false -> false
+    }
+}
+
+public machine branch_near(
+    route: @Passage,
+    x: f32,
+    y: f32
+) -> bool {
+    route.ruins.layer == |mines|::FRONT && near(@route.branch_door, x, y)
+}
+
 machine screaming_door(
     route: @mutable Passage,
     map: @|tmx|::Map
@@ -868,7 +937,8 @@ public machine lane(
     y: f32
 ) -> u8 {
     match {
-        route.zone == MINES_2_0 -> |mines|::REAR,
+        route.zone == MINES_2_0 && route.ruins.layer == |cavern|::REAR -> |mines|::REAR,
+        route.zone == MINES_2_0 || |zones|::mine_branch(route.zone) -> |mines|::FRONT,
         |zones|::mine(route.zone) && route.ruins.layer <= |mines|::REAR && (near(@route.edge, x, y) || near(@route.rear_west, x, y)) ->
             route.ruins.layer + FROM_EAST,
         |zones|::mine(route.zone) -> route.ruins.layer,
@@ -937,7 +1007,11 @@ public machine enter_lane(
             route.pending = !valid;
         },
         route.zone == MINES_2_0 -> {
-            let valid: bool = select_ruins(route, |cavern|::REAR);
+            let floor: u8 = match layer == |mines|::REAR {
+                true -> |cavern|::REAR,
+                false -> |cavern|::FRONT
+            };
+            let valid: bool = select_ruins(route, floor);
             route.pending = !valid;
         },
         |zones|::mine(route.zone) -> {
@@ -1341,12 +1415,10 @@ public machine resolve(
             }
         },
         map.zone == HOME_CLEOPATRA -> (cleopatra_door(route, map) && mine_entry(route, map)),
+        |zones|::mine_branch(map.zone) -> branch_links(route, map),
         map.zone == MINES_2_0 ->
-            (screaming_door(route, map) && camera_control(@mutable route.camera, map, |tmx|::find(map, "camera-control", "")) && |cavern|::resolve(
-                @mutable route.mine.cave,
-                @mutable route.ruins,
-                map
-            ) && select_ruins(route, |cavern|::REAR)),
+            (screaming_door(route, map) && cavern_exits(route, map) && camera_control(@mutable route.camera, map, |tmx|::find(map, "camera-control", ""))
+                && |cavern|::resolve(@mutable route.mine.cave, @mutable route.ruins, map) && select_ruins(route, |cavern|::REAR)),
         |zones|::mine(map.zone) -> mine_links(route, map),
         map.zone == ZONE_3_8 ->
             (dragon_door(route, map, ZONE_3_2, "UnderflowRuins/Zone_3_2") && cleopatra_door(route, map) && |temple_route|::burial_chamber(
@@ -1571,6 +1643,9 @@ public machine arrival(
     to: u64
 ) -> u16 {
     match {
+        (from == MINES_2_0 && to == MINES_2_1) || (from == MINES_2_1 && to == MINES_2_0) -> route.edge_spawn,
+        (from == MINES_2_0 && to == MINES_2_2) || (from == MINES_2_2 && to == MINES_2_0) -> route.branch_spawn,
+        (from == MINES_2_2 && to == MINES_HOME_BURCH) || (from == MINES_HOME_BURCH && to == MINES_2_2) -> route.tent_spawn,
         (from == MINES_1_0 && to == MINES_2_0) || (from == MINES_2_0 && to == MINES_1_0) -> route.screaming_spawn,
         (from == HOME_CLEOPATRA && to == MINES_1_0) || (from == MINES_1_0 && to == HOME_CLEOPATRA) -> route.mine_spawn,
         (from == SHORELINE && to == RUINS) || (from == RUINS && to == SHORELINE) -> spawn_x(route.shore.pier.spawn),
@@ -1672,7 +1747,7 @@ public machine ruins_path(
     zone: u64
 ) -> bool {
     zone == ZONE_1_0 || zone == ZONE_1_2 || zone == ZONE_1_3 || zone == ATHENS || zone == ZONE_2_2 || zone == ZONE_3_2 || zone == ZONE_3_5 || zone == ZONE_3_3
-        || zone == ZONE_3_7 || zone == ZONE_3_8 || zone == MINES_2_0 || |zones|::mine(zone) || |zones|::torch_room(zone)
+        || zone == ZONE_3_7 || zone == ZONE_3_8 || zone == MINES_2_0 || |zones|::mine_branch(zone) || |zones|::mine(zone) || |zones|::torch_room(zone)
 }
 
 public machine layered(
@@ -1711,7 +1786,7 @@ public machine select_layer(
     // In the pyramid the rear arrival is the treasure-room door, beyond both bridges.
     let layer: u8 = match {
         route.zone == ZONE_3_3 || route.zone == ZONE_3_7 || |zones|::torch_room(route.zone) -> |temple_route|::FRONT,
-        |zones|::mine(route.zone) ->
+        (|zones|::mine(route.zone) || |zones|::mine_branch(route.zone)) ->
             match rear {
                 true -> |mines|::REAR,
                 false -> |mines|::FRONT
@@ -1949,6 +2024,8 @@ public machine edge_exit(
         false -> x
     };
     match {
+        route.zone == MINES_2_0 && route.ruins.layer == |cavern|::FRONT && right && !left && near(@route.east_exit, x, y) -> route.east_exit.destination,
+        |zones|::xor_switch(route.zone) && !route.rear && left && !right && near(@route.edge, x, y) -> route.edge.destination,
         |zones|::mine(route.zone) ->
             match {
                 left && !right && route.rear && near(@route.rear_west, x, y) -> route.rear_west.destination,
