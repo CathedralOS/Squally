@@ -45,6 +45,11 @@ const COLOSSEUM_STONE: u8 = 2;
 // Fountain Room Key at the same time as the final dialogue completes.
 const HOME_HERA_ACTIVE: u8 = 4;
 const TALKED_TO_HERA: u8 = 8;
+// LockedPortal persists item-presented separately from the key.
+// GetCursed completes before the first dialogue, even on immediate quit.
+const TOWN_WELL_ACTIVE: u8 = 16;
+const FOUNTAIN_UNLOCKED: u8 = 32;
+const CURSED: u8 = 64;
 // WinGauntlet opens the bridge before TalkToCleopatra grants the spellbook.
 const GAUNTLET_WON: u8 = 1;
 const HOLY_BOOK: u8 = 2;
@@ -171,6 +176,8 @@ public data Slot [copy] {
     arrived_in_athens: bool;
     athens_stone: bool;
     talked_to_hera: bool;
+    fountain_unlocked: bool;
+    cursed: bool;
     colosseum_upper: bool;
     gallery_vase: u8;
     pyramid_vase: u8;
@@ -449,7 +456,7 @@ public machine encode(
         progress.town == 1 -> 32,
         _ -> 0
     };
-    let sailing: bool = progress.zone >= |sea|::ELBRIDGE && progress.zone <= |sea|::HOME_HERA;
+    let sailing: bool = progress.zone >= |sea|::ELBRIDGE && progress.zone <= |sea|::TOWN_WELL;
     let here: u8 = match (progress.zone >= 11 && progress.zone <= 31) || (progress.zone >= 33 && progress.zone <= 42) || sailing {
         true -> 128,
         false -> 0
@@ -553,7 +560,7 @@ public machine encode(
                 _ -> 0
             }
         },
-        ((progress.zone == |sea|::HOME_HERA || progress.talked_to_hera) && !progress.arrived_in_athens) -> {
+        ((progress.zone == |sea|::HOME_HERA || progress.talked_to_hera) && !progress.arrived_in_athens) || (progress.fountain_unlocked && !progress.talked_to_hera) || ((progress.zone == |sea|::TOWN_WELL || progress.cursed) && !progress.fountain_unlocked) -> {
             write_tag(bytes, "----");
             transition {
                 _ -> 0
@@ -603,7 +610,7 @@ public machine encode(
                 progress.zone == |sea|::HOME_APHRODITE -> APHRODITE_HOME,
                 progress.zone == |sea|::ZONE_1_0 && progress.ruins_layer <= RUINS_DEEPEST_LAYER -> RUINS_WATER_ROOM - progress.ruins_layer,
                 progress.zone == |sea|::ZONE_1_1 -> PYRAMID_APPROACH,
-                progress.zone == |sea|::ZONE_1_2 || progress.zone == |sea|::ZONE_1_2_A || progress.zone == |sea|::ZONE_1_3 || progress.zone == |sea|::ZONE_1_4 || progress.zone == |sea|::ZONE_1_5 || progress.zone == |sea|::ATHENS || progress.zone == |sea|::HOME_HERA ->
+                progress.zone == |sea|::ZONE_1_2 || progress.zone == |sea|::ZONE_1_2_A || progress.zone == |sea|::ZONE_1_3 || progress.zone == |sea|::ZONE_1_4 || progress.zone == |sea|::ZONE_1_5 || progress.zone == |sea|::ATHENS || progress.zone == |sea|::HOME_HERA || progress.zone == |sea|::TOWN_WELL ->
                     PYRAMID_ROOM,
                 sailing -> ELBRIDGE_DOCKS + ((progress.zone - |sea|::ELBRIDGE) as u8),
                 (progress.zone >= 33 && progress.zone <= 42) -> 11,
@@ -1795,13 +1802,22 @@ machine write_pyramid(
             let room: u8 = match {
                 progress.zone == |sea|::ZONE_1_4 -> COLOSSEUM_ACTIVE,
                 progress.zone == |sea|::HOME_HERA -> HOME_HERA_ACTIVE,
+                progress.zone == |sea|::TOWN_WELL -> TOWN_WELL_ACTIVE,
                 _ -> 0
             };
             let hera: u8 = match progress.talked_to_hera {
                 true -> TALKED_TO_HERA,
                 false -> 0
             };
-            bytes[238] = room | hera | match progress.colosseum_stone {
+            let fountain: u8 = match progress.fountain_unlocked {
+                true -> FOUNTAIN_UNLOCKED,
+                false -> 0
+            };
+            let curse: u8 = match progress.cursed {
+                true -> CURSED,
+                false -> 0
+            };
+            bytes[238] = room | hera | fountain | curse | match progress.colosseum_stone {
                 true -> COLOSSEUM_STONE,
                 false -> 0
             };
@@ -2005,6 +2021,18 @@ machine gauntlet_flags(
     }
 }
 
+machine valid_cure_town(
+    flags: u8,
+    arrived: bool
+) -> bool {
+    let home: bool = (flags & HOME_HERA_ACTIVE) != 0;
+    let hera: bool = (flags & TALKED_TO_HERA) != 0;
+    let well: bool = (flags & TOWN_WELL_ACTIVE) != 0;
+    let unlocked: bool = (flags & FOUNTAIN_UNLOCKED) != 0;
+    let cursed: bool = (flags & CURSED) != 0;
+    (!(home || hera) || arrived) && (!unlocked || hera) && (!(well || cursed) || unlocked) && !(home && well)
+}
+
 machine valid_gauntlet(
     bytes: @[u8],
     active: bool
@@ -2014,9 +2042,8 @@ machine valid_gauntlet(
     let flags: u8 = bytes[240];
     let requires_book: bool = (flags & (ZONE_1_5_ACTIVE | UR_WARP_UNLOCKED | ATHENS_ACTIVE | ARRIVED_IN_ATHENS | ATHENS_STONE)) != 0;
     let town: bool = (flags & ATHENS_ACTIVE) != 0;
-    let home: bool = (bytes[238] & HOME_HERA_ACTIVE) != 0;
-    let hera: bool = (bytes[238] & TALKED_TO_HERA) != 0;
-    @bytes[0..4] == "SQI4" && (!(home || hera) || (flags & ARRIVED_IN_ATHENS) != 0) && (!home || (!town && !active && (flags & ZONE_1_5_ACTIVE) == 0))
+    let interior: bool = (bytes[238] & (HOME_HERA_ACTIVE | TOWN_WELL_ACTIVE)) != 0;
+    @bytes[0..4] == "SQI4" && valid_cure_town(bytes[238], (flags & ARRIVED_IN_ATHENS) != 0) && (!interior || (!town && !active && (flags & ZONE_1_5_ACTIVE) == 0))
         && bytes[241] == 255 - flags && (flags & GAUNTLET_WON) != 0 && (!requires_book || (flags & HOLY_BOOK) != 0) && (active || (flags & COLOSSEUM_UPPER) == 0)
         && (!active || !town) && (!(active || town) || (flags & ZONE_1_5_ACTIVE) == 0)
 }
@@ -2038,12 +2065,16 @@ machine valid_colosseum(
     let layer: u8 = bytes[208] & PYRAMID_LAYER_MASK;
     let location: bool = match {
         town -> pyramid_room && layer <= PYRAMID_BACK && (bytes[216] & TREASURE_ROOM) == 0,
-        active || (flags & HOME_HERA_ACTIVE) != 0 || (gauntlet_flags(bytes) & ZONE_1_5_ACTIVE) != 0 ->
+        active || (flags & (HOME_HERA_ACTIVE | TOWN_WELL_ACTIVE)) != 0 || (gauntlet_flags(bytes) & ZONE_1_5_ACTIVE) != 0 ->
             pyramid_room && layer == 0 && (bytes[216] & TREASURE_ROOM) == 0,
         _ -> true
     };
-    known && location && flags <= (COLOSSEUM_ACTIVE | COLOSSEUM_STONE | HOME_HERA_ACTIVE | TALKED_TO_HERA) && bytes[239] == 255 - flags && bytes[236] <= 2
-        && bytes[237] == 255 - bytes[236] && valid_last_stone(bytes[234], stone, (gauntlet_flags(bytes) & ATHENS_STONE) != 0) && bytes[235] == 255 - bytes[234]
+    known && location && flags <= (COLOSSEUM_ACTIVE | COLOSSEUM_STONE | HOME_HERA_ACTIVE | TALKED_TO_HERA | TOWN_WELL_ACTIVE | FOUNTAIN_UNLOCKED | CURSED)
+        && bytes[239] == 255 - flags && bytes[236] <= 2 && bytes[237] == 255 - bytes[236] && valid_last_stone(
+        bytes[234],
+        stone,
+        (gauntlet_flags(bytes) & ATHENS_STONE) != 0
+    ) && bytes[235] == 255 - bytes[234]
 }
 
 machine valid_stone_record(
@@ -2547,6 +2578,7 @@ public machine decode(
             let room: u8 = court & 15;
             let path: u8 = temple_path(bytes);
             let base_zone: u64 = match {
+                sailing && room == PYRAMID_ROOM && (colosseum_flags(bytes) & TOWN_WELL_ACTIVE) != 0 -> |sea|::TOWN_WELL,
                 sailing && room == PYRAMID_ROOM && (colosseum_flags(bytes) & HOME_HERA_ACTIVE) != 0 -> |sea|::HOME_HERA,
                 sailing && room == PYRAMID_ROOM && (gauntlet_flags(bytes) & ATHENS_ACTIVE) != 0 -> |sea|::ATHENS,
                 sailing && room == PYRAMID_ROOM && (gauntlet_flags(bytes) & ZONE_1_5_ACTIVE) != 0 -> |sea|::ZONE_1_5,
@@ -2680,6 +2712,8 @@ public machine decode(
                         arrived_in_athens: (gauntlet_flags(bytes) & ARRIVED_IN_ATHENS) != 0,
                         athens_stone: (gauntlet_flags(bytes) & ATHENS_STONE) != 0,
                         talked_to_hera: (colosseum_flags(bytes) & TALKED_TO_HERA) != 0,
+                        fountain_unlocked: (colosseum_flags(bytes) & FOUNTAIN_UNLOCKED) != 0,
+                        cursed: (colosseum_flags(bytes) & CURSED) != 0,
                         colosseum_upper: (gauntlet_flags(bytes) & COLOSSEUM_UPPER) != 0,
                         dark_tiger_loot: dark_tiger_rewards(bytes),
                         dark_tiger_prior_clears: dark_tiger_order(bytes),
@@ -2942,6 +2976,8 @@ public machine decode(
                         arrived_in_athens: false,
                         athens_stone: false,
                         talked_to_hera: false,
+                        fountain_unlocked: false,
+                        cursed: false,
                         colosseum_upper: false,
                         gallery_vase: 0,
                         pyramid_vase: 0,
@@ -3089,6 +3125,8 @@ public machine decode(
                 arrived_in_athens: false,
                 athens_stone: false,
                 talked_to_hera: false,
+                fountain_unlocked: false,
+                cursed: false,
                 colosseum_upper: false,
                 gallery_vase: 0,
                 pyramid_vase: 0,

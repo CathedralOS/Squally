@@ -1,0 +1,282 @@
+use src/Resources/tmx.omg;
+use src/Scenes/Platformer/Components/Entities/Movement/EntityPacingBehavior.omg as pacing;
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {squally_engine}/src/rendering/sprites.omg;
+use {squally_engine}/src/rendering/renderer.omg;
+use {omega}/language/core/numeric/numeric_policy.omg as numeric;
+use {omega}/language/core/float/float_operations.omg as floats;
+
+public const CURSED: u64 = 1;
+public const ELLIPSES: u64 = 2;
+public const IMMUNE: u64 = 3;
+public const CARRY_ON: u64 = 4;
+const IDLE: u64 = 0;
+const WALK: u64 = 1;
+const ATTACK_CAST: u64 = 2;
+const PETRIFY_AT: f32 = 0.15;
+const FLASH_LEG: f32 = 0.25;
+const EXIT_AT: f32 = 1.5;
+const FADE_TIME: f32 = 0.5;
+const RUN_ACCELERATION: f32 = 5600.0;
+const MAX_SPEED: f32 = 600.0;
+const DAMPENING: f32 = 0.75;
+
+public data State {
+    resident: u64;
+    left: f32;
+    right: f32;
+    bottom: f32;
+    top: f32;
+    home: f32;
+    exit_x: f32;
+    x: f32;
+    speed: f32;
+    elapsed: f32;
+    fade: f32;
+    visible: bool;
+    completed: bool;
+    petrified: bool;
+    page: u64;
+    cards: [|sprites|::SpriteHandle; 4];
+    objective: |sprites|::SpriteHandle;
+}
+
+public machine resolve(
+    quest: @mutable State,
+    map: @|tmx|::Map
+) -> u64
+    terminates?
+{
+    let actor: u64 = |tmx|::find(map, "medusa", "");
+    let exit_marker: u64 = |tmx|::find(map, "cinematic-marker", "curse-exit");
+    let event: u64 = trigger(map, 1);
+    transition actor > 0 && actor < map.objects.length && exit_marker > 0 && exit_marker < map.objects.length && event > 0 && event < map.objects.length {
+        true -> {
+            let medusa: |tmx|::Object = map.objects[actor];
+            let area: |tmx|::Object = map.objects[event];
+            quest.home = |floats|::F32::from_f64(|tmx|::center(medusa));
+            quest.exit_x = |floats|::F32::from_f64(|tmx|::center(map.objects[exit_marker]));
+            quest.left = |floats|::F32::from_f64(area.x);
+            quest.right = |floats|::F32::from_f64(area.x + area.width);
+            quest.bottom = |floats|::F32::from_f64(map.height - area.y - area.height);
+            quest.top = |floats|::F32::from_f64(map.height - area.y);
+            transition {
+                |tmx|::typed(map, medusa, "entity") && |tmx|::has(map, medusa, "quest-line", "cure-town") && |tmx|::has(map, medusa, "quest", "get-cursed") && area.width > 0.0 && area.height > 0.0 && quest.exit_x > quest.home ->
+                    actor,
+                _ -> 0
+            }
+        },
+        false -> 0
+    }
+}
+
+machine trigger(
+    map: @|tmx|::Map,
+    index: u64
+) -> u64
+    terminates?
+{
+    transition {
+        index > map.count || index >= map.objects.length -> 0,
+        index < map.objects.length && |tmx|::named(map, map.objects[index], "trigger") && |tmx|::has(map, map.objects[index], "send-event", "get-cursed") ->
+            index,
+        _ -> trigger(map, index + 1)
+    }
+}
+
+public machine reset(
+    quest: @mutable State,
+    completed: bool
+) {
+    quest.completed = completed;
+    quest.petrified = completed;
+    quest.visible = !completed;
+    quest.x = quest.home;
+    quest.speed = 0.0;
+    quest.elapsed = 0.0;
+    quest.fade = 0.0;
+    quest.page = 0;
+}
+
+public machine busy(
+    quest: @State
+) -> bool {
+    quest.page != 0 || (quest.completed && quest.visible && quest.elapsed < EXIT_AT)
+}
+
+// Save the new helper and complete the quest before dialogue. Reloading
+// during the cast must restore petrified Guano without replaying the scene.
+public machine tick(
+    quest: @mutable State,
+    x: f32,
+    y: f32,
+    dt: f32
+) -> bool {
+    transition {
+        !quest.completed && quest.resident > 0 && x >= quest.left && x <= quest.right && y >= quest.bottom && y <= quest.top -> {
+            quest.completed = true;
+            quest.visible = true;
+            transition {
+                _ -> true
+            }
+        },
+        quest.completed && quest.visible && dt > 0.0 -> {
+            let before: f32 = quest.elapsed;
+            quest.elapsed = quest.elapsed + dt;
+            quest.petrified = quest.elapsed >= PETRIFY_AT;
+            match before < EXIT_AT && quest.elapsed >= EXIT_AT {
+                true -> {
+                    quest.page = CURSED;
+                },
+                false -> {}
+            };
+            let travel: f32 = match before < EXIT_AT {
+                true -> quest.elapsed - EXIT_AT,
+                false -> dt
+            };
+            match travel > 0.0 {
+                true -> depart(quest, travel),
+                false -> {}
+            };
+            transition {
+                _ -> false
+            }
+        },
+        _ -> false
+    }
+}
+
+machine depart(
+    quest: @mutable State,
+    dt: f32
+) {
+    match quest.x < quest.exit_x {
+        true -> {
+            let speed: f32 = quest.speed + RUN_ACCELERATION * dt;
+            quest.speed = match speed < MAX_SPEED {
+                true -> speed * DAMPENING,
+                false -> MAX_SPEED * DAMPENING
+            };
+            quest.x = quest.x + quest.speed * dt;
+            match quest.x >= quest.exit_x {
+                true -> {
+                    quest.x = quest.exit_x;
+                    quest.speed = 0.0;
+                },
+                false -> {}
+            };
+        },
+        false -> {
+            quest.fade = quest.fade + dt;
+            quest.visible = quest.fade < FADE_TIME;
+        }
+    };
+}
+
+public machine pose(
+    quest: @State,
+    actor: @mutable |pacing|::Patrol,
+    scene: @mutable |nodes|::NodeArena,
+    player_x: f32
+) {
+    actor.x = quest.x;
+    actor.walking = quest.visible && quest.speed > 0.0;
+    actor.left = quest.elapsed < EXIT_AT && player_x < quest.x;
+    let root: u64 = actor.root.index;
+    match root > 0 && root <= scene.count && root < scene.nodes.length {
+        true -> {
+            scene.nodes[root].position.x = actor.x * 0.5;
+        },
+        false -> {}
+    };
+}
+
+public machine clip(
+    quest: @State
+) -> u64 {
+    match {
+        quest.completed && quest.visible && quest.elapsed < EXIT_AT -> ATTACK_CAST,
+        quest.visible && quest.x < quest.exit_x && quest.elapsed >= EXIT_AT -> WALK,
+        _ -> IDLE
+    }
+}
+
+public machine opacity(
+    quest: @State
+) -> u8 {
+    let alpha: u8 in |numeric|::Saturating = |floats|::U8::from_f32(255.0 * (1.0 - quest.fade / FADE_TIME) + 0.5);
+    match quest.visible {
+        true -> alpha as - |numeric|::Saturating,
+        false -> 0
+    }
+}
+
+public machine panel(
+    quest: @State
+) -> |sprites|::SpriteHandle {
+    transition {
+        quest.page > 0 && quest.page <= quest.cards.length -> quest.cards[quest.page - 1],
+        _ -> |sprites|::SpriteHandle { index: 0 }
+    }
+}
+
+public machine confirm(
+    quest: @mutable State
+) -> bool {
+    transition {
+        quest.page == CARRY_ON -> {
+            quest.page = 0;
+            transition {
+                _ -> true
+            }
+        },
+        quest.page > 0 && quest.page < CARRY_ON -> {
+            quest.page = quest.page + 1;
+            transition {
+                _ -> false
+            }
+        },
+        _ -> false
+    }
+}
+
+// GameHud fades Color3B::PURPLE in and out over two equal intervals.
+public machine flash(
+    quest: @State,
+    pixels: @mutable [u32]
+)
+    terminates?
+{
+    transition quest.completed && quest.visible && quest.elapsed > 0.0 && quest.elapsed < FLASH_LEG * 2.0 {
+        true -> {
+            let phase: f32 = quest.elapsed / FLASH_LEG;
+            let strength: f32 = match phase <= 1.0 {
+                true -> phase,
+                false -> 2.0 - phase
+            };
+            let alpha: u8 in |numeric|::Saturating = |floats|::U8::from_f32(strength * 255.0 + 0.5);
+            transition {
+                _ -> tint(pixels, alpha as - |numeric|::Saturating, 0)
+            }
+        },
+        false -> {}
+    }
+}
+
+machine tint(
+    pixels: @mutable [u32],
+    alpha: u8,
+    index: u64
+)
+    terminates?
+{
+    transition index < pixels.length {
+        true -> {
+            pixels[index] = |renderer|::blend(0xFF7F007F, pixels[index], alpha);
+            transition {
+                _ -> tint(pixels, alpha, index + 1)
+            }
+        },
+        false -> {}
+    }
+}
