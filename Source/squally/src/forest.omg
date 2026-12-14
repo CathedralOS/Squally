@@ -18,6 +18,8 @@ use src/Objects/Platformer/ItemPools/DropPools/EndianForest/DropPoolEFGrogg.omg 
 use src/Objects/Platformer/Liquids/Water.omg as water;
 use src/Objects/Platformer/Interactables/HexusShrine/HexusShrine.omg as shrine;
 use src/Objects/Platformer/Interactables/Lights/Torch.omg as torch;
+use src/Scenes/Platformer/Quests/UnderflowRuins/ColosseumGauntlet/WinGauntlet.omg as win_gauntlet;
+use src/Scenes/Platformer/Components/Objects/Bridges/ColosseumBridge.omg as stair;
 use src/Scenes/Platformer/Quests/EndianForest/PerceptronEncounter/PerceptronEncounter.omg as gauntlet;
 use src/Objects/Platformer/Interactables/Puzzles/LogicPuzzleController.omg as logic;
 use src/Objects/Platformer/Physics/Lifts/CartLift.omg as lifts;
@@ -121,6 +123,10 @@ public data Level {
     sail: |sail|::Crossing;
     passage: |sea|::Passage;
     colosseum: |introduction|::State;
+    gauntlet: |win_gauntlet|::State;
+    steps: |stair|::Bridge;
+    gauntlet_won: bool;
+    holy_book: bool;
     desert: |agro|::Desert;
     lioness_loot: u16;
     tigress_loot: u32;
@@ -1479,7 +1485,7 @@ public machine load_profile(
             }
     };
     // The introduction is replayed from the approach, before the drop into the pit.
-    let approach: bool = upper || level.passage.zone == |sea|::ZONE_1_4;
+    let approach: bool = upper || (level.passage.zone == |sea|::ZONE_1_4 && !level.gauntlet_won);
     place_party(level, target, checkpoint, joined, approach);
     let player: u64 = level.player.index;
     transition player > 0 && player < 4096 {
@@ -1711,7 +1717,7 @@ public machine tick(
 public machine cinematic(
     level: @Level
 ) -> bool {
-    level.colosseum.phase != |introduction|::WAITING
+    !level.gauntlet_won && level.colosseum.phase != |introduction|::WAITING
 }
 
 // Keep ordinary platform physics during the escort. Squally walks off the
@@ -1737,16 +1743,38 @@ machine introduction_tick(
     };
     move_player(level, dt);
     transition {
-        level.colosseum.phase == |introduction|::WAITING && |sea|::at_introduction(@level.passage, level.position.x, level.position.y) -> {
+        !level.gauntlet_won && level.colosseum.phase == |introduction|::WAITING && |sea|::at_introduction(@level.passage, level.position.x, level.position.y) -> {
             |introduction|::begin(@mutable level.colosseum);
             level.left = false;
             level.right = false;
             level.punch = false;
             level.attacking = false;
         },
-        |introduction|::advance(@mutable level.colosseum, level.position.x, dt) -> |sea|::begin_gauntlet(@mutable level.passage),
+        |introduction|::advance(@mutable level.colosseum, level.position.x, dt) -> {
+            |sea|::begin_gauntlet(@mutable level.passage);
+            match |win_gauntlet|::begin(@mutable level.gauntlet) {
+                true -> finish_gauntlet(level),
+                false -> {}
+            };
+        },
+        |win_gauntlet|::encounter(@mutable level.gauntlet, dt) -> finish_gauntlet(level),
+        |win_gauntlet|::contact(@level.gauntlet, level.position.x) -> {
+            level.life.health = 0;
+            level.fallen = true;
+            level.gauntlet.pending = false;
+        },
         _ -> {}
     }
+}
+
+machine finish_gauntlet(
+    level: @mutable Level
+) {
+    level.gauntlet_won = true;
+    level.passage.pending = true;
+    level.passage.west = 0.0;
+    level.passage.east = level.width;
+    |stair|::raise(@mutable level.steps);
 }
 
 public machine respawn_due(
@@ -1844,6 +1872,15 @@ machine place_party(
         true -> {
             |introduction|::reset(@mutable level.colosseum);
             |sea|::reset_gauntlet(@mutable level.passage);
+            let completed: bool = level.gauntlet_won;
+            |win_gauntlet|::reset(@mutable level.gauntlet, completed);
+            |stair|::restore(@mutable level.steps, @mutable level.scene, completed);
+            match completed {
+                true -> {
+                    level.passage.east = level.width;
+                },
+                false -> {}
+            };
         },
         false -> {}
     };
@@ -1861,7 +1898,7 @@ machine place_party(
     let floor: f32 = surface + 176.0;
     |water|::reset(@mutable level.lake);
     level.position = target;
-    level.position.y = match upper || |sea|::layered(@level.passage) {
+    level.position.y = match upper || level.passage.zone == |sea|::ZONE_1_4 || |sea|::layered(@level.passage) {
         true -> floor,
         false -> target.y
     };
@@ -2248,7 +2285,9 @@ machine move_player(
     let depth: f32 = |sea|::depth(@level.passage);
     |rails|::tick(@mutable level.rails, @mutable level.scene, dx, dt);
     let fixed_side: f32 = |logs|::side(@level.corridor.logs, level.position.x, gate, level.position.y, 0);
-    let wanted: f32 = |rails|::side(@level.rails, level.position.x, fixed_side, level.position.y, depth);
+    |stair|::tick(@mutable level.steps, @mutable level.scene, dt);
+    let rail_side: f32 = |rails|::side(@level.rails, level.position.x, fixed_side, level.position.y, depth);
+    let wanted: f32 = |stair|::contact(@level.steps, level.position.x, rail_side, level.position.y, level.velocity_y);
     let next: f32 = |exit_guard|::contact(@mutable level.guard, level.position.x, wanted, level.position.y, dt);
     // A walker can step up 48 units. A rising jump must clear the lip
     // before a one-way tread can become its floor and cancel its velocity.
@@ -2306,7 +2345,8 @@ machine move_player(
     let ledge: f32 = |temple|::floor(@level.temple_frames, x, level.position.y - 176.0, tread, 0);
     let support: f32 = |lifts|::advance(@mutable level.cart, @mutable level.scene, dt, x, level.position.y - 176.0, ledge);
     let fixed_floor: f32 = |logs|::vertical(@level.corridor.logs, x, level.position.y, support + 176.0, false, 0);
-    let floor: f32 = |rails|::vertical(@level.rails, x, level.position.y, fixed_floor, false, depth);
+    let rail_floor: f32 = |rails|::vertical(@level.rails, x, level.position.y, fixed_floor, false, depth);
+    let floor: f32 = |stair|::floor(@level.steps, x, level.position.y, level.velocity_y, rail_floor);
     let launch: bool = level.jump && level.grounded && !level.encounter.active;
     let gust: f32 = |wind|::acceleration(@level.wind, x, level.position.y, 0);
     let vy: f32 = match {
@@ -2321,7 +2361,8 @@ machine move_player(
     };
     let hatch: f32 = |button|::roof(@level.switch_link, x, level.position.y, limit_y);
     let fixed_roof: f32 = |logs|::vertical(@level.corridor.logs, x, level.position.y, hatch, true, 0);
-    let roof: f32 = |rails|::vertical(@level.rails, x, level.position.y, fixed_roof, true, depth);
+    let rail_roof: f32 = |rails|::vertical(@level.rails, x, level.position.y, fixed_roof, true, depth);
+    let roof: f32 = |stair|::roof(@level.steps, x, level.position.y, rail_roof);
     let landed: bool = y <= floor || (level.grounded && !launch && vy <= 0.0 && level.position.y <= floor + 48.0);
     let wet: bool = level.position.y <= level.waterline + 112.0;
     level.on_summit = match blocked {
