@@ -14,6 +14,7 @@ use {omega}/language/core/float/float_operations.omg as floats;
 
 public data Navigation {
     zone: u64;
+    width: f32;
     portals: |portal|::Arena;
     spawns: |spawns|::Arena;
     arrows: |edges|::Hints;
@@ -27,8 +28,9 @@ public data Navigation {
 public machine registered(
     zone: u64
 ) -> bool {
-    zone <= |zones|::FOREST_1_3 || zone == |zones|::REAR_STREET || (zone >= |zones|::FIELDS && zone <= |zones|::CLEARING) || (zone >= |warp_lock|::MAGES_GUILD
-        && zone <= |zones|::MAGES_PRISON) || zone == |ur_gate|::MAGES_WARP || zone == |zones|::EAST_STREET || (zone >= |zones|::ELBRIDGE && zone <= |zones|::MINES_TOWN)
+    zone <= |zones|::FOREST_1_3 || zone == |zones|::FRONT_STREET || zone == |zones|::HOME_GRAMPS || zone == |zones|::REAR_STREET || (zone >= |zones|::FIELDS
+        && zone <= |zones|::CLEARING) || (zone >= |warp_lock|::MAGES_GUILD && zone <= |zones|::MAGES_PRISON) || zone == |ur_gate|::MAGES_WARP
+        || zone == |zones|::EAST_STREET || (zone >= |zones|::ELBRIDGE && zone <= |zones|::MINES_TOWN)
 }
 
 // A transition with no listener leaves Squally where the entity was placed.
@@ -64,10 +66,11 @@ public machine load(
     terminates?
 {
     nav.zone = map.zone;
+    nav.width = |floats|::F32::from_f64(map.width);
     nav.default_spawn = initial_position(map);
     transition {
         !|portal|::load(@mutable nav.portals, map) || !|spawns|::load(@mutable nav.spawns, map) -> false,
-        map.zone == |zones|::FOREST_1_3 || (map.zone >= |zones|::FIELDS && map.zone <= |zones|::CLEARING) -> {
+        town_street(map.zone) || map.zone == |zones|::FOREST_1_3 || (map.zone >= |zones|::FIELDS && map.zone <= |zones|::CLEARING) -> {
             disable_unregistered(nav, 0);
             transition {
                 _ -> true
@@ -156,6 +159,47 @@ public machine split_destination(
     }
 }
 
+machine town_street(
+    zone: u64
+) -> bool {
+    zone == |zones|::FRONT_STREET || zone == |zones|::REAR_STREET || zone == |zones|::EAST_STREET
+}
+
+machine has_listener(
+    street: @Navigation,
+    key: @[u8]
+) -> bool
+    terminates?
+{
+    let handle: |spawns|::Handle = |spawns|::find(@street.spawns, key);
+    let spawn: |spawns|::Spawn = |spawns|::get(@street.spawns, handle);
+    spawn.id != 0 && spawn.z == 0.0 && spawn.x >= 0.0 && spawn.x <= street.width
+}
+
+// Town_Main's lower street and east road share a depth. Prefer the lower
+// street in the overlap, then check the road beyond its cropped boundary.
+public machine town_destination(
+    source: @Navigation,
+    front: @Navigation,
+    rear: @Navigation,
+    east: @Navigation
+) -> u64
+    terminates?
+{
+    transition |portal|::valid(@source.portals, source.departure) {
+        true -> {
+            let key: @[u8] = |portal|::transition_key(@source.portals, source.departure);
+            transition {
+                has_listener(front, key) -> |zones|::FRONT_STREET,
+                has_listener(rear, key) -> |zones|::REAR_STREET,
+                has_listener(east, key) -> |zones|::EAST_STREET,
+                _ -> |zones|::FRONT_STREET
+            }
+        },
+        false -> |zones|::FRONT_STREET
+    }
+}
+
 public machine destination(
     nav: @Navigation,
     handle: |portal|::Handle
@@ -164,14 +208,15 @@ public machine destination(
 {
     transition {
         !|portal|::valid(@nav.portals, handle) -> 0,
-        nav.zone == |zones|::FOREST_1_3 || nav.zone == |zones|::FIELDS || nav.zone == |zones|::UPPER_FIELDS -> {
+        town_street(nav.zone) || nav.zone == |zones|::FOREST_1_3 || nav.zone == |zones|::FIELDS || nav.zone == |zones|::UPPER_FIELDS -> {
             let door: |portal|::Portal = |portal|::get(@nav.portals, handle);
-            let target: u16 = resolve_path(|portal|::map_path(@nav.portals, handle), 0);
-            // Each scene owns its active plane only. The town-key and wind-book
-            // gates still use the front street route.
+            // The east road keeps the edge exit, including its projection
+            // onto the cropped road. Interior doors belong to the lower street.
             transition {
-                door.z != 0.0 || (target as u64) == |zones|::EAST_STREET -> 0,
-                _ -> target
+                door.z != 0.0 -> 0,
+                nav.zone == |zones|::FRONT_STREET && door.edge -> 0,
+                nav.zone == |zones|::EAST_STREET && !door.edge -> 0,
+                _ -> resolve_path(|portal|::map_path(@nav.portals, handle), 0)
             }
         },
         _ -> resolve_path(|portal|::map_path(@nav.portals, handle), 0)
