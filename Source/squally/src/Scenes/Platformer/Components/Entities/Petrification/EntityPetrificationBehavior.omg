@@ -1,0 +1,186 @@
+use src/Scenes/Platformer/Quests/UnderflowRuins/CureTown/ObtainMirror.omg as mirror;
+use src/Scenes/Platformer/Components/Entities/Petrification/GuanoUnpetrifyParticleBehavior.omg as shards;
+use src/Scenes/Platformer/Components/Entities/Movement/EntityPacingBehavior.omg as pacing;
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/numeric/numeric_policy.omg as numeric;
+use {omega}/language/core/math/math.omg;
+
+// The 1.05 second statue rumble is followed by a 0.75 second pause.
+const SPEAK_AT: f32 = 1.8;
+const SPEECH_DURATION: f32 = 4.0;
+const FADE_DURATION: f32 = 0.5;
+const RUN_ACCELERATION: f32 = 11200.0;
+const RUN_SPEED: f32 = 600.0;
+const HORIZONTAL_DAMPENING: f32 = 0.75;
+
+public data Actor {
+    resident: u64;
+    flag: u8;
+    x: f32;
+    y: f32;
+    depth: f32;
+    exit_x: f32;
+    statue: |nodes|::NodeHandle;
+    anchor: |nodes|::Vec3;
+    bubble: |nodes|::NodeHandle;
+    particles: |shards|::Emitter;
+    cured: bool;
+    active: bool;
+    elapsed: f32;
+    speed: f32;
+    fade: f32;
+}
+
+public machine reset(
+    actor: @mutable Actor,
+    scene: @mutable |nodes|::NodeArena,
+    cured: u8
+)
+    terminates?
+{
+    actor.cured = (cured & actor.flag) != 0;
+    actor.elapsed = 0.0;
+    actor.active = false;
+    actor.speed = 0.0;
+    actor.fade = match actor.cured && actor.exit_x > 0.0 {
+        true -> FADE_DURATION,
+        false -> 0.0
+    };
+    let stone: u64 = actor.statue.index;
+    let speech: u64 = actor.bubble.index;
+    match stone > 0 && stone < scene.nodes.length {
+        true -> {
+            scene.nodes[stone].opacity = match actor.cured {
+                true -> 0,
+                false -> 255
+            };
+            scene.nodes[stone].rotation_deg = 0.0;
+            scene.nodes[stone].position = actor.anchor;
+        },
+        false -> {}
+    };
+    match speech > 0 && speech < scene.nodes.length {
+        true -> {
+            scene.nodes[speech].opacity = 0;
+        },
+        false -> {}
+    };
+    |shards|::pose(@actor.particles, scene, |shards|::DURATION);
+}
+
+public machine near(
+    actor: @Actor,
+    x: f32,
+    y: f32,
+    depth: f32
+) -> bool {
+    let feet: f32 = y - 176.0;
+    actor.resident > 0 && !actor.cured && !actor.active && actor.depth == depth && x >= actor.x - 128.0 && x <= actor.x + 128.0 && feet >= actor.y - 160.0
+        && feet <= actor.y + 160.0
+}
+
+public machine start(
+    actor: @mutable Actor
+) {
+    actor.active = true;
+    actor.elapsed = 0.0;
+}
+
+public machine tick(
+    actor: @mutable Actor,
+    scene: @mutable |nodes|::NodeArena,
+    dt: f32
+)
+    terminates?
+{
+    let stone: u64 = actor.statue.index;
+    transition actor.active && dt > 0.0 && stone > 0 && stone < scene.nodes.length {
+        true -> {
+            actor.elapsed = actor.elapsed + dt;
+            transition actor.elapsed < |mirror|::RESTORE_AT {
+                true -> {
+                    let angle: f32 = |mirror|::tilt(actor.elapsed);
+                    let radians: f64 = |floats|::F64::from_f32(angle) * 0.017453292519943295f64;
+                    let sine: f32 = |floats|::F32::from_f64(|math|::sin(radians));
+                    let cosine: f32 = |floats|::F32::from_f64(|math|::cos(radians));
+                    let x: f32 = actor.anchor.x - actor.x * 0.5;
+                    let y: f32 = actor.anchor.y - actor.y * 0.5;
+                    scene.nodes[stone].rotation_deg = angle;
+                    scene.nodes[stone].position.x = actor.x * 0.5 + x * cosine - y * sine;
+                    scene.nodes[stone].position.y = actor.y * 0.5 + x * sine + y * cosine;
+                },
+                false -> {
+                    actor.cured = true;
+                    scene.nodes[stone].opacity = 0;
+                    let age: f32 = actor.elapsed - |mirror|::RESTORE_AT;
+                    match age < |shards|::DURATION || age - dt <= |shards|::DURATION {
+                        true -> |shards|::pose(@actor.particles, scene, age),
+                        false -> {}
+                    };
+                    let speech: u64 = actor.bubble.index;
+                    match speech > 0 && speech < scene.nodes.length {
+                        true -> {
+                            scene.nodes[speech].opacity = match actor.elapsed >= SPEAK_AT && actor.elapsed < SPEAK_AT + SPEECH_DURATION {
+                                true -> 255,
+                                false -> 0
+                            };
+                        },
+                        false -> {}
+                    };
+                    actor.active = actor.elapsed < SPEAK_AT + SPEECH_DURATION;
+                }
+            }
+        },
+        false -> {}
+    }
+}
+
+public machine opacity(
+    actor: @Actor
+) -> u8 {
+    let alpha: u8 in |numeric|::Saturating = |floats|::U8::from_f32(255.0 * (1.0 - actor.fade / FADE_DURATION));
+    match {
+        !actor.cured || actor.fade >= FADE_DURATION -> 0,
+        _ -> alpha as - |numeric|::Saturating
+    }
+}
+
+public machine patrol(
+    actor: @mutable Actor,
+    movement: @mutable |pacing|::Patrol,
+    scene: @mutable |nodes|::NodeArena,
+    dt: f32
+)
+    terminates?
+{
+    let root: u64 = movement.root.index;
+    transition {
+        !actor.cured || root == 0 || root >= scene.nodes.length || actor.fade >= FADE_DURATION -> {},
+        actor.exit_x > 0.0 && actor.elapsed < SPEAK_AT -> {},
+        actor.exit_x > 0.0 && root < scene.nodes.length -> {
+            let accelerated: f32 = actor.speed + dt * RUN_ACCELERATION;
+            actor.speed = match accelerated < RUN_SPEED {
+                true -> accelerated,
+                false -> RUN_SPEED
+            };
+            actor.speed = actor.speed * HORIZONTAL_DAMPENING;
+            let next: f32 = movement.x + actor.speed * dt;
+            movement.left = false;
+            movement.walking = next < actor.exit_x;
+            movement.x = match movement.walking {
+                true -> next,
+                false -> actor.exit_x
+            };
+            scene.nodes[root].position.x = movement.x * 0.5;
+            match !movement.walking {
+                true -> {
+                    actor.fade = actor.fade + dt;
+                },
+                false -> {}
+            };
+        },
+        movement.radius > 0.0 -> |pacing|::pace(movement, scene, dt),
+        _ -> {}
+    }
+}

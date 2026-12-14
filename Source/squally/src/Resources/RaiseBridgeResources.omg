@@ -1,0 +1,235 @@
+use src/Resources/MapLoader.omg as loader;
+use src/Resources/drawing.omg;
+use src/Resources/tmx.omg;
+use src/Resources/xml.omg;
+use src/Resources/motion.omg;
+use src/Scenes/Platformer/Quests/UnderflowRuins/CureTown/RaiseBridge.omg as bridge;
+use src/Resources/WellResources.omg as well;
+use src/Resources/overlays.omg;
+use src/forest.omg;
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {squally_engine}/src/animation.omg;
+use {squally_engine}/src/rendering/sprites.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/authority/presentation_authority.omg as presentation;
+use {omega}/language/core/authority/filesystem_authority.omg as fs;
+
+public machine load(
+    resources: @mutable |loader|::Workspace,
+    level: @mutable |forest|::Level,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32]
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    transition resolve(@mutable level.raise_bridge, @resources.scene, @level.scene, 1) && resident(resources, level, arena, pool) {
+        true -> {
+            let talk: bool = |drawing|::hint(@mutable resources.canvas, "V   Talk to Ajax");
+            level.raise_bridge.hint = |loader|::finish_image(resources, arena, pool, talk);
+            let painted: bool = objective(@mutable resources.canvas);
+            level.raise_bridge.objective = |loader|::finish_image(resources, arena, pool, painted);
+            transition {
+                _ ->
+                    (level.raise_bridge.objective.index > 0 && level.raise_bridge.hint.index > 0 && dialogue(
+                        resources,
+                        @mutable level.raise_bridge,
+                        arena,
+                        pool,
+                        |bridge|::REMAINING_TOWNSPEOPLE
+                    ))
+            }
+        },
+        false -> false
+    }
+}
+
+public machine resolve(
+    quest: @mutable |bridge|::State,
+    map: @|tmx|::Map,
+    scene: @|nodes|::NodeArena,
+    index: u64
+) -> bool
+    terminates?
+{
+    transition {
+        index > map.count -> quest.count == quest.spans.length,
+        index < map.objects.length -> {
+            let object: |tmx|::Object = map.objects[index];
+            transition {
+                !|tmx|::has(map, object, "bridge-group", "raise-bridge") -> resolve(quest, map, scene, index + 1),
+                |tmx|::named(map, object, "wood") && |tmx|::contains (map, object, "components", "bridge") && bind(quest, map, scene, object) ->
+                    resolve(quest, map, scene, index + 1),
+                _ -> false
+            }
+        },
+        _ -> false
+    }
+}
+
+machine bind(
+    quest: @mutable |bridge|::State,
+    map: @|tmx|::Map,
+    scene: @|nodes|::NodeArena,
+    object: |tmx|::Object
+) -> bool
+    terminates?
+{
+    let index: u64 = |motion|::quantize(|xml|::value(@map.bytes[..], |tmx|::prop(map, object, "bridge-index"), -1.0));
+    let speed: f32 = |floats|::F32::from_f64(|xml|::value(@map.bytes[..], |tmx|::prop(map, object, "bridge-speed"), 0.25));
+    let delta: f32 = |floats|::F32::from_f64(|xml|::value(@map.bytes[..], |tmx|::prop(map, object, "bridge-delta"), -512.0));
+    let center: |nodes|::Vec3 = |nodes|::Vec3 {
+        x: |floats|::F32::from_f64(|tmx|::center(object)) * 0.5,
+        y: |floats|::F32::from_f64(|tmx|::anchor(map, object)) * 0.5,
+        z: |floats|::F32::from_f64(object.z) * 0.5
+    };
+    let node: |nodes|::NodeHandle = find_piece(scene, center, scene.count);
+    |bridge|::bind(quest, scene, index, node, delta, speed * (|floats|::F32::from_u64(index) + 0.5))
+}
+
+// Match each terrain sprite on its own depth plane. Map coordinates
+// are rounded to whole units before conversion to half-scale nodes.
+machine find_piece(
+    scene: @|nodes|::NodeArena,
+    center: |nodes|::Vec3,
+    index: u64
+) -> |nodes|::NodeHandle
+    terminates?
+{
+    transition index > 0 && index < scene.nodes.length {
+        true -> {
+            let point: |nodes|::Vec3 = scene.nodes[index].position;
+            transition {
+                point.z == center.z && point.x >= center.x - 0.5 && point.x <= center.x + 0.5 && point.y >= center.y - 0.5 && point.y <= center.y + 0.5 ->
+                    |nodes|::NodeHandle { index: index },
+                _ -> find_piece(scene, center, index - 1)
+            }
+        },
+        false -> |nodes|::NodeHandle { index: 0 }
+    }
+}
+
+machine resident(
+    resources: @mutable |loader|::Workspace,
+    level: @mutable |forest|::Level,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32]
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let actor: u64 = |tmx|::find(@resources.scene, "ajax", "");
+    let slot: u64 = level.resident_count;
+    transition actor > 0 && actor < resources.scene.objects.length && slot < level.residents.length {
+        true -> {
+            let object: |tmx|::Object = resources.scene.objects[actor];
+            let pacing: bool = |tmx|::contains (@resources.scene, object, "components", "pacing");
+            let radius: f64 = match pacing {
+                true -> |xml|::value(@resources.scene.bytes[..], |tmx|::prop(@resources.scene, object, "travel-distance"), 0.0),
+                false -> 0.0
+            };
+            let home: f32 = |floats|::F32::from_f64(|tmx|::center(object));
+            mutable root: |nodes|::Node;
+            root.position.x = home * 0.5;
+            root.position.y = |floats|::F32::from_f64(resources.scene.height - object.y - object.height) * 0.5;
+            root.position.z = |floats|::F32::from_f64(object.z) * 0.5;
+            let anchor: |nodes|::NodeHandle = |nodes|::insert(@mutable level.scene, root);
+            level.residents[slot].patrol.root = anchor;
+            level.residents[slot].patrol.home = home;
+            level.residents[slot].patrol.radius = |floats|::F32::from_f64(radius);
+            level.residents[slot].patrol.limit = level.width - 64.0;
+            level.residents[slot].flipped = |tmx|::has(@resources.scene, object, "flip-x", "true");
+            level.residents[slot].playback.appearance.scale = 0.5;
+            transition anchor.index > 0 && pacing && radius > 0.0 && |tmx|::has(@resources.scene, object, "quest", "raise-bridge") && |tmx|::typed(
+                    @resources.scene,
+                    object,
+                    "entity"
+                ) && |motion|::load(
+                    @mutable resources.motion,
+                    @mutable level.residents[slot].rig,
+                    arena,
+                    pool,
+                    @mutable resources.canvas,
+                    "Entities/Npcs/UnderflowRuins/Ajax/",
+                    |motion|::AnimationProfile::Walking,
+                    "Idle",
+                    false
+                ) && |animation|::bind_parts(@level.residents[slot].rig, @mutable level.scene, @mutable level.residents[slot].playback, anchor, false) {
+                true -> {
+                    level.resident_count = slot + 1;
+                    level.raise_bridge.root = anchor;
+                    level.raise_bridge.resident = slot + 1;
+                    level.raise_bridge.x = home;
+                    level.raise_bridge.y = root.position.y * 2.0;
+                    transition {
+                        _ -> root.position.y > 0.0
+                    }
+                },
+                false -> false
+            }
+        },
+        false -> false
+    }
+}
+
+machine objective(
+    canvas: @mutable |drawing|::Canvas
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let length: u64 = |drawing|::english(canvas, "Objectives/UnderflowRuins/UR_FindMineEntrance.json");
+    mutable line: [u8; 128];
+    transition length > 0 && length <= line.length && |drawing|::insert(@mutable line[..], @canvas.json[0..length], 0, 0) {
+        true -> |overlays|::objective(canvas, @line[0..length]),
+        false -> false
+    }
+}
+
+machine dialogue(
+    resources: @mutable |loader|::Workspace,
+    quest: @mutable |bridge|::State,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32],
+    page: u64
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    transition {
+        page > quest.cards.length -> true,
+        page > 0 && page <= quest.cards.length -> {
+            let argument: @[u8] = match page == |bridge|::SPEAK_TO_HERA {
+                true -> "Entities/Names/Npcs/UnderflowRuins/Hera.json",
+                false -> ""
+            };
+            let painted: bool = |well|::localized_card(
+                @mutable resources.canvas,
+                line(page),
+                argument,
+
+                "Entities/Squally/Emblem.png",
+                "Entities/Npcs/UnderflowRuins/Ajax/Emblem.png",
+                "Entities/Names/Npcs/UnderflowRuins/Ajax.json",
+                false
+            );
+            let panel: |sprites|::SpriteHandle = |loader|::finish_image(resources, arena, pool, painted);
+            quest.cards[page - 1] = panel;
+            transition {
+                panel.index > 0 -> dialogue(resources, quest, arena, pool, page + 1),
+                _ -> false
+            }
+        },
+        _ -> false
+    }
+}
+
+machine line(
+    page: u64
+) -> @[u8] {
+    match {
+        page == |bridge|::REMAINING_TOWNSPEOPLE -> "Quests/UnderflowRuins/CureTown/Ajax/Y_RemainingTownspeople.json",
+        page == |bridge|::SPEAK_TO_HERA -> "Quests/UnderflowRuins/CureTown/Ajax/Z_SpeakToHera.json",
+        _ -> "Quests/UnderflowRuins/CureTown/Ajax/M_RaiseBridge.json"
+    }
+}

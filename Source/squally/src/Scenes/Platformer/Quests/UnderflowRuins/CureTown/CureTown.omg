@@ -1,0 +1,263 @@
+use src/Scenes/Platformer/Components/Entities/Petrification/EntityPetrificationBehavior.omg as stone;
+use src/Scenes/Platformer/Components/Entities/Movement/EntityPacingBehavior.omg as pacing;
+use src/Scenes/Platformer/Quests/UnderflowRuins/CureTown/TalkToHera.omg as hera;
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {squally_engine}/src/rendering/sprites.omg;
+
+public const AJAX: u8 = 1;
+public const THOR: u8 = 2;
+public const ATHENA: u8 = 4;
+public const GRIFFIN: u8 = 8;
+public const ARES: u8 = 16;
+public const GERYON: u8 = 32;
+public const ALL: u8 = 63;
+public const THANK_YOU: u64 = 1;
+public const HEADED: u64 = 2;
+public const SKY_CRACK: u64 = 3;
+public const ONLY_WAY: u64 = 4;
+public const BRIDGE: u64 = 5;
+public const BEFORE_YOU_GO: u64 = 6;
+public const PLEASE_CURE: u64 = 7;
+
+public data State {
+    actors: [|stone|::Actor; 3];
+    count: u64;
+    cured: u8;
+    mirror: bool;
+    active: bool;
+    completed: bool;
+    pending: bool;
+    page: u64;
+    prompt: |sprites|::SpriteHandle;
+    remaining_cards: [|sprites|::SpriteHandle; 6];
+    cards: [|sprites|::SpriteHandle; 6];
+    return_to_hera: |sprites|::SpriteHandle;
+    cross_bridge: |sprites|::SpriteHandle;
+}
+
+// Derive the remaining count from saved object flags, including a save taken
+// during an unpetrification sequence, instead of incrementing it on dialogue.
+public machine remaining(
+    cured: u8
+) -> u64 {
+    let flags: u64 = cured as u64;
+    6 - (flags & 1) - ((flags >> 1) & 1) - ((flags >> 2) & 1) - ((flags >> 3) & 1) - ((flags >> 4) & 1) - ((flags >> 5) & 1)
+}
+
+public machine reset(
+    quest: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    cured: u8,
+    has_mirror: bool,
+    zeus_done: bool,
+    complete: bool
+)
+    terminates?
+{
+    quest.cured = cured & ALL;
+    quest.mirror = has_mirror;
+    quest.active = zeus_done && !complete;
+    quest.completed = complete;
+    quest.pending = false;
+    quest.page = 0;
+    |stone|::reset(@mutable quest.actors[0], scene, cured);
+    |stone|::reset(@mutable quest.actors[1], scene, cured);
+    |stone|::reset(@mutable quest.actors[2], scene, cured);
+}
+
+public machine tick(
+    quest: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    dt: f32
+)
+    terminates?
+{
+    |stone|::tick(@mutable quest.actors[0], scene, dt);
+    |stone|::tick(@mutable quest.actors[1], scene, dt);
+    |stone|::tick(@mutable quest.actors[2], scene, dt);
+}
+
+machine slot(
+    quest: @State,
+    handle: u64
+) -> u64 {
+    match {
+        handle == 0 -> quest.actors.length,
+        quest.actors[0].resident == handle -> 0,
+        quest.actors[1].resident == handle -> 1,
+        quest.actors[2].resident == handle -> 2,
+        _ -> quest.actors.length
+    }
+}
+
+public machine resident(
+    quest: @State,
+    handle: u64
+) -> bool {
+    slot(quest, handle) < quest.actors.length
+}
+
+public machine patrol(
+    quest: @mutable State,
+    handle: u64,
+    movement: @mutable |pacing|::Patrol,
+    scene: @mutable |nodes|::NodeArena,
+    dt: f32
+)
+    terminates?
+{
+    let index: u64 = slot(quest, handle);
+    transition index < quest.actors.length {
+        true -> |stone|::patrol(@mutable quest.actors[index], movement, scene, dt),
+        false -> {}
+    }
+}
+
+public machine opacity(
+    quest: @State,
+    handle: u64
+) -> u8 {
+    let index: u64 = slot(quest, handle);
+    match index < quest.actors.length {
+        true -> |stone|::opacity(@quest.actors[index]),
+        false -> 255
+    }
+}
+
+machine target(
+    quest: @State,
+    x: f32,
+    y: f32,
+    depth: f32
+) -> u64 {
+    match {
+        !quest.mirror || quest.page != 0 -> quest.actors.length,
+        |stone|::near(@quest.actors[0], x, y, depth) -> 0,
+        |stone|::near(@quest.actors[1], x, y, depth) -> 1,
+        |stone|::near(@quest.actors[2], x, y, depth) -> 2,
+        _ -> quest.actors.length
+    }
+}
+
+machine near_hera(
+    quest: @State,
+    host: @|hera|::State,
+    x: f32,
+    y: f32
+) -> bool {
+    let feet: f32 = y - 176.0;
+    quest.active && quest.page == 0 && host.completed && host.resident > 0 && x >= host.x - 192.0 && x <= host.x + 192.0 && feet >= host.y - 144.0
+        && feet <= host.y + 144.0
+}
+
+public machine interact(
+    quest: @mutable State,
+    host: @|hera|::State,
+    x: f32,
+    y: f32,
+    depth: f32
+) -> bool {
+    let index: u64 = target (quest, x, y, depth);
+    transition {
+        index < quest.actors.length -> {
+            quest.cured = quest.cured | quest.actors[index].flag;
+            quest.pending = true;
+            |stone|::start(@mutable quest.actors[index]);
+            transition {
+                _ -> true
+            }
+        },
+        near_hera(quest, host, x, y) -> {
+            quest.page = match quest.cured == ALL {
+                true -> THANK_YOU,
+                false -> PLEASE_CURE
+            };
+            transition {
+                _ -> true
+            }
+        },
+        _ -> false
+    }
+}
+
+public machine hint(
+    quest: @State,
+    host: @|hera|::State,
+    x: f32,
+    y: f32,
+    depth: f32
+) -> |sprites|::SpriteHandle {
+    match {
+        target (quest, x, y, depth) < quest.actors.length -> quest.prompt,
+        near_hera(quest, host, x, y) -> host.hint,
+        _ -> |sprites|::SpriteHandle { index: 0 }
+    }
+}
+
+public machine panel(
+    quest: @State
+) -> |sprites|::SpriteHandle {
+    let missing: u64 = remaining(quest.cured);
+    match {
+        quest.page == PLEASE_CURE && missing > 0 && missing <= quest.remaining_cards.length -> quest.remaining_cards[missing - 1],
+        quest.page > 0 && quest.page <= quest.cards.length -> quest.cards[quest.page - 1],
+        _ -> |sprites|::SpriteHandle { index: 0 }
+    }
+}
+
+public machine advance(
+    quest: @mutable State
+) {
+    // Hera's repeated FountainRoomKey reward is already held from TalkToHera.
+    transition {
+        quest.page == PLEASE_CURE -> {
+            quest.page = 0;
+        },
+        quest.page == BEFORE_YOU_GO -> {
+            quest.page = 0;
+            quest.active = false;
+            quest.completed = true;
+            quest.pending = true;
+        },
+        quest.page > 0 && quest.page < BEFORE_YOU_GO -> {
+            quest.page = quest.page + 1;
+        },
+        _ -> {}
+    }
+}
+
+public machine hera_patrol(
+    quest: @State,
+    host: @mutable |hera|::State,
+    actor: @mutable |pacing|::Patrol,
+    scene: @mutable |nodes|::NodeArena,
+    player_x: f32,
+    dt: f32
+)
+    terminates?
+{
+    match quest.page > 0 {
+        true -> {
+            actor.walking = false;
+            actor.left = player_x < actor.x;
+            actor.target = actor.x;
+            |hera|::patrol(host, actor, scene, player_x, 0.0);
+        },
+        false -> |hera|::patrol(host, actor, scene, player_x, dt)
+    };
+    let ready: u64 = host.turn_in.index;
+    let waiting: u64 = host.incomplete.index;
+    match host.completed && ready > 0 && ready < scene.nodes.length && waiting > 0 && waiting < scene.nodes.length {
+        true -> {
+            scene.nodes[ready].opacity = match quest.active && quest.cured == ALL {
+                true -> 255,
+                false -> 0
+            };
+            scene.nodes[waiting].opacity = match !quest.completed && quest.cured != ALL {
+                true -> 255,
+                false -> 0
+            };
+        },
+        false -> {}
+    };
+}

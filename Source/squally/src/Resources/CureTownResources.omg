@@ -1,0 +1,491 @@
+use src/Resources/MapLoader.omg as loader;
+use src/Resources/drawing.omg;
+use src/Resources/overlays.omg;
+use src/Resources/SeaRoute.omg as sea;
+use src/Resources/tmx.omg;
+use src/Resources/xml.omg;
+use src/Resources/motion.omg;
+use src/Resources/HeraResources.omg as hera;
+use src/Resources/ObtainMirrorResources.omg as mirror;
+use src/Scenes/Platformer/Quests/UnderflowRuins/CureTown/CureTown.omg as cure;
+use src/Scenes/Platformer/Components/Entities/Petrification/EntityPetrificationBehavior.omg as stone;
+use src/Scenes/Platformer/Components/Entities/Petrification/GuanoUnpetrifyParticleBehavior.omg as shards;
+use src/forest.omg;
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {squally_engine}/src/animation.omg;
+use {squally_engine}/src/rendering/sprites.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/authority/presentation_authority.omg as presentation;
+use {omega}/language/core/authority/filesystem_authority.omg as fs;
+
+public machine load(
+    resources: @mutable |loader|::Workspace,
+    level: @mutable |forest|::Level,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32]
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let zone: u64 = resources.scene.zone;
+    transition zone == |sea|::HOME_HERA {
+        true -> {
+            let returned: bool = objective(@mutable resources.canvas, "Objectives/UnderflowRuins/UR_ReturnToHera.json");
+            level.cure.return_to_hera = |loader|::finish_image(resources, arena, pool, returned);
+            let bridge: bool = objective(@mutable resources.canvas, "Objectives/UnderflowRuins/UR_CrossBridge.json");
+            level.cure.cross_bridge = |loader|::finish_image(resources, arena, pool, bridge);
+            transition {
+                _ ->
+                    level.hera.resident > 0 && level.cure.return_to_hera.index > 0 && level.cure.cross_bridge.index > 0 && pages(
+                        resources,
+                        @mutable level.cure,
+                        arena,
+                        pool,
+                        1
+                    )
+            }
+        },
+        false -> {
+            let hint: bool = |drawing|::hint(@mutable resources.canvas, "V   Use Medusa's Mirror");
+            level.cure.prompt = |loader|::finish_image(resources, arena, pool, hint);
+            let particle: |sprites|::SpriteHandle = |mirror|::fragment(@mutable resources.canvas, arena, pool);
+            transition {
+                particle.index == 0 || level.cure.prompt.index == 0 -> false,
+                zone == |sea|::ATHENS ->
+                    person(resources, level, arena, pool, particle, |cure|::THOR) && person(resources, level, arena, pool, particle, |cure|::ATHENA)
+                        && person(resources, level, arena, pool, particle, |cure|::AJAX),
+                zone == |sea|::TOWN_ALCH -> person(resources, level, arena, pool, particle, |cure|::GRIFFIN),
+                zone == |sea|::TOWN_INN -> person(resources, level, arena, pool, particle, |cure|::ARES),
+                zone == |sea|::TOWN_SMITH -> person(resources, level, arena, pool, particle, |cure|::GERYON),
+                _ -> false
+            }
+        }
+    }
+}
+
+machine support(
+    map: @|tmx|::Map,
+    actor: |tmx|::Object,
+    index: u64
+) -> f32
+    terminates?
+{
+    transition index <= map.count && index < map.objects.length {
+        true -> {
+            let slab: |tmx|::Object = map.objects[index];
+            let x: f64 = |tmx|::center(actor);
+            transition {
+                slab.z == actor.z && |tmx|::typed(map, slab, "terrain") && (|tmx|::named(map, slab, "ruins-gray-thick") || |tmx|::named(map, slab, "ruins-gray")) && slab.y >= actor.y + actor.height * 0.5 && x >= slab.x && x <= slab.x + slab.width ->
+                    |floats|::F32::from_f64(map.height - slab.y),
+                _ -> support(map, actor, index + 1)
+            }
+        },
+        false -> 0.0
+    }
+}
+
+machine foreground(
+    scene: @|nodes|::NodeArena,
+    depth: f32,
+    index: u64
+) -> |nodes|::NodeHandle
+    terminates?
+{
+    transition {
+        index > scene.count || index >= scene.nodes.length -> |nodes|::NodeHandle { index: 0 },
+        index < scene.nodes.length && scene.nodes[index].sprite.index > 0 && scene.nodes[index].position.z > depth && !scene.nodes[index].render_at_camera ->
+            |nodes|::NodeHandle { index: index },
+        _ -> foreground(scene, depth, index + 1)
+    }
+}
+
+public machine resolve(
+    actor: @mutable |stone|::Actor,
+    map: @|tmx|::Map,
+    flag: u8
+) -> u64
+    terminates?
+{
+    let name: @[u8] = match flag {
+        |cure|::AJAX -> "ajax",
+        |cure|::THOR -> "thor",
+        |cure|::ATHENA -> "athena",
+        |cure|::GRIFFIN -> "griffin",
+        |cure|::ARES -> "ares",
+        |cure|::GERYON -> "geryon",
+        _ -> ""
+    };
+    let index: u64 = |tmx|::find(map, name, "");
+    transition index > 0 && index < map.objects.length && |tmx|::typed(map, map.objects[index], "entity") && |tmx|::contains (
+            map,
+            map.objects[index],
+            "components",
+            "petrified"
+        ) {
+        true -> {
+            let object: |tmx|::Object = map.objects[index];
+            actor.x = |floats|::F32::from_f64(|tmx|::center(object));
+            actor.y = support(map, object, 1);
+            actor.depth = |floats|::F32::from_f64(object.z);
+            actor.flag = flag;
+            let marker: u64 = |tmx|::find(map, "cinematic-marker", "town-exit");
+            transition {
+                actor.y <= 0.0 -> 0,
+                flag != |cure|::AJAX -> index,
+                marker > 0 && marker < map.objects.length -> {
+                    actor.exit_x = |floats|::F32::from_f64(|tmx|::center(map.objects[marker]));
+                    transition {
+                        _ -> index
+                    }
+                },
+                _ -> 0
+            }
+        },
+        false -> 0
+    }
+}
+
+machine person(
+    resources: @mutable |loader|::Workspace,
+    level: @mutable |forest|::Level,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32],
+    particle: |sprites|::SpriteHandle,
+    flag: u8
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let slot: u64 = level.cure.count;
+    let resident: u64 = level.resident_count;
+    transition slot < level.cure.actors.length && resident < level.residents.length {
+        true -> {
+            let index: u64 = resolve(@mutable level.cure.actors[slot], @resources.scene, flag);
+            transition index > 0 && index < resources.scene.objects.length {
+                true -> {
+                    let object: |tmx|::Object = resources.scene.objects[index];
+                    let left: bool = |tmx|::has(@resources.scene, object, "flip-x", "true");
+                    let depth: f32 = level.cure.actors[slot].depth;
+                    let anchor: |nodes|::NodeHandle = foreground(@level.scene, depth * 0.5, 1);
+                    mutable node: |nodes|::Node;
+                    node.position = |nodes|::Vec3 {
+                        x: level.cure.actors[slot].x * 0.5,
+                        y: level.cure.actors[slot].y * 0.5,
+                        z: depth * 0.5
+                    };
+                    let root: |nodes|::NodeHandle = |nodes|::insert(@mutable level.scene, node);
+                    level.cure.actors[slot].resident = resident + 1;
+                    level.residents[resident].patrol.root = root;
+                    level.residents[resident].patrol.home = level.cure.actors[slot].x;
+                    level.residents[resident].patrol.x = level.cure.actors[slot].x;
+                    level.residents[resident].patrol.limit = level.width - 64.0;
+                    level.residents[resident].patrol.radius = |floats|::F32::from_f64(|xml|::value(
+                        @resources.scene.bytes[..],
+                        |tmx|::prop(@resources.scene, object, "travel-distance"),
+                        0.0
+                    ));
+                    level.residents[resident].flipped = left;
+                    level.residents[resident].face_squally = |tmx|::contains (@resources.scene, object, "components", "face-squally");
+                    level.residents[resident].playback.appearance.scale = match flag == |cure|::ARES {
+                        true -> 0.525,
+                        false -> 0.5
+                    };
+                    level.residents[resident].playback.appearance.equipped = true;
+                    transition root.index > 0 && |motion|::load(
+                            @mutable resources.motion,
+                            @mutable level.residents[resident].rig,
+                            arena,
+                            pool,
+                            @mutable resources.canvas,
+                            directory(flag),
+                            |motion|::AnimationProfile::Walking,
+                            "Idle",
+                            false
+                        ) && |animation|::bind_parts(
+                            @level.residents[resident].rig,
+                            @mutable level.scene,
+                            @mutable level.residents[resident].playback,
+                            root,
+                            false
+                        ) && statue(resources, @mutable level.cure.actors[slot], @mutable level.scene, arena, pool, particle, root, left) {
+                        true -> {
+                            let end: u64 = level.scene.count;
+                            match anchor.index > 0 && end >= root.index && root.index > 0 {
+                                true ->
+                                    |nodes|::move_span(@mutable level.scene, |nodes|::HandleSpan { first: root, length: end - root.index + 1 }, anchor, false),
+                                false -> {}
+                            };
+                            level.cure.count = slot + 1;
+                            level.resident_count = resident + 1;
+                            transition {
+                                _ -> true
+                            }
+                        },
+                        false -> false
+                    }
+                },
+                false -> false
+            }
+        },
+        false -> false
+    }
+}
+
+machine statue(
+    resources: @mutable |loader|::Workspace,
+    actor: @mutable |stone|::Actor,
+    scene: @mutable |nodes|::NodeArena,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32],
+    particle: |sprites|::SpriteHandle,
+    root: |nodes|::NodeHandle,
+    left: bool
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let flag: u8 = actor.flag;
+    let dx: f32 = match flag {
+        |cure|::AJAX -> 58.0,
+        |cure|::GRIFFIN -> 40.0,
+        |cure|::GERYON -> 28.0,
+        |cure|::ATHENA -> 30.0,
+        _ -> 34.0
+    };
+    let dy: f32 = match flag {
+        |cure|::GRIFFIN -> -2.0,
+        |cure|::GERYON -> -4.0,
+        |cure|::ATHENA -> -7.0,
+        |cure|::THOR -> -6.0,
+        _ -> 0.0
+    };
+    let offset: f32 = match left {
+        true -> -dx,
+        false -> dx
+    };
+    let drawn: bool = |drawing|::decor(@mutable resources.canvas, stone_path(flag));
+    let height: f32 = |floats|::F32::from_u32(resources.canvas.height);
+    mutable statue_node: |nodes|::Node;
+    statue_node.sprite = |loader|::finish_image(resources, arena, pool, drawn);
+    statue_node.flip_x = left;
+    statue_node.opacity = 255;
+    actor.anchor = |nodes|::Vec3 {
+        x: (actor.x + offset) * 0.5,
+        y: (actor.y + dy + height) * 0.5,
+        z: actor.depth * 0.5
+    };
+    statue_node.position = actor.anchor;
+    actor.statue = |nodes|::insert(scene, statue_node);
+    let spoken: bool = speech(@mutable resources.canvas, speech_path(flag));
+    mutable bubble: |nodes|::Node;
+    bubble.sprite = |loader|::finish_image(resources, arena, pool, spoken);
+    bubble.parent = root;
+    bubble.position.y = 124.0;
+    actor.bubble = |nodes|::insert(scene, bubble);
+    actor.particles.origin = |nodes|::Vec3 {
+        x: actor.x * 0.5,
+        y: (actor.y + 144.0) * 0.5,
+        z: actor.depth * 0.5
+    };
+    transition {
+        _ ->
+            actor.statue.index > 0 && actor.bubble.index > 0 && statue_node.sprite.index > 0 && bubble.sprite.index > 0 && |shards|::bind(
+                @mutable actor.particles,
+                scene,
+                particle
+            )
+    }
+}
+
+machine directory(
+    flag: u8
+) -> @[u8] {
+    match flag {
+        |cure|::AJAX -> "Entities/Npcs/UnderflowRuins/Ajax/",
+        |cure|::THOR -> "Entities/Npcs/UnderflowRuins/Thor/",
+        |cure|::ATHENA -> "Entities/Npcs/UnderflowRuins/Athena/",
+        |cure|::GRIFFIN -> "Entities/Npcs/UnderflowRuins/Griffin/",
+        |cure|::ARES -> "Entities/Npcs/UnderflowRuins/Ares/",
+        |cure|::GERYON -> "Entities/Npcs/UnderflowRuins/Geryon/",
+        _ -> ""
+    }
+}
+
+machine stone_path(
+    flag: u8
+) -> @[u8] {
+    match flag {
+        |cure|::AJAX -> "Entities/Npcs/UnderflowRuins/Ajax/Petrified.png",
+        |cure|::THOR -> "Entities/Npcs/UnderflowRuins/Thor/Petrified.png",
+        |cure|::ATHENA -> "Entities/Npcs/UnderflowRuins/Athena/Petrified.png",
+        |cure|::GRIFFIN -> "Entities/Npcs/UnderflowRuins/Griffin/Petrified.png",
+        |cure|::ARES -> "Entities/Npcs/UnderflowRuins/Ares/Petrified.png",
+        |cure|::GERYON -> "Entities/Npcs/UnderflowRuins/Geryon/Petrified.png",
+        _ -> ""
+    }
+}
+
+machine speech_path(
+    flag: u8
+) -> @[u8] {
+    match flag {
+        |cure|::AJAX -> "Quests/UnderflowRuins/CureTown/Townspeople/ThankYou.json",
+        |cure|::THOR -> "Quests/UnderflowRuins/CureTown/Townspeople/ImAlive.json",
+        |cure|::ATHENA -> "Quests/UnderflowRuins/CureTown/Townspeople/ImFree.json",
+        |cure|::GRIFFIN -> "Quests/UnderflowRuins/CureTown/Townspeople/InYourDebt.json",
+        |cure|::ARES -> "Quests/UnderflowRuins/CureTown/Townspeople/Hooray.json",
+        |cure|::GERYON -> "Quests/UnderflowRuins/CureTown/Townspeople/BehindOnShipments.json",
+        _ -> ""
+    }
+}
+
+machine speech(
+    canvas: @mutable |drawing|::Canvas,
+    path: @[u8]
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let length: u64 = |drawing|::english(canvas, path);
+    mutable line: [u8; 128];
+    transition length > 0 && length <= line.length && |drawing|::insert(@mutable line[..], @canvas.json[0..length], 0, 0) {
+        true -> {
+            let width: u32 = match length > 25 {
+                true -> 310,
+                false -> 190
+            };
+            let height: u32 = match length > 25 {
+                true -> 60,
+                false -> 38
+            };
+            let w: f32 = |floats|::F32::from_u32(width);
+            transition {
+                _ ->
+                    |drawing|::begin(canvas, width, height, 0xEA181328) && |drawing|::text(
+                        canvas.context,
+                        @line[0..length],
+                        "Segoe UI",
+                        16.0,
+                        0,
+                        0xFFFFFFFF,
+                        8.0,
+                        8.0,
+                        w - 16.0,
+                        48.0,
+                        1
+                    )
+            }
+        },
+        false -> false
+    }
+}
+
+machine objective(
+    canvas: @mutable |drawing|::Canvas,
+    path: @[u8]
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let length: u64 = |drawing|::english(canvas, path);
+    mutable text: [u8; 128];
+    transition length > 0 && length <= 128 && |drawing|::insert(@mutable text[..], @canvas.json[0..length], 0, 0) {
+        true -> |overlays|::objective(canvas, @text[0..length]),
+        false -> false
+    }
+}
+
+machine line(
+    page: u64
+) -> @[u8] {
+    match page {
+        |cure|::THANK_YOU -> "Quests/UnderflowRuins/CureTown/Hera/R_ThankYou.json",
+        |cure|::HEADED -> "Quests/UnderflowRuins/CureTown/Hera/S_WhereAreYouHeaded.json",
+        |cure|::SKY_CRACK -> "Quests/UnderflowRuins/CureTown/Hera/T_SkyCrack.json",
+        |cure|::ONLY_WAY -> "Quests/UnderflowRuins/CureTown/Hera/U_OnlyWay.json",
+        |cure|::BRIDGE -> "Quests/UnderflowRuins/CureTown/Hera/V_Bridge.json",
+        |cure|::BEFORE_YOU_GO -> "Quests/UnderflowRuins/CureTown/Hera/W_BeforeYouGo.json",
+        _ -> "Quests/UnderflowRuins/CureTown/Hera/Q_PleaseCure.json"
+    }
+}
+
+machine pages(
+    resources: @mutable |loader|::Workspace,
+    quest: @mutable |cure|::State,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32],
+    page: u64
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    transition {
+        page > quest.cards.length -> true,
+        page > 0 && page <= quest.cards.length && page <= quest.remaining_cards.length -> {
+            let painted: bool = dialogue(@mutable resources.canvas, page, 0);
+            let card: |sprites|::SpriteHandle = |loader|::finish_image(resources, arena, pool, painted);
+            quest.cards[page - 1] = card;
+            let requested: bool = dialogue(@mutable resources.canvas, |cure|::PLEASE_CURE, page);
+            let count: |sprites|::SpriteHandle = |loader|::finish_image(resources, arena, pool, requested);
+            quest.remaining_cards[page - 1] = count;
+            transition {
+                card.index > 0 && count.index > 0 -> pages(resources, quest, arena, pool, page + 1),
+                _ -> false
+            }
+        },
+        _ -> false
+    }
+}
+
+machine dialogue(
+    canvas: @mutable |drawing|::Canvas,
+    page: u64,
+    missing: u64
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    mutable argument: [u8; 128];
+    let size: u64 = match {
+        missing > 0 && missing <= 6 -> {
+            argument[0] = 48 + (missing as u8);
+            1
+        },
+        page == |cure|::ONLY_WAY -> {
+            let length: u64 = |drawing|::english(canvas, "MapNames/UnderflowRuins/PyramidPass.json");
+            match length > 0 && length <= 128 && |drawing|::insert(@mutable argument[..], @canvas.json[0..length], 0, 0) {
+                true -> length,
+                false -> 129
+            }
+        },
+        _ -> 0
+    };
+    let length: u64 = |drawing|::english(canvas, line(page));
+    transition length > 0 && length <= canvas.json.length && size <= 128 {
+        true -> {
+            mutable text: [u8; 512];
+            let written: u64 = |drawing|::substitute(@mutable text[..], @canvas.json[0..length], @argument[0..size], 0, 0);
+            let scrappy: bool = page == |cure|::SKY_CRACK;
+            let portrait: @[u8] = match scrappy {
+                true -> "Entities/Helpers/EndianForest/Scrappy/Emblem.png",
+                false -> "Entities/Squally/Emblem.png"
+            };
+            let speaker: @[u8] = match scrappy {
+                true -> "Entities/Names/Helpers/EndianForest/Scrappy.json",
+                false -> "Entities/Names/Npcs/UnderflowRuins/Hera.json"
+            };
+            transition {
+                _ ->
+                    written > 0 && written <= 512 && |hera|::card(
+                        canvas,
+                        @text[0..written],
+                        portrait,
+                        "Entities/Npcs/UnderflowRuins/Hera/Emblem.png",
+                        speaker,
+                        scrappy
+                    )
+            }
+        },
+        false -> false
+    }
+}
