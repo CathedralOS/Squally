@@ -17,7 +17,6 @@ use src/Scenes/Platformer/Inventory/Items/Misc/Keys/UnderflowRuins/FountainRoomK
 use src/Resources/RuinsRoute.omg as ruins;
 use src/Resources/tmx.omg;
 use src/Resources/xml.omg;
-use src/Resources/motion.omg;
 use src/Resources/Shoreline.omg as coast;
 use {omega}/language/core/float/float_operations.omg as floats;
 use {squally_engine}/src/rendering/sprites.omg;
@@ -84,15 +83,6 @@ public data CameraControl {
     zoom: f32;
 }
 
-public data Door {
-    destination: u16;
-    left: f32;
-    right: f32;
-    bottom: f32;
-    top: f32;
-    prompt: |sprites|::SpriteHandle;
-}
-
 public data Passage {
     fountain: |locked|::LockedPortal;
     cistern: |cistern|::Channel;
@@ -129,84 +119,6 @@ public data Passage {
     bridge_prompt: |sprites|::SpriteHandle;
     west: f32;
     east: f32;
-    street: u16;
-    ship: u16;
-    captain: u16;
-    hull: u16;
-    edge: Door;
-    cabin: Door;
-    hold: Door;
-}
-
-machine marker(
-    map: @|tmx|::Map,
-    name: @[u8],
-    index: u64
-) -> u16
-    terminates?
-{
-    transition index <= map.count && index < map.objects.length {
-        true -> {
-            let object: |tmx|::Object = map.objects[index];
-            transition {
-                (|tmx|::named(map, object, "spawn") || |tmx|::named(map, object, "spawn-wood-door")) && |tmx|::has(map, object, "transition", name) -> {
-                    let x: u64 = |motion|::quantize(|tmx|::center(object));
-                    transition {
-                        x >= 64 && x < 65536 && |tmx|::center(object) <= map.width - 64.0 -> (x as u16),
-                        _ -> 0
-                    }
-                },
-                _ -> marker(map, name, index + 1)
-            }
-        },
-        false -> 0
-    }
-}
-
-machine bind_door(
-    door: @mutable Door,
-    map: @|tmx|::Map,
-    kind: @[u8],
-    path: @[u8],
-    name: @[u8],
-    destination: u64,
-    index: u64
-) -> bool
-    terminates?
-{
-    transition index <= map.count && index < map.objects.length && destination < 65536 {
-        true -> {
-            let object: |tmx|::Object = map.objects[index];
-            transition {
-                |tmx|::named(map, object, kind) && |tmx|::has(map, object, "map", path) && |tmx|::has(map, object, "transition", name) -> {
-                    door.destination = destination as u16;
-                    // Town_Main is clipped at the walkable lip before the eastern edge trigger.
-                    let left: f64 = match map.zone == EAST_STREET && object.x > map.width - 64.0 {
-                        true -> map.width - 64.0,
-                        false -> object.x
-                    };
-                    // TempleDoor uses a 192-unit interaction area inside the 432-unit artwork.
-                    match |tmx|::named(map, object, "temple-door") {
-                        true -> {
-                            door.left = |floats|::F32::from_f64(|tmx|::center(object) - 96.0);
-                            door.right = |floats|::F32::from_f64(|tmx|::center(object) + 96.0);
-                        },
-                        false -> {
-                            door.left = |floats|::F32::from_f64(left);
-                            door.right = |floats|::F32::from_f64(object.x + object.width);
-                        }
-                    };
-                    door.bottom = |floats|::F32::from_f64(map.height - object.y - object.height);
-                    door.top = |floats|::F32::from_f64(map.height - object.y);
-                    transition {
-                        _ -> (door.right > door.left && door.top > door.bottom)
-                    }
-                },
-                _ -> bind_door(door, map, kind, path, name, destination, index + 1)
-            }
-        },
-        false -> false
-    }
 }
 
 machine bridge_approach(
@@ -218,7 +130,7 @@ machine bridge_approach(
     let wall: u64 = |tmx|::find(map, "solid", "");
     transition wall > 0 && wall < map.objects.length {
         true -> {
-            let gate: |portal|::Handle = quest_portal(@route.navigation.portals, "", "raise-bridge", 0);
+            let gate: |portal|::Handle = event_gate(@route.navigation.portals, "raise-bridge", 0);
             route.bridge_gate = gate;
             route.east = |floats|::F32::from_f64(map.objects[wall].x);
             transition {
@@ -402,9 +314,8 @@ public machine enter_lane(
 
 // The quest owns the lock state. Travel still uses the destination and
 // transition on the same TMX object as every other portal.
-machine quest_portal(
+machine event_gate(
     arena: @|portal|::Arena,
-    tag: @[u8],
     event: @[u8],
     index: u64
 ) -> |portal|::Handle
@@ -413,9 +324,8 @@ machine quest_portal(
     let handle: |portal|::Handle = |portal|::at(arena, index);
     transition {
         index >= arena.count || index >= arena.portals.length -> handle,
-        tag.length > 0 && |portal|::tag(arena, handle) == tag -> handle,
         event.length > 0 && |portal|::listen_event(arena, handle) == event -> handle,
-        _ -> quest_portal(arena, tag, event, index + 1)
+        _ -> event_gate(arena, event, index + 1)
     }
 }
 
@@ -462,9 +372,7 @@ machine sync_gate(
     };
 }
 
-// Cleopatra's exit in Zone_1_4 is an edge portal without a tag.
-// The west edge remains available before the gauntlet.
-machine colosseum_exit(
+machine right_edge(
     arena: @|portal|::Arena,
     index: u64
 ) -> |portal|::Handle
@@ -474,7 +382,33 @@ machine colosseum_exit(
     transition {
         index >= arena.count || index >= arena.portals.length -> handle,
         arena.portals[index].edge && arena.portals[index].direction == |portal|::RIGHT -> handle,
-        _ -> colosseum_exit(arena, index + 1)
+        _ -> right_edge(arena, index + 1)
+    }
+}
+
+// The upper town street is cropped to its walkable terrain. Keep the
+// edge portal touching that boundary when its entire box lies beyond it.
+machine fit_street_exit(
+    arena: @mutable |portal|::Arena,
+    width: f32
+) -> bool
+    terminates?
+{
+    let edge: |portal|::Handle = right_edge(arena, 0);
+    transition |portal|::valid(arena, edge) && edge.index < arena.portals.length {
+        true -> {
+            let half_width: f32 = arena.portals[edge.index].width * 0.5;
+            match arena.portals[edge.index].x - half_width > width {
+                true -> {
+                    arena.portals[edge.index].x = width + half_width;
+                },
+                false -> {}
+            };
+            transition {
+                _ -> true
+            }
+        },
+        false -> false
     }
 }
 
@@ -636,38 +570,11 @@ public machine resolve(
     route.zone = map.zone;
     transition {
         |platformer_map|::registered(map.zone) && !|platformer_map|::load(@mutable route.navigation, map) -> false,
-        map.zone == EAST_STREET -> {
-            route.street = marker(map, "docks", 1);
-            transition {
-                _ -> (route.street != 0 && bind_door(@mutable route.edge, map, "edge-portal", "EndianForest/Town_Docks", "main", ELBRIDGE, 1))
-            }
-        },
-        map.zone == ELBRIDGE -> {
-            route.street = marker(map, "main", 1);
-            route.ship = marker(map, "ship", 1);
-            let dock: f32 = |floats|::F32::from_u16(route.ship);
-            transition {
-                _ ->
-                    (route.street != 0 && route.ship != 0 && walls(route, map, dock, 1) && bind_door(
-                        @mutable route.edge,
-                        map,
-                        "edge-portal",
-                        "EndianForest/Town_Main",
-                        "docks",
-                        EAST_STREET,
-                        1
-                    ))
-            }
-        },
-        map.zone == RUINS -> {
-            route.ship = marker(map, "ship", 1);
-            transition {
-                _ -> (route.ship != 0 && |coast|::resolve_docks(@mutable route.shore, map) && select_layer(route, false))
-            }
-        },
+        map.zone == EAST_STREET -> fit_street_exit(@mutable route.navigation.portals, |floats|::F32::from_f64(map.width)),
+        map.zone == RUINS -> |coast|::resolve_docks(@mutable route.shore, map) && select_layer(route, false),
         map.zone == SHORELINE -> |coast|::resolve(@mutable route.shore, map) && select_layer(route, false),
         map.zone == HOME_APHRODITE -> {
-            let gate: |portal|::Handle = quest_portal(@route.navigation.portals, "exit-door", "", 0);
+            let gate: |portal|::Handle = |portal|::tagged(@route.navigation.portals, "exit-door", 0);
             route.aphrodite_gate = gate;
             |portal|::lock(@mutable route.navigation.portals, gate);
             transition {
@@ -675,7 +582,7 @@ public machine resolve(
             }
         },
         map.zone == ZONE_1_0 -> |ruins|::resolve(@mutable route.ruins, map) && select_ruins(route, |ruins|::MAIN),
-        map.zone == ZONE_1_1 -> {
+        map.zone == ELBRIDGE || map.zone == ZONE_1_1 -> {
             let spawn_x: f32 = route.navigation.default_spawn.x;
             transition {
                 _ -> walls(route, map, spawn_x, 1)
@@ -695,7 +602,7 @@ public machine resolve(
             |mines|::resolve(@mutable route.mine, @mutable route.ruins, map) && select_ruins(route, |mines|::FRONT) && (map.zone != MINES_1_0
                 || bind_screaming_gate(route, 0)),
         map.zone == ZONE_3_8 -> {
-            let gate: |portal|::Handle = quest_portal(@route.navigation.portals, "exit-portal", "", 0);
+            let gate: |portal|::Handle = |portal|::tagged(@route.navigation.portals, "exit-portal", 0);
             route.osiris_gate = gate;
             |portal|::lock(@mutable route.navigation.portals, gate);
             transition {
@@ -711,7 +618,7 @@ public machine resolve(
         map.zone == ZONE_3_3 || map.zone == ZONE_3_7 ->
             |temple_route|::wing(@mutable route.ruins, map, map.zone == ZONE_3_3) && select_ruins(route, |temple_route|::FRONT),
         map.zone == ZONE_3_2 -> {
-            let gate: |portal|::Handle = quest_portal(@route.navigation.portals, "tomb-door", "", 0);
+            let gate: |portal|::Handle = |portal|::tagged(@route.navigation.portals, "tomb-door", 0);
             route.tomb_gate = gate;
             |portal|::lock(@mutable route.navigation.portals, gate);
             transition {
@@ -725,7 +632,7 @@ public machine resolve(
         map.zone == ZONE_3_5 -> |temple_route|::pass(@mutable route.ruins, map) && select_ruins(route, |temple_route|::WALKWAY),
         map.zone == ZONE_2_6 -> |junction|::water_column(@mutable route.cistern, map),
         map.zone == ZONE_2_5 -> {
-            let gate: |portal|::Handle = quest_portal(@route.navigation.portals, "", "medusa-dead", 0);
+            let gate: |portal|::Handle = event_gate(@route.navigation.portals, "medusa-dead", 0);
             route.medusa_gate = gate;
             transition {
                 _ -> (|portal|::valid(@route.navigation.portals, gate) && |junction|::sanctum(@mutable route.cistern, map))
@@ -734,7 +641,7 @@ public machine resolve(
         map.zone == ZONE_2_2 -> (|junction|::resolve(@mutable route.junction, @mutable route.ruins, map) && select_ruins(route, |junction|::MIDDLE)),
         map.zone == ZONE_2_1 -> flooded_gallery(route, map),
         map.zone == ZONE_2_0 -> {
-            let rope: |portal|::Handle = quest_portal(@route.navigation.portals, "rope-portal", "", 0);
+            let rope: |portal|::Handle = |portal|::tagged(@route.navigation.portals, "rope-portal", 0);
             route.rope_portal = rope;
             |portal|::set_disabled(@mutable route.navigation.portals, rope, true);
             let bound: bool = |cistern|::resolve(@mutable route.cistern, map);
@@ -750,7 +657,7 @@ public machine resolve(
                 |fountain_key|::identifier()
             ),
         map.zone == ZONE_1_4 -> {
-            let gate: |portal|::Handle = colosseum_exit(@route.navigation.portals, 0);
+            let gate: |portal|::Handle = right_edge(@route.navigation.portals, 0);
             route.colosseum_gate = gate;
             |portal|::lock(@mutable route.navigation.portals, gate);
             transition {
@@ -759,59 +666,7 @@ public machine resolve(
         },
         map.zone == ZONE_1_3 -> |ruins|::galleries(@mutable route.ruins, map) && select_ruins(route, |ruins|::PYRAMID_FRONT),
         map.zone == ZONE_1_2 -> |ruins|::pyramid(@mutable route.ruins, map) && select_ruins(route, |ruins|::PYRAMID_FRONT),
-        map.zone == DECK -> {
-            route.ship = marker(map, "ship", 1);
-            route.captain = marker(map, "captain", 1);
-            route.hull = marker(map, "hull", 1);
-            transition {
-                _ ->
-                    (route.ship != 0 && route.captain != 0 && route.hull != 0 && bind_door(
-                        @mutable route.cabin,
-                        map,
-                        "portal",
-                        "EndianForest/Ship_Captain",
-                        "captain",
-                        CAPTAIN,
-                        1
-                    ) && bind_door(@mutable route.hold, map, "portal", "EndianForest/Ship_Hull", "hull", HULL, 1))
-            }
-        },
-        map.zone == CAPTAIN -> {
-            route.captain = marker(map, "captain", 1);
-            transition {
-                _ -> (route.captain != 0 && bind_door(@mutable route.cabin, map, "portal", "EndianForest/Ship_Main", "captain", DECK, 1))
-            }
-        },
-        map.zone == HULL -> {
-            route.hull = marker(map, "hull", 1);
-            transition {
-                _ -> (route.hull != 0 && bind_door(@mutable route.hold, map, "portal", "EndianForest/Ship_Main", "hull", DECK, 1))
-            }
-        },
         _ -> true
-    }
-}
-
-public machine near(
-    door: @Door,
-    x: f32,
-    y: f32
-) -> bool {
-    door.destination != 0 && x >= door.left && x <= door.right && y >= door.bottom && y <= door.top
-}
-
-public machine arrival(
-    route: @Passage,
-    from: u64,
-    to: u64
-) -> u16 {
-    match {
-        (from == EAST_STREET && to == ELBRIDGE) || (from == ELBRIDGE && to == EAST_STREET) -> route.street,
-        (from == DECK && to == CAPTAIN) || (from == CAPTAIN && to == DECK) -> route.captain,
-        (from == DECK && to == HULL) || (from == HULL && to == DECK) -> route.hull,
-        (from == ELBRIDGE || from == RUINS) && to == DECK -> route.ship,
-        from == CAPTAIN && (to == ELBRIDGE || to == RUINS) -> route.ship,
-        _ -> 0
     }
 }
 
@@ -1029,20 +884,6 @@ public machine present_key(
             }
         },
         false -> false
-    }
-}
-
-public machine edge_exit(
-    route: @Passage,
-    left: bool,
-    right: bool,
-    x: f32,
-    y: f32
-) -> u16 {
-    let west: bool = route.edge.destination == EAST_STREET as u16;
-    match {
-        left != right && left == west && near(@route.edge, x, y) -> route.edge.destination,
-        _ -> 0
     }
 }
 
