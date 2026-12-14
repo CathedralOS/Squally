@@ -1,0 +1,152 @@
+use src/Resources/tmx.omg;
+use src/Scenes/Platformer/Components/Entities/Collision/EntityHoverCollisionBehavior.omg as collision;
+use {omega}/language/core/float/float_operations.omg as floats;
+
+// Rectangular terrain has a pass-through top. Its other three faces are
+// solid unless the authored terrain explicitly requests top-only collision.
+public data Rectangle [copy] {
+    left: f32;
+    right: f32;
+    bottom: f32;
+    top: f32;
+    top_only: bool;
+}
+
+public data Terrain {
+    rectangles: [Rectangle; 32];
+    count: u64;
+    height: f32;
+}
+
+public machine load(
+    terrain: @mutable Terrain,
+    map: @|tmx|::Map
+) -> bool
+    terminates?
+{
+    terrain.count = 0;
+    terrain.height = |floats|::F32::from_f64(map.height);
+    transition {
+        _ -> collect(terrain, map, 1)
+    }
+}
+
+machine collect(
+    terrain: @mutable Terrain,
+    map: @|tmx|::Map,
+    index: u64
+) -> bool
+    terminates?
+{
+    transition {
+        index > map.count -> true,
+        index >= map.objects.length -> false,
+        _ -> {
+            let object: |tmx|::Object = map.objects[index];
+            let slot: u64 = terrain.count;
+            transition {
+                // The main floor already belongs to the continuous walking contour.
+                index == map.ground || object.z != 0.0 || !|tmx|::typed(map, object, "terrain") || |tmx|::has(map, object, "collision", "none") ->
+                    collect(terrain, map, index + 1),
+                slot < terrain.rectangles.length && object.width > 0.0 && object.height > 0.0 -> {
+                    terrain.rectangles[slot] = Rectangle {
+                        left: |floats|::F32::from_f64(object.x),
+                        right: |floats|::F32::from_f64(object.x + object.width),
+                        bottom: |floats|::F32::from_f64(map.height - object.y - object.height),
+                        top: |floats|::F32::from_f64(map.height - object.y),
+                        top_only: |tmx|::has(map, object, "top-only", "true") || |tmx|::has(map, object, "top-only", "1")
+                    };
+                    terrain.count = slot + 1;
+                    transition {
+                        _ -> collect(terrain, map, index + 1)
+                    }
+                },
+                _ -> false
+            }
+        }
+    }
+}
+
+// Adjacent blocks can overlap. A wall extending above the map covers the
+// edge of a lower shelf and must not provide a spawn on top of that shelf.
+public machine platform(
+    terrain: @Terrain,
+    x: f32
+) -> f32
+    terminates?
+{
+    top_at(terrain, x, 0, 0.0)
+}
+
+machine top_at(
+    terrain: @Terrain,
+    x: f32,
+    index: u64,
+    highest: f32
+) -> f32
+    terminates?
+{
+    transition index < terrain.count && index < terrain.rectangles.length {
+        true -> {
+            let block: Rectangle = terrain.rectangles[index];
+            transition {
+                x >= block.left && x <= block.right && block.top > highest -> top_at(terrain, x, index + 1, block.top),
+                _ -> top_at(terrain, x, index + 1, highest)
+            }
+        },
+        false ->
+            match highest < terrain.height {
+                true -> highest,
+                false -> 0.0
+            }
+    }
+}
+
+public machine side(
+    terrain: @Terrain,
+    player: |collision|::Body,
+    target: f32,
+    index: u64
+) -> f32
+    terminates?
+{
+    transition index < terrain.count && index < terrain.rectangles.length {
+        true -> {
+            let block: Rectangle = terrain.rectangles[index];
+            let west: f32 = block.left - player.half_width;
+            let east: f32 = block.right + player.half_width;
+            let next: f32 = match {
+                block.top_only || player.y + player.half_height <= block.bottom || player.y - player.half_height >= block.top -> target,
+                player.x <= west && target > west -> west,
+                player.x >= east && target < east -> east,
+                _ -> target
+            };
+            transition {
+                _ -> side(terrain, player, next, index + 1)
+            }
+        },
+        false -> target
+    }
+}
+
+public machine roof(
+    terrain: @Terrain,
+    player: |collision|::Body,
+    limit: f32,
+    index: u64
+) -> f32
+    terminates?
+{
+    transition index < terrain.count && index < terrain.rectangles.length {
+        true -> {
+            let block: Rectangle = terrain.rectangles[index];
+            let ceiling: f32 = block.bottom - player.half_height;
+            transition {
+                !block.top_only && player.x > block.left - player.half_width && player.x < block.right + player.half_width && player.y <= block.bottom && ceiling < limit ->
+                    roof(terrain, player, ceiling, index + 1),
+                _ -> roof(terrain, player, limit, index + 1)
+            }
+        },
+        false -> limit
+    }
+}
