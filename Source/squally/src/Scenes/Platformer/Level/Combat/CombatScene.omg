@@ -19,7 +19,11 @@ use src/Scenes/Platformer/Level/Combat/Attacks/Buffs/SharpenedBlade/SharpenedBla
 use src/Scenes/Platformer/Inventory/Items/Consumables/ThrowPotion.omg as potion;
 // Each Minotaur has 32 Speed particles, followed by one Heal overlay per fighter.
 const HEAL_START: u64 = 96;
+use src/Objects/Platformer/Combat/Abilities/FogOfWar/FogOfWar.omg as fog;
+const MIST_START: u64 = 4;
 public data Scene {
+    fog_age: f32;
+    fog_offset: [f32; 8];
     bottle: |nodes|::NodeHandle;
     effects: [|nodes|::NodeHandle; 99];
     particle_age: f32;
@@ -57,6 +61,19 @@ public machine build_lions(
     terminates?
 {
     formation.lion_man && build_group(scene, formation, lights, rigs, leader, ally, 0.5)
+}
+
+public machine build_anubis(
+    scene: @mutable Scene,
+    formation: @|combat|::Formation,
+    lights: @|torch|::Lights,
+    rigs: @[|animation|::Rig; 14],
+    warrior: @|animation|::Rig,
+    pup: @|animation|::Rig
+) -> bool
+    terminates?
+{
+    formation.anubis && build_group(scene, formation, lights, rigs, warrior, pup, 0.5)
 }
 
 public machine build_mummies(
@@ -139,7 +156,7 @@ machine supports(
     terminates?
 {
     transition {
-        formation.mummy || formation.medusa -> actor(scene, formation.points[3], ally, 3, scale),
+        formation.anubis || formation.mummy || formation.medusa -> actor(scene, formation.points[3], ally, 3, scale),
         formation.mermaid -> true,
         formation.minotaur -> actor(scene, formation.points[3], leader, 3, scale) && actor(scene, formation.points[4], leader, 4, scale),
         formation.lion_man -> actor(scene, formation.points[3], ally, 3, scale) && actor(scene, formation.points[4], leader, 4, scale),
@@ -180,6 +197,23 @@ machine bind_effects(
                 _ -> false
             }
         },
+        formation.anubis && index == MIST_START + 8 -> true,
+        formation.anubis && index >= MIST_START && index < MIST_START + 8 -> {
+            let layer: u64 = index - MIST_START;
+            transition layer < 8 && index < scene.effects.length {
+                true -> {
+                    mutable cloud: |nodes|::Node;
+                    cloud.sprite = formation.mist[layer];
+                    cloud.sprite_scale = 1.0;
+                    scene.effects[index] = |nodes|::insert(@mutable scene.arena, cloud);
+                    transition {
+                        scene.effects[index].index > 0 -> bind_effects(scene, formation, index + 1),
+                        _ -> false
+                    }
+                },
+                false -> false
+            }
+        },
         formation.mummy && index == 69 -> true,
         formation.mummy && index >= 64 && index < 69 -> {
             mutable overlay: |nodes|::Node;
@@ -216,7 +250,7 @@ machine bind_effects(
             node.sprite = match {
                 formation.mermaid -> formation.heal_frames[0],
                 formation.lion_man -> formation.chant_aura,
-                !formation.tigress -> formation.arrow,
+                !formation.tigress && !formation.anubis -> formation.arrow,
                 index < 2 -> formation.defend_aura,
                 _ -> formation.chant_aura
             };
@@ -226,7 +260,7 @@ machine bind_effects(
                 },
                 false -> {}
             };
-            node.rotation_deg = match formation.mermaid || formation.tigress || formation.lion_man {
+            node.rotation_deg = match formation.mermaid || formation.anubis || formation.tigress || formation.lion_man {
                 true -> 0.0,
                 false -> 180.0
             };
@@ -381,8 +415,8 @@ machine effects(
 )
     terminates?
 {
-    transition index < 8 || (formation.medusa && index >= HEAL_START && index < HEAL_START + 2) || (formation.minotaur && index >= HEAL_START
-            && index < scene.effects.length) {
+    transition (index < 8 && (!formation.anubis || index < MIST_START)) || (formation.medusa && index >= HEAL_START && index < HEAL_START + 2)
+            || (formation.minotaur && index >= HEAL_START && index < scene.effects.length) {
         true -> {
             let handle: u64 = scene.effects[index].index;
             match {
@@ -438,7 +472,7 @@ machine effects(
                         _ -> fade_in(elapsed)
                     };
                 },
-                formation.tigress && index < 4 -> {
+                (formation.tigress || formation.anubis) && index < 4 -> {
                     let actor: u64 = 2 + index % 2;
                     match actor < 5 {
                         true -> {
@@ -447,7 +481,10 @@ machine effects(
                             let time: f32 = |inversion|::DURATION - remaining;
                             scene.arena.nodes[handle].position = |nodes|::Vec3 {
                                 x: spawn.x * 0.5,
-                                y: spawn.floor * 0.5 + 64.0,
+                                y: spawn.floor * 0.5 + match formation.anubis {
+                                    true -> 46.5,
+                                    false -> 64.0
+                                },
                                 z: spawn.depth * 0.5
                             };
                             scene.arena.nodes[handle].opacity = match {
@@ -600,6 +637,68 @@ public machine animate_lions(
     terminates?
 {
     animate_group(scene, formation, rigs, leader, ally, ms);
+}
+
+public machine animate_anubis(
+    scene: @mutable Scene,
+    formation: @|combat|::Formation,
+    rigs: @[|animation|::Rig; 14],
+    warrior: @|animation|::Rig,
+    pup: @|animation|::Rig,
+    ms: f32
+)
+    terminates?
+{
+    animate_group(scene, formation, rigs, warrior, pup, ms);
+    let dt: f32 = ms * 0.001;
+    clouds(scene, formation, 0, dt);
+    scene.fog_age = match formation.timeline.fog.active {
+        true -> scene.fog_age + dt,
+        false -> 0.0
+    };
+}
+
+// Seed each layer from the original cast, without consuming combat rolls.
+machine clouds(
+    scene: @mutable Scene,
+    formation: @|combat|::Formation,
+    index: u64,
+    dt: f32
+)
+    terminates?
+{
+    transition index < 8 {
+        true -> {
+            let handle: u64 = scene.effects[MIST_START + index].index;
+            match handle > 0 && handle < scene.arena.nodes.length {
+                true -> {
+                    let origin: |nodes|::Vec3 = formation.arena_bottom;
+                    match scene.fog_age <= 0.0 && formation.timeline.fog.active {
+                        true -> {
+                            let random: u64 = ((formation.timeline.fog.seed % 4294967296 + index * 2654435761) % 4294967296) * 1664525 + 1013904223;
+                            scene.fog_offset[index] = |floats|::F32::from_u64(random % 2049) - 1024.0;
+                            scene.arena.nodes[handle].position.y = origin.y + (|floats|::F32::from_u64((random / 2049) % 257) - 64.0) * 0.5;
+                            scene.arena.nodes[handle].position.z = origin.z - |floats|::F32::from_u64((random / 526593) % 129) * 0.5;
+                        },
+                        false -> {}
+                    };
+                    scene.fog_offset[index] = |fog|::scroll(index, scene.fog_offset[index], formation.mist_width[index], dt);
+                    scene.arena.nodes[handle].position.x = origin.x + scene.fog_offset[index] * 0.5;
+                    let alpha: u8 in |numeric|::Saturating = |floats|::U8::from_f32((scene.fog_age + dt) * 384.0);
+                    scene.arena.nodes[handle].opacity = match {
+                        !formation.timeline.fog.active -> 0,
+                        scene.fog_age + dt >= 0.5 -> 192,
+                        _ -> alpha as - |numeric|::Saturating
+                    };
+                },
+                false -> {}
+            };
+            transition {
+                _ -> clouds(scene, formation, index + 1, dt)
+            }
+        },
+        false -> {}
+    }
 }
 
 public machine animate_mummies(
