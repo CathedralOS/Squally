@@ -6,9 +6,54 @@ public const REFLECT_COST: u16 = 8;
 public const REFLECT_DURATION: f32 = 10.0;
 public const UNDYING_DURATION: f32 = 120.0;
 
+// Reflect starts with a right shift followed by a copy. Each half-step is
+// half the original damage. The native clamp on each register is +/- 2x.
+public data Reflect [copy] {
+    incoming: i32;
+    returned: i32;
+}
+
+public machine original(
+) -> Reflect {
+    Reflect { incoming: 1, returned: 1 }
+}
+
+public machine edit(
+    values: @mutable Reflect,
+    key: u64
+) {
+    transition {
+        key == 48 -> {
+            values.returned = 0;
+        },
+        key == 50 -> {
+            values.incoming = 4;
+            values.returned = -4;
+        },
+        key == 87 && values.incoming < 4 -> {
+            values.incoming = values.incoming + 1;
+        },
+        key == 83 && values.incoming > - 4 -> {
+            values.incoming = values.incoming - 1;
+        },
+        key == 68 && values.returned < 4 -> {
+            values.returned = values.returned + 1;
+        },
+        key == 65 && values.returned > - 4 -> {
+            values.returned = values.returned - 1;
+        },
+        key == 82 -> {
+            values.incoming = 1;
+            values.returned = 1;
+        },
+        _ -> {}
+    }
+}
+
 // Each mummy owns a one-shot UndyingAutoCast. Only the priest can cast Reflect.
 public data Defense {
     reflect: f32;
+    values: Reflect;
     no_return: bool;
     undying: f32;
     spent: bool;
@@ -20,6 +65,7 @@ public machine reset(
     effect: @mutable Defense
 ) {
     effect.reflect = 0.0;
+    effect.values = original();
     effect.no_return = false;
     effect.undying = 0.0;
     effect.spent = false;
@@ -38,7 +84,22 @@ public machine cast(
     effect: @mutable Defense
 ) {
     effect.reflect = REFLECT_DURATION;
+    effect.values = original();
     effect.no_return = false;
+}
+
+public machine edited(
+    effect: @Defense
+) -> bool {
+    effect.values.incoming != 1 || effect.values.returned != 1
+}
+
+public machine apply_edit(
+    effect: @mutable Defense,
+    values: Reflect
+) {
+    effect.values = values;
+    effect.no_return = values.returned == 0;
 }
 
 machine remaining(
@@ -60,8 +121,25 @@ public machine advance(
     effect.flash = remaining(effect.flash, dt);
 }
 
-// Reflect shifts the incoming value right once and copies the result to
-// the attacker. The returned damage bypasses further buff processing.
+machine after_damage(
+    health: u16,
+    maximum: u16,
+    damage: u16,
+    halves: i32
+) -> u16 {
+    let scale: i32 = match {
+        halves > 4 -> 4,
+        halves < -4 -> -4,
+        _ -> halves
+    };
+    let result: i32 = (health as i32) - ((damage as i32) * scale) / 2;
+    match {
+        health == 0 || result <= 0 -> 0,
+        result >= (maximum as i32) -> maximum,
+        _ -> result as u16
+    }
+}
+
 public machine hit(
     effect: @mutable Defense,
     fighters: @mutable [|stats|::Vitals; 5],
@@ -71,22 +149,38 @@ public machine hit(
 )
     requires attacker < 2 && target >= 2 && target < 4
 {
-    let incoming: u16 = match effect.reflect > 0.0 {
-        true -> damage / 2,
-        false -> damage
+    let attacker_limit: u16 = fighters[attacker].health;
+    let target_limit: u16 = fighters[target].health;
+    resolve(effect, fighters, attacker, target, damage, attacker_limit, target_limit);
+}
+
+// The reflected value bypasses further buff processing, so two Reflect
+// effects cannot recurse. Negative damage restores only missing health.
+public machine resolve(
+    effect: @mutable Defense,
+    fighters: @mutable [|stats|::Vitals; 5],
+    attacker: u64,
+    target: u64,
+    damage: u16,
+    attacker_limit: u16,
+    target_limit: u16
+)
+    requires attacker < 2 && target >= 2 && target < 4
+{
+    let incoming: i32 = match effect.reflect > 0.0 {
+        true -> effect.values.incoming,
+        false -> 2
     };
     match effect.reflect > 0.0 && !effect.no_return {
         true -> {
             let health: u16 = fighters[attacker].health;
-            fighters[attacker].health = match health > incoming {
-                true -> health - incoming,
-                false -> 0
-            };
+            fighters[attacker].health = after_damage(health, attacker_limit, damage, effect.values.returned);
         },
         false -> {}
     };
     let health: u16 = fighters[target].health;
-    match !effect.spent && health > 0 && incoming >= health {
+    let result: u16 = after_damage(health, target_limit, damage, incoming);
+    match !effect.spent && health > 0 && result == 0 {
         true -> {
             effect.spent = true;
             effect.undying = UNDYING_DURATION;
@@ -94,7 +188,7 @@ public machine hit(
         },
         false -> {}
     };
-    match effect.undying > 0.0 && health > 0 {
+    match effect.undying > 0.0 && health > 0 && incoming >= 0 {
         true -> {
             effect.flash = 1.0;
             fighters[target].health = match effect.zero_health {
@@ -103,10 +197,7 @@ public machine hit(
             };
         },
         false -> {
-            fighters[target].health = match health > incoming {
-                true -> health - incoming,
-                false -> 0
-            };
+            fighters[target].health = result;
         }
     };
 }

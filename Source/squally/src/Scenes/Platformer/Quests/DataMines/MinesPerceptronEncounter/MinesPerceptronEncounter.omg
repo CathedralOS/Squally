@@ -1,0 +1,175 @@
+use src/Resources/tmx.omg;
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {squally_engine}/src/rendering/sprites.omg;
+use {squally_engine}/src/animation.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+
+public data Encounter {
+    start: f32;
+    half_point: f32;
+    exit: f32;
+    adjustment: f32;
+    position: f32;
+    speed: f32;
+    running: bool;
+    passed_marker: bool;
+    completed: bool;
+    pending: bool;
+    stay_hidden: |sprites|::SpriteHandle;
+    wonder: |sprites|::SpriteHandle;
+    page: |sprites|::SpriteHandle;
+    ghost: |nodes|::NodeHandle;
+    floating: |animation|::Playback;
+}
+
+public machine resolve(
+    encounter: @mutable Encounter,
+    map: @|tmx|::Map,
+    index: u64
+) -> bool
+    terminates?
+{
+    transition {
+        index > map.count ->
+            encounter.start > encounter.half_point && encounter.half_point > encounter.exit && encounter.exit > 0.0 && encounter.adjustment > 0.0,
+        index < map.objects.length -> {
+            let object: |tmx|::Object = map.objects[index];
+            let x: f32 = |floats|::F32::from_f64(|tmx|::center(object));
+            match {
+                |tmx|::named(map, object, "perceptron") -> {
+                    encounter.start = x;
+                },
+                |tmx|::named(map, object, "cinematic-marker") -> {
+                    match {
+                        |tmx|::has(map, object, "tag", "half-point") -> {
+                            encounter.half_point = x;
+                        },
+                        |tmx|::has(map, object, "tag", "exit") -> {
+                            encounter.exit = x;
+                        },
+                        |tmx|::has(map, object, "tag", "adjustment") -> {
+                            encounter.adjustment = x;
+                        },
+                        _ -> {}
+                    };
+                },
+                _ -> {}
+            };
+            transition {
+                _ -> resolve(encounter, map, index + 1)
+            }
+        },
+        _ -> false
+    }
+}
+
+public machine bind(
+    encounter: @mutable Encounter,
+    scene: @mutable |nodes|::NodeArena,
+    rig: @|animation|::Rig
+) -> bool
+    terminates?
+{
+    mutable root: |nodes|::Node;
+    root.position.x = encounter.start * 0.5;
+    root.position.z = -128.0;
+    encounter.ghost = |nodes|::insert(scene, root);
+    encounter.floating.appearance.scale = 0.3;
+    transition {
+        _ -> encounter.ghost.index > 0 && |animation|::bind_parts(rig, scene, @mutable encounter.floating, encounter.ghost, false)
+    }
+}
+
+public machine reset(
+    encounter: @mutable Encounter,
+    completed: bool
+) {
+    encounter.position = encounter.start;
+    encounter.speed = 0.0;
+    encounter.running = false;
+    encounter.passed_marker = completed;
+    encounter.completed = completed;
+    encounter.pending = false;
+    encounter.page.index = 0;
+}
+
+public machine begin(
+    encounter: @mutable Encounter
+) {
+    match !encounter.running && !encounter.completed && encounter.start > 0.0 {
+        true -> {
+            encounter.running = true;
+            encounter.page = encounter.stay_hidden;
+        },
+        false -> {}
+    };
+}
+
+public machine confirm(
+    encounter: @mutable Encounter
+) {
+    encounter.page.index = 0;
+}
+
+// Match the sprint acceleration and horizontal drag used by EntityMovementBehavior.
+// Return true only on the frame that broadcasts bridge-group-B.
+public machine tick(
+    encounter: @mutable Encounter,
+    dt: f32
+) -> bool {
+    transition encounter.running && dt > 0.0 {
+        true -> {
+            encounter.speed = (encounter.speed + 8000.0 * dt) * 0.75;
+            let next: f32 = encounter.position - encounter.speed * dt;
+            transition {
+                !encounter.passed_marker && next <= encounter.half_point -> {
+                    encounter.position = encounter.half_point;
+                    encounter.passed_marker = true;
+                    transition {
+                        _ -> true
+                    }
+                },
+                next <= encounter.exit -> {
+                    encounter.position = encounter.exit;
+                    encounter.completed = true;
+                    encounter.pending = true;
+                    encounter.running = false;
+                    encounter.page = encounter.wonder;
+                    transition {
+                        _ -> false
+                    }
+                },
+                _ -> {
+                    encounter.position = next;
+                    transition {
+                        _ -> false
+                    }
+                }
+            }
+        },
+        false -> false
+    }
+}
+
+public machine animate(
+    encounter: @mutable Encounter,
+    scene: @mutable |nodes|::NodeArena,
+    rig: @|animation|::Rig,
+    ground: f32,
+    ms: f32
+)
+    terminates?
+{
+    let root: u64 = encounter.ghost.index;
+    match root > 0 && root < scene.nodes.length {
+        true -> {
+            scene.nodes[root].position.x = match encounter.completed {
+                true -> -2048.0,
+                false -> encounter.position * 0.5
+            };
+            scene.nodes[root].position.y = (ground + 252.0) * 0.5;
+            |animation|::play(rig, scene, @mutable encounter.floating, 0, ms, true);
+        },
+        false -> {}
+    };
+}
