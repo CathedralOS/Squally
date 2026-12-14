@@ -1,0 +1,187 @@
+use src/Resources/tmx.omg;
+use src/Resources/TempleRoute.omg as temple_route;
+use src/Scenes/Platformer/Components/Objects/Fade/ZFadeBehavior.omg as z_fade;
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {squally_engine}/src/rendering/sprites.omg;
+use {omega}/language/core/math/math.omg;
+use {omega}/language/core/numeric/numeric_policy.omg as numeric;
+use {omega}/language/core/float/float_operations.omg as floats;
+
+const TORCH_HINT: u64 = 1;
+const REMOVE_CURSE: u64 = 2;
+const TALK_RADIUS: f32 = 192.0;
+const HEIGHT: f32 = 160.0;
+const DOOR_OPEN_DELTA: f32 = 242.0;
+
+public data Door {
+    base: |nodes|::NodeHandle;
+    bars: |nodes|::NodeHandle;
+    top: |nodes|::NodeHandle;
+    teeth: |nodes|::NodeHandle;
+    y: f32;
+    fade: f32;
+}
+
+public data State {
+    resident: u64;
+    x: f32;
+    y: f32;
+    completed: bool;
+    page: u64;
+    phase: f32;
+    marker: |nodes|::NodeHandle;
+    hint: |sprites|::SpriteHandle;
+    cards: [|sprites|::SpriteHandle; 2];
+    objective: |sprites|::SpriteHandle;
+    door: Door;
+}
+
+public machine resolve(
+    map: @|tmx|::Map
+) -> u64
+    terminates?
+{
+    let actor: u64 = |tmx|::find(map, "horus", "");
+    match {
+        actor > 0 && actor < map.objects.length && |tmx|::typed(map, map.objects[actor], "entity") && |tmx|::has(map, map.objects[actor], "quest-line", "cleanse-pyramid") && |tmx|::has(map, map.objects[actor], "quest", "talk-to-horus") ->
+            actor,
+        _ -> 0
+    }
+}
+
+public machine reset(
+    quest: @mutable State,
+    completed: bool
+) {
+    quest.completed = completed;
+    quest.page = 0;
+    quest.phase = 0.0;
+}
+
+public machine near(
+    quest: @State,
+    layer: u8,
+    x: f32,
+    y: f32
+) -> bool {
+    let feet: f32 = y - 176.0;
+    layer == |temple_route|::FRONT && !quest.completed && quest.page == 0 && quest.resident > 0 && x >= quest.x - TALK_RADIUS && x <= quest.x + TALK_RADIUS
+        && feet >= quest.y - HEIGHT && feet <= quest.y + HEIGHT
+}
+
+public machine interact(
+    quest: @mutable State
+) -> bool {
+    transition !quest.completed && quest.resident > 0 && quest.page == 0 {
+        true -> {
+            quest.page = TORCH_HINT;
+            transition {
+                _ -> true
+            }
+        },
+        false -> false
+    }
+}
+
+public machine panel(
+    quest: @State
+) -> |sprites|::SpriteHandle {
+    match quest.page > 0 && quest.page <= quest.cards.length {
+        true -> quest.cards[quest.page - 1],
+        false -> |sprites|::SpriteHandle { index: 0 }
+    }
+}
+
+public machine confirm(
+    quest: @mutable State
+) -> bool {
+    transition {
+        quest.page == TORCH_HINT -> {
+            quest.page = REMOVE_CURSE;
+            transition {
+                _ -> false
+            }
+        },
+        quest.page == REMOVE_CURSE -> {
+            quest.page = 0;
+            quest.completed = true;
+            transition {
+                _ -> true
+            }
+        },
+        _ -> false
+    }
+}
+
+// UnlockTomb restores both moving parts without animation on map entry.
+public machine unlock(
+    quest: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    unlocked: bool
+) {
+    let bars: u64 = quest.door.bars.index;
+    let teeth: u64 = quest.door.teeth.index;
+    let lift: f32 = match unlocked {
+        true -> DOOR_OPEN_DELTA,
+        false -> 0.0
+    };
+    let y: f32 = (quest.door.y - 102.0 + lift) * 0.5;
+    match bars > 0 && bars <= scene.count && bars < scene.nodes.length && teeth > 0 && teeth <= scene.count && teeth < scene.nodes.length {
+        true -> {
+            scene.nodes[bars].position.y = y;
+            scene.nodes[teeth].position.y = y - 80.0;
+        },
+        false -> {}
+    };
+}
+
+machine shade(
+    scene: @mutable |nodes|::NodeArena,
+    index: u64,
+    alpha: u8
+) {
+    match index > 0 && index <= scene.count && index < scene.nodes.length {
+        true -> {
+            scene.nodes[index].opacity = alpha;
+        },
+        false -> {}
+    };
+}
+
+public machine tick(
+    quest: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    layer: u8,
+    dt: f32
+) {
+    let depth: f32 = match {
+        layer == |temple_route|::REAR -> -384.0,
+        layer == |temple_route|::MIDDLE -> -192.0,
+        _ -> 0.0
+    };
+    let opacity: u8 = |z_fade|::opacity(0.0, depth, quest.door.fade);
+    shade(scene, quest.door.base.index, opacity);
+    shade(scene, quest.door.bars.index, opacity);
+    shade(scene, quest.door.top.index, opacity);
+    shade(scene, quest.door.teeth.index, opacity);
+    let elapsed: f32 = quest.phase + dt;
+    quest.phase = match elapsed >= 2.5 {
+        true -> elapsed - 2.5,
+        false -> elapsed
+    };
+    let angle: f64 = |floats|::F64::from_f32(quest.phase) * 2.0 * 3.141592653589793f64 / 2.5;
+    let index: u64 = quest.marker.index;
+    transition index > 0 && index <= scene.count && index < scene.nodes.length && dt >= 0.0 {
+        true -> {
+            let alpha: f32 = |floats|::F32::from_u16(scene.nodes[index].opacity as u16);
+            let next: f32 = match quest.completed {
+                true -> alpha - dt * 510.0,
+                false -> alpha + dt * 510.0
+            };
+            let faded: u8 in |numeric|::Saturating = |floats|::U8::from_f32(next + 0.5);
+            scene.nodes[index].opacity = faded as - |numeric|::Saturating;
+            scene.nodes[index].position.y = (HEIGHT + 96.0) * 0.5 + 4.0 * (1.0 - |floats|::F32::from_f64(|math|::cos(angle)));
+        },
+        false -> {}
+    }
+}

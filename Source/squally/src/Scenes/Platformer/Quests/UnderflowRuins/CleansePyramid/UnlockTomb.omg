@@ -1,0 +1,162 @@
+use src/Objects/Platformer/Interactables/Lights/Torch.omg as torch;
+use src/Objects/Platformer/Interactables/Puzzles/LogicPuzzleController.omg as logic;
+use src/Resources/TempleRoute.omg as temple;
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {squally_engine}/src/rendering/sprites.omg;
+
+public const BLUE_FRAME: u16 = 179;
+public const BLUE_GLOW: u16 = 180;
+public const LEFT_SWITCH: u16 = 181;
+public const RIGHT_SWITCH: u16 = 182;
+public const ALWAYS_LIT: u16 = 183;
+
+public data Switch [copy] {
+    index: u64;
+    x: f32;
+    y: f32;
+    lit: bool;
+}
+
+public data State {
+    lights: |torch|::Lights;
+    left: Switch;
+    right: Switch;
+    hint: |sprites|::SpriteHandle;
+    pending: bool;
+}
+
+machine remember(
+    lamp: @mutable Switch,
+    index: u64,
+    node: |nodes|::Node
+) -> bool {
+    transition lamp.index == 0 {
+        true -> {
+            lamp.index = index;
+            lamp.x = node.position.x * 2.0;
+            lamp.y = node.position.y * 2.0;
+            transition {
+                _ -> true
+            }
+        },
+        false -> false
+    }
+}
+
+public machine attach(
+    quest: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    node: |nodes|::Node,
+    kind: u16
+) -> bool {
+    transition {
+        kind == BLUE_FRAME -> |torch|::attach(@mutable quest.lights, scene, node, |torch|::FIRE_FRAME),
+        kind == BLUE_GLOW -> |torch|::attach(@mutable quest.lights, scene, node, |torch|::GLOW),
+        !|torch|::attach(@mutable quest.lights, scene, node, |torch|::BRAZIER) -> false,
+        kind == LEFT_SWITCH -> remember(@mutable quest.left, quest.lights.count, node),
+        kind == RIGHT_SWITCH -> remember(@mutable quest.right, quest.lights.count, node),
+        _ -> kind == ALWAYS_LIT
+    }
+}
+
+machine illuminate(
+    lights: @|torch|::Lights,
+    scene: @mutable |nodes|::NodeArena,
+    lamp: Switch
+) {
+    transition lamp.index > 0 && lamp.index <= lights.count && lamp.index <= lights.fires.length && lamp.index <= lights.glows.length {
+        true -> {
+            let fire: u64 = lights.fires[lamp.index - 1].index;
+            let glow: u64 = lights.glows[lamp.index - 1].index;
+            transition fire > 0 && fire < scene.nodes.length && glow > 0 && glow < scene.nodes.length {
+                true -> {
+                    scene.nodes[fire].opacity = match lamp.lit {
+                        true -> 255,
+                        false -> 0
+                    };
+                    scene.nodes[glow].opacity = match lamp.lit {
+                        true -> |torch|::opacity(lights.step),
+                        false -> 0
+                    };
+                },
+                false -> {}
+            }
+        },
+        false -> {}
+    }
+}
+
+public machine tick(
+    quest: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    dt: f32
+)
+    terminates?
+{
+    |torch|::tick(@mutable quest.lights, scene, dt);
+    illuminate(@quest.lights, scene, quest.left);
+    illuminate(@quest.lights, scene, quest.right);
+}
+
+public machine restore(
+    quest: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    left: bool,
+    right: bool
+)
+    terminates?
+{
+    quest.left.lit = left;
+    quest.right.lit = right;
+    quest.pending = false;
+    tick(quest, scene, 0.0);
+}
+
+public machine unlocked(
+    quest: @State
+) -> bool {
+    quest.left.lit && quest.right.lit
+}
+
+machine reachable(
+    lamp: Switch,
+    x: f32,
+    y: f32
+) -> bool {
+    lamp.index > 0 && !lamp.lit && |logic|::close(x, y - 176.0, lamp.x, lamp.y)
+}
+
+public machine near(
+    quest: @State,
+    layer: u8,
+    x: f32,
+    y: f32
+) -> bool {
+    layer == |temple|::FRONT && (reachable(quest.left, x, y) || reachable(quest.right, x, y))
+}
+
+// The temple switches have ToggleableObject's default one-use behavior.
+public machine light(
+    quest: @mutable State,
+    layer: u8,
+    x: f32,
+    y: f32
+) -> bool {
+    transition near(quest, layer, x, y) {
+        true -> {
+            match reachable(quest.left, x, y) {
+                true -> {
+                    quest.left.lit = true;
+                },
+                false -> {
+                    quest.right.lit = true;
+                }
+            };
+            quest.pending = true;
+            transition {
+                _ -> true
+            }
+        },
+        false -> false
+    }
+}

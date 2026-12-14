@@ -1,6 +1,7 @@
 use src/Scenes/Platformer/Quests/UnderflowRuins/CureTown/LowerRope.omg as lower_rope;
 use {squally_engine}/src/nodes/node_arena.omg as nodes;
 use src/Resources/SeaZones.omg as zones;
+use src/Resources/TempleRoute.omg as temple_route;
 use src/Resources/Cistern.omg as cistern;
 use src/Resources/CisternJunction.omg as junction;
 use src/Scenes/Platformer/Inventory/Items/Misc/Keys/UnderflowRuins/FountainRoomKey.omg as fountain_key;
@@ -45,6 +46,9 @@ public const TOWN_INN: u64 = |zones|::TOWN_INN;
 public const TOWN_SMITH: u64 = |zones|::TOWN_SMITH;
 public const ZONE_3_1: u64 = |zones|::ZONE_3_1;
 public const ZONE_3_5: u64 = |zones|::ZONE_3_5;
+public const ZONE_3_2: u64 = |zones|::ZONE_3_2;
+const CENTER_LEFT: u8 = 0;
+const CENTER_RIGHT: u8 = 1;
 
 public data CameraControl {
     left: f32;
@@ -94,7 +98,8 @@ public data Passage {
     shaft_spawn: u16;
     shaft_y: f32;
     rope_spawn: u16;
-    dungeon_depth: f32;
+    right_passage: Door;
+    right_spawn: u16;
     rope: |nodes|::NodeHandle;
     passage_exit: Door;
     passage_spawn: u16;
@@ -461,11 +466,38 @@ machine cistern_exits(
     }
 }
 
+machine dungeon_doors(
+    route: @mutable Passage,
+    map: @|tmx|::Map,
+    kind: @[u8],
+    destination: @[u8],
+    zone: u64
+) -> bool
+    terminates?
+{
+    route.passage_spawn = marker(map, "center-left", 1);
+    route.right_spawn = marker(map, "center-right", 1);
+    transition {
+        _ ->
+            route.passage_spawn != 0 && route.right_spawn != 0 && bind_door(@mutable route.passage_exit, map, kind, destination, "center-left", zone, 1)
+                && bind_door(@mutable route.right_passage, map, kind, destination, "center-right", zone, 1)
+    }
+}
+
+public machine dungeon_near(
+    route: @Passage,
+    x: f32,
+    y: f32
+) -> bool {
+    ((route.zone == ZONE_3_5 && route.ruins.layer == |temple_route|::WALKWAY) || (route.zone == ZONE_3_2 && route.ruins.layer == |temple_route|::REAR))
+        && (near(@route.passage_exit, x, y) || near(@route.right_passage, x, y))
+}
+
 public machine corridor(
     from: u64,
     to: u64
 ) -> bool {
-    (from == ZONE_2_1 && to == ZONE_2_2) || (from == ZONE_2_2 && to == ZONE_2_1)
+    (from == ZONE_2_1 && to == ZONE_2_2) || (from == ZONE_2_2 && to == ZONE_2_1) || (from == ZONE_3_5 && to == ZONE_3_2) || (from == ZONE_3_2 && to == ZONE_3_5)
 }
 
 public machine lane(
@@ -474,6 +506,8 @@ public machine lane(
     y: f32
 ) -> u8 {
     match {
+        (route.zone == ZONE_3_2 || route.zone == ZONE_3_5) && near(@route.right_passage, x, y) -> CENTER_RIGHT,
+        route.zone == ZONE_3_2 || route.zone == ZONE_3_5 -> CENTER_LEFT,
         route.zone == ZONE_2_5 -> |junction|::LOWER,
         route.zone == ZONE_2_3 -> |junction|::TOP,
         route.zone == ZONE_2_2 -> route.ruins.layer,
@@ -488,6 +522,8 @@ public machine arrival_lane(
     layer: u8
 ) -> u16 {
     match {
+        (route.zone == ZONE_3_2 || route.zone == ZONE_3_5) && layer == CENTER_RIGHT -> route.right_spawn,
+        (route.zone == ZONE_3_2 || route.zone == ZONE_3_5) && layer == CENTER_LEFT -> route.passage_spawn,
         layer == |junction|::TOP -> route.upper_spawn,
         layer == |junction|::LOWER -> route.water_spawn,
         layer == |junction|::MIDDLE -> route.main_spawn,
@@ -907,16 +943,19 @@ public machine resolve(
                     ) && bind_door(@mutable route.home, map, "temple-door", "UnderflowRuins/Zone_3_5", "dungeon", ZONE_3_5, 1))
             }
         },
+        map.zone == ZONE_3_2 ->
+            (dungeon_doors(route, map, "temple-door", "UnderflowRuins/Zone_3_5", ZONE_3_5) && |temple_route|::tomb(@mutable route.ruins, map)
+                && select_ruins(route, |temple_route|::REAR)),
         map.zone == ZONE_3_5 -> {
             let door: u64 = |tmx|::find(map, "temple-door", "UnderflowRuins/Zone_3_1");
             transition door > 0 && door < map.objects.length {
                 true -> {
-                    route.dungeon_depth = |floats|::F32::from_f64(map.objects[door].z);
                     route.home_spawn = marker(map, "dungeon", 1);
                     transition {
                         _ ->
                             (route.home_spawn != 0 && bind_door(@mutable route.home, map, "temple-door", "UnderflowRuins/Zone_3_1", "dungeon", ZONE_3_1, door)
-                                && walls(route, map, 1))
+                                && dungeon_doors(route, map, "portal", "UnderflowRuins/Zone_3_2", ZONE_3_2) && |temple_route|::pass(@mutable route.ruins, map)
+                                && select_ruins(route, |temple_route|::WALKWAY))
                     }
                 },
                 false -> false
@@ -1208,7 +1247,7 @@ machine crossing(
 public machine ruins_path(
     zone: u64
 ) -> bool {
-    zone == ZONE_1_0 || zone == ZONE_1_2 || zone == ZONE_1_3 || zone == ATHENS || zone == ZONE_2_2
+    zone == ZONE_1_0 || zone == ZONE_1_2 || zone == ZONE_1_3 || zone == ATHENS || zone == ZONE_2_2 || zone == ZONE_3_2 || zone == ZONE_3_5
 }
 
 public machine layered(
@@ -1305,7 +1344,6 @@ public machine depth(
     let side: |coast|::Crossing = crossing(route, route.rear);
     let index: u64 = route.ruins.layer as u64;
     match {
-        route.zone == ZONE_3_5 -> route.dungeon_depth,
         ruins_path(route.zone) && index < route.ruins.layers.length -> route.ruins.layers[index].depth,
         _ -> |floats|::F32::from_f64(side.depth)
     }
@@ -1445,9 +1483,9 @@ public machine home_near(
     x: f32,
     y: f32
 ) -> bool {
-    (route.zone == ZONE_3_1 || route.zone == ZONE_3_5 || route.zone == TOWN_INN || route.zone == TOWN_ALCH || route.zone == TOWN_SMITH || route.zone == ZONE_2_0
-        || route.zone == TOWN_WELL || route.zone == HOME_HERA || (route.zone == ATHENS && route.ruins.layer == |ruins|::ATHENS_REAR) || route.zone == ZONE_1_2_A
-        || (route.zone == ZONE_1_2 && route.ruins.layer == |ruins|::PYRAMID_BACK) || (route.zone == ZONE_1_0 && route.ruins.layer == |ruins|::MAIN)
+    (route.zone == ZONE_3_1 || (route.zone == ZONE_3_5 && route.ruins.layer == |temple_route|::WALKWAY) || route.zone == TOWN_INN || route.zone == TOWN_ALCH
+        || route.zone == TOWN_SMITH || route.zone == ZONE_2_0 || route.zone == TOWN_WELL || route.zone == HOME_HERA || (route.zone == ATHENS && route.ruins.layer == |ruins|::ATHENS_REAR)
+        || route.zone == ZONE_1_2_A || (route.zone == ZONE_1_2 && route.ruins.layer == |ruins|::PYRAMID_BACK) || (route.zone == ZONE_1_0 && route.ruins.layer == |ruins|::MAIN)
         || route.zone == HOME_APHRODITE || route.zone == ZONE_1_1 || (route.zone == SHORELINE && route.rear)) && near(@route.home, x, y)
 }
 
@@ -1514,7 +1552,6 @@ machine walls(
             let left: f32 = |floats|::F32::from_f64(object.x);
             let right: f32 = |floats|::F32::from_f64(object.x + object.width);
             let spawn: f32 = match {
-                map.zone == ZONE_3_5 -> |floats|::F32::from_u16(route.home_spawn),
                 map.zone == ZONE_1_1 -> |floats|::F32::from_u16(route.edge_spawn),
                 _ -> |floats|::F32::from_u16(route.ship)
             };
