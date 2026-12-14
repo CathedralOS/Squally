@@ -1,0 +1,328 @@
+use src/Resources/MapLoader.omg as loader;
+use src/Resources/drawing.omg;
+use src/Resources/tmx.omg;
+use src/Resources/motion.omg;
+use src/Scenes/Platformer/Quests/UnderflowRuins/ColosseumGauntlet/GauntletIntroduction.omg as introduction;
+use src/forest.omg;
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {squally_engine}/src/animation.omg;
+use {squally_engine}/src/rendering/sprites.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/authority/presentation_authority.omg as presentation;
+use {omega}/language/core/authority/filesystem_authority.omg as fs;
+
+public machine load(
+    resources: @mutable |loader|::Workspace,
+    level: @mutable |forest|::Level,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32]
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    transition |introduction|::resolve(@mutable level.colosseum, @resources.scene) {
+        true -> {
+            let queen: u64 = |tmx|::find(@resources.scene, "cleopatra", "talk-to-cleopatra");
+            let dark: u64 = |tmx|::find(@resources.scene, "dark-tiger", "guard");
+            let fire: u64 = |tmx|::find(@resources.scene, "fire-tiger", "guard");
+            let cleopatra: u64 = resident(resources, level, arena, pool, queen, "Entities/Npcs/UnderflowRuins/Cleopatra/", 0.5, false);
+            let dark_guard: u64 = resident(resources, level, arena, pool, dark, "Entities/Enemies/UnderflowRuins/DarkTiger/", 0.45, true);
+            let fire_guard: u64 = resident(resources, level, arena, pool, fire, "Entities/Enemies/FirewallFissure/FireTiger/", 0.5, true);
+            level.colosseum.cleopatra = cleopatra;
+            level.colosseum.guards[0].resident = dark_guard;
+            level.colosseum.guards[1].resident = fire_guard;
+            let painted: bool = dialogue(@mutable resources.canvas);
+            level.colosseum.dialogue = |loader|::finish_image(resources, arena, pool, painted);
+            transition {
+                _ ->
+                    (level.colosseum.dialogue.index != 0 && level.colosseum.cleopatra != 0 && level.colosseum.guards[0].resident != 0 && level.colosseum.guards[1].resident != 0
+                        && spectators(@resources.scene, level, 1))
+            }
+        },
+        false -> false
+    }
+}
+
+// The queen and arriving guards stand on opposite solid slabs above the pit.
+// Guard spawn objects are offscreen, so sample the floor at guard-arrive.
+machine support(
+    map: @|tmx|::Map,
+    actor: |tmx|::Object,
+    x: f64,
+    index: u64
+) -> f64
+    terminates?
+{
+    transition {
+        index > map.count || index >= map.objects.length -> 0.0,
+        _ -> {
+            let surface: |tmx|::Object = map.objects[index];
+            transition {
+                |tmx|::typed(map, surface, "collision") && |tmx|::named(map, surface, "solid") && surface.z == actor.z && x >= surface.x && x <= surface.x + surface.width && surface.y >= actor.y + actor.height * 0.5 ->
+                    map.height - surface.y,
+                _ -> support(map, actor, x, index + 1)
+            }
+        }
+    }
+}
+
+machine resident(
+    resources: @mutable |loader|::Workspace,
+    level: @mutable |forest|::Level,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32],
+    index: u64,
+    path: @[u8],
+    scale: f32,
+    guard: bool
+) -> u64
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let slot: u64 = level.resident_count;
+    transition index > 0 && index < resources.scene.objects.length && slot < level.residents.length {
+        true -> {
+            let actor: |tmx|::Object = resources.scene.objects[index];
+            let standing_x: f64 = match guard {
+                true -> |floats|::F64::from_f32(level.colosseum.arrive),
+                false -> |tmx|::center(actor)
+            };
+            let floor: f64 = support(@resources.scene, actor, standing_x, 1);
+            let profile: |motion|::AnimationProfile = match guard {
+                true -> |motion|::AnimationProfile::Walking,
+                false -> |motion|::AnimationProfile::Single
+            };
+            let home: f32 = |floats|::F32::from_f64(|tmx|::center(actor));
+            mutable root: |nodes|::Node;
+            root.position = |nodes|::Vec3 {
+                x: home * 0.5,
+                y: |floats|::F32::from_f64(floor) * 0.5,
+                z: |floats|::F32::from_f64(actor.z) * 0.5
+            };
+            let anchor: |nodes|::NodeHandle = |nodes|::insert(@mutable level.scene, root);
+            level.residents[slot].patrol.root = anchor;
+            level.residents[slot].patrol.home = home;
+            level.residents[slot].patrol.limit = level.width - 64.0;
+            level.residents[slot].flipped = |tmx|::has(@resources.scene, actor, "flip-x", "true");
+            level.residents[slot].playback.appearance.scale = scale;
+            level.residents[slot].playback.appearance.equipped = true;
+            transition anchor.index > 0 && floor > 0.0 && |tmx|::typed(@resources.scene, actor, "entity") && |tmx|::contains (
+                    @resources.scene,
+                    actor,
+                    "components",
+                    "friendly"
+                ) && |motion|::load(
+                    @mutable resources.motion,
+                    @mutable level.residents[slot].rig,
+                    arena,
+                    pool,
+                    @mutable resources.canvas,
+                    path,
+                    profile,
+                    "Idle",
+                    false
+                ) && |animation|::bind_parts(@level.residents[slot].rig, @mutable level.scene, @mutable level.residents[slot].playback, anchor, false) {
+                true -> {
+                    level.resident_count = slot + 1;
+                    transition {
+                        _ -> slot + 1
+                    }
+                },
+                false -> 0
+            }
+        },
+        false -> 0
+    }
+}
+
+// The crowd shares the guards' original rigs, but each spectator has its
+// own transform and playback on its authored seating tier.
+machine spectators(
+    map: @|tmx|::Map,
+    level: @mutable |forest|::Level,
+    index: u64
+) -> bool
+    terminates?
+{
+    transition {
+        index > map.count -> true,
+        index < map.objects.length -> {
+            let actor: |tmx|::Object = map.objects[index];
+            let source: u64 = match {
+                |tmx|::named(map, actor, "dark-tiger") -> level.colosseum.guards[0].resident,
+                |tmx|::named(map, actor, "fire-tiger") -> level.colosseum.guards[1].resident,
+                _ -> 0
+            };
+            transition {
+                source == 0 || !|tmx|::typed(map, actor, "entity") || !|tmx|::contains (map, actor, "components", "friendly") || |tmx|::contains (map, actor, "tag", "guard") ->
+                    spectators(map, level, index + 1),
+                bind_spectator(map, level, actor, source) -> spectators(map, level, index + 1),
+                _ -> false
+            }
+        },
+        _ -> false
+    }
+}
+
+machine bind_spectator(
+    map: @|tmx|::Map,
+    level: @mutable |forest|::Level,
+    actor: |tmx|::Object,
+    resident: u64
+) -> bool
+    terminates?
+{
+    let slot: u64 = level.colosseum.spectator_count;
+    transition slot < level.colosseum.spectators.length && resident > 0 && resident <= level.residents.length {
+        true -> {
+            let source: u64 = resident - 1;
+            mutable root: |nodes|::Node;
+            root.position = |nodes|::Vec3 {
+                x: |floats|::F32::from_f64(|tmx|::center(actor)) * 0.5,
+                y: |floats|::F32::from_f64(map.height - actor.y - actor.height) * 0.5,
+                z: |floats|::F32::from_f64(actor.z) * 0.5
+            };
+            let previous: |nodes|::NodeHandle = tier(@level.scene, root.position.z, level.scene.count);
+            let anchor: |nodes|::NodeHandle = |nodes|::insert(@mutable level.scene, root);
+            level.colosseum.spectators[slot].resident = resident;
+            level.colosseum.spectators[slot].flipped = |tmx|::has(map, actor, "flip-x", "true");
+            level.colosseum.spectators[slot].playback.appearance = level.residents[source].playback.appearance;
+            transition anchor.index > 0 && |animation|::bind_parts(
+                    @level.residents[source].rig,
+                    @mutable level.scene,
+                    @mutable level.colosseum.spectators[slot].playback,
+                    anchor,
+                    false
+                ) {
+                true -> {
+                    let span: |nodes|::HandleSpan = level.colosseum.spectators[slot].playback.span;
+                    |nodes|::move_span(@mutable level.scene, span, previous, true);
+                    level.colosseum.spectator_count = slot + 1;
+                    transition {
+                        _ -> true
+                    }
+                },
+                false -> false
+            }
+        },
+        false -> false
+    }
+}
+
+machine tier(
+    scene: @|nodes|::NodeArena,
+    depth: f32,
+    end: u64
+) -> |nodes|::NodeHandle
+    terminates?
+{
+    transition end > 0 && end <= scene.draw_order.length {
+        true -> {
+            let handle: |nodes|::NodeHandle = scene.draw_order[end - 1];
+            transition {
+                handle.index > 0 && handle.index < scene.nodes.length && scene.nodes[handle.index].position.z == depth -> handle,
+                _ -> tier(scene, depth, end - 1)
+            }
+        },
+        false -> |nodes|::NodeHandle { index: 0 }
+    }
+}
+
+public machine animate_spectators(
+    level: @mutable |forest|::Level,
+    ms: f32
+)
+    terminates?
+{
+    transition {
+        _ -> advance(level, ms, 0)
+    }
+    machine advance(
+        level: @mutable |forest|::Level,
+        ms: f32,
+        slot: u64
+    )
+        terminates?
+    {
+        transition slot < level.colosseum.spectator_count && slot < level.colosseum.spectators.length {
+            true -> {
+                let source: u64 = level.colosseum.spectators[slot].resident;
+                let flipped: bool = level.colosseum.spectators[slot].flipped;
+                match source > 0 && source <= level.residents.length {
+                    true ->
+                        |animation|::play(
+                            @level.residents[source - 1].rig,
+                            @mutable level.scene,
+                            @mutable level.colosseum.spectators[slot].playback,
+                            0,
+                            ms,
+                            flipped
+                        ),
+                    false -> {}
+                };
+                transition {
+                    _ -> advance(level, ms, slot + 1)
+                }
+            },
+            false -> {}
+        }
+    }
+}
+
+machine dialogue(
+    canvas: @mutable |drawing|::Canvas
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let length: u64 = |drawing|::english(canvas, "Quests/UnderflowRuins/CleansePyramid/ColosseumGauntlet/Cleopatra/A_NewChallengersApproach.json");
+    mutable line: [u8; 512];
+    transition length > 0 && length <= 512 && |drawing|::insert(@mutable line[..], @canvas.json[0..length], 0, 0) {
+        true -> {
+            let name_size: u64 = |drawing|::english(canvas, "Entities/Names/Npcs/UnderflowRuins/Cleopatra.json");
+            mutable name: [u8; 128];
+            transition {
+                _ ->
+                    (name_size > 0 && name_size <= 128 && |drawing|::insert(@mutable name[..], @canvas.json[0..name_size], 0, 0) && |drawing|::begin(
+                        canvas,
+                        784,
+                        164,
+                        0xEC181328
+                    ) && |drawing|::Native::GdipSetInterpolationMode(canvas.context, 7) == 0 && |drawing|::box(canvas, 0xFFDAA520, 0, 0, 784, 2)
+                        && |drawing|::picture(canvas, "Entities/Squally/Emblem.png", 12, 32, 80, 80) && |drawing|::picture(
+                        canvas,
+                        "Entities/Npcs/UnderflowRuins/Cleopatra/Emblem.png",
+                        692,
+                        32,
+                        80,
+                        80
+                    ) && |drawing|::box(canvas, 0xFFFFD700, 692, 116, 80, 3) && |drawing|::text(
+                        canvas.context,
+                        @name[0..name_size],
+                        "Segoe UI",
+                        16.0,
+                        1,
+                        0xFFFFD700,
+                        104.0,
+                        9.0,
+                        576.0,
+                        24.0,
+                        2
+                    ) && |drawing|::text(canvas.context, @line[0..length], "Segoe UI", 16.0, 0, 0xFFFFFFFF, 104.0, 38.0, 576.0, 94.0, 0) && |drawing|::text(
+                        canvas.context,
+                        "Space or Enter to continue",
+                        "Segoe UI",
+                        13.0,
+                        0,
+                        0xFFB0C4DE,
+                        104.0,
+                        136.0,
+                        0.0,
+                        0.0,
+                        0
+                    ))
+            }
+        },
+        false -> false
+    }
+}
