@@ -1,0 +1,181 @@
+use {omega}/language/core/numeric/numeric_policy.omg as numeric;
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {omega}/language/core/float/float_operations.omg as floats;
+use src/Resources/tmx.omg;
+
+const SPEED: f32 = 960.0;
+const POLE_HEIGHT: f32 = 446.0;
+const DETECTOR_DURATION: f32 = 20.0;
+
+public data State {
+    head: u64;
+    x: f32;
+    y: f32;
+    height: f32;
+    offset: f32;
+    up: bool;
+    editing: bool;
+    zero: bool;
+    disabled: f32;
+}
+
+machine pole(
+    scene: @mutable |nodes|::NodeArena,
+    id: u64,
+    bottom: f32,
+    top: f32
+) {
+    match id < scene.nodes.length {
+        true -> {
+            scene.nodes[id].position.y = (bottom + POLE_HEIGHT * 0.5) * 0.5;
+            scene.nodes[id].opacity = match bottom < top {
+                true -> 255,
+                false -> 0
+            };
+            let trim: f32 = bottom + POLE_HEIGHT - top;
+            scene.nodes[id].crop_top = match trim > 0.0 {
+                true -> trim * 0.5,
+                false -> 0.0
+            };
+        },
+        false -> {}
+    }
+}
+
+machine pose(
+    state: @State,
+    scene: @mutable |nodes|::NodeArena
+) {
+    let head: u64 = state.head;
+    match head >= 4 && head < scene.nodes.length {
+        true -> {
+            let bottom: f32 = state.y + state.offset + 48.0;
+            let top: f32 = state.y + 48.0 + (state.height - 180.0) * 0.5;
+            pole(scene, head - 3, bottom, top);
+            pole(scene, head - 2, bottom + POLE_HEIGHT, top);
+            scene.nodes[head - 1].flip_y = true;
+            scene.nodes[head - 1].position.y = (state.y + state.height * 0.5 - 44.0) * 0.5;
+            scene.nodes[head].flip_y = true;
+            scene.nodes[head].position.y = (state.y + state.offset) * 0.5;
+        },
+        false -> {}
+    }
+}
+
+public machine bind(
+    state: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    map: @|tmx|::Map
+) -> bool
+    terminates?
+{
+    let index: u64 = |tmx|::find(map, "crusher", "");
+    transition index > 0 && index < map.objects.length && scene.count >= 4 && scene.count < scene.nodes.length {
+        true -> {
+            let crusher: |tmx|::Object = map.objects[index];
+            state.head = scene.count;
+            state.x = |floats|::F32::from_f64(|tmx|::center(crusher));
+            state.y = |floats|::F32::from_f64(map.height - crusher.y - crusher.height * 0.5);
+            state.height = |floats|::F32::from_f64(crusher.height);
+            state.up = true;
+            pose(state, scene);
+            transition {
+                _ -> crusher.z == -256.0 && crusher.height > 512.0
+            }
+        },
+        false -> false
+    }
+}
+
+public machine near(
+    state: @State,
+    x: f32,
+    rear: bool
+) -> bool {
+    rear && state.head != 0 && x >= state.x - 512.0 && x <= state.x + 512.0
+}
+
+public machine begin(
+    state: @mutable State
+) {
+    state.zero = false;
+    state.editing = true;
+}
+
+public machine edit(
+    state: @mutable State,
+    zero: bool,
+    enter: bool,
+    cancel: bool
+) {
+    match {
+        !state.editing -> {},
+        cancel -> {
+            state.editing = false;
+        },
+        zero -> {
+            state.zero = true;
+        },
+        enter && state.zero -> {
+            state.disabled = DETECTOR_DURATION;
+            state.editing = false;
+        },
+        _ -> {}
+    }
+}
+
+public machine detected(
+    state: @State,
+    x: f32,
+    rear: bool
+) -> bool {
+    // The original comparison truncates world positions to integer pixels.
+    let center_raw: u32 in |numeric|::Saturating = |floats|::U32::from_f32(state.x);
+    let center: u32 = center_raw as - |numeric|::Saturating;
+    let player_raw: u32 in |numeric|::Saturating = |floats|::U32::from_f32(x);
+    let player: u32 = player_raw as - |numeric|::Saturating;
+    rear && state.disabled <= 0.0 && (player as u64) + 200 >(center as u64) && (player as u64) < (center as u64) + 200
+}
+
+public machine tick(
+    state: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    x: f32,
+    y: f32,
+    rear: bool,
+    dt: f32
+) -> bool {
+    transition state.head > 0 && !state.editing {
+        true -> {
+            let remaining: f32 = state.disabled - dt;
+            state.disabled = match remaining > 0.0 {
+                true -> remaining,
+                false -> 0.0
+            };
+            let limit: f32 = state.height - 512.0;
+            let up: bool = state.up || !detected(state, x, rear);
+            let next: f32 =
+            state.offset + match up {
+                true -> SPEED * dt, false -> -SPEED * dt
+            }
+            ;
+            state.offset = match {
+                next >= limit -> limit,
+                next < -limit -> -limit,
+                _ -> next
+            };
+            state.up = match {
+                next >= limit -> false,
+                next <= -limit -> true,
+                _ -> up
+            };
+            pose(state, scene);
+            // HeadJagged is 222 px tall. The 212 x 32 damage box is centered 64 px above its bottom.
+            let spike: f32 = state.y + state.offset - 47.0;
+            transition {
+                _ -> rear && x >= state.x - 170.0 && x <= state.x + 170.0 && y >= spike - 192.0 && y <= spike + 192.0
+            }
+        },
+        false -> false
+    }
+}

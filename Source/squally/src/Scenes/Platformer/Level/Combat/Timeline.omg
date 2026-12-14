@@ -66,6 +66,17 @@ const THROW_FLAMING_WEAPON: u64 = 15;
 const WEAVE_DELAY: f32 = 0.25;
 const EDIT_HASTE: u64 = 2;
 const EDIT_STONE_SKIN: u64 = 3;
+use src/Scenes/Platformer/Level/Combat/Attacks/Debuffs/BrittleBones/BrittleBones.omg as brittle;
+use src/Scenes/Platformer/Level/Combat/Attacks/Buffs/CallOfTheAncients/CallOfTheAncients.omg as ancients;
+use src/Objects/Platformer/Combat/Abilities/ShadowBomb/ShadowBomb.omg as shadow_bomb;
+
+const RHINOMAN: u64 = 2;
+const FIRST_GOLEM: u64 = 3;
+const SECOND_GOLEM: u64 = 4;
+const CAST_BRITTLE_BONES: u64 = 12;
+const CAST_ANCIENTS: u64 = 14;
+const CAST_SHADOW_BOMB: u64 = 12;
+const MINES_CAST_TIME: f32 = 0.7;
 const OSIRIS: u64 = 2;
 const PRIEST_ALLY: u64 = 3;
 const PUP_ALLY: u64 = 4;
@@ -104,6 +115,9 @@ public data Timeline {
     dark_tiger: bool;
     anubis: bool;
     fog: |fog|::Field;
+    rhinoman: bool;
+    tiki_golems: bool;
+    shaman: bool;
     osiris: bool;
     mummy: bool;
     defenses: [|mummy|::Defense; 4];
@@ -114,6 +128,9 @@ public data Timeline {
     spent_flask: [bool; 5];
     healing: [|increment|::Buff; 5];
     drains: [|mana_drain|::Debuff; 2];
+    brittle_bones: [|brittle|::Debuff; 2];
+    ancients: [|ancients|::Buff; 5];
+    shadow_bombs: |shadow_bomb|::Group;
     fear: [|fear|::Debuff; 2];
     lion_man: bool;
     sharpened: [|sharpened|::Buff; 5];
@@ -132,6 +149,7 @@ public data Timeline {
     editing: bool;
     affected: u64;
     typed: u64;
+    reflect_edit: |mummy|::Reflect;
     entries: [Entry; 5];
     limits: [|stats|::Vitals; 5];
     rank: u16;
@@ -230,6 +248,42 @@ public machine start_minotaurs(
         true -> entry(0.075, |minotaur|::SPEED),
         false -> entry(0.2, |minotaur|::SPEED + 0.01)
     };
+}
+
+public machine start_rhinoman(
+    t: @mutable Timeline,
+    rank: u16
+) {
+    initialize(t, rank, false);
+    t.desert = true;
+    t.rhinoman = true;
+    start_pair(t, false, 1.25, |stats|::rhinoman());
+    t.limits[FIRST_GOLEM] = |stats|::tiki_golem();
+    t.limits[SECOND_GOLEM] = |stats|::tiki_golem();
+    t.entries[FIRST_GOLEM] = entry(0.325, 1.55 + 0.025);
+    t.entries[SECOND_GOLEM] = entry(0.2, 1.55 + 0.01);
+}
+
+public machine start_tiki(
+    t: @mutable Timeline,
+    rank: u16,
+    first_strike: bool
+) {
+    initialize(t, rank, first_strike);
+    t.desert = true;
+    t.tiki_golems = true;
+    start_pair(t, first_strike, 1.55, |stats|::tiki_golem());
+}
+
+public machine start_shamans(
+    t: @mutable Timeline,
+    rank: u16,
+    first_strike: bool
+) {
+    initialize(t, rank, first_strike);
+    t.desert = true;
+    t.shaman = true;
+    start_pair(t, first_strike, 1.25, |stats|::shaman());
 }
 
 public machine start_osiris(
@@ -369,6 +423,15 @@ machine initialize(
     t.fog.active = false;
     t.fog.bypassed = false;
     t.fog.seed = 0;
+    t.rhinoman = false;
+    t.tiki_golems = false;
+    t.shaman = false;
+    mutable no_ancients: [|ancients|::Buff; 5];
+    mutable no_brittle: [|brittle|::Debuff; 2];
+    t.ancients = no_ancients;
+    t.brittle_bones = no_brittle;
+    t.shadow_bombs.count = 0;
+    t.shadow_bombs.bypassed_count = 0;
     t.osiris = false;
     t.mummy = false;
     |mummy|::reset(@mutable t.defenses[PRIEST]);
@@ -401,6 +464,7 @@ machine initialize(
     t.follow_up = false;
     t.bombs = fresh_bombs;
     let level_speed: f32 = match {
+        rank >= 7 -> 0.06,
         rank >= 6 -> 0.05,
         rank >= 5 -> 0.04,
         rank >= 4 -> 0.03,
@@ -578,6 +642,12 @@ machine desert_action(
         true -> |minotaur|::flask_target(fighters, t.spent_flask[fighter]),
         false -> NO_TARGET
     };
+    let brittle_target: u64 = match {
+        !t.rhinoman || fighter != RHINOMAN || mp < |brittle|::COST -> NO_TARGET,
+        fighters[0].health > 0 && t.brittle_bones[0].remaining <= 0.0 -> 0,
+        fighters[1].health > 0 && t.brittle_bones[1].remaining <= 0.0 -> 1,
+        _ -> NO_TARGET
+    };
     let draining: u64 = match (t.osiris && fighter == OSIRIS) || t.mermaid || (t.medusa && fighter == MERMAID_ALLY) {
         true -> |mermaid|::target (mp, fighters, @t.limits, @t.drains),
         false -> NO_TARGET
@@ -591,6 +661,7 @@ machine desert_action(
         false -> NO_TARGET
     };
     let delay: f32 = match {
+        t.rhinoman || t.tiki_golems || t.shaman -> MINES_CAST_TIME,
         t.anubis -> |fog|::CAST_TIME,
         t.osiris && fighter == OSIRIS && draining >= 2 -> 1.2,
         t.osiris || t.mummy -> |mummy|::CAST_TIME,
@@ -609,6 +680,21 @@ machine desert_action(
     attack.impact = delay;
     attack.recover = delay + 1.0;
     match {
+        brittle_target < 2 -> {
+            attack.label = CAST_BRITTLE_BONES;
+            attack.cost = |brittle|::COST;
+            attack.target = brittle_target;
+        },
+        (t.tiki_golems || (t.rhinoman && fighter != RHINOMAN)) && mp >= |ancients|::COST && t.ancients[fighter].remaining <= 0.0 -> {
+            attack.label = CAST_ANCIENTS;
+            attack.cost = |ancients|::COST;
+            attack.target = fighter;
+        },
+        t.shaman && mp >= |shadow_bomb|::COST -> {
+            attack.label = CAST_SHADOW_BOMB;
+            attack.cost = |shadow_bomb|::COST;
+            attack.recover = delay + |shadow_bomb|::RECOVERY;
+        },
         t.osiris && fighter == PRIEST_ALLY && |mummy|::can_reflect(@t.defenses[PRIEST_ALLY], mp) -> {
             attack.target = PRIEST_ALLY;
             attack.label = ALLY_REFLECT;
@@ -663,17 +749,18 @@ machine desert_action(
             attack.label = ARROW_RAIN;
             attack.cost = |rain|::COST;
         },
-        !t.anubis && !t.osiris && !t.mummy && !t.medusa && !t.minotaur && !t.mermaid && !t.dark_tiger && !t.lion_man && !t.tiger_man && !t.tigress && |lioness|::cast_arrow_rain(mp, pending, t.rain.remaining > 0) -> {
+        !t.rhinoman && !t.tiki_golems && !t.shaman && !t.anubis && !t.osiris && !t.mummy && !t.medusa && !t.minotaur && !t.mermaid && !t.dark_tiger && !t.lion_man && !t.tiger_man && !t.tigress && |lioness|::cast_arrow_rain(mp, pending, t.rain.remaining > 0) -> {
             attack.label = ARROW_RAIN;
             attack.cost = |rain|::COST;
         },
         _ -> {
             attack.clip = 1;
             attack.label = SLASH;
-            // PlatformerAttack truncates the real roll in [5, 7) for Osiris, [4, 6) for his allies.
-            attack.damage = match t.osiris && fighter == OSIRIS {
-                true -> 5 + roll_damage % 2,
-                false -> 4 + roll_damage % 2
+            // BasicSlash truncates the real roll before applying buffs.
+            attack.damage = match {
+                t.rhinoman && fighter == RHINOMAN -> 6 + roll_damage % 2,
+                t.rhinoman || t.tiki_golems || t.shaman || (t.osiris && fighter == OSIRIS) -> 5 + roll_damage % 2,
+                _ -> 4 + roll_damage % 2
             };
         }
     };
@@ -838,11 +925,17 @@ public machine desert_hack(
 ) -> u64 {
     match {
         !t.desert || t.won || t.lost -> NO_EDIT,
+        t.shaman && |shadow_bomb|::active(@t.shadow_bombs) -> 0,
+        fighters[2].health > 0 && t.ancients[2].remaining > 0.0 && !t.ancients[2].edited -> 2,
+        fighters[3].health > 0 && t.ancients[3].remaining > 0.0 && !t.ancients[3].edited -> 3,
+        fighters[4].health > 0 && t.ancients[4].remaining > 0.0 && !t.ancients[4].edited -> 4,
+        fighters[0].health > 0 && t.brittle_bones[0].remaining > 0.0 && !t.brittle_bones[0].edited -> 0,
+        fighters[1].health > 0 && t.brittle_bones[1].remaining > 0.0 && !t.brittle_bones[1].edited -> 1,
         t.anubis && t.fog.active && !t.fog.bypassed -> EDIT_FOG,
         (t.osiris || t.mummy) && fighters[PRIEST].health > 0 && t.defenses[PRIEST].undying > 0.0 && !t.defenses[PRIEST].zero_health -> PRIEST,
         (t.osiris || t.mummy) && fighters[WARRIOR].health > 0 && t.defenses[WARRIOR].undying > 0.0 && !t.defenses[WARRIOR].zero_health -> WARRIOR,
-        (t.osiris || t.mummy) && fighters[PRIEST].health > 0 && t.defenses[PRIEST].reflect > 0.0 && !t.defenses[PRIEST].no_return -> EDIT_REFLECT,
-        t.osiris && fighters[PRIEST_ALLY].health > 0 && t.defenses[PRIEST_ALLY].reflect > 0.0 && !t.defenses[PRIEST_ALLY].no_return -> EDIT_ALLY_REFLECT,
+        (t.osiris || t.mummy) && fighters[PRIEST].health > 0 && t.defenses[PRIEST].reflect > 0.0 && !|mummy|::edited(@t.defenses[PRIEST]) -> EDIT_REFLECT,
+        t.osiris && fighters[PRIEST_ALLY].health > 0 && t.defenses[PRIEST_ALLY].reflect > 0.0 && !|mummy|::edited(@t.defenses[PRIEST_ALLY]) -> EDIT_ALLY_REFLECT,
         t.medusa && t.rain.remaining > 0 && !t.rain.redirected -> EDIT_MEDUSA_RAIN,
         t.minotaur && !t.linked_bypassed -> EDIT_HEALTH_LINK,
         t.minotaur && fighters[2].health > 0 && t.healing[2].hack_time > 0.0 && !t.healing[2].bypassed -> 2,
@@ -872,6 +965,34 @@ machine edit_desert(
         key == 27 || key == 9 -> {
             t.editing = false;
         },
+        t.shaman && key == 13 && t.typed == 3 -> {
+            |shadow_bomb|::bypass(@mutable t.shadow_bombs);
+            t.editing = false;
+        },
+        t.shaman -> {
+            t.typed = |hacking|::edit(t.typed, key, 78, 79, 80);
+        },
+        (t.rhinoman || t.tiki_golems) && t.affected >= 2 && t.affected < 5 && key == 13 && t.typed == 1 -> {
+            t.ancients[t.affected].edited = true;
+            t.editing = false;
+        },
+        (t.rhinoman || t.tiki_golems) && t.affected >= 2 -> {
+            t.typed = match key == 53 {
+                true -> 1,
+                false -> 0
+            };
+        },
+        t.rhinoman && t.affected < 2 && key == 13 && t.typed == 2 -> {
+            t.brittle_bones[t.affected].edited = true;
+            t.editing = false;
+        },
+        t.rhinoman -> {
+            t.typed = match {
+                key == 51 -> 1,
+                key == 48 && t.typed == 1 -> 2,
+                _ -> 0
+            };
+        },
         t.anubis && t.affected == EDIT_FOG && key == 13 && t.typed == 3 -> {
             t.fog.bypassed = true;
             t.editing = false;
@@ -879,19 +1000,27 @@ machine edit_desert(
         t.anubis && t.affected == EDIT_FOG -> {
             t.typed = |hacking|::edit(t.typed, key, 78, 79, 80);
         },
-        t.mummy && key == 13 && t.typed == 1 && t.affected == EDIT_REFLECT -> {
-            t.defenses[PRIEST].no_return = true;
-            t.editing = false;
-        },
-        t.osiris && key == 13 && t.typed == 1 && t.affected == EDIT_ALLY_REFLECT -> {
-            t.defenses[PRIEST_ALLY].no_return = true;
-            t.editing = false;
+        (t.mummy && t.affected == EDIT_REFLECT) || (t.osiris && t.affected == EDIT_ALLY_REFLECT) -> {
+            transition {
+                key == 13 && t.osiris -> {
+                    |mummy|::apply_edit(@mutable t.defenses[PRIEST_ALLY], t.reflect_edit);
+                    t.editing = false;
+                },
+                key == 13 -> {
+                    |mummy|::apply_edit(@mutable t.defenses[PRIEST], t.reflect_edit);
+                    t.editing = false;
+                },
+                _ -> {
+                    |mummy|::edit(@mutable t.reflect_edit, key);
+                    t.typed = 1;
+                }
+            }
         },
         (t.osiris || t.mummy) && key == 13 && t.typed == 1 && t.affected >= 2 && t.affected < 4 -> {
             t.defenses[t.affected].zero_health = true;
             t.editing = false;
         },
-        t.mummy || (t.osiris && (t.affected == OSIRIS || t.affected == PRIEST_ALLY || t.affected == EDIT_ALLY_REFLECT)) -> {
+        t.mummy || (t.osiris && (t.affected == OSIRIS || t.affected == PRIEST_ALLY)) -> {
             t.typed = match key == 48 {
                 true -> 1,
                 false -> 0
@@ -1037,6 +1166,7 @@ public machine input(
         t.gorgon && t.editing -> edit_gorgon(t, key),
         key == 9 && effect < NO_EDIT -> {
             t.affected = effect;
+            t.reflect_edit = |mummy|::original();
             t.typed = 0;
             t.editing = true;
         },
@@ -1204,6 +1334,13 @@ machine apply(
             t.fog.active = true;
             t.fog.seed = t.seed;
         },
+        t.rhinoman && t.actor == RHINOMAN && a.label == CAST_BRITTLE_BONES && j < 2 -> {
+            t.brittle_bones[j] = |brittle|::cast();
+        },
+        (t.rhinoman || t.tiki_golems) && t.actor >= 2 && a.label == CAST_ANCIENTS && j >= 2 && j < 5 -> {
+            t.ancients[j] = |ancients|::cast();
+        },
+        t.shaman && t.actor >= 2 && a.label == CAST_SHADOW_BOMB && j < 2 -> |shadow_bomb|::cast(@mutable t.shadow_bombs, j),
         t.osiris && t.actor == PRIEST_ALLY && a.label == ALLY_REFLECT -> |mummy|::cast(@mutable t.defenses[PRIEST_ALLY]),
         t.mummy && t.actor == PRIEST && a.label == REFLECT -> |mummy|::cast(@mutable t.defenses[PRIEST]),
         t.minotaur && t.actor >= 2 && t.actor < 5 && j >= 2 && j < 5 && a.label == THROW_FLASK -> {
@@ -1228,7 +1365,7 @@ machine apply(
         t.dark_tiger && t.actor >= 2 && a.label == CAST_FEAR && j < 2 -> {
             t.fear[j] = |fear|::cast();
         },
-        t.desert && !t.anubis && !t.osiris && !t.mummy && !t.minotaur && !t.mermaid && !t.dark_tiger && !t.tiger_man && !t.lion_man && t.actor >= 2 && a.label == ARROW_RAIN -> {
+        t.desert && !t.rhinoman && !t.tiki_golems && !t.shaman && !t.anubis && !t.osiris && !t.mummy && !t.minotaur && !t.mermaid && !t.dark_tiger && !t.tiger_man && !t.lion_man && t.actor >= 2 && a.label == ARROW_RAIN -> {
             t.rain = |rain|::cast();
         },
         (t.osiris || t.tigress || t.anubis) && t.actor >= 2 && a.label == INVERSION && j < 5 -> {
@@ -1254,6 +1391,9 @@ machine apply(
             };
             let hp: u16 = v[j].health;
             let damage: u16 = match {
+                (t.rhinoman || t.tiki_golems) && t.actor < 2 && j >= 2 && j < 5 ->
+                    |ancients|::damage(t.ancients[j], |brittle|::damage(t.brittle_bones[t.actor], a.damage)),
+                (t.rhinoman || t.tiki_golems) && t.actor >= 2 && t.actor < 5 -> |ancients|::damage(t.ancients[t.actor], a.damage),
                 t.anubis && t.actor >= 2 -> |fog|::damage(@t.fog, a.damage),
                 t.lion_man && t.actor >= 2 && t.actor < 5 -> |sharpened|::damage(t.sharpened[t.actor], a.damage),
                 t.dark_tiger && t.actor < 2 -> |fear|::damage(t.fear[t.actor], a.damage),
@@ -1262,7 +1402,7 @@ machine apply(
                 _ -> a.damage
             };
             match (t.osiris || t.mummy) && t.actor < 2 && j >= 2 && j < 4 {
-                true -> |mummy|::hit(@mutable t.defenses[j], v, t.actor, j, damage),
+                true -> |mummy|::resolve(@mutable t.defenses[j], v, t.actor, j, damage, t.limits[t.actor].health, t.limits[j].health),
                 false -> {
                     v[j].health = match {
                         t.osiris || t.tigress || t.anubis -> |inversion|::apply(t.inversion[j], hp, t.limits[j].health, damage),
@@ -1423,6 +1563,12 @@ machine advance_desert(
     let helper_mana: u16 = fighters[1].mana;
     fighters[0].mana = |mana_drain|::advance(@mutable t.drains[0], player_mana, dt);
     fighters[1].mana = |mana_drain|::advance(@mutable t.drains[1], helper_mana, dt);
+    |brittle|::advance(@mutable t.brittle_bones[0], dt);
+    |brittle|::advance(@mutable t.brittle_bones[1], dt);
+    |ancients|::advance(@mutable t.ancients[2], dt);
+    |ancients|::advance(@mutable t.ancients[3], dt);
+    |ancients|::advance(@mutable t.ancients[4], dt);
+    |shadow_bomb|::advance(@mutable t.shadow_bombs, fighters, dt, 0);
     |fear|::advance(@mutable t.fear[0], dt);
     |fear|::advance(@mutable t.fear[1], dt);
     |broken_blade|::advance(@mutable t.broken_blade[0], dt);

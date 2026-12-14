@@ -1,0 +1,251 @@
+use src/Resources/SeaZones.omg as zones;
+use src/Resources/tmx.omg;
+use src/Resources/xml.omg;
+use src/Resources/RuinsRoute.omg as ruins;
+use src/Resources/contours.omg;
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {omega}/language/core/float/float_operations.omg as floats;
+
+public const FRONT: u8 = 0;
+public const REAR: u8 = 1;
+public const GATE: u64 = 6;
+
+public data Span [copy] {
+    node: u64;
+    home: f32;
+    delta: f32;
+    duration: f32;
+}
+
+public data State {
+    pieces: [Span; 7];
+    raised: bool;
+    descending: bool;
+    bridge_elapsed: f32;
+    gate_elapsed: f32;
+    gate_left: f32;
+    gate_right: f32;
+    gate_bottom: f32;
+    sight: |ruins|::Damage;
+}
+
+machine slab(
+    layer: @mutable |ruins|::Layer,
+    map: @|tmx|::Map,
+    id: u64,
+    left: f64,
+    right: f64
+) -> bool
+    terminates?
+{
+    let index: u64 = |tmx|::by_id(map, id, 1);
+    transition index > 0 && index < map.objects.length {
+        true -> {
+            let floor: |tmx|::Object = map.objects[index];
+            let top: f64 = map.height - floor.y;
+            layer.west = |floats|::F32::from_f64(left);
+            layer.east = |floats|::F32::from_f64(right);
+            layer.depth = |floats|::F32::from_f64(floor.z);
+            layer.count = 2;
+            layer.platforms = true;
+            layer.points[0] = |contours|::Point { x: left, y: top };
+            layer.points[1] = |contours|::Point { x: right, y: top };
+            transition {
+                _ ->
+                    |tmx|::named(map, floor, "mines") && |tmx|::has(map, floor, "top-only", "true") && floor.x <= left && floor.x + floor.width >= right
+                        && left + 128.0 < right
+            }
+        },
+        false -> false
+    }
+}
+
+machine mine_edge(
+    map: @|tmx|::Map,
+    id: u64,
+    right: bool
+) -> f64
+    terminates?
+{
+    let index: u64 = |tmx|::by_id(map, id, 1);
+    transition {
+        index == 0 || index >= map.objects.length -> -1.0,
+        right -> map.objects[index].x,
+        _ -> map.objects[index].x + map.objects[index].width
+    }
+}
+
+public machine resolve(
+    state: @mutable State,
+    path: @mutable |ruins|::Path,
+    map: @|tmx|::Map
+) -> bool
+    terminates?
+{
+    let left: f64 = match map.zone == |zones|::MINES_1_0 {
+        true -> mine_edge(map, 819, false),
+        false -> 0.0
+    };
+    let front_end: f64 = match map.zone == |zones|::MINES_1_2 {
+        true -> mine_edge(map, 837, true),
+        false -> map.width
+    };
+    let rear_end: f64 = match map.zone == |zones|::MINES_1_2 {
+        true -> mine_edge(map, 838, true),
+        false -> map.width
+    };
+    transition {
+        left < 0.0 || !slab(@mutable path.layers[0], map, 786, 0.0, front_end) || !slab(@mutable path.layers[1], map, 813, left, rear_end) -> false,
+        map.zone == |zones|::MINES_1_0 -> {
+            let trigger: u64 = |tmx|::find(map, "trigger", "gauntlet-start");
+            transition trigger > 0 && trigger < map.objects.length {
+                true -> {
+                    let area: |tmx|::Object = map.objects[trigger];
+                    state.sight.left = |floats|::F32::from_f64(area.x);
+                    state.sight.right = |floats|::F32::from_f64(area.x + area.width);
+                    state.sight.top = |floats|::F32::from_f64(map.height - area.y);
+                    state.sight.bottom = |floats|::F32::from_f64(map.height - area.y - area.height);
+                    transition {
+                        _ ->
+                            |tmx|::has(map, area, "send-event", "gauntlet-start") && |ruins|::pair(path, map, 0, FRONT, REAR, "bridge-front-A", "bridge-back-A")
+                                && |ruins|::pair(path, map, 2, FRONT, REAR, "bridge-front-B", "bridge-back-B")
+                    }
+                },
+                false -> false
+            }
+        },
+        map.zone == |zones|::MINES_1_1 -> true,
+        _ -> |ruins|::pair(path, map, 0, FRONT, REAR, "bridge-0-A", "bridge-4-A")
+    }
+}
+
+public machine slot(
+    map: @|tmx|::Map,
+    object: |tmx|::Object
+) -> u64
+    terminates?
+{
+    transition {
+        |tmx|::has(map, object, "bridge-group", "bridge-group-B") -> GATE,
+        |tmx|::has(map, object, "bridge-group", "bridge-group-A") -> {
+            let index: u64 = match {
+                |tmx|::has(map, object, "bridge-index", "0") -> 0,
+                |tmx|::has(map, object, "bridge-index", "1") -> 1,
+                |tmx|::has(map, object, "bridge-index", "2") -> 2,
+                _ -> 7
+            };
+            // Bridge A and B share the lever and each has its own three ordered planks.
+            let warp: u64 = |tmx|::find(map, "warp", "bridge-front-B");
+            let second: u64 = match warp > 0 && warp < map.objects.length && |tmx|::center(map.objects[warp]) >= object.x && |tmx|::center(map.objects[warp]) <= object.x + object.width {
+                true -> 3,
+                false -> 0
+            };
+            transition {
+                index < 3 -> index + second,
+                _ -> 7
+            }
+        },
+        _ -> 7
+    }
+}
+
+public machine bind(
+    state: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    map: @|tmx|::Map,
+    offsets: @[u64; 7],
+    objects: @[u64; 7],
+    at: u64,
+    slot: u64
+) -> bool
+    terminates?
+{
+    transition {
+        slot >= 7 -> true,
+        slot < 7 && offsets[slot] != at -> bind(state, scene, map, offsets, objects, at, slot + 1),
+        slot < 7 && objects[slot] > 0 && objects[slot] < map.objects.length && scene.count > 0 && scene.count < scene.nodes.length -> {
+            let object: |tmx|::Object = map.objects[objects[slot]];
+            let speed: f64 = |xml|::value(@map.bytes[..], |tmx|::prop(map, object, "bridge-speed"), 0.25);
+            let order: f64 = |xml|::value(@map.bytes[..], |tmx|::prop(map, object, "bridge-index"), 0.0);
+            let delta: f64 = |xml|::value(@map.bytes[..], |tmx|::prop(map, object, "bridge-delta"), -512.0);
+            let home: f32 = scene.nodes[scene.count].position.y;
+            state.pieces[slot] = Span {
+                node: scene.count,
+                home: home,
+                delta: |floats|::F32::from_f64(delta) * 0.5,
+                duration: |floats|::F32::from_f64(speed * (order + 0.5))
+            };
+            scene.nodes[scene.count].position.y = home + state.pieces[slot].delta;
+            match slot == GATE {
+                true -> {
+                    state.gate_left = |floats|::F32::from_f64(object.x);
+                    state.gate_right = |floats|::F32::from_f64(object.x + object.width);
+                    state.gate_bottom = |floats|::F32::from_f64(map.height - object.y - object.height);
+                },
+                false -> {}
+            };
+            transition {
+                _ -> speed > 0.0
+            }
+        },
+        _ -> false
+    }
+}
+
+machine offset(
+    piece: Span,
+    elapsed: f32
+) -> f32 {
+    match piece.duration > 0.0 && elapsed < piece.duration {
+        true -> piece.delta * (1.0 - elapsed / piece.duration),
+        false -> 0.0
+    }
+}
+
+machine animate(
+    piece: Span,
+    scene: @mutable |nodes|::NodeArena,
+    elapsed: f32
+) {
+    match piece.node > 0 && piece.node <= scene.count && piece.node < scene.nodes.length {
+        true -> {
+            scene.nodes[piece.node].position.y = piece.home + offset(piece, elapsed);
+        },
+        false -> {}
+    }
+}
+
+public machine tick(
+    state: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    raised: bool,
+    dt: f32
+) {
+    state.raised = raised;
+    match state.raised && state.bridge_elapsed < 1.0 {
+        true -> {
+            state.bridge_elapsed = state.bridge_elapsed + dt;
+        },
+        false -> {}
+    };
+    match state.descending && state.gate_elapsed < 2.0 {
+        true -> {
+            state.gate_elapsed = state.gate_elapsed + dt;
+        },
+        false -> {}
+    };
+    animate(state.pieces[0], scene, state.bridge_elapsed);
+    animate(state.pieces[1], scene, state.bridge_elapsed);
+    animate(state.pieces[2], scene, state.bridge_elapsed);
+    animate(state.pieces[3], scene, state.bridge_elapsed);
+    animate(state.pieces[4], scene, state.bridge_elapsed);
+    animate(state.pieces[5], scene, state.bridge_elapsed);
+    animate(state.pieces[6], scene, state.gate_elapsed);
+}
+
+public machine blocked(
+    state: @State,
+    y: f32
+) -> bool {
+    state.pieces[6].node != 0 && state.gate_bottom + 2.0 * offset(state.pieces[6], state.gate_elapsed) <= y + 176.0
+}
