@@ -2,7 +2,9 @@ use src/Objects/Platformer/Interactables/Doors/MagePortals/MagePortal.omg as mag
 use src/Objects/Platformer/Interactables/Doors/Portal.omg as portal;
 use src/Resources/MapLoader.omg as loader;
 use src/Resources/drawing.omg;
-use src/Resources/effects.omg;
+use src/Engine/Particles/RadiusEmitter.omg as radius_emitter;
+use src/Engine/Particles/ParticleRenderer.omg as particle_renderer;
+use {omega}/language/core/authority/filesystem_authority.omg as fs;
 use src/forest.omg;
 use {squally_engine}/src/nodes/node_arena.omg as nodes;
 use {squally_engine}/src/rendering/sprites.omg;
@@ -14,13 +16,14 @@ public machine load(
     arena: @mutable |sprites|::SpriteArena,
     pool: @mutable [u32]
 ) -> bool
-    reaches |drawing|::Native + |presentation|::SurfacePresentation
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
     terminates?
 {
-    let gate: |portal|::Handle = level.passage.gauntlet_gate;
-    transition |portal|::valid(@level.passage.navigation.portals, gate) && frames(resources, @mutable level.mage_effect, arena, pool, 0) {
+    let gate: |portal|::Handle = |portal|::tagged(@level.passage.navigation.portals, "quest-portal", 0);
+    transition |portal|::valid(@level.passage.navigation.portals, gate) && prepare(resources, arena, pool) {
         true -> {
             let door: |portal|::Portal = |portal|::get(@level.passage.navigation.portals, gate);
+            bind_frames(@mutable level.mage_effect, @resources.mage_frames, 0);
             mutable node: |nodes|::Node;
             node.position.x = door.x * 0.5;
             node.position.y = door.y * 0.5;
@@ -37,32 +40,152 @@ public machine load(
     }
 }
 
-machine frames(
+data Source {
+    emitter: |radius_emitter|::Emitter;
+    mask: [u8; 4096];
+}
+
+// The two portal textures are white with per-pixel alpha.
+machine extract_alpha(
+    mask: @mutable [u8; 4096],
+    pixels: @[u8],
+    index: u64
+)
+    terminates?
+{
+    transition index < 4096 && pixels.length >= 16384 {
+        true -> {
+            mask[index] = pixels[index * 4 + 3];
+            transition {
+                _ -> extract_alpha(mask, pixels, index + 1)
+            }
+        },
+        false -> {}
+    }
+}
+
+machine load_source(
+    canvas: @mutable |drawing|::Canvas,
+    source: @mutable Source,
+    path: @[u8],
+    seed: u32
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let end: u64 = |drawing|::read_particle(canvas, path);
+    // Decode the settings first. The embedded PNG decoder reuses the XML buffer.
+    transition end > 0 && end <= canvas.json.length && |radius_emitter|::configure(@mutable source.emitter, @canvas.json[0..end], seed) {
+        true -> {
+            let decoded: bool = |drawing|::particle_image(canvas, end, false, 0.0);
+            let closed: bool = |drawing|::finish(canvas);
+            transition decoded && closed && canvas.width == 64 && canvas.height == 64 {
+                true -> {
+                    extract_alpha(@mutable source.mask, @canvas.pixels[..], 0);
+                    transition {
+                        _ -> true
+                    }
+                },
+                false -> false
+            }
+        },
+        false -> false
+    }
+}
+
+machine advance(
+    frost: @mutable Source,
+    edge: @mutable Source,
+    steps: u64
+)
+    terminates?
+{
+    transition steps > 0 {
+        true -> {
+            |radius_emitter|::tick(@mutable frost.emitter, |mage_portal|::FRAME_SECONDS);
+            |radius_emitter|::tick(@mutable edge.emitter, |mage_portal|::FRAME_SECONDS);
+            transition {
+                _ -> advance(frost, edge, steps - 1)
+            }
+        },
+        false -> {}
+    }
+}
+
+// Share uploaded sprites across maps, leaving playback state on each portal.
+machine prepare(
     resources: @mutable |loader|::Workspace,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32]
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    mutable frost: Source;
+    mutable edge: Source;
+    mutable pixels: [u8; 18432];
+    transition {
+        resources.mage_frames.frame_count == |mage_portal|::FRAME_COUNT -> true,
+        load_source(@mutable resources.canvas, @mutable frost, "../../Public/Particles/Portals/PortalFrost.plist", 1) && load_source(@mutable resources.canvas, @mutable edge, "../../Public/Particles/Portals/PortalEdge.plist", 2) -> {
+            // Warm up both emitters before the first visible frame.
+            advance(@mutable frost, @mutable edge, 22);
+            transition {
+                _ -> frames(@mutable resources.mage_frames, arena, pool, @mutable frost, @mutable edge, @mutable pixels, 0)
+            }
+        },
+        _ -> false
+    }
+}
+
+machine frames(
     animation: @mutable |mage_portal|::Animation,
     arena: @mutable |sprites|::SpriteArena,
     pool: @mutable [u32],
+    frost: @mutable Source,
+    edge: @mutable Source,
+    pixels: @mutable [u8; 18432],
     index: u64
 ) -> bool
-    reaches |drawing|::Native + |presentation|::SurfacePresentation
     terminates?
 {
     transition {
         index == |mage_portal|::FRAME_COUNT -> true,
-        index < animation.frames.length && |drawing|::begin(@mutable resources.canvas, 56, 104, 0) -> {
-            let painted: bool = |effects|::portal(@mutable resources.canvas, index);
-            let image: |sprites|::SpriteHandle = |loader|::finish_image(resources, arena, pool, painted);
+        index < animation.frames.length -> {
+            |mage_portal|::paint_portal(@mutable pixels[..], 0);
+            |particle_renderer|::draw(pixels, @edge.emitter, @edge.mask);
+            |particle_renderer|::draw(pixels, @frost.emitter, @frost.mask);
+            let image: |sprites|::SpriteHandle = |sprites|::upload(arena, pool, 48, 96, @pixels[..]);
             transition image.index > 0 && image.index <= arena.count {
                 true -> {
                     animation.frames[index] = image;
                     animation.frame_count = index + 1;
+                    advance(frost, edge, 1);
                     transition {
-                        _ -> frames(resources, animation, arena, pool, index + 1)
+                        _ -> frames(animation, arena, pool, frost, edge, pixels, index + 1)
                     }
                 },
                 false -> false
             }
         },
         _ -> false
+    }
+}
+
+machine bind_frames(
+    animation: @mutable |mage_portal|::Animation,
+    shared: @|mage_portal|::Animation,
+    index: u64
+)
+    terminates?
+{
+    transition index < animation.frames.length && index < shared.frames.length {
+        true -> {
+            animation.frames[index] = shared.frames[index];
+            animation.frame_count = index + 1;
+            transition {
+                _ -> bind_frames(animation, shared, index + 1)
+            }
+        },
+        false -> {}
     }
 }

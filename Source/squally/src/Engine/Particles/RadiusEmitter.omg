@@ -1,0 +1,464 @@
+use src/Resources/xml.omg;
+use {omega}/language/core/math/math.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/numeric/numeric_policy.omg as numeric;
+
+const RADIANS: f32 = 0.017453292519943295;
+const UNCHANGED: f32 = -1.0;
+
+public data Particle [copy] {
+    x: f32;
+    y: f32;
+    size: f32;
+    rotation: f32;
+    red: f32;
+    green: f32;
+    blue: f32;
+    alpha: f32;
+    ttl: f32;
+    radius: f32;
+    angle: f32;
+    angular_speed: f32;
+    radial_speed: f32;
+    size_speed: f32;
+    spin_speed: f32;
+    red_speed: f32;
+    green_speed: f32;
+    blue_speed: f32;
+    alpha_speed: f32;
+}
+
+data Color [copy] {
+    red: f32;
+    green: f32;
+    blue: f32;
+    alpha: f32;
+}
+
+public data Emitter {
+    particles: [Particle; 512];
+    count: u64;
+    capacity: u64;
+    blend_source: u64;
+    blend_destination: u64;
+    life: f32;
+    life_variance: f32;
+    angle: f32;
+    angle_variance: f32;
+    start_size: f32;
+    start_size_variance: f32;
+    end_size: f32;
+    end_size_variance: f32;
+    start_spin: f32;
+    start_spin_variance: f32;
+    end_spin: f32;
+    end_spin_variance: f32;
+    start_radius: f32;
+    start_radius_variance: f32;
+    end_radius: f32;
+    end_radius_variance: f32;
+    speed: f32;
+    speed_variance: f32;
+    flip: f32;
+    duration: f32;
+    start_color: Color;
+    start_variance: Color;
+    end_color: Color;
+    end_variance: Color;
+    seed: u64;
+    elapsed: f32;
+    emit_counter: f32;
+}
+
+data Dictionary {
+    start: u64;
+    end: u64;
+    valid: bool;
+}
+
+// Particle Designer writes both integer and real values for the same fields.
+// Keep the embedded texture opaque to this reader.
+machine number(
+    dict: @mutable Dictionary,
+    bytes: @[u8],
+    key: @[u8],
+    fallback: f32
+) -> f32
+    terminates?
+{
+    let at: u64 = |xml|::find(bytes, dict.start, dict.end, key);
+    transition {
+        at >= dict.end -> fallback,
+        at < dict.end && key.length <= dict.end - at && dict.end <= bytes.length -> {
+            let start: u64 = |xml|::find(bytes, at + key.length, dict.end, "<");
+            let tag_end: u64 = |xml|::find(bytes, start, dict.end, ">");
+            transition start < tag_end && tag_end < dict.end && dict.end <= bytes.length {
+                true -> {
+                    let real: bool = @bytes[start..tag_end] == "<real";
+                    let integer: bool = @bytes[start..tag_end] == "<integer";
+                    let first: u64 = tag_end + 1;
+                    let last: u64 = |xml|::find(bytes, first, dict.end, "<");
+                    let close: @[u8] = match real {
+                        true -> "</real>",
+                        false -> "</integer>"
+                    };
+                    let value: f64 = |xml|::value(bytes, |xml|::Span { start: first, end: last }, 1000000000.0);
+                    transition {
+                        (real || integer) && first < last && last < dict.end && dict.end <= bytes.length && close.length <= dict.end - last && @bytes[last..last + close.length] == close && bytes[last - 1] >= 48 && bytes[last - 1] <= 57 && value > - 1000000000.0 && value < 1000000000.0 ->
+                            |floats|::F32::from_f64(value),
+                        _ -> {
+                            dict.valid = false;
+                            transition {
+                                _ -> fallback
+                            }
+                        }
+                    }
+                },
+                false -> {
+                    dict.valid = false;
+                    transition {
+                        _ -> fallback
+                    }
+                }
+            }
+        },
+        _ -> {
+            dict.valid = false;
+            transition {
+                _ -> fallback
+            }
+        }
+    }
+}
+
+machine whole(
+    value: f32
+) -> u64 {
+    let raw: u64 in |numeric|::Saturating = |floats|::U64::from_f64(|floats|::F64::from_f32(value));
+    raw as - |numeric|::Saturating
+}
+
+public machine configure(
+    emitter: @mutable Emitter,
+    bytes: @[u8],
+    seed: u32
+) -> bool
+    terminates?
+{
+    emitter.count = 0;
+    emitter.capacity = 0;
+    emitter.elapsed = 0.0;
+    emitter.emit_counter = 0.0;
+    emitter.seed = seed as u64;
+    clear(emitter, 0);
+    mutable dict: Dictionary;
+    dict.start = |xml|::find(bytes, 0, bytes.length, "<dict>");
+    dict.end = |xml|::find(bytes, dict.start, bytes.length, "</dict>");
+    dict.valid = dict.start < dict.end && dict.end < bytes.length;
+    let mode: f32 = number(@mutable dict, bytes, "<key>emitterType</key>", -1.0);
+    let limit: f32 = number(@mutable dict, bytes, "<key>maxParticles</key>", 0.0);
+    let capacity: u64 = whole(limit);
+    emitter.blend_source = whole(number(@mutable dict, bytes, "<key>blendFuncSource</key>", 770.0));
+    emitter.blend_destination = whole(number(@mutable dict, bytes, "<key>blendFuncDestination</key>", 771.0));
+    emitter.life = number(@mutable dict, bytes, "<key>particleLifespan</key>", 0.0);
+    emitter.life_variance = number(@mutable dict, bytes, "<key>particleLifespanVariance</key>", 0.0);
+    emitter.angle = number(@mutable dict, bytes, "<key>angle</key>", 0.0);
+    emitter.angle_variance = number(@mutable dict, bytes, "<key>angleVariance</key>", 0.0);
+    emitter.start_size = number(@mutable dict, bytes, "<key>startParticleSize</key>", -1.0);
+    emitter.start_size_variance = number(@mutable dict, bytes, "<key>startParticleSizeVariance</key>", 0.0);
+    emitter.end_size = number(@mutable dict, bytes, "<key>finishParticleSize</key>", -1.0);
+    emitter.end_size_variance = number(@mutable dict, bytes, "<key>finishParticleSizeVariance</key>", 0.0);
+    emitter.start_spin = number(@mutable dict, bytes, "<key>rotationStart</key>", 0.0);
+    emitter.start_spin_variance = number(@mutable dict, bytes, "<key>rotationStartVariance</key>", 0.0);
+    emitter.end_spin = number(@mutable dict, bytes, "<key>rotationEnd</key>", 0.0);
+    emitter.end_spin_variance = number(@mutable dict, bytes, "<key>rotationEndVariance</key>", 0.0);
+    emitter.start_radius = number(@mutable dict, bytes, "<key>maxRadius</key>", -1.0);
+    emitter.start_radius_variance = number(@mutable dict, bytes, "<key>maxRadiusVariance</key>", 0.0);
+    emitter.end_radius = number(@mutable dict, bytes, "<key>minRadius</key>", -2.0);
+    emitter.end_radius_variance = number(@mutable dict, bytes, "<key>minRadiusVariance</key>", 0.0);
+    emitter.speed = number(@mutable dict, bytes, "<key>rotatePerSecond</key>", 0.0);
+    emitter.speed_variance = number(@mutable dict, bytes, "<key>rotatePerSecondVariance</key>", 0.0);
+    emitter.flip = number(@mutable dict, bytes, "<key>yCoordFlipped</key>", 1.0);
+    emitter.duration = number(@mutable dict, bytes, "<key>duration</key>", -1.0);
+    emitter.start_color.red = number(@mutable dict, bytes, "<key>startColorRed</key>", 1.0);
+    emitter.start_color.green = number(@mutable dict, bytes, "<key>startColorGreen</key>", 1.0);
+    emitter.start_color.blue = number(@mutable dict, bytes, "<key>startColorBlue</key>", 1.0);
+    emitter.start_color.alpha = number(@mutable dict, bytes, "<key>startColorAlpha</key>", 1.0);
+    emitter.start_variance.red = number(@mutable dict, bytes, "<key>startColorVarianceRed</key>", 0.0);
+    emitter.start_variance.green = number(@mutable dict, bytes, "<key>startColorVarianceGreen</key>", 0.0);
+    emitter.start_variance.blue = number(@mutable dict, bytes, "<key>startColorVarianceBlue</key>", 0.0);
+    emitter.start_variance.alpha = number(@mutable dict, bytes, "<key>startColorVarianceAlpha</key>", 0.0);
+    emitter.end_color.red = number(@mutable dict, bytes, "<key>finishColorRed</key>", 1.0);
+    emitter.end_color.green = number(@mutable dict, bytes, "<key>finishColorGreen</key>", 1.0);
+    emitter.end_color.blue = number(@mutable dict, bytes, "<key>finishColorBlue</key>", 1.0);
+    emitter.end_color.alpha = number(@mutable dict, bytes, "<key>finishColorAlpha</key>", 1.0);
+    emitter.end_variance.red = number(@mutable dict, bytes, "<key>finishColorVarianceRed</key>", 0.0);
+    emitter.end_variance.green = number(@mutable dict, bytes, "<key>finishColorVarianceGreen</key>", 0.0);
+    emitter.end_variance.blue = number(@mutable dict, bytes, "<key>finishColorVarianceBlue</key>", 0.0);
+    emitter.end_variance.alpha = number(@mutable dict, bytes, "<key>finishColorVarianceAlpha</key>", 0.0);
+    transition dict.valid && mode == 1.0 && capacity > 0 && capacity <= emitter.particles.length && limit == |floats|::F32::from_u64(capacity)
+            && emitter.life > 0.0 && emitter.start_radius >= 0.0 && (emitter.end_radius == UNCHANGED || emitter.end_radius >= 0.0) && emitter.start_size >= 0.0
+            && (emitter.end_size == UNCHANGED || emitter.end_size >= 0.0) {
+        true -> {
+            emitter.capacity = capacity;
+            transition {
+                _ -> true
+            }
+        },
+        false -> false
+    }
+}
+
+machine clear(
+    emitter: @mutable Emitter,
+    index: u64
+)
+    terminates?
+{
+    transition index < emitter.particles.length {
+        true -> {
+            emitter.particles[index].alpha = 0.0;
+            emitter.particles[index].ttl = 0.0;
+            transition {
+                _ -> clear(emitter, index + 1)
+            }
+        },
+        false -> {}
+    }
+}
+
+// CCParticleSystem::RANDOM_M11 constructs a float with exponent 1 and
+// the low fifteen bits as its fraction. This is the same value arithmetically.
+machine random(
+    emitter: @mutable Emitter
+) -> f32 {
+    emitter.seed = ((emitter.seed % 4294967296) * 134775813 + 1) % 4294967296;
+    transition {
+        _ -> |floats|::F32::from_u64(emitter.seed % 32768) / 16384.0 - 1.0
+    }
+}
+
+machine positive(
+    value: f32
+) -> f32 {
+    match value > 0.0 {
+        true -> value,
+        false -> 0.0
+    }
+}
+
+machine channel(
+    value: f32
+) -> f32 {
+    match value > 1.0 {
+        true -> 1.0,
+        false -> positive(value)
+    }
+}
+
+// Cocos initializes every new particle's common fields before sampling
+// the radius parameters for the batch.
+machine initialize(
+    emitter: @mutable Emitter,
+    index: u64,
+    end: u64
+)
+    terminates?
+{
+    transition index < end && index < emitter.particles.length {
+        true -> {
+            mutable particle: Particle;
+            let life: f32 = emitter.life;
+            let variance: f32 = emitter.life_variance;
+            particle.ttl = positive(life + variance * random(emitter));
+            // Position variance consumes two samples but radius mode replaces
+            // both coordinates on the first update.
+            let source_x: f32 = random(emitter);
+            let source_y: f32 = random(emitter);
+            let start: Color = emitter.start_color;
+            let start_spread: Color = emitter.start_variance;
+            let finish: Color = emitter.end_color;
+            let finish_spread: Color = emitter.end_variance;
+            particle.red = channel(start.red + start_spread.red * random(emitter));
+            particle.green = channel(start.green + start_spread.green * random(emitter));
+            particle.blue = channel(start.blue + start_spread.blue * random(emitter));
+            particle.alpha = channel(start.alpha + start_spread.alpha * random(emitter));
+            let end_red: f32 = channel(finish.red + finish_spread.red * random(emitter));
+            let end_green: f32 = channel(finish.green + finish_spread.green * random(emitter));
+            let end_blue: f32 = channel(finish.blue + finish_spread.blue * random(emitter));
+            let end_alpha: f32 = channel(finish.alpha + finish_spread.alpha * random(emitter));
+            let scale: f32 = random(emitter);
+            particle.size = positive(emitter.start_size + emitter.start_size_variance * scale);
+            mutable finish_size: f32 = particle.size;
+            match emitter.end_size != UNCHANGED {
+                true -> {
+                    let end_scale: f32 = random(emitter);
+                    finish_size = positive(emitter.end_size + emitter.end_size_variance * end_scale);
+                },
+                false -> {}
+            };
+            let spin: f32 = random(emitter);
+            let end_spin: f32 = random(emitter);
+            particle.rotation = (emitter.start_spin + emitter.start_spin_variance * spin) * RADIANS;
+            let finish_rotation: f32 = (emitter.end_spin + emitter.end_spin_variance * end_spin) * RADIANS;
+            match particle.ttl > 0.0 {
+                true -> {
+                    particle.red_speed = (end_red - particle.red) / particle.ttl;
+                    particle.green_speed = (end_green - particle.green) / particle.ttl;
+                    particle.blue_speed = (end_blue - particle.blue) / particle.ttl;
+                    particle.alpha_speed = (end_alpha - particle.alpha) / particle.ttl;
+                    particle.size_speed = (finish_size - particle.size) / particle.ttl;
+                    particle.spin_speed = (finish_rotation - particle.rotation) / particle.ttl;
+                },
+                false -> {}
+            };
+            emitter.particles[index] = particle;
+            transition {
+                _ -> initialize(emitter, index + 1, end)
+            }
+        },
+        false -> {}
+    }
+}
+
+machine orbits(
+    emitter: @mutable Emitter,
+    index: u64,
+    end: u64
+)
+    terminates?
+{
+    transition index < end && index < emitter.particles.length {
+        true -> {
+            let radius: f32 = random(emitter);
+            let angle: f32 = random(emitter);
+            let speed: f32 = random(emitter);
+            mutable particle: Particle = emitter.particles[index];
+            particle.radius = emitter.start_radius + emitter.start_radius_variance * radius;
+            particle.angle = (emitter.angle + emitter.angle_variance * angle) * RADIANS;
+            particle.angular_speed = (emitter.speed + emitter.speed_variance * speed) * RADIANS;
+            match emitter.end_radius != UNCHANGED {
+                true -> {
+                    let spread: f32 = random(emitter);
+                    let target: f32 = emitter.end_radius + emitter.end_radius_variance * spread;
+                    match particle.ttl > 0.0 {
+                        true -> {
+                            particle.radial_speed = (target -particle.radius) / particle.ttl;
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+            emitter.particles[index] = particle;
+            transition {
+                _ -> orbits(emitter, index + 1, end)
+            }
+        },
+        false -> {}
+    }
+}
+
+machine emit(
+    emitter: @mutable Emitter,
+    dt: f32
+)
+    terminates?
+{
+    let first: u64 = emitter.count;
+    let capacity: u64 = emitter.capacity;
+    transition capacity > 0 && capacity <= emitter.particles.length && first < capacity && emitter.life > 0.0 {
+        true -> {
+            let rate: f32 = emitter.life / |floats|::F32::from_u64(capacity);
+            let counter: f32 = emitter.emit_counter + dt;
+            let requested: u64 = whole(counter / rate);
+            let amount: u64 = match requested > capacity - first {
+                true -> capacity - first,
+                false -> requested
+            };
+            transition first < capacity && capacity <= emitter.particles.length && amount <= capacity - first {
+                true -> {
+                    let end: u64 = first + amount;
+                    emitter.emit_counter = positive(counter - rate * |floats|::F32::from_u64(amount));
+                    initialize(emitter, first, end);
+                    orbits(emitter, first, end);
+                    emitter.count = end;
+                },
+                false -> {}
+            }
+        },
+        false -> {}
+    }
+}
+
+machine update(
+    emitter: @mutable Emitter,
+    index: u64,
+    dt: f32
+)
+    terminates?
+{
+    let count: u64 = emitter.count;
+    transition index < count && index < emitter.particles.length && count <= emitter.particles.length {
+        true -> {
+            mutable particle: Particle = emitter.particles[index];
+            particle.ttl = particle.ttl - dt;
+            transition {
+                particle.ttl <= 0.0 && count > 0 && count <= emitter.particles.length -> {
+                    // Swap in the last unvisited particle. Retire the vacated
+                    // slot so clients inspecting the entire arena see no ghost.
+                    let last: u64 = count - 1;
+                    let replacement: Particle = emitter.particles[last];
+                    emitter.particles[index] = replacement;
+                    emitter.particles[last].ttl = 0.0;
+                    emitter.particles[last].alpha = 0.0;
+                    emitter.count = last;
+                    transition {
+                        _ -> update(emitter, index, dt)
+                    }
+                },
+                _ -> {
+                    particle.angle = particle.angle + particle.angular_speed * dt;
+                    particle.radius = particle.radius + particle.radial_speed * dt;
+                    let angle: f64 = |floats|::F64::from_f32(particle.angle);
+                    particle.x = 0.0 - |floats|::F32::from_f64(|math|::cos(angle)) * particle.radius;
+                    particle.y = 0.0 - |floats|::F32::from_f64(|math|::sin(angle)) * particle.radius * emitter.flip;
+                    particle.red = channel(particle.red + particle.red_speed * dt);
+                    particle.green = channel(particle.green + particle.green_speed * dt);
+                    particle.blue = channel(particle.blue + particle.blue_speed * dt);
+                    particle.alpha = channel(particle.alpha + particle.alpha_speed * dt);
+                    particle.size = positive(particle.size + particle.size_speed * dt);
+                    particle.rotation = particle.rotation + particle.spin_speed * dt;
+                    emitter.particles[index] = particle;
+                    transition {
+                        _ -> update(emitter, index + 1, dt)
+                    }
+                }
+            }
+        },
+        false -> {}
+    }
+}
+
+public machine tick(
+    emitter: @mutable Emitter,
+    dt: f32
+)
+    terminates?
+{
+    transition dt > 0.0 && emitter.capacity > 0 {
+        true -> {
+            match emitter.duration < 0.0 || emitter.elapsed <= emitter.duration {
+                true -> {
+                    emit(emitter, dt);
+                    emitter.elapsed = emitter.elapsed + dt;
+                },
+                false -> {}
+            };
+            transition {
+                _ -> update(emitter, 0, dt)
+            }
+        },
+        false -> {}
+    }
+}
