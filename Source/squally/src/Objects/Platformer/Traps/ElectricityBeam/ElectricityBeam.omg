@@ -1,0 +1,328 @@
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {squally_engine}/src/rendering/sprites.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+
+const SWITCH_COOLDOWN: f32 = 1.0;
+const PLAYER_RADIUS: f32 = 52.992;
+const FRAME_TIME: f32 = 0.05;
+const CONTACT_START: f32 = 0.15;
+const CONTACT_END: f32 = 0.50;
+const ENDPOINT_OFFSET: f32 = 256.0;
+const HALF_LENGTH: f32 = 234.0;
+const HALF_WIDTH: f32 = 48.0;
+
+public data Beam {
+    x: f32;
+    y: f32;
+    vertical: bool;
+    node: |nodes|::NodeHandle;
+    countdown: f32;
+    firing: bool;
+    elapsed: f32;
+}
+
+public data Field {
+    items: [Beam; 13];
+    count: u64;
+    seed: u64;
+    frames: [|sprites|::SpriteHandle; 8];
+    ball: |sprites|::SpriteHandle;
+    lever: |nodes|::NodeHandle;
+    on: |sprites|::SpriteHandle;
+    off: |sprites|::SpriteHandle;
+    hint: |sprites|::SpriteHandle;
+    x: f32;
+    y: f32;
+    half_width: f32;
+    half_height: f32;
+    powered: bool;
+    cooldown: f32;
+}
+
+public machine bind_switch(
+    field: @mutable Field,
+    scene: @mutable |nodes|::NodeArena,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32
+) -> bool {
+    mutable lever: |nodes|::Node;
+    lever.position.x = x * 0.5;
+    lever.position.y = y * 0.5;
+    lever.sprite = field.on;
+    lever.opacity = 255;
+    field.lever = |nodes|::insert(scene, lever);
+    field.x = x;
+    field.y = y;
+    field.half_width = width * 0.5;
+    field.half_height = height * 0.5;
+    transition {
+        _ -> field.lever.index > 0 && width > 0.0 && height > 0.0
+    }
+}
+
+public machine bind(
+    field: @mutable Field,
+    scene: @mutable |nodes|::NodeArena,
+    x: f32,
+    y: f32,
+    vertical: bool
+) -> bool {
+    let index: u64 = field.count;
+    transition index < field.items.length {
+        true -> {
+            mutable arc: |nodes|::Node;
+            arc.position.x = x * 0.5;
+            arc.position.y = y * 0.5;
+            arc.rotation_deg = match vertical {
+                true -> 90.0,
+                false -> 0.0
+            };
+            field.items[index].node = |nodes|::insert(scene, arc);
+            field.items[index].x = x;
+            field.items[index].y = y;
+            field.items[index].vertical = vertical;
+            mutable ball: |nodes|::Node;
+            ball.sprite = field.ball;
+            ball.opacity = 255;
+            let offset_x: f32 = match vertical {
+                true -> 0.0,
+                false -> ENDPOINT_OFFSET
+            };
+            let offset_y: f32 = match vertical {
+                true -> ENDPOINT_OFFSET,
+                false -> 0.0
+            };
+            ball.position.x = (x - offset_x) * 0.5;
+            ball.position.y = (y - offset_y) * 0.5;
+            let first: |nodes|::NodeHandle = |nodes|::insert(scene, ball);
+            ball.position.x = (x + offset_x) * 0.5;
+            ball.position.y = (y + offset_y) * 0.5;
+            let second: |nodes|::NodeHandle = |nodes|::insert(scene, ball);
+            field.count = index + 1;
+            transition {
+                _ -> field.items[index].node.index > 0 && first.index > 0 && second.index > 0
+            }
+        },
+        false -> false
+    }
+}
+
+machine random(
+    field: @mutable Field
+) -> f32 {
+    field.seed = ((field.seed % 65536) * 25173 + 13849) % 65536;
+    transition {
+        _ -> |floats|::F32::from_u64(field.seed) / 65536.0
+    }
+}
+
+// The reusable switch has no save-key and every beam has disable-save.
+public machine reset(
+    field: @mutable Field,
+    scene: @mutable |nodes|::NodeArena
+)
+    terminates?
+{
+    field.powered = true;
+    field.cooldown = 0.0;
+    let lever: u64 = field.lever.index;
+    match lever > 0 && lever <= scene.count && lever < scene.nodes.length {
+        true -> {
+            scene.nodes[lever].sprite = field.on;
+        },
+        false -> {}
+    };
+    transition {
+        _ -> restart(field, scene, 0)
+    }
+}
+
+machine restart(
+    field: @mutable Field,
+    scene: @mutable |nodes|::NodeArena,
+    index: u64
+)
+    terminates?
+{
+    transition index < field.count && index < field.items.length {
+        true -> {
+            let delay: f32 = random(field) * 3.0;
+            field.items[index].countdown = delay;
+            field.items[index].elapsed = 0.0;
+            field.items[index].firing = false;
+            let node: u64 = field.items[index].node.index;
+            match node > 0 && node <= scene.count && node < scene.nodes.length {
+                true -> {
+                    scene.nodes[node].opacity = 0;
+                },
+                false -> {}
+            };
+            transition {
+                _ -> restart(field, scene, index + 1)
+            }
+        },
+        false -> {}
+    }
+}
+
+public machine near(
+    field: @Field,
+    x: f32,
+    y: f32
+) -> bool {
+    let width: f32 = field.half_width + PLAYER_RADIUS;
+    let height: f32 = field.half_height + PLAYER_RADIUS;
+    field.lever.index > 0 && x >= field.x - width && x <= field.x + width && y >= field.y - height && y <= field.y + height
+}
+
+public machine toggle(
+    field: @mutable Field,
+    scene: @mutable |nodes|::NodeArena
+) {
+    let lever: u64 = field.lever.index;
+    match field.cooldown <= 0.0 && lever > 0 && lever <= scene.count && lever < scene.nodes.length {
+        true -> {
+            field.cooldown = SWITCH_COOLDOWN;
+            field.powered = !field.powered;
+            scene.nodes[lever].sprite = match field.powered {
+                true -> field.on,
+                false -> field.off
+            };
+        },
+        false -> {}
+    };
+}
+
+public machine tick(
+    field: @mutable Field,
+    scene: @mutable |nodes|::NodeArena,
+    dt: f32
+)
+    terminates?
+{
+    transition field.count > 0 && dt > 0.0 {
+        true -> {
+            field.cooldown = match field.cooldown > dt {
+                true -> field.cooldown - dt,
+                false -> 0.0
+            };
+            transition {
+                _ -> advance(field, scene, dt, 0)
+            }
+        },
+        false -> {}
+    }
+}
+
+// Disabling the timer does not cancel a running animation or its two delayed
+// collision actions. The last tenth of a second use the blank frame.
+machine advance(
+    field: @mutable Field,
+    scene: @mutable |nodes|::NodeArena,
+    dt: f32,
+    index: u64
+)
+    terminates?
+{
+    transition index < field.count && index < field.items.length {
+        true -> {
+            match {
+                field.items[index].firing -> {
+                    let elapsed: f32 = field.items[index].elapsed + dt;
+                    field.items[index].elapsed = elapsed;
+                    field.items[index].firing = elapsed < CONTACT_END;
+                },
+                field.powered -> {
+                    let delay: f32 = field.items[index].countdown - dt;
+                    field.items[index].countdown = delay;
+                    match delay <= 0.0 {
+                        true -> {
+                            let next: f32 = 1.0 - random(field) * 0.5;
+                            field.items[index].countdown = next;
+                            field.items[index].elapsed = 0.0;
+                            field.items[index].firing = true;
+                        },
+                        false -> {}
+                    };
+                },
+                _ -> {}
+            };
+            let node: u64 = field.items[index].node.index;
+            let frame: u64 = frame_index(field.items[index].elapsed, 0);
+            match node > 0 && node <= scene.count && node < scene.nodes.length {
+                true -> {
+                    match field.items[index].firing && frame < field.frames.length {
+                        true -> {
+                            scene.nodes[node].sprite = field.frames[frame];
+                            scene.nodes[node].opacity = 255;
+                        },
+                        false -> {
+                            scene.nodes[node].opacity = 0;
+                        }
+                    };
+                },
+                false -> {}
+            };
+            transition {
+                _ -> advance(field, scene, dt, index + 1)
+            }
+        },
+        false -> {}
+    }
+}
+
+machine frame_index(
+    elapsed: f32,
+    index: u64
+) -> u64
+    terminates?
+{
+    transition {
+        index < 8 && elapsed >= FRAME_TIME * |floats|::F32::from_u64(index + 1) -> frame_index(elapsed, index + 1),
+        _ -> index
+    }
+}
+
+machine overlaps(
+    beam: @Beam,
+    x: f32,
+    y: f32
+) -> bool {
+    let width: f32 = match beam.vertical {
+        true -> HALF_WIDTH,
+        false -> HALF_LENGTH
+    };
+    let height: f32 = match beam.vertical {
+        true -> HALF_LENGTH,
+        false -> HALF_WIDTH
+    };
+    beam.firing && beam.elapsed >= CONTACT_START && beam.elapsed < CONTACT_END && x >= beam.x - width - PLAYER_RADIUS && x <= beam.x + width + PLAYER_RADIUS
+        && y >= beam.y - height - PLAYER_RADIUS && y <= beam.y + height + PLAYER_RADIUS
+}
+
+public machine touching(
+    field: @Field,
+    x: f32,
+    y: f32
+) -> bool
+    terminates?
+{
+    contact(field, x, y, 0)
+}
+
+machine contact(
+    field: @Field,
+    x: f32,
+    y: f32,
+    index: u64
+) -> bool
+    terminates?
+{
+    transition {
+        index >= field.count || index >= field.items.length -> false,
+        index < field.items.length && overlaps(@field.items[index], x, y) -> true,
+        _ -> contact(field, x, y, index + 1)
+    }
+}
