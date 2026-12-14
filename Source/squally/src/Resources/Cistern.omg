@@ -1,0 +1,138 @@
+use src/Resources/tmx.omg;
+use src/Resources/xml.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+
+public data Span {
+    left: f32;
+    right: f32;
+    height: f32;
+}
+
+public data Channel {
+    west: f32;
+    zoom: f32;
+    shaft: Span;
+    pool: Span;
+    tunnel: Span;
+    lintel: Span;
+}
+
+machine span(
+    object: |tmx|::Object,
+    height: f64
+) -> Span {
+    Span {
+        left: |floats|::F32::from_f64(object.x),
+        right: |floats|::F32::from_f64(object.x + object.width),
+        height: |floats|::F32::from_f64(height - object.y)
+    }
+}
+
+machine collect(
+    channel: @mutable Channel,
+    map: @|tmx|::Map,
+    index: u64
+)
+    terminates?
+{
+    transition index <= map.count && index < map.objects.length {
+        true -> {
+            let object: |tmx|::Object = map.objects[index];
+            match {
+                |tmx|::named(map, object, "squally") -> {
+                    let zoom: |xml|::Span = |tmx|::property(@map.bytes[..], object.group, object.node.start, "zoom");
+                    channel.zoom = |floats|::F32::from_f64(|xml|::value(@map.bytes[..], zoom, 1.0));
+                },
+                |tmx|::named(map, object, "water") && |tmx|::has(map, object, "disable-waves", "true") -> {
+                    channel.shaft = span(object, map.height);
+                },
+                |tmx|::named(map, object, "water") -> {
+                    channel.pool = span(object, map.height);
+                },
+                object.y < 0.0 && |tmx|::typed(map, object, "terrain") -> {
+                    let piece: Span = span(object, map.height - object.height);
+                    match {
+                        object.x < 0.0 -> {
+                            channel.west = piece.right;
+                        },
+                        |tmx|::named(map, object, "ruins-gray") -> {
+                            channel.tunnel = piece;
+                        },
+                        |tmx|::named(map, object, "ruins-gray-thick") -> {
+                            channel.lintel = piece;
+                        },
+                        _ -> {}
+                    }
+                },
+                _ -> {}
+            };
+            transition {
+                _ -> collect(channel, map, index + 1)
+            }
+        },
+        false -> {}
+    }
+}
+
+public machine resolve(
+    channel: @mutable Channel,
+    map: @|tmx|::Map
+) -> bool
+    terminates?
+{
+    collect(channel, map, 1);
+    transition {
+        _ ->
+            (channel.west > 0.0 && channel.zoom > 0.0 && channel.shaft.right == channel.pool.left && channel.shaft.height > channel.pool.height
+                && channel.pool.height > channel.tunnel.height && channel.tunnel.height > 0.0 && channel.lintel.left > channel.tunnel.right && channel.lintel.height > channel.pool.height)
+    }
+}
+
+public machine waterline(
+    channel: @Channel,
+    x: f32
+) -> f32 {
+    match {
+        x >= channel.shaft.left && x < channel.shaft.right -> channel.shaft.height,
+        x >= channel.pool.left && x <= channel.pool.right -> channel.pool.height,
+        _ -> 0.0
+    }
+}
+
+// The swimming body spans 256 units. Its origin is 176 units above the feet.
+const HEADROOM: f32 = 80.0;
+const HALF_WIDTH: f32 = 64.0;
+
+machine overlaps(
+    piece: @Span,
+    x: f32
+) -> bool {
+    x + HALF_WIDTH > piece.left && x - HALF_WIDTH < piece.right
+}
+
+public machine side(
+    channel: @Channel,
+    x: f32,
+    target: f32,
+    y: f32
+) -> f32 {
+    match {
+        channel.zoom <= 0.0 -> target,
+        y + HEADROOM > channel.tunnel.height && overlaps(@channel.tunnel, target) -> x,
+        y + HEADROOM > channel.lintel.height && overlaps(@channel.lintel, target) -> x,
+        _ -> target
+    }
+}
+
+public machine roof(
+    channel: @Channel,
+    x: f32,
+    limit: f32
+) -> f32 {
+    match {
+        channel.zoom <= 0.0 -> limit,
+        overlaps(@channel.tunnel, x) && channel.tunnel.height - HEADROOM < limit -> channel.tunnel.height - HEADROOM,
+        overlaps(@channel.lintel, x) && channel.lintel.height - HEADROOM < limit -> channel.lintel.height - HEADROOM,
+        _ -> limit
+    }
+}
