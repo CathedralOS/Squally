@@ -1,0 +1,360 @@
+use src/Resources/xml.omg;
+use src/Resources/tmx.omg;
+use src/Resources/contours.omg;
+use src/Resources/RuinsRoute.omg as ruins;
+use {omega}/language/core/float/float_operations.omg as floats;
+
+public const FRONT: u8 = 0;
+public const MARKET: u8 = 1;
+public const MINE: u8 = 2;
+public const TRAIN: u8 = 3;
+
+public data Ledge [copy] {
+    left: f32;
+    right: f32;
+    top: f32;
+}
+public data Town {
+    docks: Ledge;
+    market: Ledge;
+    tracks: Ledge;
+}
+
+// Only layers with relayer warps carry the player. Discover them in
+// front-to-back order, skipping scenery at intermediate depths.
+data Landings {
+    found: bool;
+    depth: f64;
+    west: f64;
+    east: f64;
+}
+machine landings(
+    result: @mutable Landings,
+    map: @|tmx|::Map,
+    first: bool,
+    previous: f64,
+    index: u64
+) -> bool
+    terminates?
+{
+    transition index <= map.count && index < map.objects.length {
+        true -> {
+            let object: |tmx|::Object = map.objects[index];
+            match (first || object.z < previous) && |tmx|::named(map, object, "warp") && |tmx|::has(map, object, "relayer", "true") {
+                true -> {
+                    let x: f64 = |tmx|::center(object);
+                    match {
+                        !result.found || object.z > result.depth -> {
+                            result.found = true;
+                            result.depth = object.z;
+                            result.west = x;
+                            result.east = x;
+                        },
+                        object.z == result.depth && x < result.west -> {
+                            result.west = x;
+                        },
+                        object.z == result.depth && x > result.east -> {
+                            result.east = x;
+                        },
+                        _ -> {}
+                    };
+                },
+                false -> {}
+            };
+            transition {
+                _ -> landings(result, map, first, previous, index + 1)
+            }
+        },
+        false -> result.found
+    }
+}
+
+data Terrain {
+    west: Ledge;
+    east: Ledge;
+    divider: Ledge;
+    left_floor: Ledge;
+    right_floor: Ledge;
+    lower_platform: Ledge;
+    upper_platform: Ledge;
+    slope: u64;
+}
+machine ledge(
+    map: @|tmx|::Map,
+    object: |tmx|::Object
+) -> Ledge {
+    Ledge {
+        left: |floats|::F32::from_f64(object.x),
+        right: |floats|::F32::from_f64(object.x + object.width),
+        top: |floats|::F32::from_f64(map.height - object.y)
+    }
+}
+
+// A plane can contain scenery beyond its playable walls. Choose the
+// nearest solid faces enclosing all landings, retaining the market divider.
+machine wall(
+    terrain: @mutable Terrain,
+    stops: @Landings,
+    bound: Ledge
+) {
+    match {
+        |floats|::F64::from_f32(bound.right) <= stops.west -> {
+            match terrain.west.left == terrain.west.right || bound.right > terrain.west.right {
+                true -> {
+                    terrain.west = bound;
+                },
+                false -> {}
+            };
+        },
+        |floats|::F64::from_f32(bound.left) >= stops.east -> {
+            match terrain.east.left == terrain.east.right || bound.left < terrain.east.left {
+                true -> {
+                    terrain.east = bound;
+                },
+                false -> {}
+            };
+        },
+        _ -> {
+            terrain.divider = bound;
+        }
+    };
+}
+machine surface(
+    terrain: @mutable Terrain,
+    bound: Ledge,
+    top_only: bool
+) {
+    match {
+        top_only -> {
+            match {
+                terrain.lower_platform.left == terrain.lower_platform.right || bound.top < terrain.lower_platform.top -> {
+                    terrain.upper_platform = terrain.lower_platform;
+                    terrain.lower_platform = bound;
+                },
+                _ -> {
+                    terrain.upper_platform = bound;
+                }
+            };
+        },
+        terrain.left_floor.left == terrain.left_floor.right || bound.left < terrain.left_floor.left -> {
+            terrain.right_floor = terrain.left_floor;
+            terrain.left_floor = bound;
+        },
+        _ -> {
+            terrain.right_floor = bound;
+        }
+    };
+}
+machine has_polygon(
+    map: @|tmx|::Map,
+    object: |tmx|::Object
+) -> bool
+    terminates?
+{
+    let polygon: |xml|::Span = |xml|::tag(@map.bytes[..], object.node.end, object.end, "<polygon ");
+    polygon.start < object.end
+}
+machine collect(
+    terrain: @mutable Terrain,
+    layer: @mutable |ruins|::Layer,
+    stops: @Landings,
+    map: @|tmx|::Map,
+    index: u64
+) -> bool
+    terminates?
+{
+    transition index <= map.count && index < map.objects.length {
+        true -> {
+            let object: |tmx|::Object = map.objects[index];
+            match object.z == stops.depth {
+                true -> {
+                    let bound: Ledge = ledge(map, object);
+                    match {
+                        |tmx|::named(map, object, "water") && |tmx|::typed(map, object, "object") -> {
+                            layer.waterline = bound.top;
+                        },
+                        |tmx|::typed(map, object, "collision") && |tmx|::named(map, object, "solid") -> {
+                            wall(terrain, stops, bound);
+                        },
+                        |tmx|::typed(map, object, "terrain") && !|tmx|::has(map, object, "collision", "none") -> {
+                            match {
+                                object.width == 0.0 && has_polygon(map, object) -> {
+                                    terrain.slope = index;
+                                },
+                                object.width > 0.0 && object.height > object.width && !|tmx|::has(map, object, "top-only", "true") -> {
+                                    wall(terrain, stops, bound);
+                                },
+                                object.width > 0.0 -> {
+                                    surface(terrain, bound, |tmx|::has(map, object, "top-only", "true"));
+                                },
+                                _ -> {}
+                            };
+                        },
+                        _ -> {}
+                    };
+                },
+                false -> {}
+            };
+            transition {
+                _ -> collect(terrain, layer, stops, map, index + 1)
+            }
+        },
+        false -> {
+            layer.west = terrain.west.right;
+            layer.east = terrain.east.left;
+            transition {
+                _ ->
+                    terrain.west.left < terrain.west.right && terrain.east.left < terrain.east.right && layer.west < layer.east && terrain.left_floor.right > terrain.left_floor.left
+            }
+        }
+    }
+}
+
+machine step(
+    layer: @mutable |ruins|::Layer,
+    left: f32,
+    right: f32,
+    y: f32
+) -> bool {
+    let index: u64 = layer.count;
+    transition index <= 10 && right > left {
+        true -> {
+            let height: f64 = |floats|::F64::from_f32(y);
+            layer.points[index] = |contours|::Point { x: |floats|::F64::from_f32(left), y: height };
+            layer.points[index + 1] = |contours|::Point { x: |floats|::F64::from_f32(right), y: height };
+            layer.count = index + 2;
+            transition {
+                _ -> true
+            }
+        },
+        false -> false
+    }
+}
+
+// Follow the exposed polygon edge until it turns back underneath the bank.
+machine rim(
+    layer: @mutable |ruins|::Layer,
+    outline: @|contours|::Shape,
+    index: u64
+) -> bool
+    terminates?
+{
+    let count: u64 = layer.count;
+    transition {
+        index >= outline.count || index >= outline.p.length -> index >= 2,
+        index > 0 && index < outline.p.length && outline.p[index].x <= outline.p[index - 1].x -> index >= 2,
+        index < outline.p.length && count < layer.points.length -> {
+            layer.points[count] = outline.p[index];
+            layer.count = count + 1;
+            transition {
+                _ -> rim(layer, outline, index + 1)
+            }
+        },
+        _ -> false
+    }
+}
+
+machine market(
+    town: @mutable Town,
+    layer: @mutable |ruins|::Layer,
+    map: @|tmx|::Map,
+    terrain: @Terrain
+) -> bool
+    terminates?
+{
+    town.docks = terrain.upper_platform;
+    town.market = terrain.lower_platform;
+    let slope: u64 = terrain.slope;
+    let divider: Ledge = terrain.divider;
+    let walkway: Ledge = terrain.left_floor;
+    mutable outline: |contours|::Shape;
+    slope > 0 && slope < map.objects.length && |contours|::polygon(@mutable outline, map, map.objects[slope], false) && outline.count > 1 && town.docks.top > town.market.top
+        && town.market.right > divider.right && divider.left < divider.right && step(layer, town.market.left, divider.right, town.market.top)
+        && step(layer, divider.right, |floats|::F32::from_f64(outline.p[0].x), walkway.top) && rim(layer, @outline, 0)
+}
+
+machine plane(
+    town: @mutable Town,
+    layer: @mutable |ruins|::Layer,
+    map: @|tmx|::Map,
+    section: u8,
+    stops: @Landings
+) -> bool
+    terminates?
+{
+    mutable terrain: Terrain;
+    layer.count = 0;
+    layer.platforms = false;
+    layer.waterline = 0.0;
+    transition collect(@mutable terrain, layer, stops, map, 1) {
+        true -> {
+            layer.depth = |floats|::F32::from_f64(stops.depth);
+            let west: Ledge = terrain.left_floor;
+            let east: Ledge = terrain.right_floor;
+            transition {
+                section == FRONT ->
+                    step(layer, west.left, west.right, west.top) && step(layer, west.right, east.left, 0.0) && step(layer, east.left, east.right, east.top),
+                section == MARKET -> market(town, layer, map, @terrain),
+                section == MINE -> {
+                    town.tracks = terrain.lower_platform;
+                    transition {
+                        _ -> town.tracks.top > east.top && step(layer, west.left, east.left, west.top) && step(layer, east.left, east.right, east.top)
+                    }
+                },
+                section == TRAIN -> step(layer, west.left, west.right, west.top),
+                _ -> false
+            }
+        },
+        false -> false
+    }
+}
+
+public machine resolve(
+    town: @mutable Town,
+    path: @mutable |ruins|::Path,
+    map: @|tmx|::Map
+) -> bool
+    terminates?
+{
+    mutable front: Landings;
+    mutable shops: Landings;
+    mutable mine: Landings;
+    mutable station: Landings;
+    landings(@mutable front, map, true, 0.0, 1) && landings(@mutable shops, map, false, front.depth, 1) && landings(@mutable mine, map, false, shops.depth, 1)
+        && landings(@mutable station, map, false, mine.depth, 1) && plane(town, @mutable path.layers[0], map, FRONT, @front) && plane(
+        town,
+        @mutable path.layers[1],
+        map,
+        MARKET,
+        @shops
+    ) && plane(town, @mutable path.layers[2], map, MINE, @mine) && plane(town, @mutable path.layers[3], map, TRAIN, @station) && |ruins|::pair(
+        path,
+        map,
+        0,
+        FRONT,
+        MARKET,
+        "bridge-front-A",
+        "bridge-back-A"
+    ) && |ruins|::pair(path, map, 2, FRONT, MARKET, "bridge-front-B", "bridge-back-B") && |ruins|::pair(
+        path,
+        map,
+        4,
+        MARKET,
+        TRAIN,
+        "bridge-front-C",
+        "bridge-back-C"
+    ) && |ruins|::pair(path, map, 6, MARKET, MINE, "bridge-front-D", "bridge-back-D")
+}
+
+public machine upper(
+    town: @Town,
+    plane: u8,
+    x: f32
+) -> f32 {
+    match {
+        plane == MARKET && x >= town.docks.left && x <= town.docks.right -> town.docks.top,
+        plane == MARKET && x >= town.market.left && x <= town.market.right -> town.market.top,
+        plane == MINE && x >= town.tracks.left && x <= town.tracks.right -> town.tracks.top,
+        _ -> 0.0
+    }
+}

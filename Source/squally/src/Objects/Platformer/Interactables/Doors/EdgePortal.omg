@@ -1,0 +1,218 @@
+use src/Objects/Platformer/Interactables/Doors/Portal.omg as portal;
+use {omega}/language/core/numeric/numeric_policy.omg as numeric;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/math/math.omg;
+
+public const ARROW_COUNT: u64 = 5;
+const HINT_EXTRA_WIDTH: f32 = 768.0;
+const HINT_EXTRA_HEIGHT: f32 = 256.0;
+const HORIZONTAL_SPACING: f32 = 72.0;
+const VERTICAL_SPACING: f32 = 88.0;
+const FADE_SECONDS: f32 = 0.25;
+const PULSE_SECONDS: f32 = 0.75;
+const PULSE_DISTANCE: f32 = 16.0;
+const PI: f64 = 3.141592653589793f64;
+
+// A zero-size body represents an absent collider, for example Hover on foot.
+public data Body [copy] {
+    x: f32;
+    y: f32;
+    z: f32;
+    half_width: f32;
+    half_height: f32;
+}
+
+public data Hints {
+    generation: u64;
+    elapsed: f32;
+    pulse: f32;
+    opacity: [f32; 32];
+}
+
+public data Arrow [copy] {
+    x: f32;
+    y: f32;
+    z: f32;
+    rotation_degrees: f32;
+    flipped_x: bool;
+    opacity: u8;
+}
+
+public machine body(
+    x: f32,
+    y: f32,
+    z: f32,
+    half_width: f32,
+    half_height: f32
+) -> Body {
+    Body {
+        x: x,
+        y: y,
+        z: z,
+        half_width: half_width,
+        half_height: half_height
+    }
+}
+
+machine overlaps(
+    door: @|portal|::Portal,
+    collider: Body,
+    extra_width: f32,
+    extra_height: f32
+) -> bool {
+    let reach_x: f32 = (door.width + extra_width) * 0.5 + collider.half_width;
+    let reach_y: f32 = (door.height + extra_height) * 0.5 + collider.half_height;
+    let depth: f32 = |portal|::DEPTH_THRESHOLD * 2.0;
+    door.width > 0.0 && door.height > 0.0 && collider.half_width > 0.0 && collider.half_height > 0.0 && collider.z >= door.z - depth && collider.z <= door.z + depth
+        && collider.x >= door.x - reach_x && collider.x <= door.x + reach_x && collider.y >= door.y - reach_y && collider.y <= door.y + reach_y
+}
+
+// InteractType::Collision trips on Player or Hover contact. Direction only
+// affects the arrows. Portal owns the event, delay and one-shot reservation.
+public machine collide(
+    arena: @mutable |portal|::Arena,
+    player: Body,
+    hover: Body
+) -> bool
+    terminates?
+{
+    enter(arena, player, hover, 0)
+}
+
+machine enter(
+    arena: @mutable |portal|::Arena,
+    player: Body,
+    hover: Body,
+    index: u64
+) -> bool
+    terminates?
+{
+    transition {
+        index >= arena.count || index >= arena.portals.length -> false,
+        index < arena.portals.length && arena.portals[index].edge && |portal|::available(@arena.portals[index]) && (overlaps(@arena.portals[index], player, 0.0, 0.0) || overlaps(@arena.portals[index], hover, 0.0, 0.0)) -> {
+            let handle: |portal|::Handle = |portal|::at(arena, index);
+            transition {
+                _ -> |portal|::trigger(arena, handle)
+            }
+        },
+        _ -> enter(arena, player, hover, index + 1)
+    }
+}
+
+// The hint trigger belongs to PlayerMovement and Hover. Keep the arrows lit
+// until both leave the larger box, independent of actual portal contact.
+machine fade(
+    hints: @mutable Hints,
+    arena: @|portal|::Arena,
+    movement: Body,
+    hover: Body,
+    step: f32,
+    index: u64
+)
+    terminates?
+{
+    transition index < arena.count && index < arena.portals.length && index < hints.opacity.length {
+        true -> {
+            let showing: bool = arena.portals[index].edge && !arena.portals[index].disabled && !arena.portals[index].locked && (overlaps(
+                @arena.portals[index],
+                movement,
+                HINT_EXTRA_WIDTH,
+                HINT_EXTRA_HEIGHT
+            ) || overlaps(@arena.portals[index], hover, HINT_EXTRA_WIDTH, HINT_EXTRA_HEIGHT));
+            let current: f32 = hints.opacity[index];
+            hints.opacity[index] = match {
+                showing && current + step >= 255.0 -> 255.0,
+                showing -> current + step,
+                current <= step -> 0.0,
+                _ -> current - step
+            };
+            transition {
+                _ -> fade(hints, arena, movement, hover, step, index + 1)
+            }
+        },
+        false -> {}
+    }
+}
+
+public machine update(
+    hints: @mutable Hints,
+    arena: @|portal|::Arena,
+    movement: Body,
+    hover: Body,
+    dt: f32
+)
+    terminates?
+{
+    match hints.generation != arena.generation {
+        true -> {
+            mutable fresh: Hints;
+            hints.generation = arena.generation;
+            hints.elapsed = 0.0;
+            hints.opacity = fresh.opacity;
+        },
+        false -> {}
+    };
+    let delta: f32 = match dt > 0.0 {
+        true -> dt,
+        false -> 0.0
+    };
+    let period: f32 = 2.0 * PULSE_SECONDS;
+    let elapsed: f32 = hints.elapsed + delta;
+    let cycles: u32 in |numeric|::Saturating = |floats|::U32::from_f32(elapsed / period);
+    hints.elapsed = elapsed - |floats|::F32::from_u32(cycles as - |numeric|::Saturating) * period;
+    let phase: f64 = PI * |floats|::F64::from_f32(hints.elapsed / PULSE_SECONDS);
+    hints.pulse = PULSE_DISTANCE * 0.5 * (1.0 - |floats|::F32::from_f64(|math|::cos(phase)));
+    transition {
+        _ -> fade(hints, arena, movement, hover, 255.0 * delta / FADE_SECONDS, 0)
+    }
+}
+
+// World-space layout of Doors/EdgePortal/EdgeArrow. The vertical pulse signs
+// follow EdgePortal::initializeListeners, including the negative Y for up.
+public machine arrow(
+    hints: @Hints,
+    arena: @|portal|::Arena,
+    handle: |portal|::Handle,
+    index: u64
+) -> Arrow {
+    mutable result: Arrow;
+    let slot: u64 = handle.index;
+    transition |portal|::valid(arena, handle) && slot < arena.portals.length && slot < hints.opacity.length && index < ARROW_COUNT && arena.portals[slot].edge {
+        true -> {
+            let direction: u8 = arena.portals[slot].direction;
+            let vertical: bool = direction == |portal|::UP || direction == |portal|::DOWN;
+            let distance: f32 = |floats|::F32::from_u64(ARROW_COUNT / 2) - |floats|::F32::from_u64(index);
+            let current: bool = hints.generation == handle.generation;
+            let pulse: f32 = match current {
+                true -> hints.pulse,
+                false -> 0.0
+            };
+            result.flipped_x = direction == |portal|::LEFT;
+            result.rotation_degrees = match {
+                direction == |portal|::UP -> 270.0,
+                direction == |portal|::DOWN -> 90.0,
+                _ -> 0.0
+            };
+            result.x = arena.portals[slot].x + match {
+                vertical -> distance * VERTICAL_SPACING,
+                result.flipped_x -> -pulse,
+                _ -> pulse
+            };
+            result.y = arena.portals[slot].y + match {
+                direction == |portal|::UP -> -pulse,
+                direction == |portal|::DOWN -> pulse,
+                _ -> distance * HORIZONTAL_SPACING
+            };
+            result.z = arena.portals[slot].z;
+            let opacity: u8 in |numeric|::Saturating = |floats|::U8::from_f32(hints.opacity[slot] + 0.5);
+            result.opacity = match current {
+                true -> opacity as - |numeric|::Saturating,
+                false -> 0
+            };
+            transition {
+                _ -> result
+            }
+        },
+        false -> result
+    }
+}

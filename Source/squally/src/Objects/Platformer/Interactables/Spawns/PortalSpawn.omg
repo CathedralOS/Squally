@@ -1,0 +1,280 @@
+use src/Resources/tmx.omg;
+use src/Resources/xml.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+
+// Handles are local to one map. Reloading its arena invalidates the
+// previous generation, including handles whose slot is immediately reused.
+public data Handle [copy] {
+    index: u64;
+    generation: u64;
+}
+
+public data Arena {
+    generation: u64;
+    count: u64;
+    spawns: [Spawn; 64];
+}
+
+// Own the strings because the TMX workspace is reused for the next map.
+// group identifies the parent layer even when two groups share a depth.
+public data Spawn [copy] {
+    id: u64;
+    group: u64;
+    x: f32;
+    y: f32;
+    z: f32;
+    width: f32;
+    height: f32;
+    flip_x: bool;
+    zoom: f32;
+    wood_door: bool;
+    cart: bool;
+    transition_name: [u8; 64];
+    transition_length: u64;
+    banner: [u8; 64];
+    banner_length: u64;
+    send_event: [u8; 64];
+    send_event_length: u64;
+    link_tag: [u8; 64];
+    link_tag_length: u64;
+    direction: [u8; 64];
+    direction_length: u64;
+    tag: [u8; 64];
+    tag_length: u64;
+    quest: [u8; 64];
+    quest_length: u64;
+    quest_line: [u8; 64];
+    quest_line_length: u64;
+}
+
+machine missing(
+) -> Handle {
+    Handle { index: 0, generation: 0 }
+}
+
+public machine at(
+    arena: @Arena,
+    index: u64
+) -> Handle {
+    match index < arena.count && index < arena.spawns.length {
+        true -> Handle { index: index, generation: arena.generation },
+        false -> missing()
+    }
+}
+
+public machine valid(
+    arena: @Arena,
+    handle: Handle
+) -> bool {
+    handle.generation != 0 && handle.generation == arena.generation && handle.index < arena.count && handle.index < arena.spawns.length
+}
+
+public machine get(
+    arena: @Arena,
+    handle: Handle
+) -> Spawn {
+    mutable empty: Spawn;
+    match valid(arena, handle) && handle.index < arena.spawns.length {
+        true -> arena.spawns[handle.index],
+        false -> empty
+    }
+}
+
+public machine load(
+    arena: @mutable Arena,
+    map: @|tmx|::Map
+) -> bool
+    terminates?
+{
+    arena.count = 0;
+    transition arena.generation < 18446744073709551615 {
+        true -> {
+            arena.generation = arena.generation + 1;
+            transition collect(arena, map, 1) {
+                true -> true,
+                false -> {
+                    arena.count = 0;
+                    transition {
+                        _ -> false
+                    }
+                }
+            }
+        },
+        false -> false
+    }
+}
+
+machine collect(
+    arena: @mutable Arena,
+    map: @|tmx|::Map,
+    index: u64
+) -> bool
+    terminates?
+{
+    transition {
+        index > map.count -> true,
+        index >= map.objects.length -> false,
+        _ -> {
+            let object: |tmx|::Object = map.objects[index];
+            let wood: bool = |tmx|::named(map, object, "spawn-wood-door");
+            let cart: bool = |tmx|::named(map, object, "spawn-cart");
+            transition {
+                !|tmx|::typed(map, object, "object") || (!wood && !cart && !|tmx|::named(map, object, "spawn")) -> collect(arena, map, index + 1),
+                append(arena, map, object, wood, cart) -> collect(arena, map, index + 1),
+                _ -> false
+            }
+        }
+    }
+}
+
+machine append(
+    arena: @mutable Arena,
+    map: @|tmx|::Map,
+    object: |tmx|::Object,
+    wood: bool,
+    cart: bool
+) -> bool
+    terminates?
+{
+    mutable spawn: Spawn;
+    spawn.id = object.id;
+    spawn.group = object.group;
+    spawn.x = |floats|::F32::from_f64(|tmx|::center(object));
+    spawn.y = |floats|::F32::from_f64(|tmx|::anchor(map, object));
+    spawn.z = |floats|::F32::from_f64(object.z);
+    spawn.width = |floats|::F32::from_f64(object.width);
+    spawn.height = |floats|::F32::from_f64(object.height);
+    spawn.flip_x = |tmx|::has(map, object, "flip-x", "true") || |tmx|::has(map, object, "flip-x", "1");
+    spawn.zoom = |floats|::F32::from_f64(|xml|::value(@map.bytes[..], |tmx|::prop(map, object, "zoom"), 0.0));
+    spawn.wood_door = wood;
+    spawn.cart = cart;
+    spawn.transition_length = property(map, object, "transition", @mutable spawn.transition_name[..]);
+    spawn.banner_length = property(map, object, "map-banner", @mutable spawn.banner[..]);
+    spawn.send_event_length = property(map, object, "send-event", @mutable spawn.send_event[..]);
+    spawn.link_tag_length = property(map, object, "link-tag", @mutable spawn.link_tag[..]);
+    spawn.direction_length = property(map, object, "direction", @mutable spawn.direction[..]);
+    spawn.tag_length = property(map, object, "tag", @mutable spawn.tag[..]);
+    spawn.quest_length = property(map, object, "quest", @mutable spawn.quest[..]);
+    spawn.quest_line_length = property(map, object, "quest-line", @mutable spawn.quest_line[..]);
+    let slot: u64 = arena.count;
+    transition slot < arena.spawns.length && spawn.transition_length <= spawn.transition_name.length && spawn.banner_length <= spawn.banner.length
+            && spawn.send_event_length <= spawn.send_event.length && spawn.link_tag_length <= spawn.link_tag.length && spawn.direction_length <= spawn.direction.length
+            && spawn.tag_length <= spawn.tag.length && spawn.quest_length <= spawn.quest.length && spawn.quest_line_length <= spawn.quest_line.length {
+        true -> {
+            arena.spawns[slot] = spawn;
+            arena.count = slot + 1;
+            transition {
+                _ -> true
+            }
+        },
+        false -> false
+    }
+}
+
+// Reject overlong values rather than matching a truncated transition.
+machine property(
+    map: @|tmx|::Map,
+    object: |tmx|::Object,
+    key: @[u8],
+    destination: @mutable [u8]
+) -> u64
+    terminates?
+{
+    let span: |xml|::Span = |tmx|::prop(map, object, key);
+    transition {
+        span.start == span.end -> 0,
+        span.start < span.end && span.end <= map.bytes.length -> copy_bytes(destination, @map.bytes[span.start..span.end], 0),
+        _ -> 18446744073709551615
+    }
+}
+
+machine copy_bytes(
+    destination: @mutable [u8],
+    source: @[u8],
+    offset: u64
+) -> u64
+    terminates?
+{
+    transition offset < source.length && offset < destination.length {
+        true -> {
+            destination[offset] = source[offset];
+            transition {
+                _ -> copy_bytes(destination, source, offset + 1)
+            }
+        },
+        false -> source.length
+    }
+}
+
+public machine matches(
+    arena: @Arena,
+    handle: Handle,
+    key: @[u8]
+) -> bool {
+    transition valid(arena, handle) && handle.index < arena.spawns.length {
+        true -> {
+            let size: u64 = arena.spawns[handle.index].transition_length;
+            transition {
+                _ -> (size <= 64 && size == key.length && equal_key(@arena.spawns[handle.index].transition_name[..], size, key))
+            }
+        },
+        false -> false
+    }
+}
+
+public machine find_from(
+    arena: @Arena,
+    key: @[u8],
+    index: u64
+) -> Handle
+    terminates?
+{
+    transition {
+        index >= arena.count || index >= arena.spawns.length -> missing(),
+        matches(arena, at(arena, index), key) -> at(arena, index),
+        _ -> find_from(arena, key, index + 1)
+    }
+}
+
+// C++ broadcasts to every matching spawn. The last warp in map order
+// sets the final location. find_from also exposes each individual listener.
+public machine find(
+    arena: @Arena,
+    key: @[u8]
+) -> Handle
+    terminates?
+{
+    last_match(arena, key, arena.count)
+}
+
+machine last_match(
+    arena: @Arena,
+    key: @[u8],
+    end: u64
+) -> Handle
+    terminates?
+{
+    transition {
+        end == 0 || end > arena.spawns.length -> missing(),
+        matches(arena, at(arena, end - 1), key) -> at(arena, end - 1),
+        _ -> last_match(arena, key, end - 1)
+    }
+}
+
+public machine apply_zoom(
+    spawn: Spawn,
+    current: f32
+) -> f32 {
+    match spawn.zoom == 0.0 {
+        true -> current,
+        false -> spawn.zoom
+    }
+}
+
+machine equal_key(
+    bytes: @[u8],
+    size: u64,
+    key: @[u8]
+) -> bool {
+    size <= bytes.length && @bytes[0..size] == key
+}

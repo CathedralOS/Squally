@@ -1,0 +1,566 @@
+use src/Resources/tmx.omg;
+use src/Resources/xml.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+
+public const CAPACITY: u64 = 32;
+public const RIGHT: u8 = 0;
+public const LEFT: u8 = 1;
+public const UP: u8 = 2;
+public const DOWN: u8 = 3;
+public const TRAIN: u8 = 4;
+public const DEPTH_THRESHOLD: f32 = 12.0;
+const LOAD_DELAY: f32 = 0.1;
+
+// Handles belong to one map. Reusing its TMX workspace must not affect
+// pending transitions, while reloading the arena invalidates old handles.
+public data Handle [copy] {
+    index: u64;
+    generation: u64;
+}
+
+public data Portal [copy] {
+    id: u64;
+    x: f32;
+    y: f32;
+    z: f32;
+    width: f32;
+    height: f32;
+    edge: bool;
+    direction: u8;
+    locked: bool;
+    disabled: bool;
+    tripped: bool;
+    listen_triggered: bool;
+    map_file: [u8; 128];
+    map_length: u64;
+    transition_name: [u8; 64];
+    transition_length: u64;
+    listen_event: [u8; 64];
+    listen_length: u64;
+    send_event: [u8; 64];
+    send_length: u64;
+    required_item: [u8; 64];
+    item_length: u64;
+    tag: [u8; 64];
+    tag_length: u64;
+}
+
+public data Arena {
+    portals: [Portal; 32];
+    count: u64;
+    generation: u64;
+    pending: Handle;
+    remaining: f32;
+}
+
+machine none(
+) -> Handle {
+    Handle { index: 0, generation: 0 }
+}
+
+public machine valid(
+    arena: @Arena,
+    handle: Handle
+) -> bool {
+    handle.generation != 0 && handle.generation == arena.generation && handle.index < arena.count && handle.index < arena.portals.length
+}
+
+public machine at(
+    arena: @Arena,
+    index: u64
+) -> Handle {
+    match index < arena.count && index < arena.portals.length {
+        true -> Handle { index: index, generation: arena.generation },
+        false -> none()
+    }
+}
+
+public machine get(
+    arena: @Arena,
+    handle: Handle
+) -> Portal {
+    mutable empty: Portal;
+    transition {
+        valid(arena, handle) && handle.index < arena.portals.length -> arena.portals[handle.index],
+        _ -> empty
+    }
+}
+
+machine property_bytes(
+    bytes: @[u8],
+    size: u64
+) -> @[u8] {
+    transition {
+        size <= bytes.length -> @bytes[0..size],
+        _ -> @bytes[0..0]
+    }
+}
+public machine map_path(
+    arena: @Arena,
+    handle: Handle
+) -> @[u8] {
+    let index: u64 = handle.index;
+    transition {
+        valid(arena, handle) && index < arena.portals.length && arena.portals[index].map_length <= 128 ->
+            property_bytes(@arena.portals[index].map_file[..], arena.portals[index].map_length),
+        _ -> ""
+    }
+}
+
+public machine transition_key(
+    arena: @Arena,
+    handle: Handle
+) -> @[u8] {
+    let index: u64 = handle.index;
+    transition {
+        valid(arena, handle) && index < arena.portals.length && arena.portals[index].transition_length <= 64 ->
+            property_bytes(@arena.portals[index].transition_name[..], arena.portals[index].transition_length),
+        _ -> ""
+    }
+}
+
+public machine listen_event(
+    arena: @Arena,
+    handle: Handle
+) -> @[u8] {
+    let index: u64 = handle.index;
+    transition {
+        valid(arena, handle) && index < arena.portals.length && arena.portals[index].listen_length <= 64 ->
+            property_bytes(@arena.portals[index].listen_event[..], arena.portals[index].listen_length),
+        _ -> ""
+    }
+}
+
+public machine send_event(
+    arena: @Arena,
+    handle: Handle
+) -> @[u8] {
+    let index: u64 = handle.index;
+    transition {
+        valid(arena, handle) && index < arena.portals.length && arena.portals[index].send_length <= 64 ->
+            property_bytes(@arena.portals[index].send_event[..], arena.portals[index].send_length),
+        _ -> ""
+    }
+}
+
+public machine required_item(
+    arena: @Arena,
+    handle: Handle
+) -> @[u8] {
+    let index: u64 = handle.index;
+    transition {
+        valid(arena, handle) && index < arena.portals.length && arena.portals[index].item_length <= 64 ->
+            property_bytes(@arena.portals[index].required_item[..], arena.portals[index].item_length),
+        _ -> ""
+    }
+}
+
+public machine tag(
+    arena: @Arena,
+    handle: Handle
+) -> @[u8] {
+    let index: u64 = handle.index;
+    transition {
+        valid(arena, handle) && index < arena.portals.length && arena.portals[index].tag_length <= 64 ->
+            property_bytes(@arena.portals[index].tag[..], arena.portals[index].tag_length),
+        _ -> ""
+    }
+}
+
+machine transfer(
+    dst: @mutable [u8],
+    src: @[u8],
+    index: u64
+) -> bool
+    terminates?
+{
+    transition {
+        index == src.length -> true,
+        index < src.length && index < dst.length -> {
+            dst[index] = src[index];
+            transition {
+                _ -> transfer(dst, src, index + 1)
+            }
+        },
+        _ -> false
+    }
+}
+
+machine property(
+    dst: @mutable [u8],
+    map: @|tmx|::Map,
+    span: |xml|::Span
+) -> bool
+    terminates?
+{
+    span.start <= span.end && span.end <= map.bytes.length && span.end - span.start <= dst.length && transfer(dst, @map.bytes[span.start..span.end], 0)
+}
+
+machine read(
+    door: @mutable Portal,
+    map: @|tmx|::Map,
+    object: |tmx|::Object,
+    edge: bool
+) -> bool
+    terminates?
+{
+    let map_file_span: |xml|::Span = |tmx|::prop(map, object, "map");
+    let transition_name_span: |xml|::Span = |tmx|::prop(map, object, "transition");
+    let listen_event_span: |xml|::Span = |tmx|::prop(map, object, "listen-event");
+    let send_event_span: |xml|::Span = |tmx|::prop(map, object, "send-event");
+    let required_item_span: |xml|::Span = |tmx|::prop(map, object, "item-required");
+    let tag_span: |xml|::Span = |tmx|::prop(map, object, "tag");
+    transition property(@mutable door.map_file[..], map, map_file_span) && property(@mutable door.transition_name[..], map, transition_name_span)
+            && property(@mutable door.listen_event[..], map, listen_event_span) && property(@mutable door.send_event[..], map, send_event_span)
+            && property(@mutable door.required_item[..], map, required_item_span) && property(@mutable door.tag[..], map, tag_span) {
+        true -> {
+            door.id = object.id;
+            door.x = |floats|::F32::from_f64(|tmx|::center(object));
+            door.y = |floats|::F32::from_f64(|tmx|::anchor(map, object));
+            door.z = |floats|::F32::from_f64(object.z);
+            door.width = |floats|::F32::from_f64(object.width);
+            door.height = |floats|::F32::from_f64(object.height);
+            door.edge = edge;
+            door.direction = match {
+                |tmx|::has(map, object, "direction", "left") -> LEFT,
+                |tmx|::has(map, object, "direction", "up") -> UP,
+                |tmx|::has(map, object, "direction", "down") -> DOWN,
+                |tmx|::has(map, object, "direction", "train") -> TRAIN,
+                _ -> RIGHT
+            };
+            door.map_length = length(map_file_span);
+            door.transition_length = length(transition_name_span);
+            door.listen_length = length(listen_event_span);
+            door.send_length = length(send_event_span);
+            door.item_length = length(required_item_span);
+            door.tag_length = length(tag_span);
+            door.locked = door.listen_length != 0 || |tmx|::has(map, object, "is-locked", "true") || |tmx|::has(map, object, "is-locked", "1")
+                || |tmx|::contains (map, object, "components", "locked-portal");
+            door.disabled = |tmx|::contains (map, object, "components", "disabled-portal");
+            transition {
+                _ -> true
+            }
+        },
+        false -> false
+    }
+}
+
+machine length(
+    span: |xml|::Span
+) -> u64 {
+    match span.start <= span.end {
+        true -> span.end - span.start,
+        false -> 0
+    }
+}
+
+machine collect(
+    arena: @mutable Arena,
+    map: @|tmx|::Map,
+    index: u64
+) -> bool
+    terminates?
+{
+    transition {
+        index > map.count -> true,
+        index < map.objects.length -> {
+            let object: |tmx|::Object = map.objects[index];
+            let edge: bool = |tmx|::named(map, object, "edge-portal");
+            let slot: u64 = arena.count;
+            mutable door: Portal;
+            transition {
+                !|tmx|::typed(map, object, "object") || (!edge && !|tmx|::named(map, object, "portal")) -> collect(arena, map, index + 1),
+                slot < arena.portals.length && read(@mutable door, map, object, edge) -> {
+                    arena.portals[slot] = door;
+                    arena.count = slot + 1;
+                    transition {
+                        _ -> collect(arena, map, index + 1)
+                    }
+                },
+                _ -> false
+            }
+        },
+        _ -> false
+    }
+}
+
+public machine load(
+    arena: @mutable Arena,
+    map: @|tmx|::Map
+) -> bool
+    terminates?
+{
+    arena.count = 0;
+    arena.pending = none();
+    arena.remaining = 0.0;
+    transition arena.generation < 18446744073709551615 {
+        true -> {
+            arena.generation = arena.generation + 1;
+            transition {
+                collect(arena, map, 1) -> true,
+                _ -> {
+                    arena.count = 0;
+                    transition {
+                        _ -> false
+                    }
+                }
+            }
+        },
+        false -> false
+    }
+}
+
+public machine set_map_file(
+    arena: @mutable Arena,
+    handle: Handle,
+    value: @[u8]
+) -> bool
+    terminates?
+{
+    let index: u64 = handle.index;
+    transition valid(arena, handle) && index < arena.portals.length && value.length <= 128 && transfer(@mutable arena.portals[index].map_file[..], value, 0) {
+        true -> {
+            arena.portals[index].map_length = value.length;
+            transition {
+                _ -> true
+            }
+        },
+        false -> false
+    }
+}
+
+public machine set_transition(
+    arena: @mutable Arena,
+    handle: Handle,
+    value: @[u8]
+) -> bool
+    terminates?
+{
+    let index: u64 = handle.index;
+    transition valid(arena, handle) && index < arena.portals.length && value.length <= 64 && transfer(
+            @mutable arena.portals[index].transition_name[..],
+            value,
+            0
+        ) {
+        true -> {
+            arena.portals[index].transition_length = value.length;
+            transition {
+                _ -> true
+            }
+        },
+        false -> false
+    }
+}
+
+public machine enter(
+    arena: @mutable Arena
+)
+    terminates?
+{
+    arena.pending = none();
+    arena.remaining = 0.0;
+    let cleared: bool = reset(arena, 0);
+}
+
+machine reset(
+    arena: @mutable Arena,
+    index: u64
+) -> bool
+    terminates?
+{
+    transition index < arena.count && index < arena.portals.length {
+        true -> {
+            arena.portals[index].tripped = false;
+            transition {
+                _ -> reset(arena, index + 1)
+            }
+        },
+        false -> true
+    }
+}
+
+public machine lock(
+    arena: @mutable Arena,
+    handle: Handle
+) {
+    match valid(arena, handle) && handle.index < arena.portals.length {
+        true -> {
+            arena.portals[handle.index].locked = true;
+        },
+        false -> {}
+    };
+}
+
+public machine unlock(
+    arena: @mutable Arena,
+    handle: Handle
+) {
+    match valid(arena, handle) && handle.index < arena.portals.length {
+        true -> {
+            arena.portals[handle.index].locked = false;
+        },
+        false -> {}
+    };
+}
+
+public machine set_disabled(
+    arena: @mutable Arena,
+    handle: Handle,
+    disabled: bool
+) {
+    match valid(arena, handle) && handle.index < arena.portals.length {
+        true -> {
+            arena.portals[handle.index].disabled = disabled;
+        },
+        false -> {}
+    };
+}
+
+public machine signal(
+    arena: @mutable Arena,
+    event: @[u8]
+)
+    terminates?
+{
+    let sent: bool = event.length > 0 && notify(arena, event, 0);
+}
+
+machine notify(
+    arena: @mutable Arena,
+    event: @[u8],
+    index: u64
+) -> bool
+    terminates?
+{
+    transition index < arena.count && index < arena.portals.length {
+        true -> {
+            let size: u64 = arena.portals[index].listen_length;
+            match size <= 64 && property_bytes(@arena.portals[index].listen_event[..], size) == event && !arena.portals[index].listen_triggered {
+                true -> {
+                    arena.portals[index].listen_triggered = true;
+                    arena.portals[index].locked = false;
+                },
+                false -> {}
+            };
+            transition {
+                _ -> notify(arena, event, index + 1)
+            }
+        },
+        false -> true
+    }
+}
+
+public machine available(
+    door: @Portal
+) -> bool {
+    door.map_length > 0 && door.map_length <= door.map_file.length && !door.locked && !door.disabled && !door.tripped
+}
+
+// Omega's player position is the body center. InteractObject listens to
+// both the player and the hover box extending below the body.
+const BODY_HALF: f32 = 64.0;
+const HOVER_HEIGHT: f32 = 112.0;
+const HOVER_PADDING: f32 = 40.0;
+const GROUND_HEIGHT: f32 = 32.0;
+const HOVER_INSET: f32 = 16.0;
+
+public machine overlaps(
+    door: @Portal,
+    x: f32,
+    y: f32,
+    z: f32
+) -> bool {
+    let extent: f32 = door.width * 0.5;
+    let above: f32 = door.y + door.height * 0.5;
+    let below: f32 = door.y - door.height * 0.5;
+    let hover_top: f32 = y - BODY_HALF + GROUND_HEIGHT;
+    let hover_half: f32 = BODY_HALF - HOVER_INSET;
+    door.width > 0.0 && door.height > 0.0 && z + DEPTH_THRESHOLD >= door.z - DEPTH_THRESHOLD && z - DEPTH_THRESHOLD <= door.z + DEPTH_THRESHOLD
+        && ((x + BODY_HALF >= door.x - extent && x - BODY_HALF <= door.x + extent && y + BODY_HALF >= below && y - BODY_HALF <= above) || (x + hover_half >= door.x - extent
+        && x - hover_half <= door.x + extent && hover_top >= below && hover_top - HOVER_HEIGHT - HOVER_PADDING <= above))
+}
+
+public machine near(
+    arena: @Arena,
+    x: f32,
+    y: f32,
+    z: f32,
+    edge: bool
+) -> Handle
+    terminates?
+{
+    transition {
+        valid(arena, arena.pending) -> none(),
+        _ -> find(arena, x, y, z, edge, 0)
+    }
+}
+
+machine find(
+    arena: @Arena,
+    x: f32,
+    y: f32,
+    z: f32,
+    edge: bool,
+    index: u64
+) -> Handle
+    terminates?
+{
+    transition {
+        index >= arena.count || index >= arena.portals.length -> none(),
+        index < arena.portals.length && arena.portals[index].edge == edge && available(@arena.portals[index]) && overlaps(@arena.portals[index], x, y, z) ->
+            at(arena, index),
+        _ -> find(arena, x, y, z, edge, index + 1)
+    }
+}
+
+// A map change is deferred beyond the collision callback. The caller
+// dispatches send_event to other map objects at trigger time.
+public machine trigger(
+    arena: @mutable Arena,
+    handle: Handle
+) -> bool
+    terminates?
+{
+    let index: u64 = handle.index;
+    transition valid(arena, handle) && index < arena.portals.length && !valid(arena, arena.pending) && available(@arena.portals[index]) {
+        true -> {
+            let door: Portal = arena.portals[index];
+            arena.portals[index].tripped = true;
+            arena.pending = handle;
+            arena.remaining = LOAD_DELAY;
+            transition {
+                door.send_length > 0 && door.send_length <= door.send_event.length -> {
+                    signal(arena, @door.send_event[0..door.send_length]);
+                    transition {
+                        _ -> true
+                    }
+                },
+                _ -> true
+            }
+        },
+        false -> false
+    }
+}
+
+public machine advance(
+    arena: @mutable Arena,
+    dt: f32
+) -> Handle {
+    let handle: Handle = arena.pending;
+    transition {
+        !valid(arena, handle) || dt <= 0.0 -> none(),
+        dt < arena.remaining -> {
+            arena.remaining = arena.remaining - dt;
+            transition {
+                _ -> none()
+            }
+        },
+        _ -> {
+            arena.remaining = 0.0;
+            arena.pending = none();
+            transition {
+                _ -> handle
+            }
+        }
+    }
+}

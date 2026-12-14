@@ -1,0 +1,191 @@
+use src/Resources/MapLoader.omg as loader;
+use src/Resources/drawing.omg;
+use src/Resources/tmx.omg;
+use src/forest.omg;
+use src/Objects/Platformer/Interactables/Doors/MineDoor/MineDoor.omg as mine_door;
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {squally_engine}/src/rendering/sprites.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/authority/filesystem_authority.omg as fs;
+use {omega}/language/core/authority/presentation_authority.omg as presentation;
+
+public machine load(
+    resources: @mutable |loader|::Workspace,
+    level: @mutable |forest|::Level,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32]
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let tunnel: |sprites|::SpriteHandle = image(resources, arena, pool, "Decor/Mines/MineDoorTunnel.png");
+    // MineDoor.cpp clips to 212 x 290 at y = -50, with the closed
+    // sprite centered in that clip. Both sprites are 435 x 389.
+    let painted: bool = |drawing|::begin(@mutable resources.canvas, 106, 145, 0) && |drawing|::picture(
+        @mutable resources.canvas,
+        "Decor/Mines/MineDoorClosed.png",
+        -56,
+        -25,
+        218,
+        195
+    );
+    let door: |sprites|::SpriteHandle = |loader|::finish_image(resources, arena, pool, painted);
+    let totem: |sprites|::SpriteHandle = image(resources, arena, pool, "Objects/Interactive/Help/HelpTotemDeactivated.png");
+    level.mine_door.repairable = hint(resources, arena, pool, "Objects/Doors/Repairable.json");
+    level.mine_door.locked = hint(resources, arena, pool, "Objects/Doors/Locked.json");
+    let first: u64 = level.scene.count;
+    transition level.mine_door.locked.index > 0 && level.mine_door.repairable.index > 0 && bind(
+            @resources.scene,
+            @mutable level.mine_door,
+            @mutable level.scene,
+            tunnel,
+            door,
+            totem
+        ) {
+        true -> {
+            order_mine(level, first);
+            transition {
+                _ -> true
+            }
+        },
+        false -> false
+    }
+}
+
+// The lever is the town's only animated resident. Use it as the
+// draw-order anchor for objects loaded after the foreground terrain.
+machine order_mine(
+    level: @mutable |forest|::Level,
+    first: u64
+)
+    terminates?
+{
+    let cage: u64 = level.animal.cage;
+    transition level.resident_count == 1 && first < 4093 {
+        true -> {
+            let anchor: |nodes|::NodeHandle = level.residents[0].patrol.root;
+            let door: |nodes|::HandleSpan = |nodes|::HandleSpan { first: |nodes|::at(@level.scene, first + 1), length: 3 };
+            |nodes|::move_span(@mutable level.scene, door, anchor, false);
+            transition cage > 0 && cage <= level.objects.count && cage <= 64 {
+                true -> {
+                    let bottom: |nodes|::NodeHandle = level.objects.entries[cage - 1].first;
+                    let body: u64 = level.animal.body.index;
+                    transition bottom.index > 0 && bottom.index <= body && body < 4096 {
+                        true -> {
+                            let animal: |nodes|::HandleSpan = |nodes|::HandleSpan { first: bottom, length: body - bottom.index + 1 };
+                            |nodes|::move_span(@mutable level.scene, animal, anchor, false);
+                        },
+                        false -> {}
+                    }
+                },
+                false -> {}
+            }
+        },
+        false -> {}
+    }
+}
+
+machine image(
+    resources: @mutable |loader|::Workspace,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32],
+    path: @[u8]
+) -> |sprites|::SpriteHandle
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let painted: bool = |drawing|::decor(@mutable resources.canvas, path);
+    transition {
+        _ -> |loader|::finish_image(resources, arena, pool, painted)
+    }
+}
+
+machine hint(
+    resources: @mutable |loader|::Workspace,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32],
+    path: @[u8]
+) -> |sprites|::SpriteHandle
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    mutable text: [u8; 64];
+    let length: u64 = |drawing|::english(@mutable resources.canvas, path);
+    transition length > 0 && length <= 64 && |drawing|::insert(@mutable text[..], @resources.canvas.json[0..length], 0, 0) {
+        true -> {
+            let painted: bool = |drawing|::hint(@mutable resources.canvas, @text[0..length]);
+            transition {
+                _ -> |loader|::finish_image(resources, arena, pool, painted)
+            }
+        },
+        false -> |sprites|::SpriteHandle { index: 0 }
+    }
+}
+
+public machine bind(
+    map: @|tmx|::Map,
+    state: @mutable |mine_door|::State,
+    scene: @mutable |nodes|::NodeArena,
+    tunnel: |sprites|::SpriteHandle,
+    door: |sprites|::SpriteHandle,
+    totem: |sprites|::SpriteHandle
+) -> bool
+    terminates?
+{
+    let passage: u64 = |tmx|::find(map, "mine-door", "");
+    let lever: u64 = |tmx|::find(map, "lever", "");
+    let repair: u64 = |tmx|::find(map, "help-totem-repair", "");
+    transition state.door.index == 0 && tunnel.index > 0 && door.index > 0 && totem.index > 0 && passage > 0 && passage < map.objects.length && lever > 0
+            && lever < map.objects.length && repair > 0 && repair < map.objects.length {
+        true -> {
+            let gate: |tmx|::Object = map.objects[passage];
+            let handle: |tmx|::Object = map.objects[lever];
+            let marker: |tmx|::Object = map.objects[repair];
+            transition |tmx|::has(map, gate, "listen-event", "lever") && |tmx|::has(map, handle, "send-event", "lever") && |tmx|::contains (
+                    map,
+                    handle,
+                    "components",
+                    "repairable"
+                ) && gate.z == handle.z && marker.z == handle.z {
+                true -> {
+                    state.door_x = |floats|::F32::from_f64(|tmx|::center(gate));
+                    state.door_y = |floats|::F32::from_f64(|tmx|::anchor(map, gate));
+                    state.lever_x = |floats|::F32::from_f64(|tmx|::center(handle));
+                    state.lever_y = |floats|::F32::from_f64(|tmx|::anchor(map, handle));
+                    let depth: f32 = |floats|::F32::from_f64(gate.z);
+                    let back: |nodes|::NodeHandle = place(scene, tunnel, state.door_x, state.door_y, depth);
+                    state.door = place(scene, door, state.door_x, state.door_y - 50.0, depth);
+                    state.totem = place(
+                        scene,
+                        totem,
+                        |floats|::F32::from_f64(|tmx|::center(marker)),
+                        |floats|::F32::from_f64(|tmx|::anchor(map, marker)),
+                        depth
+                    );
+                    transition {
+                        _ -> (back.index > 0 && state.door.index > 0 && state.totem.index > 0)
+                    }
+                },
+                false -> false
+            }
+        },
+        false -> false
+    }
+}
+
+machine place(
+    scene: @mutable |nodes|::NodeArena,
+    sprite: |sprites|::SpriteHandle,
+    x: f32,
+    y: f32,
+    z: f32
+) -> |nodes|::NodeHandle {
+    mutable node: |nodes|::Node;
+    node.sprite = sprite;
+    node.position = |nodes|::Vec3 { x: x * 0.5, y: y * 0.5, z: z * 0.5 };
+    node.sprite_scale = 1.0;
+    node.opacity = 255;
+    transition {
+        _ -> |nodes|::insert(scene, node)
+    }
+}
