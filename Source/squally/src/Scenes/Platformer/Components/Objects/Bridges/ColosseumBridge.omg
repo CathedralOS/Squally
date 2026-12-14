@@ -1,0 +1,339 @@
+use src/Resources/tmx.omg;
+use src/Resources/xml.omg;
+use src/Resources/motion.omg;
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {omega}/language/core/float/float_operations.omg as floats;
+
+// The world stores Squally's drawing origin 176 units above his feet.
+// The movement capsule uses his 128 by 128 entity size at scale 0.92.
+const FEET: f32 = 176.0;
+const HEIGHT: f32 = 117.76;
+const RADIUS: f32 = 58.88;
+
+public data Tread {
+    node: |nodes|::NodeHandle;
+    left: f32;
+    right: f32;
+    height: f32;
+    home: f32;
+    top: f32;
+    delta: f32;
+    duration: f32;
+}
+
+public data Bridge {
+    pieces: [Tread; 4];
+    count: u64;
+    elapsed: f32;
+    duration: f32;
+    raised: bool;
+}
+
+// The terrain pass has already painted the bridge. Reuse its node in
+// layer order. The loader rounds world coordinates before halving them.
+machine terrain_node(
+    scene: @|nodes|::NodeArena,
+    x: f32,
+    y: f32,
+    z: f32,
+    index: u64
+) -> u64
+    terminates?
+{
+    transition index > 0 && index <= scene.count && index < scene.nodes.length {
+        true -> {
+            let position: |nodes|::Vec3 = scene.nodes[index].position;
+            transition {
+                scene.nodes[index].sprite.index > 0 && position.z * 2.0 == z && position.x * 2.0 >= x - 0.5 && position.x * 2.0 <= x + 0.5 && position.y * 2.0 >= y - 0.5 && position.y * 2.0 <= y + 0.5 ->
+                    index,
+                _ -> terrain_node(scene, x, y, z, index + 1)
+            }
+        },
+        false -> 0
+    }
+}
+
+public machine bind(
+    bridge: @mutable Bridge,
+    scene: @mutable |nodes|::NodeArena,
+    map: @|tmx|::Map
+) -> bool
+    terminates?
+{
+    transition bridge.count == 0 && collect(bridge, scene, map, 1) {
+        true -> {
+            restore(bridge, scene, false);
+            transition {
+                _ -> true
+            }
+        },
+        false -> false
+    }
+}
+
+machine collect(
+    bridge: @mutable Bridge,
+    scene: @|nodes|::NodeArena,
+    map: @|tmx|::Map,
+    index: u64
+) -> bool
+    terminates?
+{
+    transition {
+        index > map.count -> (bridge.count == bridge.pieces.length),
+        index < map.objects.length -> {
+            let object: |tmx|::Object = map.objects[index];
+            transition {
+                !|tmx|::has(map, object, "bridge-group", "bridge-group-A") -> collect(bridge, scene, map, index + 1),
+                |tmx|::typed(map, object, "terrain") && |tmx|::contains (map, object, "components", "bridge") && attach(bridge, scene, map, object) ->
+                    collect(bridge, scene, map, index + 1),
+                _ -> false
+            }
+        },
+        _ -> false
+    }
+}
+
+machine attach(
+    bridge: @mutable Bridge,
+    scene: @|nodes|::NodeArena,
+    map: @|tmx|::Map,
+    object: |tmx|::Object
+) -> bool
+    terminates?
+{
+    let order: f64 = |xml|::value(@map.bytes[..], |tmx|::prop(map, object, "bridge-index"), 0.0);
+    let ordinal: u64 = |motion|::quantize(order);
+    let slot: u64 = match ordinal > 0 && |floats|::F64::from_u64(ordinal) == order {
+        true -> ordinal - 1,
+        false -> bridge.pieces.length
+    };
+    let delta: f64 = |xml|::value(@map.bytes[..], |tmx|::prop(map, object, "bridge-delta"), -512.0);
+    let speed: f64 = |xml|::value(@map.bytes[..], |tmx|::prop(map, object, "bridge-speed"), 0.25);
+    let duration: f32 = |floats|::F32::from_f64(speed * (order + 0.5));
+    let center: f32 = |floats|::F32::from_f64(|tmx|::center(object));
+    let initial: f32 = |floats|::F32::from_f64(|tmx|::anchor(map, object) + delta);
+    let node: u64 = terrain_node(scene, center, initial, |floats|::F32::from_f64(object.z), 1);
+    transition node > 0 && object.width > 0.0 && object.height > 0.0 && duration > 0.0 && bridge.count < bridge.pieces.length && slot < bridge.pieces.length
+            && bridge.pieces[slot].node.index == 0 {
+        true -> {
+            bridge.pieces[slot].node.index = node;
+            bridge.pieces[slot].left = |floats|::F32::from_f64(object.x);
+            bridge.pieces[slot].right = |floats|::F32::from_f64(object.x + object.width);
+            bridge.pieces[slot].height = |floats|::F32::from_f64(object.height);
+            bridge.pieces[slot].home = |floats|::F32::from_f64(map.height - object.y);
+            bridge.pieces[slot].delta = |floats|::F32::from_f64(delta);
+            bridge.pieces[slot].duration = duration;
+            bridge.count = bridge.count + 1;
+            bridge.duration = match duration > bridge.duration {
+                true -> duration,
+                false -> bridge.duration
+            };
+            transition {
+                _ -> true
+            }
+        },
+        false -> false
+    }
+}
+
+// WinGauntlet broadcasts bridge-group-A once. All four MoveTo actions
+// begin together, each with its own duration, in bridge-index order.
+public machine raise(
+    bridge: @mutable Bridge
+) {
+    match !bridge.raised && bridge.count == bridge.pieces.length {
+        true -> {
+            bridge.raised = true;
+            bridge.elapsed = 0.0;
+        },
+        false -> {}
+    };
+}
+
+public machine restore(
+    bridge: @mutable Bridge,
+    scene: @mutable |nodes|::NodeArena,
+    won: bool
+)
+    terminates?
+{
+    bridge.raised = won;
+    bridge.elapsed = match won {
+        true -> bridge.duration,
+        false -> 0.0
+    };
+    position(bridge, scene, 0);
+}
+
+public machine tick(
+    bridge: @mutable Bridge,
+    scene: @mutable |nodes|::NodeArena,
+    dt: f32
+)
+    terminates?
+{
+    transition bridge.raised && bridge.elapsed < bridge.duration && dt > 0.0 {
+        true -> {
+            let time: f32 = bridge.elapsed + dt;
+            bridge.elapsed = match time < bridge.duration {
+                true -> time,
+                false -> bridge.duration
+            };
+            position(bridge, scene, 0);
+        },
+        false -> {}
+    }
+}
+
+machine position(
+    bridge: @mutable Bridge,
+    scene: @mutable |nodes|::NodeArena,
+    index: u64
+)
+    terminates?
+{
+    transition index < bridge.count && index < bridge.pieces.length {
+        true -> {
+            let id: u64 = bridge.pieces[index].node.index;
+            let duration: f32 = bridge.pieces[index].duration;
+            let remaining: f32 = match duration > bridge.elapsed {
+                true -> 1.0 - bridge.elapsed / duration,
+                false -> 0.0
+            };
+            let top: f32 = bridge.pieces[index].home + bridge.pieces[index].delta * remaining;
+            bridge.pieces[index].top = top;
+            match id > 0 && id <= scene.count && id < scene.nodes.length {
+                true -> {
+                    scene.nodes[id].position.x = (bridge.pieces[index].left + bridge.pieces[index].right) * 0.25;
+                    scene.nodes[id].position.y = (top - bridge.pieces[index].height * 0.5) * 0.5;
+                },
+                false -> {}
+            };
+            transition {
+                _ -> position(bridge, scene, index + 1)
+            }
+        },
+        false -> {}
+    }
+}
+
+// The first tread is 415.65 units above the sand. A normal jump peaks
+// about one riser short. Catch its west lip while descending instead of
+// increasing Squally's launch speed for every jump.
+machine can_land(
+    bridge: @Bridge,
+    index: u64,
+    x: f32,
+    y: f32,
+    vy: f32
+) -> bool
+    requires index < bridge.pieces.length
+{
+    let feet: f32 = y - FEET;
+    let top: f32 = bridge.pieces[index].top;
+    let rise: f32 = bridge.pieces[2].home - bridge.pieces[3].home;
+    feet >= top || (index == 3 && bridge.elapsed >= bridge.duration && vy <= 0.0 && x < bridge.pieces[index].left && feet + rise >= top)
+}
+
+public machine contact(
+    bridge: @Bridge,
+    from_x: f32,
+    target: f32,
+    y: f32,
+    vy: f32
+) -> f32
+    terminates?
+{
+    transition {
+        !bridge.raised -> target,
+        _ -> side(bridge, from_x, target, y, vy, 0)
+    }
+}
+
+machine side(
+    bridge: @Bridge,
+    from_x: f32,
+    target: f32,
+    y: f32,
+    vy: f32,
+    index: u64
+) -> f32
+    terminates?
+{
+    transition index < bridge.count && index < bridge.pieces.length {
+        true -> {
+            let west: f32 = bridge.pieces[index].left - RADIUS;
+            let east: f32 = bridge.pieces[index].right + RADIUS;
+            let bottom: f32 = bridge.pieces[index].top - bridge.pieces[index].height;
+            let next: f32 = match {
+                y - FEET + HEIGHT <= bottom || can_land(bridge, index, target, y, vy) -> target,
+                from_x <= west && target > west -> west,
+                from_x >= east && target < east -> east,
+                _ -> target
+            };
+            transition {
+                _ -> side(bridge, from_x, next, y, vy, index + 1)
+            }
+        },
+        false -> target
+    }
+}
+
+public machine floor(
+    bridge: @Bridge,
+    x: f32,
+    y: f32,
+    vy: f32,
+    fallback: f32
+) -> f32
+    terminates?
+{
+    transition {
+        !bridge.raised -> fallback,
+        _ -> vertical(bridge, x, y, vy, fallback, false, 0)
+    }
+}
+
+public machine roof(
+    bridge: @Bridge,
+    x: f32,
+    y: f32,
+    fallback: f32
+) -> f32
+    terminates?
+{
+    transition {
+        !bridge.raised -> fallback,
+        _ -> vertical(bridge, x, y, 0.0, fallback, true, 0)
+    }
+}
+
+machine vertical(
+    bridge: @Bridge,
+    x: f32,
+    y: f32,
+    vy: f32,
+    limit: f32,
+    ceiling: bool,
+    index: u64
+) -> f32
+    terminates?
+{
+    transition index < bridge.count && index < bridge.pieces.length {
+        true -> {
+            let floor_height: f32 = bridge.pieces[index].top + FEET;
+            let underside: f32 = floor_height - bridge.pieces[index].height - HEIGHT;
+            let next: f32 = match {
+                x <= bridge.pieces[index].left - RADIUS || x >= bridge.pieces[index].right + RADIUS -> limit,
+                ceiling && y < floor_height - bridge.pieces[index].height && underside < limit -> underside,
+                !ceiling && floor_height > limit && can_land(bridge, index, x, y, vy) -> floor_height,
+                _ -> limit
+            };
+            transition {
+                _ -> vertical(bridge, x, y, vy, next, ceiling, index + 1)
+            }
+        },
+        false -> limit
+    }
+}

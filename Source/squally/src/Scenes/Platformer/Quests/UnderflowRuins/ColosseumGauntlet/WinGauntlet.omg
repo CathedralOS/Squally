@@ -1,0 +1,320 @@
+use src/Scenes/Platformer/Components/Entities/Enemies/Overworld/UnderflowRuins/KillingMachine/KillingMachineDamageBehavior.omg as machine_damage;
+use src/Resources/tmx.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+
+public const WAITING: u8 = 0;
+public const RUNNING: u8 = 1;
+public const COMPLETE: u8 = 2;
+public const SKIPPED: u8 = 3;
+
+const WALK_ACCELERATION: f32 = 4800.0;
+const MAX_HORIZONTAL_SPEED: f32 = 600.0;
+const HORIZONTAL_DAMPENING: f32 = 0.75;
+const DESTINATION_X: f32 = -4096.0;
+const FADE_DELAY: f32 = 1.0;
+const FADE_DURATION: f32 = 1.0;
+const DESPAWN_DELAY: f32 = 2.5;
+
+public data Actor {
+    object_index: u64;
+    spawn_x: f32;
+    x: f32;
+    speed: f32;
+    health: u16;
+    alive: bool;
+    visible: bool;
+    opacity: f32;
+    defeated_time: f32;
+}
+
+public data State {
+    actors: [Actor; 6];
+    // TMX machine-id is one-based. Zero means no active actor.
+    active_id: u64;
+    phase: u8;
+    comparison: |machine_damage|::Comparison;
+    attack_time: f32;
+    pending: bool;
+    roll: u64;
+}
+
+machine bind(
+    actor: @mutable Actor,
+    map: @|tmx|::Map,
+    key: @[u8],
+    id: @[u8]
+) -> bool
+    terminates?
+{
+    let index: u64 = |tmx|::find(map, key, "");
+    actor.object_index = index;
+    actor.spawn_x = 0.0;
+    transition {
+        index == 0 -> true,
+        index < map.objects.length -> {
+            let object: |tmx|::Object = map.objects[index];
+            actor.spawn_x = |floats|::F32::from_f64(|tmx|::center(object));
+            transition {
+                _ ->
+                    |tmx|::typed(map, object, "entity") && |tmx|::contains (map, object, "components", "killing-machine") && |tmx|::has(
+                        map,
+                        object,
+                        "machine-id",
+                        id
+                    )
+            }
+        },
+        _ -> false
+    }
+}
+
+machine restore_actor(
+    actor: @mutable Actor,
+    completed: bool
+) {
+    actor.x = actor.spawn_x;
+    actor.health = match completed {
+        true -> 0,
+        false -> |machine_damage|::HEALTH
+    };
+    actor.speed = 0.0;
+    actor.alive = actor.object_index != 0 && !completed;
+    actor.visible = actor.alive;
+    actor.opacity = 1.0;
+    actor.defeated_time = 0.0;
+}
+
+public machine reset(
+    quest: @mutable State,
+    completed: bool
+) {
+    quest.pending = false;
+    quest.attack_time = 0.0;
+    |machine_damage|::reset(@mutable quest.comparison);
+    quest.phase = match completed {
+        true -> COMPLETE,
+        false -> WAITING
+    };
+    quest.active_id = 0;
+    restore_actor(@mutable quest.actors[0], completed);
+    restore_actor(@mutable quest.actors[1], completed);
+    restore_actor(@mutable quest.actors[2], completed);
+    restore_actor(@mutable quest.actors[3], completed);
+    restore_actor(@mutable quest.actors[4], completed);
+    restore_actor(@mutable quest.actors[5], completed);
+}
+
+public machine resolve(
+    quest: @mutable State,
+    map: @|tmx|::Map
+) -> bool
+    terminates?
+{
+    let first: bool = bind(@mutable quest.actors[0], map, "killing-machine-1", "1");
+    let second: bool = bind(@mutable quest.actors[1], map, "killing-machine-2", "2");
+    let third: bool = bind(@mutable quest.actors[2], map, "killing-machine-3", "3");
+    let fourth: bool = bind(@mutable quest.actors[3], map, "killing-machine-4", "4");
+    let fifth: bool = bind(@mutable quest.actors[4], map, "killing-machine-5", "5");
+    let sixth: bool = bind(@mutable quest.actors[5], map, "killing-machine-6", "6");
+    reset(quest, false);
+    transition {
+        _ -> first && second && third && fourth && fifth && sixth
+    }
+}
+
+// WinGauntlet skips missing actors. Only the transition to COMPLETE emits bridge-group-A.
+machine advance(
+    quest: @mutable State,
+    index: u64
+) -> bool
+    terminates?
+{
+    transition {
+        index >= quest.actors.length -> {
+            quest.phase = COMPLETE;
+            quest.active_id = 0;
+            transition {
+                _ -> true
+            }
+        },
+        index < quest.actors.length && quest.actors[index].alive -> {
+            quest.active_id = index + 1;
+            transition {
+                _ -> false
+            }
+        },
+        _ -> advance(quest, index + 1)
+    }
+}
+
+// Dispatch once on begin-gauntlet from GauntletIntroduction.
+public machine begin(
+    quest: @mutable State
+) -> bool
+    terminates?
+{
+    transition {
+        quest.phase == WAITING -> {
+            quest.phase = RUNNING;
+            transition {
+                _ -> advance(quest, 0)
+            }
+        },
+        _ -> false
+    }
+}
+
+public machine actor_defeated(
+    quest: @mutable State,
+    machine_id: u64
+) -> bool
+    terminates?
+{
+    transition {
+        quest.phase == RUNNING && machine_id == quest.active_id && machine_id > 0 && machine_id <= quest.actors.length -> {
+            |machine_damage|::reset(@mutable quest.comparison);
+            quest.actors[machine_id - 1].health = 0;
+            quest.actors[machine_id - 1].alive = false;
+            quest.actors[machine_id - 1].speed = 0.0;
+            transition {
+                _ -> advance(quest, machine_id)
+            }
+        },
+        _ -> false
+    }
+}
+
+public machine skip(
+    quest: @mutable State
+) {
+    match quest.phase != COMPLETE {
+        true -> {
+            quest.phase = SKIPPED;
+            quest.active_id = 0;
+        },
+        false -> {}
+    };
+}
+
+// Defeat starts the next actor immediately. The previous one fades independently.
+machine animate(
+    actor: @mutable Actor,
+    walking: bool,
+    dt: f32
+) {
+    match {
+        !actor.visible -> {},
+        !actor.alive -> {
+            actor.defeated_time = actor.defeated_time + dt;
+            actor.visible = actor.defeated_time < DESPAWN_DELAY;
+            actor.opacity = match {
+                actor.defeated_time <= FADE_DELAY -> 1.0,
+                actor.defeated_time >= FADE_DELAY + FADE_DURATION -> 0.0,
+                _ -> 1.0 - (actor.defeated_time - FADE_DELAY) / FADE_DURATION
+            };
+        },
+        walking && actor.x > DESTINATION_X -> {
+            let speed: f32 = actor.speed + WALK_ACCELERATION * dt;
+            actor.speed = match speed > MAX_HORIZONTAL_SPEED {
+                true -> MAX_HORIZONTAL_SPEED * HORIZONTAL_DAMPENING,
+                false -> speed * HORIZONTAL_DAMPENING
+            };
+            actor.x = actor.x - actor.speed * dt;
+            match actor.x <= DESTINATION_X {
+                true -> {
+                    actor.x = DESTINATION_X;
+                    actor.speed = 0.0;
+                },
+                false -> {}
+            };
+        },
+        _ -> {}
+    };
+}
+
+public machine tick(
+    quest: @mutable State,
+    dt: f32
+) {
+    let active: u64 = quest.active_id;
+    match dt > 0.0 && !quest.comparison.editing {
+        true -> {
+            animate(@mutable quest.actors[0], active == 1, dt);
+            animate(@mutable quest.actors[1], active == 2, dt);
+            animate(@mutable quest.actors[2], active == 3, dt);
+            animate(@mutable quest.actors[3], active == 4, dt);
+            animate(@mutable quest.actors[4], active == 5, dt);
+            animate(@mutable quest.actors[5], active == 6, dt);
+        },
+        false -> {}
+    };
+}
+
+const ONSET: f32 = 0.2;
+const SUSTAIN: f32 = 0.15;
+
+public machine input(
+    quest: @mutable State,
+    key: u64,
+    seed: u64
+) {
+    match {
+        quest.phase != RUNNING -> {},
+        !quest.comparison.editing && key == 32 && quest.attack_time <= 0.0 -> {
+            quest.attack_time = ONSET + SUSTAIN;
+            quest.roll = seed % 101;
+            quest.pending = true;
+        },
+        _ -> |machine_damage|::input(@mutable quest.comparison, key)
+    };
+}
+
+public machine encounter(
+    quest: @mutable State,
+    dt: f32
+) -> bool
+    terminates?
+{
+    tick(quest, dt);
+    let active: u64 = quest.active_id;
+    transition quest.phase == RUNNING && active > 0 && active <= quest.actors.length && !quest.comparison.editing && dt > 0.0 {
+        true -> {
+            |machine_damage|::tick(@mutable quest.comparison, dt);
+            match quest.attack_time > 0.0 {
+                true -> {
+                    quest.attack_time = quest.attack_time - dt;
+                },
+                false -> {}
+            };
+            transition quest.pending && quest.attack_time <= SUSTAIN {
+                true -> {
+                    quest.pending = false;
+                    let damage: u16 = |machine_damage|::damage(active, quest.roll, quest.comparison.instruction);
+                    let health: u16 = quest.actors[active - 1].health;
+                    transition health > damage {
+                        true -> {
+                            quest.actors[active - 1].health = health - damage;
+                            transition {
+                                _ -> false
+                            }
+                        },
+                        false -> actor_defeated(quest, active)
+                    }
+                },
+                false -> false
+            }
+        },
+        false -> false
+    }
+}
+
+public machine contact(
+    quest: @State,
+    player_x: f32
+) -> bool {
+    let active: u64 = quest.active_id;
+    match active > 0 && active <= quest.actors.length && quest.phase == RUNNING {
+        true -> quest.actors[active - 1].x <= player_x + 340.0 + 64.0,
+        false -> false
+    }
+}
