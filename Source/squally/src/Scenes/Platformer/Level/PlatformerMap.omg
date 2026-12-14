@@ -21,6 +21,7 @@ public data Navigation {
     arrow_nodes: |edges|::ArrowNodes;
     default_spawn: |spawns|::Spawn;
     departure: |portal|::Handle;
+    arrival_edge: |portal|::Handle;
     prompt: |sprites|::SpriteHandle;
 }
 
@@ -36,13 +37,19 @@ machine temple_route(
     zone == |zones|::TEMPLE_4 || zone == |zones|::TEMPLE_5 || zone == |zones|::TEMPLE_6 || zone == |zones|::TEMPLE_7 || zone == |zones|::TEMPLE
 }
 
+machine channel_route(
+    zone: u64
+) -> bool {
+    zone == |zones|::CHANNEL || zone == |zones|::CHANNEL_EAST || zone == |zones|::REAR_TEMPLE || zone == |zones|::SHAFT || zone == |zones|::SHAFT_BOTTOM
+}
+
 // Only levels that have migrated their ordinary portals use these listeners.
 public machine registered(
     zone: u64
 ) -> bool {
-    zone <= |zones|::FOREST_1_3 || palace_route(zone) || temple_route(zone) || zone == |zones|::FRONT_STREET || zone == |zones|::HOME_GRAMPS || zone == |zones|::REAR_STREET
-        || (zone >= |zones|::FIELDS && zone <= |zones|::CLEARING) || (zone >= |warp_lock|::MAGES_GUILD && zone <= |zones|::MAGES_PRISON) || zone == |ur_gate|::MAGES_WARP
-        || zone == |zones|::EAST_STREET || (zone >= |zones|::ELBRIDGE && zone <= |zones|::MINES_TOWN)
+    zone <= |zones|::FOREST_1_3 || palace_route(zone) || temple_route(zone) || channel_route(zone) || zone == |zones|::FRONT_STREET || zone == |zones|::HOME_GRAMPS
+        || zone == |zones|::REAR_STREET || (zone >= |zones|::FIELDS && zone <= |zones|::CLEARING) || (zone >= |warp_lock|::MAGES_GUILD && zone <= |zones|::MAGES_PRISON)
+        || zone == |ur_gate|::MAGES_WARP || zone == |zones|::EAST_STREET || (zone >= |zones|::ELBRIDGE && zone <= |zones|::MINES_TOWN)
 }
 
 // A transition with no listener leaves Squally where the entity was placed.
@@ -61,7 +68,7 @@ machine initial_position(
             spawn.group = player.group;
             spawn.x = |floats|::F32::from_f64(|tmx|::center(player));
             spawn.y = |floats|::F32::from_f64(|tmx|::anchor(map, player));
-            spawn.z = |floats|::F32::from_f64(player.z);
+            spawn.z = |spawns|::local_depth(map.zone, player.z);
             spawn.flip_x = |tmx|::has(map, player, "flip-x", "true") || |tmx|::has(map, player, "flip-x", "1");
             transition {
                 _ -> spawn
@@ -82,7 +89,7 @@ public machine load(
     nav.default_spawn = initial_position(map);
     transition {
         !|portal|::load(@mutable nav.portals, map) || !|spawns|::load(@mutable nav.spawns, map) -> false,
-        palace_route(map.zone) || temple_route(map.zone) || town_street(map.zone) || map.zone == |zones|::FOREST_1_3 || (map.zone >= |zones|::FIELDS && map.zone <= |zones|::CLEARING) -> {
+        palace_route(map.zone) || temple_route(map.zone) || channel_route(map.zone) || town_street(map.zone) || map.zone == |zones|::FOREST_1_3 || (map.zone >= |zones|::FIELDS && map.zone <= |zones|::CLEARING) -> {
             disable_unregistered(nav, 0);
             transition {
                 _ -> true
@@ -121,6 +128,7 @@ public machine enter(
     terminates?
 {
     nav.departure.generation = 0;
+    nav.arrival_edge.generation = 0;
     |edges|::reset(@mutable nav.arrows);
     |portal|::enter(@mutable nav.portals);
 }
@@ -143,7 +151,7 @@ machine resolve_path(
     let zone: u64 = |maps|::search(path, start);
     transition {
         zone == 0 || zone >= 65536 -> 0,
-        registered(zone) && zone != |zones|::REAR_STREET && zone != |zones|::UPPER_FIELDS -> zone as u16,
+        registered(zone) && zone != |zones|::REAR_STREET && zone != |zones|::REAR_TEMPLE && zone != |zones|::UPPER_FIELDS -> zone as u16,
         _ -> resolve_path(path, zone + 1)
     }
 }
@@ -220,14 +228,14 @@ public machine destination(
 {
     transition {
         !|portal|::valid(@nav.portals, handle) -> 0,
-        palace_route(nav.zone) || temple_route(nav.zone) || town_street(nav.zone) || nav.zone == |zones|::FOREST_1_3 || nav.zone == |zones|::FIELDS || nav.zone == |zones|::UPPER_FIELDS -> {
+        palace_route(nav.zone) || temple_route(nav.zone) || channel_route(nav.zone) || town_street(nav.zone) || nav.zone == |zones|::FOREST_1_3 || nav.zone == |zones|::FIELDS || nav.zone == |zones|::UPPER_FIELDS -> {
             let door: |portal|::Portal = |portal|::get(@nav.portals, handle);
             // The east road keeps the edge exit, including its projection
             // onto the cropped road. Interior doors belong to the lower street.
             transition {
                 door.z != 0.0 -> 0,
-                // The lower temple still uses the movement boundary for its west exit.
-                nav.zone == |zones|::TEMPLE_4 && door.edge -> 0,
+                // The lantern gate still uses the western slope's movement boundary.
+                nav.zone == |zones|::CHANNEL && door.lantern -> 0,
                 nav.zone == |zones|::FRONT_STREET && door.edge -> 0,
                 nav.zone == |zones|::EAST_STREET && !door.edge -> 0,
                 _ -> resolve_path(|portal|::map_path(@nav.portals, handle), 0)
@@ -264,6 +272,58 @@ public machine interact(
     }
 }
 
+machine release_arrival(
+    nav: @mutable Navigation
+) {
+    let edge: |portal|::Handle = nav.arrival_edge;
+    match |portal|::valid(@nav.portals, edge) && edge.index < nav.portals.portals.length {
+        true -> {
+            nav.portals.portals[edge.index].tripped = false;
+        },
+        false -> {}
+    };
+    nav.arrival_edge.generation = 0;
+}
+
+// The shaft's upper spawn overlaps the return edge with the bottom of
+// Squally's hover box. Treat this contact as existing on entry. Re-arm it
+// only after both colliders leave, without suppressing other nearby portals.
+public machine guard_arrival(
+    nav: @mutable Navigation,
+    x: f32,
+    y: f32,
+    z: f32
+)
+    terminates?
+{
+    release_arrival(nav);
+    let edge: |portal|::Handle = |portal|::near(@nav.portals, x, y, z, true);
+    match |portal|::valid(@nav.portals, edge) && edge.index < nav.portals.portals.length {
+        true -> {
+            nav.arrival_edge = edge;
+            nav.portals.portals[edge.index].tripped = true;
+        },
+        false -> {}
+    };
+}
+
+machine check_arrival(
+    nav: @mutable Navigation,
+    player: |collision|::Body,
+    hover: |collision|::Body
+) {
+    let edge: |portal|::Handle = nav.arrival_edge;
+    match |portal|::valid(@nav.portals, edge) && edge.index < nav.portals.portals.length && !|portal|::touches(
+            @nav.portals.portals[edge.index],
+            player,
+            0.0,
+            0.0
+        ) && !|portal|::touches(@nav.portals.portals[edge.index], hover, 0.0, 0.0) {
+        true -> release_arrival(nav),
+        false -> {}
+    };
+}
+
 public machine update(
     nav: @mutable Navigation,
     x: f32,
@@ -277,6 +337,7 @@ public machine update(
         true -> {
             let player: |collision|::Body = |collision|::movement(x, y, z);
             let hover: |collision|::Body = |collision|::hover(player, nav.portals.crouch_progress);
+            check_arrival(nav, player, hover);
             |edges|::update(@mutable nav.arrows, @nav.portals, player, hover, dt);
             let completed: |portal|::Handle = |portal|::advance(@mutable nav.portals, dt);
             match destination(nav, completed) != 0 {
@@ -336,6 +397,10 @@ public machine on_spawn(
 )
     terminates?
 {
+    match nav.zone == |zones|::SHAFT || nav.zone == |zones|::SHAFT_BOTTOM {
+        true -> guard_arrival(nav, spawn.x, spawn.y, spawn.z),
+        false -> {}
+    };
     transition {
         spawn.send_event_length > 0 && spawn.send_event_length <= spawn.send_event.length ->
             |portal|::signal(@mutable nav.portals, @spawn.send_event[0..spawn.send_event_length]),
