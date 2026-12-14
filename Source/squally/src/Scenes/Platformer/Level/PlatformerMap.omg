@@ -4,6 +4,7 @@ use src/Objects/Platformer/Interactables/Spawns/PortalSpawn.omg as spawns;
 use src/Resources/MapResources.omg as maps;
 use src/Resources/SeaZones.omg as zones;
 use src/Resources/tmx.omg;
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
 use src/Resources/motion.omg;
 use {squally_engine}/src/rendering/sprites.omg;
 use {omega}/language/core/float/float_operations.omg as floats;
@@ -12,8 +13,44 @@ public data Navigation {
     portals: |portal|::Arena;
     spawns: |spawns|::Arena;
     arrows: |edges|::Hints;
+    arrow_nodes: |edges|::ArrowNodes;
+    default_spawn: |spawns|::Spawn;
     departure: |portal|::Handle;
     prompt: |sprites|::SpriteHandle;
+}
+
+// Only levels that have migrated their ordinary portals use these listeners.
+public machine registered(
+    zone: u64
+) -> bool {
+    |zones|::mine(zone) || |zones|::mine_branch(zone) || zone == |zones|::MINES_2_0 || zone == |zones|::ATHENS || zone == |zones|::HOME_HERA || zone == |zones|::TOWN_INN
+        || zone == |zones|::TOWN_SMITH || zone == |zones|::TOWN_ALCH
+}
+
+// A transition with no listener leaves Squally where the entity was placed.
+// Several shops use different transition names on either side of the door.
+machine initial_position(
+    map: @|tmx|::Map
+) -> |spawns|::Spawn
+    terminates?
+{
+    mutable spawn: |spawns|::Spawn;
+    let index: u64 = |tmx|::find(map, "squally", "");
+    transition index > 0 && index < map.objects.length && |tmx|::typed(map, map.objects[index], "entity") {
+        true -> {
+            let player: |tmx|::Object = map.objects[index];
+            spawn.id = player.id;
+            spawn.group = player.group;
+            spawn.x = |floats|::F32::from_f64(|tmx|::center(player));
+            spawn.y = |floats|::F32::from_f64(|tmx|::anchor(map, player));
+            spawn.z = |floats|::F32::from_f64(player.z);
+            spawn.flip_x = |tmx|::has(map, player, "flip-x", "true") || |tmx|::has(map, player, "flip-x", "1");
+            transition {
+                _ -> spawn
+            }
+        },
+        false -> spawn
+    }
 }
 
 public machine load(
@@ -22,6 +59,7 @@ public machine load(
 ) -> bool
     terminates?
 {
+    nav.default_spawn = initial_position(map);
     transition {
         _ -> |portal|::load(@mutable nav.portals, map) && |spawns|::load(@mutable nav.spawns, map)
     }
@@ -33,8 +71,18 @@ public machine enter(
     terminates?
 {
     nav.departure.generation = 0;
+    |edges|::reset(@mutable nav.arrows);
     |portal|::enter(@mutable nav.portals);
 }
+public machine sync(
+    nav: @Navigation,
+    scene: @mutable |nodes|::NodeArena
+)
+    terminates?
+{
+    |edges|::sync(@nav.arrow_nodes, @nav.arrows, @nav.portals, scene);
+}
+
 public machine destination(
     nav: @Navigation,
     handle: |portal|::Handle
@@ -46,7 +94,7 @@ public machine destination(
         _ -> {
             let zone: u64 = |maps|::lookup(|portal|::map_path(@nav.portals, handle));
             transition {
-                zone < 65536 && (|zones|::mine(zone) || |zones|::mine_branch(zone) || zone == |zones|::MINES_2_0) -> zone as u16,
+                zone < 65536 && registered(zone) -> zone as u16,
                 _ -> 0
             }
         }
@@ -123,7 +171,8 @@ public machine arrival(
             let key: @[u8] = |portal|::transition_key(@source.portals, source.departure);
             let handle: |spawns|::Handle = |spawns|::find(@target.spawns, key);
             transition {
-                _ -> |spawns|::get(@target.spawns, handle)
+                |spawns|::valid(@target.spawns, handle) -> |spawns|::get(@target.spawns, handle),
+                _ -> target.default_spawn
             }
         },
         _ -> {
