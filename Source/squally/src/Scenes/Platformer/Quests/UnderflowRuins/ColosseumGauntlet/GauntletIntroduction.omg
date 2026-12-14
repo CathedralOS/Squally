@@ -1,0 +1,209 @@
+use src/Resources/tmx.omg;
+use src/Scenes/Platformer/Components/Entities/Movement/EntityPacingBehavior.omg as pacing;
+use {squally_engine}/src/animation.omg;
+use {squally_engine}/src/rendering/sprites.omg;
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {omega}/language/core/float/float_operations.omg as floats;
+
+public const WAITING: u8 = 0;
+public const CHALLENGE: u8 = 1;
+public const ESCORT: u8 = 2;
+public const ENTERING: u8 = 3;
+public const READY: u8 = 4;
+public const STARTED: u8 = 5;
+const GUARD_SPACING: f32 = 128.0;
+const GUARD_ACCELERATION: f32 = 12000.0;
+const RUN_SPEED: f32 = 600.0;
+const ESCORT_TIME: f32 = 1.75;
+const SETTLE_TIME: f32 = 1.0;
+
+public data Spectator {
+    resident: u64;
+    playback: |animation|::Playback;
+    flipped: bool;
+}
+
+public data Guard {
+    resident: u64;
+    x: f32;
+    speed: f32;
+    visible: bool;
+}
+
+public data State {
+    cleopatra: u64;
+    guards: [Guard; 2];
+    spectators: [Spectator; 3];
+    spectator_count: u64;
+    dialogue: |sprites|::SpriteHandle;
+    teleport: f32;
+    arrive: f32;
+    leave: f32;
+    destination: f32;
+    phase: u8;
+    elapsed: f32;
+}
+
+machine marker(
+    map: @|tmx|::Map,
+    tag: @[u8]
+) -> f32
+    terminates?
+{
+    let index: u64 = |tmx|::find(map, "cinematic-marker", tag);
+    match index > 0 && index < map.objects.length {
+        true -> |floats|::F32::from_f64(|tmx|::center(map.objects[index])),
+        false -> 0.0
+    }
+}
+
+public machine resolve(
+    quest: @mutable State,
+    map: @|tmx|::Map
+) -> bool
+    terminates?
+{
+    quest.teleport = marker(map, "guard-teleport");
+    quest.arrive = marker(map, "guard-arrive");
+    quest.leave = marker(map, "guard-leave");
+    quest.destination = marker(map, "squally-destination");
+    transition {
+        _ -> quest.teleport > 0.0 && quest.arrive > 0.0 && quest.leave > 0.0 && quest.destination > 0.0
+    }
+}
+
+public machine reset(
+    quest: @mutable State
+) {
+    quest.phase = WAITING;
+    quest.elapsed = 0.0;
+    quest.guards[0].visible = false;
+    quest.guards[1].visible = false;
+}
+
+public machine begin(
+    quest: @mutable State
+) {
+    match quest.phase == WAITING && quest.destination > 0.0 {
+        true -> {
+            quest.phase = CHALLENGE;
+        },
+        false -> {}
+    };
+}
+
+public machine confirm(
+    quest: @mutable State
+) {
+    match quest.phase == CHALLENGE {
+        true -> {
+            quest.phase = ESCORT;
+            quest.elapsed = 0.0;
+            quest.guards[0].x = quest.teleport;
+            quest.guards[1].x = quest.teleport + GUARD_SPACING;
+            quest.guards[0].speed = 0.0;
+            quest.guards[1].speed = 0.0;
+            quest.guards[0].visible = true;
+            quest.guards[1].visible = true;
+        },
+        false -> {}
+    };
+}
+
+// Begin the gauntlet once, one second after the player reaches the marker.
+public machine advance(
+    quest: @mutable State,
+    player_x: f32,
+    dt: f32
+) -> bool {
+    transition {
+        quest.phase == ESCORT -> {
+            quest.elapsed = quest.elapsed + dt;
+            match quest.elapsed >= ESCORT_TIME {
+                true -> {
+                    quest.phase = ENTERING;
+                    quest.elapsed = 0.0;
+                },
+                false -> {}
+            };
+            transition {
+                _ -> false
+            }
+        },
+        quest.phase == ENTERING && player_x >= quest.destination -> {
+            quest.phase = READY;
+            quest.elapsed = 0.0;
+            transition {
+                _ -> false
+            }
+        },
+        quest.phase == READY -> {
+            quest.elapsed = quest.elapsed + dt;
+            transition quest.elapsed >= SETTLE_TIME {
+                true -> {
+                    quest.phase = STARTED;
+                    transition {
+                        _ -> true
+                    }
+                },
+                false -> false
+            }
+        },
+        _ -> false
+    }
+}
+
+public machine guard_index(
+    quest: @State,
+    resident: u64
+) -> u64 {
+    match {
+        resident > 0 && resident == quest.guards[0].resident -> 0,
+        resident > 0 && resident == quest.guards[1].resident -> 1,
+        _ -> quest.guards.length
+    }
+}
+
+public machine walk(
+    quest: @mutable State,
+    index: u64,
+    patrol: @mutable |pacing|::Patrol,
+    scene: @mutable |nodes|::NodeArena,
+    dt: f32
+) {
+    let root: u64 = patrol.root.index;
+    transition index < quest.guards.length && root > 0 && root < scene.nodes.length && root <= scene.count && quest.guards[index].visible {
+        true -> {
+            let goal: f32 = match {
+                quest.phase == STARTED -> quest.leave,
+                index == 0 -> quest.arrive,
+                _ -> quest.arrive + GUARD_SPACING
+            };
+            let gap: f32 = goal - quest.guards[index].x;
+            let speed: f32 = quest.guards[index].speed + GUARD_ACCELERATION * dt;
+            quest.guards[index].speed = match speed < RUN_SPEED {
+                true -> speed,
+                false -> RUN_SPEED
+            };
+            let step: f32 = quest.guards[index].speed * dt;
+            quest.guards[index].x = match {
+                gap > step -> quest.guards[index].x + step,
+                gap < -step -> quest.guards[index].x - step,
+                _ -> goal
+            };
+            patrol.x = quest.guards[index].x;
+            patrol.target = goal;
+            patrol.walking = patrol.x != goal;
+            patrol.left = gap < 0.0;
+            scene.nodes[root].position.x = patrol.x * 0.5;
+            match !patrol.walking {
+                true -> {
+                    quest.guards[index].speed = 0.0;
+                    quest.guards[index].visible = quest.phase != STARTED;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    }
+}

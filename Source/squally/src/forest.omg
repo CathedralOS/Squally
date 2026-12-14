@@ -55,6 +55,7 @@ use src/Scenes/Platformer/Level/Combat/CombatMap.omg as combat;
 use src/Scenes/Platformer/Quests/EndianForest/FindElriel/TalkToGrogg.omg as grogg;
 use src/Scenes/Platformer/Components/Entities/Enemies/Overworld/EndianForest/KingGrogg/GroggOutOfCombatAttackBehavior.omg as dragon;
 use src/Scenes/Platformer/Components/Entities/Friendly/LookAtSquallyBehavior.omg as look;
+use src/Scenes/Platformer/Quests/UnderflowRuins/ColosseumGauntlet/GauntletIntroduction.omg as introduction;
 use src/Objects/Platformer/Interactables/Chests/Chest.omg as treasure;
 use {squally_engine}/src/animation.omg;
 use src/Objects/Platformer/ItemPools/DropPools/EndianForest/DropPoolEFGeneric.omg as drops;
@@ -119,6 +120,7 @@ public data Level {
     siege: |mages|::Scene;
     sail: |sail|::Crossing;
     passage: |sea|::Passage;
+    colosseum: |introduction|::State;
     desert: |agro|::Desert;
     lioness_loot: u16;
     tigress_loot: u32;
@@ -1476,7 +1478,9 @@ public machine load_profile(
                 }
             }
     };
-    place_party(level, target, checkpoint, joined, upper);
+    // The introduction is replayed from the approach, before the drop into the pit.
+    let approach: bool = upper || level.passage.zone == |sea|::ZONE_1_4;
+    place_party(level, target, checkpoint, joined, approach);
     let player: u64 = level.player.index;
     transition player > 0 && player < 4096 {
         true -> {
@@ -1699,7 +1703,49 @@ public machine tick(
         },
         level.life.health == 0 || level.recall -> respawn(level),
         level.ambush.approach.started -> approach_gorgon(level, dt),
+        level.passage.zone == |sea|::ZONE_1_4 -> introduction_tick(level, dt),
         _ -> move_player(level, dt)
+    }
+}
+
+public machine cinematic(
+    level: @Level
+) -> bool {
+    level.colosseum.phase != |introduction|::WAITING
+}
+
+// Keep ordinary platform physics during the escort. Squally walks off the
+// end of the slab and falls to the floor while the guards turn back.
+machine introduction_tick(
+    level: @mutable Level,
+    dt: f32
+)
+    terminates?
+{
+    match cinematic(level) {
+        true -> {
+            level.left = false;
+            level.right = level.colosseum.phase == |introduction|::ENTERING && level.position.x < level.colosseum.destination;
+            level.rise = false;
+            level.dive = false;
+            level.jump = false;
+            level.punch = false;
+            level.attacking = false;
+            level.requested = 0;
+        },
+        false -> {}
+    };
+    move_player(level, dt);
+    transition {
+        level.colosseum.phase == |introduction|::WAITING && |sea|::at_introduction(@level.passage, level.position.x, level.position.y) -> {
+            |introduction|::begin(@mutable level.colosseum);
+            level.left = false;
+            level.right = false;
+            level.punch = false;
+            level.attacking = false;
+        },
+        |introduction|::advance(@mutable level.colosseum, level.position.x, dt) -> |sea|::begin_gauntlet(@mutable level.passage),
+        _ -> {}
     }
 }
 
@@ -1794,6 +1840,13 @@ machine place_party(
 )
     terminates?
 {
+    match level.passage.zone == |sea|::ZONE_1_4 {
+        true -> {
+            |introduction|::reset(@mutable level.colosseum);
+            |sea|::reset_gauntlet(@mutable level.passage);
+        },
+        false -> {}
+    };
     level.on_summit = upper && level.on_summit;
     level.on_gallery = upper && !level.on_summit && level.on_gallery;
     let deck: f32 = match {
@@ -1889,6 +1942,7 @@ machine update_patrol(
     requires i < 8
 {
     let left: bool = level.residents[i].flipped;
+    let guard: u64 = |introduction|::guard_index(@level.colosseum, i + 1);
     transition {
         level.ram.actor == i + 1 -> {
             level.residents[i].patrol.left = left;
@@ -1897,6 +1951,8 @@ machine update_patrol(
             |pacing|::reset_patrol(@mutable level.residents[i].patrol, i, left);
             |pacing|::pace(@mutable level.residents[i].patrol, @mutable level.scene, 0.0);
         },
+        guard < level.colosseum.guards.length ->
+            |introduction|::walk(@mutable level.colosseum, guard, @mutable level.residents[i].patrol, @mutable level.scene, dt),
         |after|::is_mage(@level.after_fight, i + 1) ->
             |after|::walk(@mutable level.after_fight, i + 1, @mutable level.residents[i].patrol, @mutable level.scene, dt),
         level.spellbook.actor == i + 1 -> |spellbook|::walk(@mutable level.spellbook, @mutable level.residents[i].patrol, @mutable level.scene, dt),
@@ -1952,7 +2008,9 @@ public machine animate_residents(
                 },
                 false -> |animation|::play(@level.residents[i].rig, @mutable level.scene, @mutable level.residents[i].playback, clip, ms, flipped)
             };
+            let guard: u64 = |introduction|::guard_index(@level.colosseum, i + 1);
             let alpha: u8 = match {
+                guard < level.colosseum.guards.length && !level.colosseum.guards[guard].visible -> 0,
                 |after|::is_mage(@level.after_fight, i + 1) -> |after|::opacity(@level.after_fight, i + 1),
                 level.ambush.wreck == i + 1 && !level.ambush.struck -> 0,
                 level.spellbook.actor == i + 1 && !level.spellbook.visible -> 0,
@@ -2168,6 +2226,7 @@ machine move_player(
         false -> level.bank
     };
     let limit: f32 = match {
+        level.colosseum.phase == |introduction|::ENTERING || level.colosseum.phase == |introduction|::READY -> level.colosseum.destination + 64.0,
         level.passage.east > 128.0 -> level.passage.east,
         level.passage.cabin.destination == |sea|::CAPTAIN as u16 && level.count >= 3 && level.count <= level.surface.length -> level.surface[level.count - 2].x,
         level.formation.loot == 0 && level.grogg.combat.left > 128.0 -> level.grogg.combat.left + 64.0,
@@ -2212,7 +2271,8 @@ machine move_player(
         false -> ground(level, next) + 176.0
     };
     // Allow small changes along the tunnel roof but never snap through its side.
-    let lintel: bool = !upper && (level.waterline > 0.0 || (level.air_routes[0].destination > 0 && deck > 0.0)) && ceiling(level, next, 0) < level.position.y + 112.0 - 48.0;
+    let lintel: bool = !upper && (level.waterline > 0.0 || ((level.air_routes[0].destination > 0 || level.passage.zone == |sea|::ZONE_1_4) && deck > 0.0))
+        && ceiling(level, next, 0) < level.position.y + 112.0 - 48.0;
     // East of the shaft the bank and the ledges form a solid surface.
     // Jump onto a higher shelf instead of stepping through its side.
     let wall: bool = level.bank > 0.0 && next >= level.bank && (level.bank_end == 0.0 || next <= level.bank_end) && deck > 0.0 && !upper;
@@ -2651,7 +2711,7 @@ public machine use_action(
     terminates?
 {
     transition {
-        level.aphrodite.page != 0 || level.sail.page != 0 || level.after_fight.speaking || level.return_to_queen_again.page != 0 || level.greeting.page != 0 || level.puzzle.page != 0 -> {},
+        cinematic(level) || level.aphrodite.page != 0 || level.sail.page != 0 || level.after_fight.speaking || level.return_to_queen_again.page != 0 || level.greeting.page != 0 || level.puzzle.page != 0 -> {},
         |logic|::target (@level.puzzle, level.position.x, level.position.y) > 0 -> {
             let id: u64 = |logic|::target (@level.puzzle, level.position.x, level.position.y);
             level.left = false;
