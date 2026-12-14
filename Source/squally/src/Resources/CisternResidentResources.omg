@@ -1,0 +1,210 @@
+use src/Resources/tmx.omg;
+use src/Resources/xml.omg;
+use src/Scenes/Platformer/Components/Entities/Friendly/UnderflowRuins/CisternResidents.omg as residents;
+use {squally_engine}/src/animation.omg;
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {omega}/language/core/float/float_operations.omg as floats;
+
+public machine load(
+    map: @|tmx|::Map,
+    crowd: @mutable |residents|::Crowd,
+    scene: @mutable |nodes|::NodeArena,
+    mermaid: @|animation|::Rig,
+    minotaur: @|animation|::Rig,
+    player: |nodes|::NodeHandle
+) -> bool
+    terminates?
+{
+    transition crowd.count == 0 && mermaid.clip_count > 4 && minotaur.clip_count > 4 && populate(map, crowd, scene, mermaid, minotaur, player, 1, 0) {
+        true -> {
+            |residents|::reset(crowd, scene, mermaid, minotaur);
+            transition {
+                _ -> true
+            }
+        },
+        false -> false
+    }
+}
+
+machine populate(
+    map: @|tmx|::Map,
+    crowd: @mutable |residents|::Crowd,
+    scene: @mutable |nodes|::NodeArena,
+    mermaid: @|animation|::Rig,
+    minotaur: @|animation|::Rig,
+    player: |nodes|::NodeHandle,
+    index: u64,
+    bulls: u64
+) -> bool
+    terminates?
+{
+    transition {
+        index > map.count -> (crowd.count == crowd.people.length && bulls == 1),
+        index < map.objects.length -> {
+            let actor: |tmx|::Object = map.objects[index];
+            let bull: bool = |tmx|::named(map, actor, "minotaur");
+            transition {
+                !|tmx|::typed(map, actor, "entity") || (!bull && !|tmx|::named(map, actor, "mermaid")) ->
+                    populate(map, crowd, scene, mermaid, minotaur, player, index + 1, bulls),
+                !|tmx|::contains (map, actor, "components", "friendly") || !|tmx|::contains (map, actor, "components", "pacing") -> false,
+                bull && bulls == 0 && bind(map, crowd, scene, minotaur, player, actor, true) ->
+                    populate(map, crowd, scene, mermaid, minotaur, player, index + 1, 1),
+                !bull && bind(map, crowd, scene, mermaid, player, actor, false) -> populate(map, crowd, scene, mermaid, minotaur, player, index + 1, bulls),
+                _ -> false
+            }
+        },
+        _ -> false
+    }
+}
+
+data Platform {
+    top: f64;
+    west: f64;
+    east: f64;
+}
+
+// The same horizontal coordinates occur on several floors in both planes.
+machine locate(
+    map: @|tmx|::Map,
+    actor: |tmx|::Object,
+    platform: @mutable Platform,
+    index: u64
+)
+    terminates?
+{
+    transition index <= map.count && index < map.objects.length {
+        true -> {
+            let object: |tmx|::Object = map.objects[index];
+            let home: f64 = |tmx|::center(actor);
+            let center: f64 = actor.y + actor.height * 0.5;
+            let right: f64 = object.x + object.width;
+            match {
+                object.z != actor.z -> {},
+                |tmx|::typed(map, object, "terrain") && object.width > 0.0 && object.x <= home && right >= home && object.y >= center && object.y < platform.top -> {
+                    platform.top = object.y;
+                    platform.west = object.x;
+                    platform.east = right;
+                },
+                _ -> {}
+            };
+            transition {
+                _ -> locate(map, actor, platform, index + 1)
+            }
+        },
+        false -> {}
+    }
+}
+
+machine walls(
+    map: @|tmx|::Map,
+    actor: |tmx|::Object,
+    platform: @mutable Platform,
+    index: u64
+)
+    terminates?
+{
+    transition index <= map.count && index < map.objects.length {
+        true -> {
+            let object: |tmx|::Object = map.objects[index];
+            let home: f64 = |tmx|::center(actor);
+            let right: f64 = object.x + object.width;
+            match object.z == actor.z && |tmx|::typed(map, object, "collision") && |tmx|::named(map, object, "solid") && object.y < platform.top
+                    && object.y + object.height >= platform.top {
+                true -> {
+                    match {
+                        right < home && right > platform.west -> {
+                            platform.west = right;
+                        },
+                        object.x > home && object.x < platform.east -> {
+                            platform.east = object.x;
+                        },
+                        _ -> {}
+                    };
+                },
+                false -> {}
+            };
+            transition {
+                _ -> walls(map, actor, platform, index + 1)
+            }
+        },
+        false -> {}
+    }
+}
+
+machine bind(
+    map: @|tmx|::Map,
+    crowd: @mutable |residents|::Crowd,
+    scene: @mutable |nodes|::NodeArena,
+    rig: @|animation|::Rig,
+    player: |nodes|::NodeHandle,
+    actor: |tmx|::Object,
+    bull: bool
+) -> bool
+    terminates?
+{
+    let slot: u64 = crowd.count;
+    mutable platform: Platform;
+    platform.top = map.height;
+    locate(map, actor, @mutable platform, 1);
+    walls(map, actor, @mutable platform, 1);
+    // Half of the unscaled body widths from Minotaur.cpp and Mermaid.cpp.
+    let half_width: f64 = match bull {
+        true -> 139.0,
+        false -> 86.0
+    };
+    let home: f64 = |tmx|::center(actor);
+    transition slot < crowd.people.length && platform.top < map.height && platform.west + half_width <= home && platform.east - half_width >= home {
+        true -> {
+            mutable root: |nodes|::Node;
+            root.position.x = |floats|::F32::from_f64(home) * 0.5;
+            root.position.y = |floats|::F32::from_f64(map.height - platform.top) * 0.5;
+            root.position.z = |floats|::F32::from_f64(actor.z) * 0.5;
+            let anchor: |nodes|::NodeHandle = match actor.z == 0.0 {
+                true -> player,
+                false -> rear_anchor(scene, root.position.z, player.index)
+            };
+            let handle: |nodes|::NodeHandle = |nodes|::insert(scene, root);
+            crowd.people[slot].minotaur = bull;
+            crowd.people[slot].flipped = |tmx|::has(map, actor, "flip-x", "true");
+            crowd.people[slot].west = |floats|::F32::from_f64(platform.west + half_width);
+            crowd.people[slot].east = |floats|::F32::from_f64(platform.east - half_width);
+            crowd.people[slot].patrol.root = handle;
+            crowd.people[slot].patrol.home = |floats|::F32::from_f64(home);
+            crowd.people[slot].patrol.limit = |floats|::F32::from_f64(map.width) - 64.0;
+            crowd.people[slot].patrol.radius = |floats|::F32::from_f64(|xml|::value(@map.bytes[..], |tmx|::prop(map, actor, "travel-distance"), 512.0));
+            crowd.people[slot].playback.appearance.scale = 0.5;
+            crowd.people[slot].playback.appearance.equipped = true;
+            transition handle.index > 0 && |animation|::bind_parts(rig, scene, @mutable crowd.people[slot].playback, handle, false) {
+                true -> {
+                    let span: |nodes|::HandleSpan = crowd.people[slot].playback.span;
+                    |nodes|::move_span(scene, span, anchor, actor.z != 0.0);
+                    crowd.count = slot + 1;
+                    transition {
+                        _ -> true
+                    }
+                },
+                false -> false
+            }
+        },
+        false -> false
+    }
+}
+
+machine rear_anchor(
+    scene: @|nodes|::NodeArena,
+    depth: f32,
+    end: u64
+) -> |nodes|::NodeHandle
+    terminates?
+{
+    transition end > 0 && end <= scene.count && end <= scene.draw_order.length {
+        true -> {
+            let handle: |nodes|::NodeHandle = scene.draw_order[end - 1];
+            transition {
+                handle.index > 0 && handle.index < scene.nodes.length && scene.nodes[handle.index].position.z == depth -> handle,
+                _ -> rear_anchor(scene, depth, end - 1)
+            }
+        },
+        false -> |nodes|::NodeHandle { index: 0 }
+    }
+}
