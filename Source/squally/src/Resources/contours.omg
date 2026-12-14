@@ -1003,6 +1003,101 @@ machine fold(
     }
 }
 
+// Only eastbound top edges can carry a shop entrance. Keep separate
+// landings on either side of the wind shaft instead of spanning the gap.
+public machine shop_street(
+    ground: @Ground,
+    map: @|t|::Map,
+    surface: |t|::Object
+) -> bool
+    terminates?
+{
+    map.zone == |sea|::FRONT_STREET && surface.z == 0.0 && |t|::typed(map, surface, "terrain") && |t|::named(map, surface, "blue-grass") && !|t|::has(
+        map,
+        surface,
+        "top-only",
+        "true"
+    ) && !|t|::has(map, surface, "collision", "none") && |r|::single(map.height - surface.y) > ground.walk.top
+}
+
+machine shop_edge(
+    map: @|t|::Map,
+    start: Point,
+    end: Point,
+    index: u64
+) -> bool
+    terminates?
+{
+    transition {
+        index > map.count || index >= map.objects.length -> false,
+        index < map.objects.length && map.objects[index].z == 0.0 && |t|::named(map, map.objects[index], "spawn-wood-door") -> {
+            let spawn: |t|::Object = map.objects[index];
+            let x: f64 = |t|::center(spawn);
+            let y: f64 = |t|::anchor(map, spawn);
+            let floor: f64 = start.y + (end.y - start.y) * ((x - start.x) / (end.x - start.x));
+            transition {
+                x >= start.x && x <= end.x && floor >= y - spawn.height && floor <= y -> true,
+                _ -> shop_edge(map, start, end, index + 1)
+            }
+        },
+        _ -> shop_edge(map, start, end, index + 1)
+    }
+}
+
+machine shop_walkway(
+    map: @|t|::Map,
+    shape: @Shape,
+    stream: @mutable |r|::Stream,
+    index: u64
+) -> bool
+    terminates?
+{
+    transition index < shape.count && index < shape.p.length && index > 0 {
+        true -> {
+            let start: Point = shape.p[index - 1];
+            let end: Point = shape.p[index];
+            let run: f64 = end.x - start.x;
+            let rise: f64 = end.y - start.y;
+            transition {
+                run > 0.0 && rise < run && rise > 0.0 - run && shop_edge(map, start, end, 1) -> {
+                    // A rising, steep edge at the end of the walk is a wall.
+                    let wall: f64 = match index + 1 < shape.count && index + 1 < shape.p.length && shape.p[index + 1].y - end.y > shape.p[index + 1].x - end.x {
+                        true -> 1.0,
+                        false -> 0.0
+                    };
+                    transition {
+                        _ -> |r|::record(stream, 70, start.x, start.y, end.x, end.y, wall, 0.0)
+                    }
+                },
+                _ -> shop_walkway(map, shape, stream, index + 1)
+            }
+        },
+        false -> false
+    }
+}
+
+// The inn and the street below it have different solid end walls.
+machine street_end(
+    map: @|t|::Map,
+    surface: |t|::Object,
+    index: u64,
+    right: f64
+) -> f64
+    terminates?
+{
+    transition {
+        map.zone != |sea|::REAR_STREET || index > map.count || index >= map.objects.length -> right,
+        index < map.objects.length && map.objects[index].z == surface.z && |t|::typed(map, map.objects[index], "collision") && |t|::named(map, map.objects[index], "solid") -> {
+            let wall: |t|::Object = map.objects[index];
+            transition {
+                wall.x > 0.0 && wall.x < right && wall.y < surface.y && wall.y + wall.height >= surface.y -> street_end(map, surface, index + 1, wall.x),
+                _ -> street_end(map, surface, index + 1, right)
+            }
+        },
+        _ -> street_end(map, surface, index + 1, right)
+    }
+}
+
 // Town_Main has several overlapping streets. Choose the strip directly
 // beneath the tagged portal, allowing for fractional Tiled coordinates.
 public machine portal_street(
@@ -1099,7 +1194,9 @@ public machine terrain(
             }
         },
         m.zone == 23 && (o.id == 725 || o.id == 773) -> waterfall_art(@mutable g.scratch, m, o, s),
-        (m.zone == 11 && o.id == 946) || portal_street(m, o) || (m.zone == 23 && o.id == 784) -> {
+        shop_street(g, m, o) && o.width == 0.0 ->
+            (polygon(@mutable g.scratch, m, o, false) && shop_walkway(m, @g.scratch, s, 1) && textured(@mutable g.scratch, m, o, s)),
+        shop_street(g, m, o) || portal_street(m, o) || (m.zone == 23 && o.id == 784) -> {
             let top: f64 = m.height - o.y;
             let w: f64 = |r|::ceil(o.width * 0.5);
             let h: f64 = |r|::ceil(o.height * 0.5);
@@ -1112,10 +1209,23 @@ public machine terrain(
                 true -> m.width,
                 false -> o.x + o.width
             };
+            let stop: f64 = street_end(m, o, 1, right);
+            let wall: f64 = match stop < right {
+                true -> 1.0,
+                false -> 0.0
+            };
             transition {
                 _ ->
-                    ((m.zone == 11 || m.zone == 13 || |t|::has(m, o, "top-only", "true")) && |r|::record(s, 70, left, top, right, top, 0.0, 0.0)
-                        && |r|::surface(s, 1, w, h + 32.0, x, y + 32.0, z, 1.0, 4) && |r|::vertex(s, 0.0, 64.0, true) && |r|::vertex(s, o.width, 64.0, false)
+                    ((m.zone == |sea|::FRONT_STREET || m.zone == |sea|::REAR_STREET || |t|::has(m, o, "top-only", "true")) && |r|::record(
+                        s,
+                        70,
+                        left,
+                        top,
+                        stop,
+                        top,
+                        wall,
+                        0.0
+                    ) && |r|::surface(s, 1, w, h + 32.0, x, y + 32.0, z, 1.0, 4) && |r|::vertex(s, 0.0, 64.0, true) && |r|::vertex(s, o.width, 64.0, false)
                         && |r|::vertex(s, o.width, o.height + 64.0, false) && |r|::vertex(s, 0.0, o.height + 64.0, false))
             }
         },
@@ -1296,8 +1406,9 @@ public machine textured(
             // The summit polygon has a large transparent margin above the map.
             // Trim it so the masonry fits the canvas at its original scale.
             let trim: bool = m.zone == |sea|::MINES_2_0 || m.zone == |sea|::MINES_2_3 || style == 18 || style == 23 || (m.zone == 28 && o.id == 980);
-            let normal_scale: f64 = match o.z < 0.0 || ((m.zone == |sea|::ZONE_3_2 || m.zone == |sea|::ZONE_3_3 || m.zone == |sea|::ZONE_3_7 || |sea|::torch_room(m.zone)
-                    || m.zone == |sea|::ZONE_3_8) && o.height > 4096.0) || (m.zone == |sea|::ZONE_2_6 && (o.height > 4096.0 || (p.count > 0 && p.top - p.bottom + |stone|::padding(style) > 4096.0)))
+            let normal_scale: f64 = match o.z < 0.0 || (m.zone == |sea|::FRONT_STREET && p.count > 0 && p.top - p.bottom > 2048.0) || ((m.zone == |sea|::ZONE_3_2
+                    || m.zone == |sea|::ZONE_3_3 || m.zone == |sea|::ZONE_3_7 || |sea|::torch_room(m.zone) || m.zone == |sea|::ZONE_3_8) && o.height > 4096.0)
+                    || (m.zone == |sea|::ZONE_2_6 && (o.height > 4096.0 || (p.count > 0 && p.top - p.bottom + |stone|::padding(style) > 4096.0)))
                     || ((m.zone == |sea|::ZONE_2_0 || m.zone == |sea|::ZONE_2_1 || m.zone == |sea|::ZONE_2_4) && style == |stone|::RUINS_GRAY_DARK_TEXTURE)
                     || (m.zone == 26 && o.id == 820) || (m.zone == 29 && o.id == 1105) {
                 true -> 2.0,
