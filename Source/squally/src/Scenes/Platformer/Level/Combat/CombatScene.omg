@@ -16,9 +16,12 @@ use src/Scenes/Platformer/Level/Combat/Attacks/Debuffs/Fear/Fear.omg as fear;
 use src/Scenes/Platformer/Level/Combat/Attacks/Buffs/Inversion/Inversion.omg as inversion;
 use src/Scenes/Platformer/Level/Combat/Attacks/Buffs/SharpenedBlade/SharpenedBlade.omg as sharpened;
 use src/Scenes/Platformer/Inventory/Items/Consumables/ThrowPotion.omg as potion;
+// Each Minotaur has 32 Speed particles, followed by one Heal overlay per fighter.
+const HEAL_START: u64 = 96;
 public data Scene {
     bottle: |nodes|::NodeHandle;
-    effects: [|nodes|::NodeHandle; 64];
+    effects: [|nodes|::NodeHandle; 99];
+    particle_age: f32;
     arena: |nodes|::NodeArena;
     orb: |nodes|::NodeHandle;
     mouth: |nodes|::NodeHandle;
@@ -109,6 +112,8 @@ machine supports(
     terminates?
 {
     transition {
+        formation.mermaid -> true,
+        formation.minotaur -> actor(scene, formation.points[3], leader, 3, scale) && actor(scene, formation.points[4], leader, 4, scale),
         formation.lion_man -> actor(scene, formation.points[3], ally, 3, scale) && actor(scene, formation.points[4], leader, 4, scale),
         formation.desert -> actor(scene, formation.points[3], leader, 3, scale),
         support < rigs.length -> actor(scene, formation.points[3], @rigs[support], 3, 0.5) && actor(scene, formation.points[4], @rigs[support], 4, 0.5),
@@ -124,8 +129,19 @@ machine bind_effects(
     terminates?
 {
     transition {
-        formation.dark_tiger && index == 64 -> true,
-        formation.dark_tiger && index < 64 -> {
+        (formation.dark_tiger && index == 64) || (formation.minotaur && index == scene.effects.length) -> true,
+        formation.minotaur && index >= HEAL_START && index < scene.effects.length -> {
+            mutable heal: |nodes|::Node;
+            heal.sprite = formation.heal_frames[0];
+            heal.opacity = 0;
+            heal.sprite_scale = 1.0;
+            scene.effects[index] = |nodes|::insert(@mutable scene.arena, heal);
+            transition {
+                scene.effects[index].index > 0 -> bind_effects(scene, formation, index + 1),
+                _ -> false
+            }
+        },
+        (formation.dark_tiger && index < 64) || (formation.minotaur && index < HEAL_START) -> {
             mutable particle: |nodes|::Node;
             particle.sprite = formation.fear_particles[0];
             particle.opacity = 0;
@@ -136,18 +152,25 @@ machine bind_effects(
                 _ -> false
             }
         },
-        !formation.desert || formation.tiger_man || (formation.lion_man && index == 2) || index == 8 -> true,
+        !formation.desert || formation.tiger_man || ((formation.mermaid || formation.lion_man) && index == 2) || index == 8 -> true,
         index < 8 -> {
             mutable node: |nodes|::Node;
             node.sprite_scale = 0.5;
             node.opacity = 0;
             node.sprite = match {
+                formation.mermaid -> formation.heal_frames[0],
                 formation.lion_man -> formation.chant_aura,
                 !formation.tigress -> formation.arrow,
                 index < 2 -> formation.defend_aura,
                 _ -> formation.chant_aura
             };
-            node.rotation_deg = match formation.tigress || formation.lion_man {
+            match formation.mermaid {
+                true -> {
+                    node.sprite_scale = 1.0;
+                },
+                false -> {}
+            };
+            node.rotation_deg = match formation.mermaid || formation.tigress || formation.lion_man {
                 true -> 0.0,
                 false -> 180.0
             };
@@ -188,23 +211,26 @@ machine speed_variance(
     |floats|::F32::from_u16(random as u16) / 32768.0 - 1.0
 }
 
-machine fear_effects(
+machine speed_effects(
     scene: @mutable Scene,
     formation: @|combat|::Formation,
     index: u64
 )
     terminates?
 {
-    transition index < 64 {
+    transition (index < 64 || (formation.minotaur && index < HEAL_START)) {
         true -> {
             let handle: u64 = scene.effects[index].index;
-            let actor: u64 = match index < 32 {
-                true -> 0,
-                false -> 1
+            let actor: u64 = match formation.minotaur {
+                true -> 2 + index / 32,
+                false -> index / 32
             };
-            match handle > 0 && handle < 4096 && actor < 2 {
+            match handle > 0 && handle < 4096 && actor < 5 {
                 true -> {
-                    let remaining: f32 = formation.timeline.fear[actor].remaining;
+                    let remaining: f32 = match formation.minotaur {
+                        true -> |fear|::DURATION - scene.particle_age,
+                        false -> formation.timeline.fear[actor].remaining
+                    };
                     let elapsed: f32 = |fear|::DURATION - remaining - |floats|::F32::from_u16((index % 32) as u16) / 32.0;
                     scene.arena.nodes[handle].opacity = 0;
                     match elapsed >= 0.0 && remaining > 0.0 && formation.fighters[actor].health > 0 {
@@ -238,7 +264,7 @@ machine fear_effects(
                 false -> {}
             };
             transition {
-                _ -> fear_effects(scene, formation, index + 1)
+                _ -> speed_effects(scene, formation, index + 1)
             }
         },
         false -> {}
@@ -252,11 +278,43 @@ machine effects(
 )
     terminates?
 {
-    transition index < 8 {
+    transition index < 8 || (formation.minotaur && index >= HEAL_START && index < scene.effects.length) {
         true -> {
             let handle: u64 = scene.effects[index].index;
             match {
                 handle == 0 || handle >= 4096 -> {},
+                (formation.mermaid && index < 2) || (formation.minotaur && index >= HEAL_START && index < scene.effects.length) -> {
+                    let fighter: u64 = match index >= HEAL_START && index < scene.effects.length {
+                        true -> (index - HEAL_START) + 2,
+                        false -> index % 2
+                    };
+                    let spawn: |combat|::Spawn = formation.points[fighter];
+                    let remaining: f32 = match fighter < 2 {
+                        true -> formation.timeline.drains[fighter].effect,
+                        false -> formation.timeline.healing[fighter].animation
+                    };
+                    let length: f32 = match fighter < 2 {
+                        true -> 1.1,
+                        false -> 1.15
+                    };
+                    let progress: f32 = (length - remaining) * 20.0;
+                    let elapsed_frames: u16 in |numeric|::Saturating = |floats|::U16::from_f32(progress);
+                    let frame: u16 = elapsed_frames as - |numeric|::Saturating;
+                    scene.arena.nodes[handle].position = |nodes|::Vec3 {
+                        x: spawn.x * 0.5,
+                        y: spawn.floor * 0.5 + 57.0,
+                        z: spawn.depth * 0.5
+                    };
+                    match remaining > 0.0 && frame < 23 && (frame < 22 || fighter >= 2) && formation.fighters[fighter].health > 0 {
+                        true -> {
+                            scene.arena.nodes[handle].sprite = formation.heal_frames[frame as u64];
+                            scene.arena.nodes[handle].opacity = 255;
+                        },
+                        false -> {
+                            scene.arena.nodes[handle].opacity = 0;
+                        }
+                    };
+                },
                 formation.lion_man && index < 2 -> {
                     let fighter: u64 = match index == 0 {
                         true -> 2,
@@ -456,6 +514,18 @@ machine animate_group(
     pose(s, f, @rigs[|actor_rigs|::SQUALLY], 0, ms);
     pose(s, f, boss, 2, ms);
     match {
+        f.minotaur -> {
+            pose(s, f, boss, 3, ms);
+            pose(s, f, boss, 4, ms);
+            let age: f32 = s.particle_age + ms * 0.001;
+            s.particle_age = match age >= |fear|::DURATION {
+                true -> 1.0,
+                false -> age
+            };
+            speed_effects(s, f, 0);
+            effects(s, f, HEAL_START);
+        },
+        f.mermaid -> effects(s, f, 0),
         f.desert -> {
             pose(s, f, ally, 3, ms);
             match f.lion_man {
@@ -463,7 +533,7 @@ machine animate_group(
                 false -> {}
             };
             match {
-                f.dark_tiger -> fear_effects(s, f, 0),
+                f.dark_tiger -> speed_effects(s, f, 0),
                 !f.tiger_man -> effects(s, f, 0),
                 _ -> {}
             };
@@ -493,13 +563,14 @@ machine potion_flight(
     transition handle > 0 && handle < 4096 {
         true -> {
             scene.arena.nodes[handle].opacity = 0;
-            transition actor < 2 && formation.timeline.casting && !formation.timeline.hit {
+            transition actor < 5 && (actor < 2 || formation.minotaur) && formation.timeline.casting && !formation.timeline.hit {
                 true -> {
                     let action: |timeline|::Cast = formation.timeline.entries[actor].action;
                     let target: u64 = action.target;
                     let age: f32 = formation.timeline.elapsed - |potion|::RELEASE;
                     let duration: f32 = action.impact - |potion|::RELEASE;
-                    transition target < 2 && |timeline|::throwing(action) && age >= 0.0 && age < duration && duration > 0.0 {
+                    transition actor < 5 && target < 5 && ((target < 2 && actor < 2 && |timeline|::throwing(action)) || (formation.minotaur && actor >= 2
+                            && target >= 2 && action.label == |timeline|::THROW_FLASK)) && age >= 0.0 && age < duration && duration > 0.0 {
                         true -> {
                             let start: |combat|::Spawn = formation.points[actor];
                             let end: |combat|::Spawn = formation.points[target];
@@ -508,7 +579,10 @@ machine potion_flight(
                                 true -> 768.0 * progress * (1.0 - progress),
                                 false -> 192.0 * age * (duration - age)
                             };
-                            scene.arena.nodes[handle].sprite = formation.bottles[actor];
+                            scene.arena.nodes[handle].sprite = match actor < 2 {
+                                true -> formation.bottles[actor],
+                                false -> formation.flask
+                            };
                             scene.arena.nodes[handle].position = |nodes|::Vec3 {
                                 x: (start.x + (end.x - start.x) * progress) * 0.5,
                                 y: 64.0 + (start.floor + (end.floor - start.floor) * progress) * 0.5 + height,
