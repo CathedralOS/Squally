@@ -1,3 +1,6 @@
+use src/Scenes/Platformer/Inventory/EquipmentInventory.omg as equipment;
+use src/Objects/Platformer/ItemPools/RecipePools/EndianForest/SmithingPoolEF.omg as smith;
+use src/Scenes/Platformer/Inventory/Items/Equipment/Gear/Necklaces/TopazPendant.omg as pendant;
 use src/inventory.omg;
 use src/Objects/Platformer/Shops/ShopItem.omg as shop;
 use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/DataMines/Tier3DMHexusBehavior.omg as burch_duel;
@@ -360,6 +363,7 @@ public data Slot [copy] {
     lake_chest: u16;
     inn_chest: u16;
     dog: bool;
+    equipment: |equipment|::Loadout;
     crafts: |inventory|::Crafts;
     purchases: |shop|::Purchases;
     gallery_chest: u16;
@@ -694,8 +698,126 @@ const CARD_HEADER: u64 = 44;
 const ALCHEMY_HEADER: u64 = 76;
 // SQSM retains the SQAL fields and appends checked counts in SmithingPoolEF order.
 const SMITHING_HEADER: u64 = 116;
-public const SAVE_CAPACITY: u64 = 616;
-public const READ_CAPACITY: u64 = 617;
+// Equipped slots wrap the unmodified shop, crafting and adventure formats.
+// The last two fields keep the portion of current HP/MP supplied by gear.
+// The enclosed adventure still validates against the original rank limits.
+const EQUIPMENT_HEADER: u64 = 14;
+public const SAVE_CAPACITY: u64 = 630;
+public const READ_CAPACITY: u64 = 631;
+
+machine owned(
+    progress: Slot
+) -> bool {
+    let gear: |equipment|::Loadout = progress.equipment;
+    let hand: u8 = gear.mainhand;
+    let gift: u8 = match progress.lycan_gift > 0 && progress.lycan_gift <= 4 {
+        true -> |equipment|::canonical(15 + progress.lycan_gift),
+        false -> 0
+    };
+    let crafted: bool = match hand >= |smith|::COPPER_SWORD && hand <= |smith|::WOODEN_WAND {
+        true -> progress.crafts.forged[(hand - |smith|::COPPER_SWORD) as u64] > 0,
+        false -> false
+    };
+    (hand == 0 || hand == gift || crafted) && (gear.hat == 0 || gear.hat == |liana_pool|::item(progress.liana_hat)) && (gear.necklace == 0 || (gear.necklace == |pendant|::ITEM
+        && progress.returned_to_queen))
+}
+
+machine equipment_header(
+    bytes: @[u8]
+) -> bool {
+    bytes.length >= EQUIPMENT_HEADER && @bytes[0..4] == "SQEQ"
+}
+
+public machine save_size(
+    bytes: @[u8]
+) -> u64 {
+    transition {
+        bytes.length >= EQUIPMENT_HEADER && equipment_header(bytes) -> {
+            let size: u64 = inventory_size(@bytes[EQUIPMENT_HEADER..bytes.length]);
+            transition {
+                size >= 112 && size <= SAVE_CAPACITY - EQUIPMENT_HEADER -> size + EQUIPMENT_HEADER,
+                _ -> 0
+            }
+        },
+        _ -> inventory_size(bytes)
+    }
+}
+
+public machine encode(
+    position: f32,
+    progress: Slot,
+    bytes: @mutable [u8]
+) -> u16
+    requires bytes.length >= 18
+{
+    let capacity: u64 = bytes.length;
+    let gear: |equipment|::Loadout = progress.equipment;
+    let bonus: |equipment|::Stats = |equipment|::bonuses(gear);
+    transition {
+        !|equipment|::wearing(gear) -> encode_inventory(position, progress, bytes),
+        capacity >= EQUIPMENT_HEADER + 112 && owned(progress) && bonus.health <= 2 && bonus.mana <= 6 -> {
+            mutable base: Slot = progress;
+            let health: u16 = match progress.hp > bonus.health {
+                true -> bonus.health,
+                false -> 0
+            };
+            let mana: u16 = match progress.mp >= bonus.mana {
+                true -> bonus.mana,
+                false -> 0
+            };
+            transition progress.hp >= health && progress.mp >= mana && health <= 2 && mana <= 6 {
+                true -> {
+                    base.hp = progress.hp - health;
+                    base.mp = progress.mp - mana;
+                    write_tag(bytes, "SQEQ");
+                    bytes[4] = gear.mainhand;
+                    bytes[5] = 255 - gear.mainhand;
+                    bytes[6] = gear.hat;
+                    bytes[7] = 255 - gear.hat;
+                    bytes[8] = gear.necklace;
+                    bytes[9] = 255 - gear.necklace;
+                    bytes[10] = health as u8;
+                    bytes[11] = 255 - bytes[10];
+                    bytes[12] = mana as u8;
+                    bytes[13] = 255 - bytes[12];
+                    transition {
+                        _ -> encode_inventory(position, base, @mutable bytes[EQUIPMENT_HEADER..capacity])
+                    }
+                },
+                false -> 0
+            }
+        },
+        _ -> 0
+    }
+}
+
+public machine decode(
+    bytes: @[u8],
+    widths: @[f32]
+) -> Slot {
+    transition {
+        !equipment_header(bytes) -> decode_inventory(bytes, widths),
+        bytes.length >= EQUIPMENT_HEADER + 112 && save_size(bytes) == bytes.length && bytes[5] == 255 - bytes[4] && bytes[7] == 255 - bytes[6] && bytes[9] == 255 - bytes[8] && bytes[11] == 255 - bytes[10] && bytes[13] == 255 - bytes[12] -> {
+            mutable slot: Slot = decode_inventory(@bytes[EQUIPMENT_HEADER..bytes.length], widths);
+            slot.equipment = |equipment|::Loadout { mainhand: bytes[4], hat: bytes[6], necklace: bytes[8] };
+            let bonus: |equipment|::Stats = |equipment|::bonuses(slot.equipment);
+            let health: u16 = bytes[10] as u16;
+            let mana: u16 = bytes[12] as u16;
+            transition !slot.unavailable && |equipment|::wearing(slot.equipment) && owned(slot) && health <= bonus.health && mana <= bonus.mana
+                    && slot.hp <= 65535 - health && slot.mp <= 65535 - mana {
+                true -> {
+                    slot.hp = slot.hp + health;
+                    slot.mp = slot.mp + mana;
+                    transition {
+                        _ -> slot
+                    }
+                },
+                false -> decode_profile(@bytes[0..0], widths)
+            }
+        },
+        _ -> decode_profile(@bytes[0..0], widths)
+    }
+}
 
 machine purchase_header(
     bytes: @[u8]
@@ -709,7 +831,7 @@ machine purchase_header(
     }
 }
 
-public machine save_size(
+machine inventory_size(
     bytes: @[u8]
 ) -> u64 {
     let header: u64 = purchase_header(bytes);
@@ -725,7 +847,7 @@ public machine save_size(
     }
 }
 
-public machine encode(
+machine encode_inventory(
     position: f32,
     progress: Slot,
     bytes: @mutable [u8]
@@ -4609,13 +4731,13 @@ machine saved_byte(
         false -> 0
     }
 }
-public machine decode(
+machine decode_inventory(
     bytes: @[u8],
     widths: @[f32]
 ) -> Slot {
     let header: u64 = purchase_header(bytes);
     transition {
-        header > 0 && bytes.length >= 166 && header < bytes.length && save_size(bytes) == bytes.length && valid_quantity(bytes, 4) && valid_quantity(bytes, 8) && valid_quantity(bytes, 12) && valid_quantity(bytes, 16) && valid_quantity(bytes, 20) && valid_quantity(bytes, 24) && valid_quantity(bytes, 28) -> {
+        header > 0 && bytes.length >= 166 && header < bytes.length && inventory_size(bytes) == bytes.length && valid_quantity(bytes, 4) && valid_quantity(bytes, 8) && valid_quantity(bytes, 12) && valid_quantity(bytes, 16) && valid_quantity(bytes, 20) && valid_quantity(bytes, 24) && valid_quantity(bytes, 28) -> {
             mutable slot: Slot = decode_adventure(@bytes[header..bytes.length], widths);
             let cards: u64 = match header >= CARD_HEADER {
                 true -> (quantity(bytes, 32) as u64) | ((quantity(bytes, 36) as u64) * 65536) | ((quantity(bytes, 40) as u64) * 4294967296),
@@ -5072,6 +5194,7 @@ machine decode_profile(
                         lake_chest: lake_reward(bytes),
                         inn_chest: 0,
                         dog: false,
+                        equipment: |equipment|::empty(),
                         crafts: |inventory|::empty_crafts(),
                         purchases: |shop|::empty(),
                         gallery_chest: match bytes.length >= 108 {
@@ -5362,6 +5485,7 @@ machine decode_profile(
                         lake_chest: 0,
                         inn_chest: 0,
                         dog: false,
+                        equipment: |equipment|::empty(),
                         crafts: |inventory|::empty_crafts(),
                         purchases: |shop|::empty(),
                         gallery_chest: 0,
@@ -5605,6 +5729,7 @@ machine decode_profile(
                 lake_chest: 0,
                 inn_chest: 0,
                 dog: false,
+                equipment: |equipment|::empty(),
                 crafts: |inventory|::empty_crafts(),
                 purchases: |shop|::empty(),
                 gallery_chest: 0,

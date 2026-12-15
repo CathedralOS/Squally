@@ -25,7 +25,9 @@ data Part [copy] {
     pose: Transform;
     file: u64;
     mainhand: bool;
-    wand: bool;
+    hat: bool;
+    pivot_x: f32;
+    pivot_y: f32;
 }
 
 // All references are indices or spans into this import's SCML buffer.
@@ -111,8 +113,7 @@ machine centered(
     src: @[u8],
     node: |xml|::Span,
     file: |xml|::Span,
-    pose: Transform,
-    wand: bool
+    pose: Transform
 ) -> Transform
     reaches |d|::Native + |presentation|::SurfacePresentation
     terminates?
@@ -120,10 +121,7 @@ machine centered(
     let px: f64 = |xml|::number(src, node, " pivot_x=\"", |xml|::number(src, file, " pivot_x=\"", 0.0));
     let py: f64 = |xml|::number(src, node, " pivot_y=\"", |xml|::number(src, file, " pivot_y=\"", 0.0));
     let dx: f64 = (0.5 - px) * |xml|::number(src, file, " width=\"", 0.0) * pose.sx;
-    let dy: f64 = (0.5 - py) * |xml|::number(src, file, " height=\"", 0.0) * pose.sy - match wand {
-        true -> 16.0,
-        false -> 0.0
-    };
+    let dy: f64 = (0.5 - py) * |xml|::number(src, file, " height=\"", 0.0) * pose.sy;
     let angle: f64 = pose.angle;
     let cosine: f64 = sine_degrees(angle + 90.0);
     let sine: f64 = sine_degrees(angle);
@@ -408,17 +406,41 @@ machine add_part(
     let hand: |xml|::Span = |xml|::attr(@s.source[..], timeline, " name=\"");
     let index: u64 = resolve_part(s, hand, requested);
     let mainhand: bool = |xml|::equals(@s.source[..], hand, "mainhand");
-    let wand: bool = s.hero && mainhand;
+    let hat: bool = s.hero && |xml|::equals(@s.source[..], hand, "hat");
+    let socket: bool = s.hero && (mainhand || hat);
     transition index < 128 && index < s.catalog.count {
         true -> {
             let file: |xml|::Span = s.catalog.files[index];
             let name: |xml|::Span = |xml|::attr(@s.source[..], file, " name=\"");
             let n: u64 = s.count;
             transition {
-                !wand && |xml|::find(@s.source[..], name.start, name.end, "PLACEHOLDER") < name.end -> true,
+                !socket && |xml|::find(@s.source[..], name.start, name.end, "PLACEHOLDER") < name.end -> true,
                 n < 48 && name.start < name.end -> {
-                    let pose: Transform = centered(@s.source[..], key, file, t, wand);
-                    s.parts[n] = Part { pose: pose, file: index, mainhand: mainhand, wand: wand };
+                    // Replacement sprites are centered at playback using their
+                    // own dimensions. Keep the authored origin for both slots.
+                    s.parts[n].file = index;
+                    s.parts[n].mainhand = mainhand;
+                    s.parts[n].hat = hat;
+                    match socket {
+                        true -> {
+                            s.parts[n].pose = t;
+                            s.parts[n].pivot_x = |floats|::F32::from_f64(|xml|::number(
+                                @s.source[..],
+                                key,
+                                " pivot_x=\"",
+                                |xml|::number(@s.source[..], file, " pivot_x=\"", 0.0)
+                            ));
+                            s.parts[n].pivot_y = |floats|::F32::from_f64(|xml|::number(
+                                @s.source[..],
+                                key,
+                                " pivot_y=\"",
+                                |xml|::number(@s.source[..], file, " pivot_y=\"", 0.0)
+                            ));
+                        },
+                        false -> {
+                            s.parts[n].pose = centered(@s.source[..], key, file, t);
+                        }
+                    };
                     s.count = n + 1;
                     transition {
                         _ -> true
@@ -546,7 +568,6 @@ machine image_path(
     s: @Scratch,
     c: @mutable |d|::Canvas,
     dir: u64,
-    part: Part,
     file: u64
 ) -> bool
     terminates?
@@ -554,7 +575,6 @@ machine image_path(
 {
     let name: |xml|::Span = |xml|::attr(@s.source[..], s.catalog.files[file], " name=\"");
     transition {
-        part.wand -> |d|::append(@mutable c.root, dir, "../../Items/Equipment/Weapons/Wands/WoodenWand.png", 0),
         name.start < name.end && name.end <= 1048576 -> |d|::append(@mutable c.root, dir, @s.source[name.start..name.end], 0),
         _ -> false
     }
@@ -742,7 +762,7 @@ machine clip_name(
     }
 }
 
-machine upload_part(
+public machine upload_part(
     canvas: @mutable |d|::Canvas,
     arena: @mutable |sprites|::SpriteArena,
     pool: @mutable [u32],
@@ -788,7 +808,7 @@ machine tiki_parts(
         index < scratch.parts.length && index < scratch.catalog.count -> {
             scratch.parts[index].file = index;
             scratch.parts[index].mainhand = false;
-            scratch.parts[index].wand = false;
+            scratch.parts[index].hat = false;
             transition {
                 _ -> tiki_parts(scratch, index + 1)
             }
@@ -820,9 +840,11 @@ machine load_parts(
             let part: Part = scratch.parts[index];
             let file: u64 = scratch.parts[index].file;
             let shared: u64 = locate(scratch, file, 0, 0);
+            let replaceable: bool = scratch.hero && (part.mainhand || part.hat);
             let sprite: |sprites|::SpriteHandle = match {
-                shared < 48 && rig.equipment[shared] == part.wand -> rig.sprites[shared],
-                image_path(scratch, canvas, directory, part, file) -> upload_part(canvas, arena, pool, scratch.flipped),
+                replaceable -> |sprites|::SpriteHandle { index: 0 },
+                shared < 48 && !rig.equipment[shared] -> rig.sprites[shared],
+                image_path(scratch, canvas, directory, file) -> upload_part(canvas, arena, pool, scratch.flipped),
                 _ -> |sprites|::SpriteHandle { index: 0 }
             };
             rig.sprites[index] = sprite;
@@ -830,11 +852,29 @@ machine load_parts(
                 true -> sprite,
                 false -> rig.mainhand
             };
-            rig.equipment[index] = part.wand;
+            rig.equipment[index] = replaceable;
+            match replaceable {
+                true -> {
+                    let socket: |animation|::Socket = |animation|::Socket {
+                        part: index + 1,
+                        pivot_x: part.pivot_x,
+                        pivot_y: part.pivot_y
+                    };
+                    match part.hat {
+                        true -> {
+                            rig.hat_socket = socket;
+                        },
+                        false -> {
+                            rig.hand_socket = socket;
+                        }
+                    };
+                },
+                false -> {}
+            };
             scratch.base[index] = file;
             scratch.total = index + 1;
             transition {
-                sprite.index > 0 -> load_parts(scratch, rig, arena, pool, canvas, directory),
+                replaceable || sprite.index > 0 -> load_parts(scratch, rig, arena, pool, canvas, directory),
                 _ -> false
             }
         },
@@ -1059,6 +1099,11 @@ public machine load(
     configure(scratch, path, profile, flipped);
     rig.count = 0;
     rig.mainhand = |sprites|::SpriteHandle { index: 0 };
+    rig.hand_socket.part = 0;
+    rig.hat_socket.part = 0;
+    rig.hand.sprite.index = 0;
+    rig.hat.sprite.index = 0;
+    rig.preview.sprite.index = 0;
     rig.used = 0;
     rig.clip_count = 0;
     transition base < 1024 && path.length < 1024 && |d|::append(@mutable canvas.root, base, path, 0) {
