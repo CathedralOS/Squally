@@ -312,6 +312,8 @@ public data Slot [copy] {
     shaman_puzzle: u8;
     bird: bool;
     shaman_chest: u32;
+    gecky: bool;
+    dawn_pocket: u8;
     tiki_golem_puzzle: u8;
     forest_golem_puzzle: u8;
     burch_permission: bool;
@@ -593,6 +595,7 @@ machine extended_size(
     progress: Slot
 ) -> u64 {
     match {
+        dawn_progress(progress) -> DAWN_RECORD,
         shaman_room_progress(progress) -> SHAMAN_RECORD,
         drammol_progress(progress) -> 476,
         forge_progress(progress) -> 474,
@@ -686,7 +689,7 @@ machine valid_ruins_layer(
         zone == |sea|::ZONE_2_1 -> layer == 0 || layer == 2,
         zone == |sea|::ZONE_2_2 || zone == |sea|::ZONE_3_2 || wing(zone) || crypt(zone) || zone == |sea|::ZONE_3_8 -> layer <= 2,
         zone == |sea|::MINES_2_0 -> layer <= 2,
-        zone == |sea|::MINES_1_1_A || zone == |sea|::MINES_2_2 || zone == |sea|::MINES_HOME_BURCH || zone == |sea|::MINES_2_3 || zone == |sea|::MINES_2_4 ->
+        zone == |sea|::MINES_HOME_DAWN || zone == |sea|::MINES_1_1_A || zone == |sea|::MINES_2_2 || zone == |sea|::MINES_HOME_BURCH || zone == |sea|::MINES_2_3 || zone == |sea|::MINES_2_4 ->
             layer == 0,
         zone == |sea|::MINES_TOWN -> layer <= PYRAMID_LAYER_MASK,
         mines_map(zone) != 0 -> layer <= 1,
@@ -719,7 +722,10 @@ const PARTY_HEADER: u64 = 12;
 // Keep the original adventure record intact, including optional inn rewards.
 const LIONESS_HEADER: u64 = 6;
 const SHAMAN_RECORD: u64 = 486;
-const ADVENTURE_CAPACITY: u64 = SHAMAN_RECORD + INN_HEXUS + LIONESS_HEADER;
+// SQIP belongs to the inn pocket wrapper. SQIQ extends the adventure
+// with independent, checked values for Gecky and Dawn's pocket.
+const DAWN_RECORD: u64 = 490;
+const ADVENTURE_CAPACITY: u64 = DAWN_RECORD + INN_HEXUS + LIONESS_HEADER;
 const PARTY_CAPACITY: u64 = ADVENTURE_CAPACITY + SMITHING_HEADER + EQUIPMENT_HEADER + PARTY_HEADER;
 const DECK_PREFIX: u64 = 6;
 public const SAVE_CAPACITY: u64 = PARTY_CAPACITY + DECK_PREFIX + 2 * |card_list|::MAX_CARDS;
@@ -1343,7 +1349,7 @@ machine inn_size(
         offset > 0 && offset <= INN_HEXUS && bytes.length >= offset + 4 -> {
             let size: u64 = record_size(@bytes[offset..offset + 4]);
             transition {
-                size >= 134 && size <= SHAMAN_RECORD -> size + offset,
+                size >= 134 && size <= DAWN_RECORD -> size + offset,
                 _ -> 0
             }
         },
@@ -1582,7 +1588,7 @@ machine encode_profile(
     bytes[7] = 255 - bytes[5];
     // SQPC adds the current town room (zero outside town) and TalkToQueen.
     transition {
-        interior && !progress.elriel_rescued -> {
+        (interior && !progress.elriel_rescued) || (progress.dawn_pocket != 0 && !|dm_pocket|::valid(progress.dawn_pocket)) -> {
             write_tag(bytes, "----");
             transition {
                 _ -> 0
@@ -2096,6 +2102,7 @@ machine landing_record(
 {
     landing_fields(progress, bytes, size);
     let tag: @[u8] = match size {
+        490 -> "SQIQ",
         486 -> "SQIO",
         476 -> "SQIN",
         474 -> "SQIM",
@@ -2445,6 +2452,7 @@ public machine record_size(
         tag == "SQH1" -> 80,
         tag == "SQH2" -> 82,
         tag == "SQIO" -> SHAMAN_RECORD,
+        tag == "SQIQ" -> DAWN_RECORD,
         tag == "SQIN" -> 476,
         tag == "SQIM" -> 474,
         tag == "SQIL" -> 472,
@@ -2860,7 +2868,19 @@ machine write_pyramid(
         },
         false -> {}
     };
-    match size == SHAMAN_RECORD && bytes.length >= SHAMAN_RECORD {
+    match size == DAWN_RECORD && bytes.length >= DAWN_RECORD {
+        true -> {
+            bytes[486] = match progress.gecky {
+                true -> 1,
+                false -> 0
+            };
+            bytes[487] = 255 - bytes[486];
+            bytes[488] = progress.dawn_pocket;
+            bytes[489] = 255 - bytes[488];
+        },
+        false -> {}
+    };
+    match size >= SHAMAN_RECORD && bytes.length >= SHAMAN_RECORD {
         true -> {
             bytes[476] = progress.shaman_puzzle;
             bytes[477] = 255 - bytes[476];
@@ -3821,6 +3841,7 @@ const MINES_WARP: u8 = 9;
 const MINES_FORGE: u8 = 10;
 const MINES_DRAMMOL: u8 = 11;
 const SHAMAN_ROOM: u8 = 12;
+const DAWN_HOME: u8 = 13;
 const TIGER_RESCUED: u8 = 1;
 const DRAMMOL_STONE: u8 = 2;
 const RACCOON_RESCUED: u8 = 1;
@@ -3875,6 +3896,20 @@ machine shaman_room_progress(
     progress.zone == |sea|::MINES_1_1_A || progress.shaman_puzzle != 0 || progress.bird || progress.shaman_chest != 0
 }
 
+machine dawn_progress(
+    progress: Slot
+) -> bool {
+    progress.zone == |sea|::MINES_HOME_DAWN || progress.gecky || progress.dawn_pocket != 0
+}
+
+machine dawn_record(
+    bytes: @[u8],
+    active: u8
+) -> bool {
+    bytes.length == DAWN_RECORD && @bytes[0..4] == "SQIQ" && active <= DAWN_HOME && (active == DAWN_HOME || bytes[486] != 0 || bytes[488] != 0)
+        && bytes[486] <= 1 && bytes[487] == 255 - bytes[486] && (bytes[488] == 0 || |dm_pocket|::valid(bytes[488])) && bytes[489] == 255 - bytes[488]
+}
+
 machine valid_shaman_rewards(
     puzzle: u8,
     chest: u32
@@ -3896,9 +3931,9 @@ machine shaman_record(
     active: u8
 ) -> bool {
     let chest: u32 = shaman_chest_rewards(bytes);
-    bytes.length == SHAMAN_RECORD && @bytes[0..4] == "SQIO" && active <= SHAMAN_ROOM && (active == SHAMAN_ROOM || bytes[476] != 0 || bytes[478] != 0
-        || chest != 0) && bytes[477] == 255 - bytes[476] && bytes[478] <= 1 && bytes[479] == 255 - bytes[478] && complete_roll(@bytes[480..SHAMAN_RECORD])
-        && valid_shaman_rewards(bytes[476], chest)
+    bytes.length >= SHAMAN_RECORD && ((bytes.length == SHAMAN_RECORD && @bytes[0..4] == "SQIO" && active <= SHAMAN_ROOM && (active == SHAMAN_ROOM
+        || bytes[476] != 0 || bytes[478] != 0 || chest != 0)) || dawn_record(bytes, active)) && bytes[477] == 255 - bytes[476] && bytes[478] <= 1
+        && bytes[479] == 255 - bytes[478] && complete_roll(@bytes[480..SHAMAN_RECORD]) && valid_shaman_rewards(bytes[476], chest)
 }
 
 machine drammol_record(
@@ -4101,6 +4136,7 @@ machine mines_map(
         |sea|::MINES_2_4 -> MINES_WARP,
         |sea|::MINES_2_5 -> MINES_FORGE,
         |sea|::MINES_1_1_A -> SHAMAN_ROOM,
+        |sea|::MINES_HOME_DAWN -> DAWN_HOME,
         |sea|::MINES_TOWN -> MINES_DRAMMOL,
         |sea|::MINES_2_0 -> MINES_DEPTHS,
         _ -> 0
@@ -4110,10 +4146,11 @@ machine mines_map(
 machine has_mines_progress(
     progress: Slot
 ) -> bool {
-    shaman_room_progress(progress) || drammol_progress(progress) || forge_progress(progress) || shelf_progress(progress) || branch_progress(progress)
-        || depth_progress(progress) || mines_map(progress.zone) != 0 || progress.entrance_stone || progress.mines_rear_stone || progress.mines_lever
-        || progress.perceptron_complete || progress.letter_for_princess || progress.tiki_golem_puzzle != 0 || progress.rhinoman_loot != 0 || progress.rhinoman_prior_clears != 0
-        || progress.tiki_loot != 0 || progress.tiki_prior_clears != 0 || progress.mines_shaman_loot != 0 || progress.mines_shaman_prior_clears != 0
+    dawn_progress(progress) || shaman_room_progress(progress) || drammol_progress(progress) || forge_progress(progress) || shelf_progress(progress)
+        || branch_progress(progress) || depth_progress(progress) || mines_map(progress.zone) != 0 || progress.entrance_stone || progress.mines_rear_stone
+        || progress.mines_lever || progress.perceptron_complete || progress.letter_for_princess || progress.tiki_golem_puzzle != 0 || progress.rhinoman_loot != 0
+        || progress.rhinoman_prior_clears != 0 || progress.tiki_loot != 0 || progress.tiki_prior_clears != 0 || progress.mines_shaman_loot != 0
+        || progress.mines_shaman_prior_clears != 0
 }
 
 machine mines_flags(
@@ -4887,7 +4924,7 @@ machine valid_repair(
                     transition {
                         bytes.length == 176 -> (@bytes[0..4] == "SQHQ" && (bytes[172] != 0 || bytes[174] != 0)),
                         bytes.length == 178 -> (@bytes[0..4] == "SQHR" && valid_gorgon(bytes)),
-                        bytes.length == 202 || bytes.length == 208 || bytes.length == 210 || bytes.length == 216 || bytes.length == 224 || bytes.length == 226 || bytes.length == 234 || bytes.length == 236 || bytes.length == 238 || bytes.length == 240 || bytes.length == 242 || bytes.length == 244 || bytes.length == 246 || bytes.length == 254 || bytes.length == 264 || bytes.length == 276 || bytes.length == 286 || bytes.length == 296 || bytes.length == 300 || bytes.length == 316 || bytes.length == 320 || bytes.length == 336 || bytes.length == 362 || bytes.length == 378 || bytes.length == 408 || bytes.length == 444 || bytes.length == 470 || bytes.length == 472 || bytes.length == 474 || bytes.length == 476 || bytes.length == SHAMAN_RECORD ->
+                        bytes.length == 202 || bytes.length == 208 || bytes.length == 210 || bytes.length == 216 || bytes.length == 224 || bytes.length == 226 || bytes.length == 234 || bytes.length == 236 || bytes.length == 238 || bytes.length == 240 || bytes.length == 242 || bytes.length == 244 || bytes.length == 246 || bytes.length == 254 || bytes.length == 264 || bytes.length == 276 || bytes.length == 286 || bytes.length == 296 || bytes.length == 300 || bytes.length == 316 || bytes.length == 320 || bytes.length == 336 || bytes.length == 362 || bytes.length == 378 || bytes.length == 408 || bytes.length == 444 || bytes.length == 470 || bytes.length == 472 || bytes.length == 474 || bytes.length == 476 || bytes.length == SHAMAN_RECORD || bytes.length == DAWN_RECORD ->
                             (((bytes.length == 202 && @bytes[0..4] == "SQHU") || (bytes.length >= 208 && ((bytes.length == 208 && @bytes[0..4] == "SQHV"
                                 && tiger_man_rewards(bytes) != 0) || (bytes.length >= 210 && valid_pyramid(bytes))) && bytes[205] == 255 - bytes[202]
                                 && bytes[206] == 255 - bytes[203] && bytes[207] == 255 - bytes[204])) && valid_gorgon(bytes) && bytes[179] == 255 - bytes[178]
@@ -5351,6 +5388,7 @@ machine decode_profile(
                 sailing && room == PYRAMID_ROOM && mines_active(bytes) == MINES_WARP -> |sea|::MINES_2_4,
                 sailing && room == PYRAMID_ROOM && mines_active(bytes) == MINES_FORGE -> |sea|::MINES_2_5,
                 sailing && room == PYRAMID_ROOM && mines_active(bytes) == SHAMAN_ROOM -> |sea|::MINES_1_1_A,
+                sailing && room == PYRAMID_ROOM && mines_active(bytes) == DAWN_HOME -> |sea|::MINES_HOME_DAWN,
                 sailing && room == PYRAMID_ROOM && mines_active(bytes) == MINES_DRAMMOL -> |sea|::MINES_TOWN,
                 sailing && room == PYRAMID_ROOM && mines_active(bytes) == MINES_DEPTHS -> |sea|::MINES_2_0,
                 sailing && room == PYRAMID_ROOM && osiris_flags(bytes) == OSIRIS_ACTIVE -> |sea|::ZONE_3_8,
@@ -5565,6 +5603,8 @@ machine decode_profile(
                         shaman_puzzle: saved_byte(bytes, 476, SHAMAN_RECORD),
                         bird: saved_byte(bytes, 478, SHAMAN_RECORD) == 1,
                         shaman_chest: shaman_chest_rewards(bytes),
+                        gecky: saved_byte(bytes, 486, DAWN_RECORD) == 1,
+                        dawn_pocket: saved_byte(bytes, 488, DAWN_RECORD),
                         tiki_golem_puzzle: saved_byte(bytes, 382, 408),
                         forest_golem_puzzle: saved_byte(bytes, 444, 470),
                         burch_permission: saved_byte(bytes, 446, 470) == 1,
@@ -5898,6 +5938,8 @@ machine decode_profile(
                         shaman_puzzle: 0,
                         bird: false,
                         shaman_chest: 0,
+                        gecky: false,
+                        dawn_pocket: 0,
                         tiki_golem_puzzle: 0,
                         forest_golem_puzzle: 0,
                         burch_permission: false,
@@ -6149,6 +6191,8 @@ machine decode_profile(
                 shaman_puzzle: 0,
                 bird: false,
                 shaman_chest: 0,
+                gecky: false,
+                dawn_pocket: 0,
                 tiki_golem_puzzle: 0,
                 forest_golem_puzzle: 0,
                 burch_permission: false,
