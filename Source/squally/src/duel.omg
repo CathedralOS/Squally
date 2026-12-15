@@ -1,5 +1,15 @@
+use src/Scenes/Hexus/CardData/CardList.omg as cards;
 use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/DataMines/Tier3DMHexusBehavior.omg as burch_duel;
 use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/EndianForest/Tier4EFHexusBehavior.omg as robin_duel;
+
+public const CARD_SLOTS: u64 = 107;
+const STARTER_SLOTS: u64 = 28;
+const OPPONENT_SLOTS: u64 = 46;
+// The first seventeen suit values are already used by the original tables.
+public const FLIP1: u64 = 17;
+public const PEEK: u64 = 18;
+public const PUSH: u64 = 19;
+public const POP: u64 = 20;
 
 // Full Hexus matches. A handle is an index in cards, zero means absent.
 // The shuffled draw piles and the display lists refer to the same slots.
@@ -13,10 +23,9 @@ public data Card [copy] {
     zone: u64;
 }
 
-// Burch's deck holds 46 cards. Each four-bit card is worth
-// at most 15, so a full row tops out at 690, or 675 before its last card.
+// A full row of sixty four-bit cards scores at most 900.
 public data Pile {
-    ids: [u64; 46];
+    ids: [u64; 60];
     count: u64;
     total: u64;
 }
@@ -24,6 +33,7 @@ public data Pile {
 public data Side {
     deck: Pile;
     hand: Pile;
+    graveyard: Pile;
     lives: u64;
     draws: u64;
     passed: bool;
@@ -31,8 +41,9 @@ public data Side {
 
 public data Game {
     forest_tier: u8;
-    // Handle zero is empty. Squally owns 1..28 and opponents use 29..74.
-    cards: [Card; 75];
+    // Handle zero is empty. The starter uses 1..28, opponents 29..74.
+    // Custom cards beyond the starter slots use 75..106.
+    cards: [Card; 107];
     sides: [Side; 2];
     rows: [Pile; 6];
     seed: u64;
@@ -115,7 +126,7 @@ machine push(
     pile: @mutable Pile,
     id: u64
 ) {
-    transition pile.count < 46 {
+    transition pile.count < |cards|::MAX_CARDS {
         true -> {
             pile.ids[pile.count] = id;
             pile.count = pile.count + 1;
@@ -141,12 +152,12 @@ machine shuffle(
     terminates?
     requires side < 2
 {
-    transition n > 1 && n <= 46 {
+    transition n > 1 && n <= |cards|::MAX_CARDS {
         true -> {
             let j: u64 = ((random(game) % 65536) * n) / 65536;
             let last: u64 = game.sides[side].deck.ids[n - 1];
-            game.sides[side].deck.ids[n - 1] = game.sides[side].deck.ids[j % 46];
-            game.sides[side].deck.ids[j % 46] = last;
+            game.sides[side].deck.ids[n - 1] = game.sides[side].deck.ids[j % |cards|::MAX_CARDS];
+            game.sides[side].deck.ids[j % |cards|::MAX_CARDS] = last;
             transition {
                 _ -> shuffle(game, side, n - 1)
             }
@@ -155,58 +166,74 @@ machine shuffle(
     }
 }
 
-// Packed as five attack values per suit, followed by the two operations.
-machine starter(
+machine player_suit(
+    key: u8
+) -> u64 {
+    match key {
+        |cards|::MOV -> 3,
+        |cards|::ADD -> 4,
+        |cards|::SHR -> 6,
+        |cards|::FLIP1 -> FLIP1,
+        |cards|::FLIP2 -> |burch_duel|::FLIP2,
+        |cards|::ROL -> |burch_duel|::ROL,
+        |cards|::AND -> |burch_duel|::AND_CARD,
+        |cards|::XOR -> |burch_duel|::XOR_CARD,
+        |cards|::OR -> |burch_duel|::OR_CARD,
+        |cards|::GREED -> |burch_duel|::GREED,
+        |cards|::PUSH -> PUSH,
+        |cards|::POP -> POP,
+        |cards|::PEEK -> PEEK,
+        _ -> |cards|::suit(key)
+    }
+}
+
+machine clear_cards(
     game: @mutable Game,
-    i: u64
+    id: u64
 )
     terminates?
 {
-    let keys: [u64; 28] = [
-        0,
-        1,
-        2,
-        2,
-        3,
-        3,
-        4,
-        5,
-        5,
-        6,
-        7,
-        7,
-        8,
-        8,
-        9,
-        10,
-        10,
-        11,
-        11,
-        11,
-        12,
-        13,
-        13,
-        14,
-        15,
-        15,
-        16,
-        16
-    ];
-    transition i < 28 {
+    transition id < game.cards.length {
         true -> {
-            let key: u64 = keys[i];
-            let suit: u64 = match key == 16 {
-                true -> 4,
-                false -> key / 5
-            };
-            let value: u64 = match key < 15 {
-                true -> key % 5,
-                false -> 0
-            };
-            game.cards[i + 1] = Card { suit: suit, base: value, value: value, side: 0, zone: 1 };
-            push(@mutable game.sides[0].deck, i + 1);
+            game.cards[id].zone = 0;
             transition {
-                _ -> starter(game, i + 1)
+                _ -> clear_cards(game, id + 1)
+            }
+        },
+        false -> {}
+    }
+}
+
+machine player_cards(
+    game: @mutable Game,
+    deck: @|cards|::Deck,
+    index: u64
+)
+    terminates?
+{
+    transition index < deck.count && index < deck.ids.length {
+        true -> {
+            let key: u8 = deck.ids[index];
+            let id: u64 = match index < STARTER_SLOTS {
+                true -> index + 1,
+                false -> index + 1 + OPPONENT_SLOTS
+            };
+            let value: u64 = |cards|::attack(key);
+            transition id < game.cards.length && key > 0 && key <= |cards|::SHR {
+                true -> {
+                    game.cards[id] = Card {
+                        suit: player_suit(key),
+                        base: value,
+                        value: value,
+                        side: 0,
+                        zone: 1
+                    };
+                    push(@mutable game.sides[0].deck, id);
+                    transition {
+                        _ -> player_cards(game, deck, index + 1)
+                    }
+                },
+                false -> {}
             }
         },
         false -> {}
@@ -265,11 +292,11 @@ machine draw(
     requires side < 2
 {
     let count: u64 = game.sides[side].deck.count;
-    transition amount > 0 && count > 0 && count <= 46 {
+    transition amount > 0 && count > 0 && count <= |cards|::MAX_CARDS {
         true -> {
             let id: u64 = game.sides[side].deck.ids[count - 1];
             game.sides[side].deck.count = count - 1;
-            transition id > 0 && id < 75 && game.cards[id].zone == 1 {
+            transition id > 0 && id < CARD_SLOTS && game.cards[id].zone == 1 {
                 true -> {
                     game.cards[id].zone = 2;
                     transition {
@@ -291,7 +318,7 @@ machine index_cards(
 )
     terminates?
 {
-    transition id < 75 {
+    transition id < CARD_SLOTS {
         true -> {
             let card: Card = game.cards[id];
             let row: u64 = lane(card);
@@ -302,7 +329,7 @@ machine index_cards(
                         _ -> index_cards(game, id + 1)
                     }
                 },
-                card.zone == 3 && row < 6 && game.rows[row].total <= 675 && card.value < 16 -> {
+                card.zone == 3 && row < 6 && game.rows[row].total <= 885 && card.value < 16 -> {
                     game.rows[row].total = game.rows[row].total + card.value;
                     push(@mutable game.rows[row], id);
                     transition {
@@ -520,13 +547,13 @@ machine burch_numbers(
     }
 }
 
-machine row_operation(
+public machine row_operation(
     suit: u64
 ) -> bool {
-    suit == 5 || suit == 6 || suit == |burch_duel|::FLIP2 || suit == |burch_duel|::FLIP3 || suit == |burch_duel|::FLIP4
+    suit == 5 || suit == 6 || suit == FLIP1 || suit == |burch_duel|::FLIP2 || suit == |burch_duel|::FLIP3 || suit == |burch_duel|::FLIP4
 }
 
-machine rotation(
+public machine rotation(
     suit: u64
 ) -> bool {
     suit == |burch_duel|::ROL || suit == |burch_duel|::ROR
@@ -556,7 +583,7 @@ machine apply_operation(
     }
 }
 
-machine lane(
+public machine lane(
     card: Card
 ) -> u64 {
     let column: u64 = match card.suit == |burch_duel|::ABSORB {
@@ -564,6 +591,69 @@ machine lane(
         false -> card.suit % 3
     };
     (card.side % 2) * 3 + column
+}
+
+machine discard(
+    game: @mutable Game,
+    id: u64
+)
+    requires id < CARD_SLOTS
+{
+    let side: u64 = game.cards[id].side % 2;
+    game.cards[id].zone = 4;
+    game.cards[id].value = game.cards[id].base;
+    push(@mutable game.sides[side].graveyard, id);
+}
+
+// POP goes under the other discards, so chaining it revives the next card.
+machine insert_bottom(
+    pile: @mutable Pile,
+    id: u64,
+    index: u64
+)
+    terminates?
+{
+    transition {
+        index >= pile.ids.length -> {},
+        index == 0 -> {
+            pile.ids[0] = id;
+        },
+        _ -> {
+            pile.ids[index] = pile.ids[index - 1];
+            transition {
+                _ -> insert_bottom(pile, id, index - 1)
+            }
+        }
+    }
+}
+
+machine revive(
+    game: @mutable Game,
+    side: u64,
+    id: u64
+)
+    terminates?
+    requires side < 2 && id < CARD_SLOTS
+{
+    let count: u64 = game.sides[side].graveyard.count;
+    transition count > 0 && count < |cards|::MAX_CARDS {
+        true -> {
+            let restored: u64 = game.sides[side].graveyard.ids[count - 1];
+            insert_bottom(@mutable game.sides[side].graveyard, id, count - 1);
+            game.cards[id].zone = 4;
+            transition restored > 0 && restored < CARD_SLOTS {
+                true -> {
+                    game.cards[restored].zone = match game.cards[restored].suit < 3 {
+                        true -> 3,
+                        false -> 2
+                    };
+                },
+                false -> {}
+            }
+        },
+        // With no previous discard POP itself returns to hand.
+        false -> {}
+    }
 }
 
 // Absorb intercepts the next operation on its row, even a friendly one.
@@ -574,14 +664,14 @@ machine absorbed(
 ) -> bool
     terminates?
 {
-    transition row < 6 && index < 46 && index < game.rows[row].count {
+    transition row < 6 && index < |cards|::MAX_CARDS && index < game.rows[row].count {
         true -> {
             let id: u64 = game.rows[row].ids[index];
             transition {
                 id == 0 || id >= game.cards.length -> absorbed(game, row, index + 1),
                 game.cards[id].suit != |burch_duel|::ABSORB -> absorbed(game, row, index + 1),
                 _ -> {
-                    game.cards[id].zone = 4;
+                    discard(game, id);
                     transition {
                         _ -> true
                     }
@@ -620,13 +710,31 @@ public machine begin(
 )
     terminates?
 {
+    begin_deck(game, seed, |cards|::starter())
+}
+
+public machine begin_deck(
+    game: @mutable Game,
+    seed: u64,
+    selected: |cards|::Deck
+)
+    terminates?
+{
+    let deck: |cards|::Deck = match selected.count >= |cards|::MIN_CARDS && selected.count <= |cards|::MAX_CARDS {
+        true -> selected,
+        false -> |cards|::starter()
+    };
     game.seed = seed;
     game.sides[0].deck.count = 0;
     game.sides[1].deck.count = 0;
-    starter(game, 0);
+    clear_cards(game, 1);
+    game.sides[0].graveyard.count = 0;
+    game.sides[1].graveyard.count = 0;
+    player_cards(game, @deck, 0);
     build_deck(game);
     let size: u64 = game.sides[1].deck.count;
-    shuffle(game, 0, 28);
+    let player_size: u64 = game.sides[0].deck.count;
+    shuffle(game, 0, player_size);
     shuffle(game, 1, size);
     game.sides[0].lives = 2;
     game.sides[1].lives = 2;
@@ -650,10 +758,10 @@ public machine score(
     game: @Game,
     side: u64
 ) -> u64
-    ensures result < 2073
+    ensures result < 2703
 {
     let start: u64 = (side % 2) * 3;
-    (game.rows[start].total % 691 + game.rows[start + 1].total % 691 + game.rows[start + 2].total % 691)
+    (game.rows[start].total % 901 + game.rows[start + 1].total % 901 + game.rows[start + 2].total % 901)
 }
 
 // Remove the selected copy and put all matching draw cards at the
@@ -665,12 +773,12 @@ machine bury(
     top: u64
 )
     terminates?
-    requires id < 75
+    requires id < CARD_SLOTS
 {
-    transition n > 0 && n <= top && top <= 46 {
+    transition n > 0 && n <= top && top <= |cards|::MAX_CARDS {
         true -> {
             let other: u64 = game.sides[0].deck.ids[n - 1];
-            transition other < 75 && game.cards[id].base == game.cards[other].base && game.cards[id].suit == game.cards[other].suit {
+            transition other < CARD_SLOTS && game.cards[id].base == game.cards[other].base && game.cards[id].suit == game.cards[other].suit {
                 true -> bury(game, id, n - 1, top),
                 false -> {
                     game.sides[0].deck.ids[n - 1] = game.sides[0].deck.ids[top - 1];
@@ -690,7 +798,7 @@ machine start_turn(
     let side: u64 = game.turn % 2;
     game.moves = 2;
     game.phase = 2;
-    transition game.sides[side].draws < 46 {
+    transition game.sides[side].draws < |cards|::MAX_CARDS {
         true -> {
             game.sides[side].draws = game.sides[side].draws + 1;
         },
@@ -722,8 +830,8 @@ public machine replace_card(
 )
     terminates?
 {
-    transition game.phase == 1 && game.swaps > 0 && id > 0 && id < 75 && game.cards[id].side == 0 && game.cards[id].zone == 2 && game.sides[0].deck.count > 0
-            && game.sides[0].deck.count < 46 {
+    transition game.phase == 1 && game.swaps > 0 && id > 0 && id < CARD_SLOTS && game.cards[id].side == 0 && game.cards[id].zone == 2 && game.sides[0].deck.count > 0
+            && game.sides[0].deck.count < |cards|::MAX_CARDS {
         true -> {
             game.cards[id].zone = 1;
             push(@mutable game.sides[0].deck, id);
@@ -748,13 +856,15 @@ machine reset_field(
     terminates?
 {
     transition {
-        id >= 75 -> {},
+        id >= CARD_SLOTS -> {},
         game.cards[id].zone != 3 -> reset_field(game, id + 1),
         game.cards[id].suit == 0 && game.cards[id].base == 0 -> reset_field(game, id + 1),
         _ -> {
-            game.cards[id].zone = match game.cards[id].suit == 1 && game.cards[id].base == 1 {
-                true -> 2,
-                false -> 4
+            match game.cards[id].suit == 1 && game.cards[id].base == 1 {
+                true -> {
+                    game.cards[id].zone = 2;
+                },
+                false -> discard(game, id)
             };
             game.cards[id].value = game.cards[id].base;
             transition {
@@ -825,7 +935,7 @@ machine grow(
     terminates?
 {
     transition {
-        id >= 75 -> {},
+        id >= CARD_SLOTS -> {},
         game.cards[id].zone == 3 && game.cards[id].suit == 2 && game.cards[id].base == 0 -> {
             game.cards[id].value = (game.cards[id].value % 16 + 1) % 16;
             transition {
@@ -882,7 +992,7 @@ machine horde(
     terminates?
 {
     transition {
-        id >= 75 -> {},
+        id >= CARD_SLOTS -> {},
         game.cards[id].side == side && game.cards[id].suit == 2 && game.cards[id].base == 1 && (game.cards[id].zone == 1 || game.cards[id].zone == 2) -> {
             game.cards[id].zone = 3;
             transition {
@@ -903,10 +1013,10 @@ machine compact(
     terminates?
     requires side < 2
 {
-    transition i < game.sides[side].deck.count && i < 46 && kept <= i {
+    transition i < game.sides[side].deck.count && i < |cards|::MAX_CARDS && kept <= i {
         true -> {
             let id: u64 = game.sides[side].deck.ids[i];
-            transition id < 75 && game.cards[id].zone == 1 {
+            transition id < CARD_SLOTS && game.cards[id].zone == 1 {
                 true -> {
                     game.sides[side].deck.ids[kept] = id;
                     transition {
@@ -953,11 +1063,12 @@ machine shifted(
     value: u64,
     suit: u64
 ) -> u64 {
-    match suit {
-        5 -> shift_left(value),
-        |burch_duel|::FLIP2 -> (value % 16) ^ 2,
-        |burch_duel|::FLIP3 -> (value % 16) ^ 4,
-        |burch_duel|::FLIP4 -> (value % 16) ^ 8,
+    match {
+        suit == 5 -> shift_left(value),
+        suit == FLIP1 -> (value % 16) ^ 1,
+        suit == |burch_duel|::FLIP2 -> (value % 16) ^ 2,
+        suit == |burch_duel|::FLIP3 -> (value % 16) ^ 4,
+        suit == |burch_duel|::FLIP4 -> (value % 16) ^ 8,
         _ -> (value % 16) / 2
     }
 }
@@ -971,10 +1082,10 @@ machine shift_row(
     terminates?
     requires row < 6
 {
-    transition i < 46 && i < game.rows[row].count {
+    transition i < |cards|::MAX_CARDS && i < game.rows[row].count {
         true -> {
             let id: u64 = game.rows[row].ids[i];
-            transition id > 0 && id < 75 {
+            transition id > 0 && id < CARD_SLOTS {
                 true -> {
                     game.cards[id].value = shifted(game.cards[id].value, suit);
                     transition {
@@ -1000,7 +1111,7 @@ public machine play(
 {
     let side: u64 = game.turn;
     transition {
-        game.phase != 2 || side >= 2 || id == 0 || id >= 75 || game.cards[id].zone != 2 || game.cards[id].side != side -> {},
+        game.phase != 2 || side >= 2 || id == 0 || id >= CARD_SLOTS || game.cards[id].zone != 2 || game.cards[id].side != side -> {},
         game.cards[id].suit == 2 && game.cards[id].base == 1 -> {
             horde(game, side, 1);
             compact(game, side, 0, 0);
@@ -1021,8 +1132,31 @@ public machine play(
                 _ -> played(game)
             }
         },
+        game.cards[id].suit == PEEK -> {
+            discard(game, id);
+            transition {
+                _ -> played(game)
+            }
+        },
+        game.cards[id].suit == POP -> {
+            revive(game, side, id);
+            transition {
+                _ -> played(game)
+            }
+        },
+        game.cards[id].suit == PUSH && target > 0 && target < CARD_SLOTS && game.cards[target].zone == 3 -> {
+            let row: u64 = lane(game.cards[target]);
+            discard(game, id);
+            match !absorbed(game, row, 0) && !(game.cards[target].suit == 0 && game.cards[target].base == 0) {
+                true -> discard(game, target),
+                false -> {}
+            };
+            transition {
+                _ -> played(game)
+            }
+        },
         game.cards[id].suit == |burch_duel|::GREED -> {
-            game.cards[id].zone = 4;
+            discard(game, id);
             draw(game, side, 2);
             transition {
                 _ -> played(game)
@@ -1037,7 +1171,7 @@ public machine play(
         },
         row_operation(game.cards[id].suit) && target < 6 -> {
             let suit: u64 = game.cards[id].suit;
-            game.cards[id].zone = 4;
+            discard(game, id);
             transition absorbed(game, target, 0) {
                 true -> played(game),
                 false -> {
@@ -1048,13 +1182,13 @@ public machine play(
                 }
             }
         },
-        target > 0 && target < 75 && game.cards[target].zone == 3 && (rotation(game.cards[id].suit) || (pair_operation(game.cards[id].suit) && source > 0 && source < 75 && source != target && game.cards[source].zone == 3 && game.cards[source].side == side)) -> {
+        target > 0 && target < CARD_SLOTS && game.cards[target].zone == 3 && (rotation(game.cards[id].suit) || (pair_operation(game.cards[id].suit) && source > 0 && source < CARD_SLOTS && source != target && game.cards[source].zone == 3 && game.cards[source].side == side)) -> {
             let row: u64 = lane(game.cards[target]);
-            game.cards[id].zone = 4;
+            discard(game, id);
             transition absorbed(game, row, 0) {
                 true -> played(game),
                 false -> {
-                    game.cards[target].value = apply_operation(game.cards[id].suit, game.cards[source % 75].value, game.cards[target].value);
+                    game.cards[target].value = apply_operation(game.cards[id].suit, game.cards[source % CARD_SLOTS].value, game.cards[target].value);
                     transition {
                         _ -> played(game)
                     }
@@ -1072,10 +1206,10 @@ machine priority(
 ) -> u64
     terminates?
 {
-    transition i < game.sides[1].hand.count && i < 46 && !game.sides[0].passed {
+    transition i < game.sides[1].hand.count && i < |cards|::MAX_CARDS && !game.sides[0].passed {
         true -> {
             let id: u64 = game.sides[1].hand.ids[i];
-            transition id < 75 && game.cards[id].suit == 1 && game.cards[id].base == 1 {
+            transition id < CARD_SLOTS && game.cards[id].suit == 1 && game.cards[id].base == 1 {
                 true -> id,
                 false -> priority(game, i + 1, fallback)
             }
@@ -1100,10 +1234,10 @@ machine targets(
     dst: u64
 )
     terminates?
-    requires src < 75
+    requires src < CARD_SLOTS
 {
     transition {
-        dst >= 75 -> {},
+        dst >= CARD_SLOTS -> {},
         dst == src || game.cards[dst].zone != 3 -> targets(game, move, suit, src, dst + 1),
         _ -> {
             let value: u64 = game.cards[src].value % 16;
@@ -1142,9 +1276,9 @@ machine best_row(
 {
     transition {
         row >= 6 -> {},
-        i < 46 && i < game.rows[row].count && after <= 675 -> {
+        i < |cards|::MAX_CARDS && i < game.rows[row].count && after <= 885 -> {
             let id: u64 = game.rows[row].ids[i];
-            transition id > 0 && id < 75 {
+            transition id > 0 && id < CARD_SLOTS {
                 true -> best_row(game, move, suit, row, i + 1, after + shifted(game.cards[id].value, suit) % 16),
                 false -> {}
             }
@@ -1195,7 +1329,7 @@ machine sources(
     terminates?
 {
     transition {
-        i >= 75 -> {},
+        i >= CARD_SLOTS -> {},
         game.cards[i].zone == 3 && game.cards[i].side == 1 -> {
             targets(game, move, suit, i, 1);
             transition {
@@ -1209,14 +1343,14 @@ machine sources(
 // Randomize a copy of the hand, then visit priority cards first.
 machine order(
     game: @mutable Game,
-    ids: @mutable [u64; 46],
+    ids: @mutable [u64; 60],
     n: u64
 )
     terminates?
 {
-    transition n > 1 && n <= 46 {
+    transition n > 1 && n <= |cards|::MAX_CARDS {
         true -> {
-            let j: u64 = (random(game) % 65536 * n / 65536) % 46;
+            let j: u64 = (random(game) % 65536 * n / 65536) % |cards|::MAX_CARDS;
             let last: u64 = ids[n - 1];
             ids[n - 1] = ids[j];
             ids[j] = last;
@@ -1230,21 +1364,21 @@ machine order(
 
 machine choose(
     game: @mutable Game,
-    ids: @[u64; 46],
+    ids: @[u64; 60],
     i: u64,
     preferred: bool
 )
     terminates?
 {
     transition {
-        i >= 46 || i >= game.sides[1].hand.count -> {
+        i >= |cards|::MAX_CARDS || i >= game.sides[1].hand.count -> {
             transition preferred {
                 true -> choose(game, ids, 0, false),
                 false -> pass(game)
             }
         },
         _ -> {
-            let id: u64 = ids[i] % 75;
+            let id: u64 = ids[i] % CARD_SLOTS;
             let card: Card = game.cards[id];
             let zero: bool = card.suit < 3 && card.base == 0;
             let early: bool = (card.suit == 1 && card.base == 1) || zero != game.sides[0].passed;
@@ -1283,18 +1417,18 @@ public machine reply(
         game.phase != 2 || game.turn != 1 -> {},
         count == 0 || (game.sides[0].passed && enemy > player) -> pass(game),
         game.sides[1].lives == 2 && (player >= enemy + threshold || enemy >= player + threshold) -> pass(game),
-        game.forest_tier != 0 && count <= 46 -> {
-            mutable ids: [u64; 46] = game.sides[1].hand.ids;
+        game.forest_tier != 0 && count <= |cards|::MAX_CARDS -> {
+            mutable ids: [u64; 60] = game.sides[1].hand.ids;
             order(game, @mutable ids, count);
             transition {
                 _ -> choose(game, @ids, 0, true)
             }
         },
-        count > 0 && count <= 46 -> {
+        count > 0 && count <= |cards|::MAX_CARDS -> {
             let i: u64 = (random(game) % 65536) * count / 65536;
             // Decimal 1 returns to its owner next round. It has priority
             // until Squally passes, when all of Sarude's numbers tie.
-            let first: u64 = game.sides[1].hand.ids[i % 46];
+            let first: u64 = game.sides[1].hand.ids[i % |cards|::MAX_CARDS];
             let id: u64 = priority(game, 0, first);
             transition {
                 _ -> play(game, id, 0, 0)

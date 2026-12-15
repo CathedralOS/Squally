@@ -1,3 +1,4 @@
+use src/Scenes/Hexus/CardData/CardList.omg as cards;
 use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/EndianForest/Tier4EFHexusBehavior.omg as robin_duel;
 use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/EndianForest/EFHexusTier.omg as forest_duel;
 use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/DataMines/Tier3DMHexusBehavior.omg as burch_duel;
@@ -14,6 +15,12 @@ public data Table {
     rematch: |sprites|::SpriteHandle;
     speech: [|sprites|::SpriteHandle; 4];
     speech_ms: u64;
+    deck: |cards|::Deck;
+    deck_faces: [|sprites|::SpriteHandle; 42];
+    inspect: |sprites|::SpriteHandle;
+    choose_row: |sprites|::SpriteHandle;
+    choose_target: |sprites|::SpriteHandle;
+    peeking: bool;
     game: |duel|::Game;
     images: [|sprites|::SpriteHandle; 133];
     loaded: u64;
@@ -31,6 +38,7 @@ public data Table {
     operation: u64;
     source: u64;
     focus: u64;
+    selected_row: u64;
     blocked: bool;
 }
 
@@ -71,6 +79,7 @@ public machine begin(
     terminates?
 {
     t.offering = false;
+    t.peeking = false;
     t.speech_ms = 0;
     t.active = true;
     t.first_win = false;
@@ -87,7 +96,7 @@ public machine begin(
     let seed: u64 = t.seed;
     t.seed = (seed % 65536 * 25173 + 13849) % 65536;
     transition {
-        _ -> |duel|::begin(@mutable t.game, seed)
+        _ -> |duel|::begin_deck(@mutable t.game, seed, t.deck)
     }
 }
 
@@ -151,7 +160,7 @@ public machine tick(
     terminates?
 {
     transition {
-        !t.active || t.dialogue != 0 || t.game.phase != 2 || t.game.turn != 1 -> {},
+        !t.active || t.peeking || t.dialogue != 0 || t.game.phase != 2 || t.game.turn != 1 -> {},
         t.delay < 600 -> {
             t.delay = t.delay + ms % 1000;
         },
@@ -164,11 +173,27 @@ public machine tick(
     }
 }
 
+machine operation_suit(
+    t: @Table
+) -> u64 {
+    match t.operation > 0 && t.operation < t.game.cards.length {
+        true -> t.game.cards[t.operation].suit,
+        false -> 0
+    }
+}
+
+machine direct(
+    suit: u64
+) -> bool {
+    |duel|::rotation(suit) || suit == |duel|::PUSH
+}
+
 machine eligible(
     t: @Table,
     id: u64
 ) -> bool {
-    id > 0 && id < 75 && t.game.cards[id].zone == 3 && id != t.source && (t.source != 0 || t.game.cards[id].side == 0)
+    let suit: u64 = operation_suit(t);
+    id > 0 && id < |duel|::CARD_SLOTS && t.game.cards[id].zone == 3 && id != t.source && (direct(suit) || t.source != 0 || t.game.cards[id].side == 0)
 }
 
 machine seek(
@@ -179,7 +204,7 @@ machine seek(
 )
     terminates?
 {
-    let next: u64 = (id % 75 + step % 75) % 75;
+    let next: u64 = (id % |duel|::CARD_SLOTS + step % |duel|::CARD_SLOTS) % |duel|::CARD_SLOTS;
     transition {
         left == 0 -> {
             t.blocked = true;
@@ -194,6 +219,19 @@ machine seek(
     }
 }
 
+machine pick_row(
+    t: @mutable Table,
+    row: u64
+)
+    terminates?
+{
+    let op: u64 = t.operation;
+    |duel|::play(@mutable t.game, op, 0, row);
+    transition {
+        _ -> updated(t)
+    }
+}
+
 machine pick(
     t: @mutable Table,
     id: u64
@@ -202,12 +240,19 @@ machine pick(
 {
     let op: u64 = t.operation;
     let src: u64 = t.source;
+    let suit: u64 = operation_suit(t);
     transition {
         op == 0 || !eligible(t, id) -> {},
+        direct(suit) -> {
+            |duel|::play(@mutable t.game, op, 0, id);
+            transition {
+                _ -> updated(t)
+            }
+        },
         src == 0 -> {
             t.source = id;
             transition {
-                _ -> seek(t, id, 1, 75)
+                _ -> seek(t, id, 1, |duel|::CARD_SLOTS)
             }
         },
         _ -> {
@@ -225,7 +270,7 @@ machine choose(
 )
     terminates?
 {
-    transition i < 32 && i < t.game.sides[0].hand.count {
+    transition i < |cards|::MAX_CARDS && i < t.game.sides[0].hand.count {
         true -> {
             let id: u64 = t.game.sides[0].hand.ids[i];
             transition {
@@ -235,12 +280,30 @@ machine choose(
                         _ -> updated(t)
                     }
                 },
-                t.game.phase != 2 || t.game.turn != 0 || id == 0 || id >= 75 -> {},
+                t.game.phase != 2 || t.game.turn != 0 || id == 0 || id >= |duel|::CARD_SLOTS -> {},
+                |duel|::row_operation(t.game.cards[id].suit) -> {
+                    t.operation = id;
+                    t.cursor = i;
+                    t.selected_row = 3;
+                    t.blocked = false;
+                },
+                t.game.cards[id].suit == |duel|::PEEK -> {
+                    |duel|::play(@mutable t.game, id, 0, 0);
+                    t.peeking = true;
+                    t.cursor = 0;
+                    t.blocked = false;
+                },
+                t.game.cards[id].suit == |duel|::POP || t.game.cards[id].suit == |burch_duel|::GREED -> {
+                    |duel|::play(@mutable t.game, id, 0, 0);
+                    transition {
+                        _ -> updated(t)
+                    }
+                },
                 t.game.cards[id].suit > 2 -> {
                     t.operation = id;
                     t.cursor = i;
                     transition {
-                        _ -> seek(t, 0, 1, 75)
+                        _ -> seek(t, 0, 1, |duel|::CARD_SLOTS)
                     }
                 },
                 _ -> {
@@ -305,7 +368,7 @@ machine advance(
 machine offset(
     t: @Table
 ) -> u64 {
-    (t.cursor % 32 / 8) * 8
+    (t.cursor % |cards|::MAX_CARDS / 8) * 8
 }
 
 public machine input(
@@ -321,10 +384,27 @@ public machine input(
     let start: u64 = offset(t);
     transition {
         !t.active -> {},
+        t.peeking && (key == 27 || confirm) -> {
+            t.peeking = false;
+            transition {
+                _ -> updated(t)
+            }
+        },
+        t.peeking -> {
+            match {
+                key == 37 && start >= 8 -> {
+                    t.cursor = start - 8;
+                },
+                key == 39 && start < 56 && start + 8 < t.game.sides[1].hand.count -> {
+                    t.cursor = start + 8;
+                },
+                _ -> {}
+            };
+        },
         key == 27 && t.source != 0 -> {
             t.source = 0;
             transition {
-                _ -> seek(t, 0, 1, 75)
+                _ -> seek(t, 0, 1, |duel|::CARD_SLOTS)
             }
         },
         key == 27 && t.operation != 0 -> {
@@ -342,11 +422,24 @@ public machine input(
             }
         },
         t.game.phase == 2 && t.game.turn == 1 -> {},
+        |duel|::row_operation(operation_suit(t)) -> {
+            let row: u64 = t.selected_row % 6;
+            transition {
+                confirm -> pick_row(t, row),
+                key == 37 || key == 38 -> {
+                    t.selected_row = (row + 5) % 6;
+                },
+                key == 39 || key == 40 -> {
+                    t.selected_row = (row + 1) % 6;
+                },
+                _ -> {}
+            }
+        },
         t.operation != 0 -> {
             transition {
                 confirm -> pick(t, focus),
-                key == 37 || key == 38 -> seek(t, focus, 74, 75),
-                key == 39 || key == 40 -> seek(t, focus, 1, 75),
+                key == 37 || key == 38 -> seek(t, focus, |duel|::CARD_SLOTS - 1, |duel|::CARD_SLOTS),
+                key == 39 || key == 40 -> seek(t, focus, 1, |duel|::CARD_SLOTS),
                 _ -> {}
             }
         },
@@ -364,9 +457,9 @@ public machine input(
             };
         },
         key == 39 && count > 0 -> {
-            t.cursor = (cursor % 32 + 1) % count;
+            t.cursor = (cursor % |cards|::MAX_CARDS + 1) % count;
         },
-        key >= 49 && key <= 56 && start <= 24 -> choose(t, start + (key - 49)),
+        key >= 49 && key <= 56 && start <= 56 -> choose(t, start + (key - 49)),
         key == 13 -> choose(t, cursor),
         _ -> {}
     }
@@ -376,7 +469,7 @@ machine field_x(
     count: u64,
     i: u64
 ) -> u64 {
-    let n: u64 = count % 47;
+    let n: u64 = count % (|cards|::MAX_CARDS + 1);
     let gap: u64 = match {
         n <= 8 -> 39,
         n == 9 -> 36,
@@ -386,7 +479,7 @@ machine field_x(
         true -> (n - 1) * (gap % 40),
         false -> 0
     };
-    475 + (i % 46) * (gap % 40) - (span % 320) / 2
+    475 + (i % |cards|::MAX_CARDS) * (gap % 40) - (span % 320) / 2
 }
 
 machine hit(
@@ -398,7 +491,7 @@ machine hit(
     terminates?
     requires row < 6
 {
-    transition n > 0 && n <= 46 {
+    transition n > 0 && n <= |cards|::MAX_CARDS {
         true -> {
             let pos: u64 = field_x(t.game.rows[row].count, n - 1);
             let id: u64 = t.game.rows[row].ids[n - 1];
@@ -421,6 +514,9 @@ public machine click(
     let start: u64 = offset(t);
     transition {
         !t.active -> {},
+        t.peeking && y >= 437 && y < 504 && x >= 239 && x < 264 -> input(t, 37),
+        t.peeking && y >= 437 && y < 504 && x >= 696 && x < 721 -> input(t, 39),
+        t.peeking -> input(t, 13),
         t.dialogue != 0 -> advance(t),
         x >= 744 && x < 934 && y >= 416 && y < 470 -> {
             transition {
@@ -431,11 +527,14 @@ public machine click(
         },
         t.operation != 0 && y >= 7 && y < 421 -> {
             let row: u64 = ((y - 7) / 69 + 3) % 6;
+            let row_mode: bool = |duel|::row_operation(operation_suit(t));
             transition row < 6 && (y - 7) % 69 < 58 {
                 true -> {
                     let n: u64 = t.game.rows[row].count;
                     transition {
-                        _ -> hit(t, row, x, n)
+                        row_mode && x >= 256 && x < 704 -> pick_row(t, row),
+                        !row_mode -> hit(t, row, x, n),
+                        _ -> {}
                     }
                 },
                 false -> {}
@@ -444,10 +543,10 @@ public machine click(
         t.operation == 0 && y >= 437 && y < 504 && x >= 239 && x < 264 && start >= 8 -> {
             t.cursor = start - 8;
         },
-        t.operation == 0 && y >= 437 && y < 504 && x >= 696 && x < 721 && start < 24 && start + 8 < t.game.sides[0].hand.count -> {
+        t.operation == 0 && y >= 437 && y < 504 && x >= 696 && x < 721 && start < 56 && start + 8 < t.game.sides[0].hand.count -> {
             t.cursor = start + 8;
         },
-        t.operation == 0 && y >= 430 && y < 530 && x >= 256 && x < 704 && start <= 24 -> choose(t, start + (x - 256) / 56),
+        t.operation == 0 && y >= 430 && y < 530 && x >= 256 && x < 704 && start <= 56 -> choose(t, start + (x - 256) / 56),
         _ -> {}
     }
 }
@@ -511,6 +610,36 @@ machine number(
     }
 }
 
+// Opponent-only faces follow the player's collectible cards. Absorb retains
+// its original board art because the stored base identifies its chosen row.
+machine face_key(
+    c: |duel|::Card
+) -> u64 {
+    match c.suit {
+        0 -> (|cards|::BINARY_0 as u64) + c.base % 8,
+        1 -> (|cards|::DECIMAL_0 as u64) + c.base % 8,
+        2 -> (|cards|::HEX_0 as u64) + c.base % 8,
+        3 -> |cards|::MOV as u64,
+        4 -> |cards|::ADD as u64,
+        5 -> 41,
+        6 -> |cards|::SHR as u64,
+        |duel|::FLIP1 -> |cards|::FLIP1 as u64,
+        |duel|::PUSH -> |cards|::PUSH as u64,
+        |duel|::POP -> |cards|::POP as u64,
+        |duel|::PEEK -> |cards|::PEEK as u64,
+        |burch_duel|::FLIP2 -> |cards|::FLIP2 as u64,
+        |burch_duel|::FLIP3 -> 38,
+        |burch_duel|::FLIP4 -> 39,
+        |burch_duel|::ROL -> |cards|::ROL as u64,
+        |burch_duel|::ROR -> 40,
+        |burch_duel|::AND_CARD -> |cards|::AND as u64,
+        |burch_duel|::XOR_CARD -> |cards|::XOR as u64,
+        |burch_duel|::OR_CARD -> |cards|::OR as u64,
+        |burch_duel|::GREED -> |cards|::GREED as u64,
+        _ -> 0
+    }
+}
+
 machine card(
     t: @Table,
     pixels: @mutable [u32],
@@ -523,7 +652,7 @@ machine card(
 )
     terminates?
 {
-    transition id > 0 && id < 75 && x >= 2 && x <= 800 && y >= 2 && y <= 480 {
+    transition id > 0 && id < |duel|::CARD_SLOTS && x >= 2 && x <= 800 && y >= 2 && y <= 480 {
         true -> {
             let c: |duel|::Card = t.game.cards[id];
             let face: u64 = match {
@@ -533,7 +662,11 @@ machine card(
                 c.suit == 3 -> 17,
                 _ -> 2 + (c.suit % 3) * 5 + c.base % 5
             };
-            draw(t, pixels, arena, pool, face, x, y);
+            let key: u64 = face_key(c);
+            match key > 0 && key < t.deck_faces.length && t.deck_faces[key].index > 0 {
+                true -> |ui|::draw(pixels, arena, pool, t.deck_faces[key], x as i32, y as i32),
+                false -> draw(t, pixels, arena, pool, face, x, y)
+            };
             label(t, pixels, arena, pool, c, x, y);
             transition {
                 id == t.source -> draw(t, pixels, arena, pool, 91, x - 2, y - 2),
@@ -575,7 +708,7 @@ machine field(
 {
     transition {
         row >= 6 -> {},
-        i < t.game.rows[row].count && i < 46 -> {
+        i < t.game.rows[row].count && i < |cards|::MAX_CARDS -> {
             let y: u64 = (
                 match row < 3 {
                     true -> row + 3,
@@ -589,6 +722,10 @@ machine field(
         },
         _ -> {
             let screen: u64 = (row + 3) % 6;
+            match |duel|::row_operation(operation_suit(t)) && row == t.selected_row {
+                true -> draw(t, pixels, arena, pool, 90, 659, screen * 69 + 5),
+                false -> {}
+            };
             number(t, pixels, arena, pool, t.game.rows[row].total, 686, screen * 69 + 26, false);
             transition {
                 _ -> field(t, pixels, arena, pool, row + 1, 0)
@@ -606,10 +743,14 @@ machine hand(
 )
     terminates?
 {
-    let index: u64 = offset(t) % 32 + i % 8;
-    transition !t.first_win && i < 8 && index < t.game.sides[0].hand.count && index < 32 {
+    let index: u64 = offset(t) % |cards|::MAX_CARDS + i % 8;
+    let side: u64 = match t.peeking {
+        true -> 1,
+        false -> 0
+    };
+    transition !t.first_win && i < 8 && index < t.game.sides[side].hand.count && index < |cards|::MAX_CARDS {
         true -> {
-            card(t, pixels, arena, pool, t.game.sides[0].hand.ids[index], 266 + 56 * i, 441, index == t.cursor);
+            card(t, pixels, arena, pool, t.game.sides[side].hand.ids[index], 266 + 56 * i, 441, !t.peeking && index == t.cursor);
             number(t, pixels, arena, pool, i + 1, 284 + 56 * i, 503, false);
             transition {
                 _ -> hand(t, pixels, arena, pool, i + 1)
@@ -643,7 +784,7 @@ machine panel(
         t.game.turn == 1 -> 101,
         t.blocked -> 120,
         t.source != 0 -> 104,
-        t.operation > 0 && t.operation < 75 ->
+        t.operation > 0 && t.operation < |duel|::CARD_SLOTS ->
             match t.game.cards[t.operation].suit == 3 {
                 true -> 102,
                 false -> 103
@@ -689,17 +830,21 @@ machine pages(
 )
     terminates?
 {
-    let start: u64 = offset(t) % 32;
+    let start: u64 = offset(t) % |cards|::MAX_CARDS;
+    let count: u64 = match t.peeking {
+        true -> t.game.sides[1].hand.count,
+        false -> t.game.sides[0].hand.count
+    };
     transition {
         t.first_win || t.operation != 0 -> {},
         start > 0 -> {
             draw(t, pixels, arena, pool, 121, 239, 438);
-            transition start + 8 < t.game.sides[0].hand.count {
+            transition start + 8 < count {
                 true -> draw(t, pixels, arena, pool, 122, 696, 438),
                 false -> {}
             }
         },
-        t.game.sides[0].hand.count > 8 -> draw(t, pixels, arena, pool, 122, 696, 438),
+        count > 8 -> draw(t, pixels, arena, pool, 122, 696, 438),
         _ -> {}
     }
 }
@@ -713,7 +858,14 @@ public machine render(
     terminates?
 {
     draw(t, pixels, arena, pool, 0, 0, 0);
-    draw(t, pixels, arena, pool, panel(t), 730, 12);
+    let suit: u64 = operation_suit(t);
+    match {
+        t.peeking -> |ui|::draw(pixels, arena, pool, t.inspect, 730, 12),
+        |duel|::row_operation(suit) -> |ui|::draw(pixels, arena, pool, t.choose_row, 730, 12),
+        direct(suit) || suit == |burch_duel|::AND_CARD || suit == |burch_duel|::OR_CARD || suit == |burch_duel|::XOR_CARD ->
+            |ui|::draw(pixels, arena, pool, t.choose_target, 730, 12),
+        _ -> draw(t, pixels, arena, pool, panel(t), 730, 12)
+    };
     number(t, pixels, arena, pool, t.game.round, 873, 31, false);
     stats(t, pixels, arena, pool, 1);
     stats(t, pixels, arena, pool, 0);

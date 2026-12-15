@@ -1,6 +1,8 @@
 use src/Scenes/Platformer/Inventory/EquipmentInventory.omg as equipment;
 use src/Scenes/Platformer/Components/Entities/Squally/Visual/SquallyEquipmentVisualBehavior.omg as equipment_visuals;
 use src/Menus/Pause/PlatformerPauseMenu.omg as pause_menu;
+use src/Menus/Cards/CardsMenu.omg as cards_menu;
+use src/Resources/CardsResources.omg as cards_art;
 use src/Resources/PauseResources.omg as pause_art;
 use src/Resources/PartyResources.omg as party_art;
 use src/Menus/Party/PartyMenu.omg as party;
@@ -128,6 +130,7 @@ use src/Scenes/Platformer/Components/Entities/Friendly/EndianForest/LycanBehavio
 use src/Scenes/Platformer/Quests/EndianForest/SkyShipToTemple/SkyShipUnlocked.omg as sky;
 
 use src/pocket.omg;
+use src/Scenes/Hexus/CardData/CardList.omg as card_list;
 use src/inventory.omg;
 use src/Scenes/Platformer/Components/Objects/Bridges/BridgeBehavior.omg as bridges;
 use src/Objects/Platformer/Collectables/IOUDrop.omg as iou;
@@ -260,6 +263,8 @@ data Game {
     save_failed: bool;
     playing: bool;
     dock_links: |map_link|::DockLinks;
+    cards_menu: |cards_menu|::State;
+    cards_art: |cards_art|::Art;
     pause_menu: |pause_menu|::State;
     pause_art: |pause_art|::Art;
     party: |party|::State;
@@ -383,6 +388,7 @@ machine launch(
             !|shop_resources|::load(@mutable game.resources, @mutable game.shop_art, @mutable game.sprites, @mutable game.pool[..]) -> 9,
             !|crafting_art|::load(@mutable game.resources, @mutable game.crafting_art, @mutable game.sprites, @mutable game.pool[..]) -> 10,
             !|equipment_visuals|::load(@mutable game.resources.canvas, @mutable game.equipment_art, @mutable game.sprites, @mutable game.pool[..]) -> 11,
+            !|cards_art|::load(@mutable game.resources, @mutable game.cards_art, @mutable game.sprites, @mutable game.pool[..]) -> 12,
             !|pause_art|::load(@mutable game.resources, @mutable game.pause_art, @mutable game.sprites, @mutable game.pool[..]) -> 12,
             !|party_art|::load(@mutable game.resources, @mutable game.party_art, @mutable game.sprites, @mutable game.pool[..]) -> 12,
             !|inventory_art|::load(@mutable game.resources, @mutable game.inventory_art, @mutable game.sprites, @mutable game.pool[..]) -> 12,
@@ -854,6 +860,7 @@ machine launch(
                             mines_ridge: false,
                             tiger: false,
                             dog: false,
+                            deck: |card_list|::starter(),
                             helper_health_missing: 0,
                             helper_mana_missing: 0,
                             equipment: |equipment|::empty(),
@@ -1026,6 +1033,7 @@ machine launch(
         progress.purchases = game.purchases;
         progress.crafts = game.zones[4].rewards.crafts;
         progress.equipment = game.zones[4].rewards.equipment;
+        progress.deck = game.cards_menu.deck;
         progress.dog = game.zones[|zones|::EF_INN_UPSTAIRS].animal.rescued;
         progress.drammol_stone = game.zones[|sea|::MINES_TOWN].life.checkpoint == 1;
         progress.raccoon = game.zones[|sea|::MINES_2_3].animal.rescued;
@@ -1520,6 +1528,31 @@ machine launch(
                     _ -> blocks? pump(game)
                 }
             },
+            event && game.playing && game.cards_menu.open && (kind == 256 || kind == 257 || kind == 273 || (kind >= 512 && kind <= 522)) -> {
+                let changed: bool = match {
+                    kind == 256 && (game.message.words[3] & 1073741824) == 0 -> |cards_menu|::input(@mutable game.cards_menu, key),
+                    kind == 514 -> |cards_menu|::pointer(@mutable game.cards_menu, game.message.words[3] & 65535, (game.message.words[3] / 65536) & 65535),
+                    kind == 522 ->
+                        |cards_menu|::input(
+                            @mutable game.cards_menu,
+                            match (key & 2147483648) != 0 {
+                                true -> 40,
+                                false -> 38
+                            }
+                        ),
+                    _ -> false
+                };
+                match changed {
+                    true -> {
+                        equip_deck(game);
+                        game.inventory_pending = true;
+                    },
+                    false -> {}
+                };
+                transition {
+                    _ -> blocks? pump(game)
+                }
+            },
             event && game.playing && game.pause_menu.open && (kind == 256 || kind == 257 || kind == 273 || (kind >= 512 && kind <= 522)) -> {
                 let action: u8 = match {
                     kind == 256 && (game.message.words[3] & 1073741824) == 0 -> |pause_menu|::input(@mutable game.pause_menu, key),
@@ -1530,6 +1563,11 @@ machine launch(
                 match {
                     action == |pause_menu|::INVENTORY -> |inventory_menu|::show(@mutable game.inventory_menu, @game.zones[4].rewards),
                     action == |pause_menu|::PARTY -> open_party(game, true),
+                    action == |pause_menu|::CARDS -> {
+                        let deck: |card_list|::Deck = game.cards_menu.deck;
+                        let collection: |card_list|::Collection = |inventory|::collection(@game.zones[4].rewards);
+                        |cards_menu|::show(@mutable game.cards_menu, deck, collection);
+                    },
                     _ -> {}
                 };
                 transition action == |pause_menu|::QUIT_TO_TITLE {
@@ -2641,6 +2679,12 @@ machine launch(
         game.crafting.open = false;
         game.zones[4].rewards.crafts = slot.crafts;
         game.zones[4].rewards.equipment = slot.equipment;
+        game.cards_menu.open = false;
+        game.cards_menu.deck = match slot.deck.count == 0 {
+            true -> |card_list|::starter(),
+            false -> slot.deck
+        };
+        equip_deck(game);
         game.inventory_pending = false;
         |shop|::cancel(@mutable game.zones[|zones|::EF_ALCH].shop);
         |shop|::cancel(@mutable game.zones[|zones|::EF_SMITH].shop);
@@ -3552,6 +3596,7 @@ machine render_screen(
                         @game.sprites,
                         @game.pool[..]
                     ),
+                game.cards_menu.open -> |cards_art|::draw(@game.cards_art, @game.cards_menu, @mutable game.pixels[..], @game.sprites, @game.pool[..]),
                 game.pause_menu.open -> |pause_art|::draw(@game.pause_art, @game.pause_menu, @mutable game.pixels[..], @game.sprites, @game.pool[..]),
                 game.crafting.open ->
                     |crafting_art|::draw(@game.crafting_art, @game.crafting, @game.zones[4].rewards, @mutable game.pixels[..], @game.sprites, @game.pool[..]),
@@ -6254,6 +6299,20 @@ machine unstuck(
     game.actors[zone].elapsed = 0.0;
     game.inventory_pending = true;
     update_actor(game, 0.0);
+}
+
+// Scripted Hexus puzzles supply their own hands. Full matches share the
+// equipped player deck while each opponent retains its own draw pile.
+machine equip_deck(
+    game: @mutable Game
+) {
+    let deck: |card_list|::Deck = game.cards_menu.deck;
+    |cards_art|::bind(@game.cards_art, @mutable game.zones[5].table, deck);
+    |cards_art|::bind(@game.cards_art, @mutable game.zones[|zones|::EF_INN].table, deck);
+    |cards_art|::bind(@game.cards_art, @mutable game.zones[37].table, deck);
+    |cards_art|::bind(@game.cards_art, @mutable game.zones[28].table, deck);
+    |cards_art|::bind(@game.cards_art, @mutable game.zones[|sea|::MINES_HOME_BURCH].table, deck);
+    |cards_art|::bind(@game.cards_art, @mutable game.zones[21].table, deck);
 }
 
 machine open_party(

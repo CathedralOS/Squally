@@ -1,0 +1,379 @@
+use src/Scenes/Hexus/CardData/CardList.omg as cards;
+
+public const VISIBLE_ROWS: u64 = 6;
+public const STORAGE_X: u64 = 230;
+public const DECK_X: u64 = 400;
+public const ROW_Y: u64 = 158;
+public const ROW_STEP: u64 = 44;
+
+public data Column {
+    count: u64;
+    selected: u64;
+    scroll: u64;
+    ids: [u8; 37];
+    quantities: [u8; 37];
+}
+
+public data State {
+    open: bool;
+    equipped: bool;
+    help: bool;
+    deck: |cards|::Deck;
+    owned: |cards|::Collection;
+    storage: Column;
+    equipped_cards: Column;
+}
+
+machine current(
+    column: @Column
+) -> u8 {
+    match column.selected < column.count && column.selected < column.ids.length {
+        true -> column.ids[column.selected],
+        false -> 0
+    }
+}
+
+public machine selected(
+    menu: @State
+) -> u8 {
+    match menu.equipped {
+        true -> current(@menu.equipped_cards),
+        false -> current(@menu.storage)
+    }
+}
+
+public machine has_help(
+    id: u8
+) -> bool {
+    (id > 0 && id < |cards|::PEEK) || (id >= |cards|::ROL && id <= |cards|::SHR)
+}
+
+public machine allowed(
+    menu: @State
+) -> bool {
+    menu.open && !menu.help && selected(menu) != 0 && match menu.equipped {
+        true -> menu.deck.count > |cards|::MIN_CARDS,
+        false -> menu.deck.count < |cards|::MAX_CARDS
+    }
+}
+
+// Only the two visible ItemMenu lists are sorted. Deck order is retained
+// for dealing, and an equipped copy goes to the end of the deck.
+machine insert(
+    column: @mutable Column,
+    row: u64,
+    card: u8,
+    quantity: u8
+)
+    terminates?
+{
+    transition {
+        quantity == 0 || row >= column.ids.length || column.count >= column.ids.length -> {},
+        row > 0 && |cards|::order(column.ids[row - 1]) > |cards|::order(card) -> {
+            column.ids[row] = column.ids[row - 1];
+            column.quantities[row] = column.quantities[row - 1];
+            transition {
+                _ -> insert(column, row - 1, card, quantity)
+            }
+        },
+        _ -> {
+            column.ids[row] = card;
+            column.quantities[row] = quantity;
+            column.count = column.count + 1;
+        }
+    }
+}
+
+machine stack_cards(
+    menu: @mutable State,
+    counts: @[u8; 38],
+    id: u64
+)
+    terminates?
+{
+    transition id < counts.length {
+        true -> {
+            let equipped: u8 = counts[id];
+            let owned: u8 = menu.owned.counts[id];
+            let deck_row: u64 = menu.equipped_cards.count;
+            let storage_row: u64 = menu.storage.count;
+            insert(@mutable menu.equipped_cards, deck_row, id as u8, equipped);
+            match owned > equipped {
+                true -> insert(@mutable menu.storage, storage_row, id as u8, owned - equipped),
+                false -> {}
+            };
+            transition {
+                _ -> stack_cards(menu, counts, id + 1)
+            }
+        },
+        false -> {}
+    }
+}
+
+machine select_row(
+    column: @mutable Column,
+    row: u64
+) {
+    transition {
+        column.count == 0 || column.count > column.ids.length -> {
+            column.selected = 0;
+            column.scroll = 0;
+        },
+        _ -> {
+            let index: u64 = match row < column.count {
+                true -> row,
+                false -> column.count - 1
+            };
+            column.selected = index;
+            match {
+                column.count <= VISIBLE_ROWS -> {
+                    column.scroll = 0;
+                },
+                index < column.scroll -> {
+                    column.scroll = index;
+                },
+                index >= VISIBLE_ROWS && index - VISIBLE_ROWS >= column.scroll -> {
+                    column.scroll = index - VISIBLE_ROWS + 1;
+                },
+                column.count > VISIBLE_ROWS && column.scroll > column.count - VISIBLE_ROWS -> {
+                    column.scroll = column.count - VISIBLE_ROWS;
+                },
+                _ -> {}
+            };
+        }
+    }
+}
+
+machine populate(
+    menu: @mutable State
+)
+    terminates?
+{
+    let deck_row: u64 = menu.equipped_cards.selected;
+    let storage_row: u64 = menu.storage.selected;
+    menu.equipped_cards.count = 0;
+    menu.storage.count = 0;
+    let equipped: |cards|::Collection = |cards|::equipped(@menu.deck);
+    stack_cards(menu, @equipped.counts, 1);
+    select_row(@mutable menu.equipped_cards, deck_row);
+    select_row(@mutable menu.storage, storage_row);
+}
+
+public machine show(
+    menu: @mutable State,
+    deck: |cards|::Deck,
+    owned: |cards|::Collection
+)
+    terminates?
+{
+    menu.open = true;
+    menu.help = false;
+    menu.equipped = true;
+    menu.deck = match |cards|::valid(deck, owned) {
+        true -> deck,
+        false -> |cards|::starter()
+    };
+    menu.owned = owned;
+    menu.equipped_cards.selected = 0;
+    menu.equipped_cards.scroll = 0;
+    menu.storage.selected = 0;
+    menu.storage.scroll = 0;
+    transition {
+        _ -> populate(menu)
+    }
+}
+
+machine remove_copy(
+    deck: @mutable |cards|::Deck,
+    card: u8,
+    slot: u64
+) -> bool
+    terminates?
+{
+    transition {
+        slot >= deck.count || deck.count > deck.ids.length -> false,
+        deck.ids[slot] != card -> remove_copy(deck, card, slot + 1),
+        _ -> {
+            shift(deck, slot);
+            transition {
+                _ -> true
+            }
+        }
+    }
+
+    machine shift(
+        pile: @mutable |cards|::Deck,
+        index: u64
+    )
+        terminates?
+    {
+        transition {
+            index >= pile.count || index >= pile.ids.length -> {},
+            index + 1 < pile.count && index + 1 < pile.ids.length -> {
+                pile.ids[index] = pile.ids[index + 1];
+                transition {
+                    _ -> shift(pile, index + 1)
+                }
+            },
+            _ -> {
+                pile.ids[index] = 0;
+                pile.count = index;
+            }
+        }
+    }
+}
+
+machine transfer(
+    menu: @mutable State
+) -> bool
+    terminates?
+{
+    let card: u8 = selected(menu);
+    let count: u64 = menu.deck.count;
+    mutable next: |cards|::Deck = menu.deck;
+    transition allowed(menu) {
+        true -> {
+            let changed: bool = match {
+                menu.equipped -> remove_copy(@mutable next, card, 0),
+                count < next.ids.length -> {
+                    next.ids[count] = card;
+                    next.count = count + 1;
+                    true
+                },
+                _ -> false
+            };
+            transition changed && |cards|::valid(next, menu.owned) {
+                true -> {
+                    menu.deck = next;
+                    populate(menu);
+                    transition {
+                        _ -> true
+                    }
+                },
+                false -> false
+            }
+        },
+        false -> false
+    }
+}
+
+machine navigate(
+    column: @mutable Column,
+    up: bool
+) {
+    let row: u64 = column.selected;
+    transition {
+        up && row > 0 -> select_row(column, row - 1),
+        !up && row < column.ids.length -> select_row(column, row + 1),
+        _ -> {}
+    }
+}
+
+public machine input(
+    menu: @mutable State,
+    key: u64
+) -> bool
+    terminates?
+{
+    let up: bool = key == 87 || key == 38;
+    let down: bool = key == 83 || key == 40;
+    transition {
+        !menu.open -> false,
+        !menu.help && key == 32 -> transfer(menu),
+        _ -> {
+            match {
+                menu.help && key == 27 -> {
+                    menu.help = false;
+                },
+                menu.help -> {},
+                key == 27 -> {
+                    menu.open = false;
+                },
+                key == 68 || key == 39 -> {
+                    menu.equipped = true;
+                },
+                key == 65 || key == 37 -> {
+                    menu.equipped = false;
+                },
+                (up || down) && menu.equipped -> navigate(@mutable menu.equipped_cards, up),
+                up || down -> navigate(@mutable menu.storage, up),
+                _ -> {}
+            };
+            transition {
+                _ -> false
+            }
+        }
+    }
+}
+
+machine click_column(
+    column: @mutable Column,
+    x: u64,
+    y: u64
+) -> bool {
+    let top: u64 = column.scroll;
+    transition {
+        x >= 68 && x < 92 && y >= 140 && y < 156 && top > 0 -> {
+            select_row(column, top - 1);
+            transition {
+                _ -> false
+            }
+        },
+        x >= 68 && x < 92 && y >= 417 && y < 433 && top < column.ids.length && top + VISIBLE_ROWS < column.count -> {
+            select_row(column, top + VISIBLE_ROWS);
+            transition {
+                _ -> false
+            }
+        },
+        y >= ROW_Y && y <= 416 && (y - ROW_Y) % ROW_STEP <= 38 && top < column.ids.length -> {
+            let row: u64 = top + (y - ROW_Y) / ROW_STEP;
+            transition row < column.count {
+                true -> {
+                    select_row(column, row);
+                    transition {
+                        _ -> true
+                    }
+                },
+                false -> false
+            }
+        },
+        _ -> false
+    }
+}
+
+public machine pointer(
+    menu: @mutable State,
+    x: u64,
+    y: u64
+) -> bool
+    terminates?
+{
+    transition {
+        !menu.open -> false,
+        menu.help && x >= 424 && x <= 536 && y >= 420 && y <= 476 -> input(menu, 27),
+        menu.help -> false,
+        (x >= 744 && x <= 797 && y >= 60 && y <= 113) || (x >= 424 && x <= 536 && y >= 478 && y <= 534) -> input(menu, 27),
+        x >= 610 && x <= 705 && y >= 350 && y <= 372 -> {
+            menu.help = has_help(selected(menu));
+            transition {
+                _ -> false
+            }
+        },
+        x >= 578 && x <= 737 && y >= 388 && y <= 424 -> transfer(menu),
+        x >= STORAGE_X && x <= 390 && y >= 140 && y < 433 -> {
+            menu.equipped = false;
+            transition {
+                click_column(@mutable menu.storage, x - STORAGE_X, y) -> transfer(menu),
+                _ -> false
+            }
+        },
+        x >= DECK_X && x <= 560 && y >= 140 && y < 433 -> {
+            menu.equipped = true;
+            transition {
+                click_column(@mutable menu.equipped_cards, x - DECK_X, y) -> transfer(menu),
+                _ -> false
+            }
+        },
+        _ -> false
+    }
+}
