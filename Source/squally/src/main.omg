@@ -1,5 +1,7 @@
 use src/Scenes/Platformer/Inventory/EquipmentInventory.omg as equipment;
 use src/Scenes/Platformer/Components/Entities/Squally/Visual/SquallyEquipmentVisualBehavior.omg as equipment_visuals;
+use src/Menus/Pause/PlatformerPauseMenu.omg as pause_menu;
+use src/Resources/PauseResources.omg as pause_art;
 use src/Resources/PartyResources.omg as party_art;
 use src/Menus/Party/PartyMenu.omg as party;
 use src/Objects/Platformer/ItemPools/Tiered/Tier2/Tier2.omg as items;
@@ -258,6 +260,8 @@ data Game {
     save_failed: bool;
     playing: bool;
     dock_links: |map_link|::DockLinks;
+    pause_menu: |pause_menu|::State;
+    pause_art: |pause_art|::Art;
     party: |party|::State;
     party_art: |party_art|::Art;
     inventory_menu: |inventory_menu|::State;
@@ -379,6 +383,7 @@ machine launch(
             !|shop_resources|::load(@mutable game.resources, @mutable game.shop_art, @mutable game.sprites, @mutable game.pool[..]) -> 9,
             !|crafting_art|::load(@mutable game.resources, @mutable game.crafting_art, @mutable game.sprites, @mutable game.pool[..]) -> 10,
             !|equipment_visuals|::load(@mutable game.resources.canvas, @mutable game.equipment_art, @mutable game.sprites, @mutable game.pool[..]) -> 11,
+            !|pause_art|::load(@mutable game.resources, @mutable game.pause_art, @mutable game.sprites, @mutable game.pool[..]) -> 12,
             !|party_art|::load(@mutable game.resources, @mutable game.party_art, @mutable game.sprites, @mutable game.pool[..]) -> 12,
             !|inventory_art|::load(@mutable game.resources, @mutable game.inventory_art, @mutable game.sprites, @mutable game.pool[..]) -> 12,
             _ -> load_map(game, 0)
@@ -1452,7 +1457,7 @@ machine launch(
             event && |gui|::windows_message_window(@game.message) != game.window -> blocks? pump(game),
             event && kind == 16 -> blocks? finish(game, 0),
             event && kind == 256 && key == 27 && (game.message.words[3] & 1073741824) != 0 -> blocks? pump(game),
-            event && game.playing && game.inventory_menu.open && (kind == 256 || kind == 257 || kind == 273 || kind == 512 || kind == 514 || kind == 522) -> {
+            event && game.playing && (game.inventory_menu.open || game.party.open) && (kind == 256 || kind == 257 || kind == 273 || kind == 512 || kind == 514 || kind == 522) -> {
                 let party_open: bool = game.party.open;
                 match game.party.open {
                     true -> {
@@ -1463,6 +1468,14 @@ machine launch(
                         };
                         match used {
                             true -> consume_item(game),
+                            false -> {}
+                        };
+                        match game.party.unstuck {
+                            true -> {
+                                game.party.unstuck = false;
+                                |pause_menu|::close(@mutable game.pause_menu);
+                                unstuck(game);
+                            },
                             false -> {}
                         };
                     },
@@ -1491,7 +1504,7 @@ machine launch(
                     _ -> false
                 };
                 match game.inventory_menu.use_item != 0 {
-                    true -> select_target(game),
+                    true -> open_party(game, false),
                     false -> {}
                 };
                 match changed {
@@ -1505,6 +1518,31 @@ machine launch(
                 };
                 transition {
                     _ -> blocks? pump(game)
+                }
+            },
+            event && game.playing && game.pause_menu.open && (kind == 256 || kind == 257 || kind == 273 || (kind >= 512 && kind <= 522)) -> {
+                let action: u8 = match {
+                    kind == 256 && (game.message.words[3] & 1073741824) == 0 -> |pause_menu|::input(@mutable game.pause_menu, key),
+                    kind == 512 || kind == 514 ->
+                        |pause_menu|::pointer(@mutable game.pause_menu, game.message.words[3] & 65535, (game.message.words[3] / 65536) & 65535, kind == 514),
+                    _ -> |pause_menu|::NONE
+                };
+                match {
+                    action == |pause_menu|::INVENTORY -> |inventory_menu|::show(@mutable game.inventory_menu, @game.zones[4].rewards),
+                    action == |pause_menu|::PARTY -> open_party(game, true),
+                    _ -> {}
+                };
+                transition action == |pause_menu|::QUIT_TO_TITLE {
+                    true -> {
+                        let saved: bool = blocks? save(game);
+                        game.save_failed = !saved;
+                        |pause_menu|::close(@mutable game.pause_menu);
+                        transition saved {
+                            true -> blocks? navigate(game, false),
+                            false -> blocks? redraw(game)
+                        }
+                    },
+                    false -> blocks? pump(game)
                 }
             },
             event && game.playing && kind == 256 && key == 73 && (game.message.words[3] & 1073741824) == 0 && !game.crafting.open && !game.warp.open && !game.potion.open && !game.swim.editing && game.pursuit.page == 0 && !|shop|::busy(@game.zones[zone_index(game.zone)].shop) && free(@game.zones[zone_index(game.zone)]) -> {
@@ -2154,6 +2192,7 @@ machine launch(
         game.zones[10].cell.pending = false;
         game.zones[10].battle.pending = false;
         game.zones[10].warning.pending = false;
+        |pause_menu|::close(@mutable game.pause_menu);
         game.inventory_menu.open = false;
         game.party.open = false;
         game.zones[11].unlock_pending = false;
@@ -2873,11 +2912,12 @@ machine launch(
                 }
             },
             game.playing -> {
-                let saved: bool = blocks? save(game);
-                game.save_failed = !saved;
-                transition saved {
-                    true -> blocks? navigate(game, true),
-                    false -> blocks? redraw(game)
+                let zone: u64 = zone_index(game.zone);
+                let restricted: bool = !free(@game.zones[zone]) || game.pursuit.page != 0 || game.swim.editing || |shop|::busy(@game.zones[zone].shop);
+                |pause_menu|::show(@mutable game.pause_menu, restricted);
+                stop_movement(game, zone);
+                transition {
+                    _ -> blocks? redraw(game)
                 }
             },
             game.selector.menu.confirming != 0 -> blocks? cancel_delete(game),
@@ -3512,6 +3552,7 @@ machine render_screen(
                         @game.sprites,
                         @game.pool[..]
                     ),
+                game.pause_menu.open -> |pause_art|::draw(@game.pause_art, @game.pause_menu, @mutable game.pixels[..], @game.sprites, @game.pool[..]),
                 game.crafting.open ->
                     |crafting_art|::draw(@game.crafting_art, @game.crafting, @game.zones[4].rewards, @mutable game.pixels[..], @game.sprites, @game.pool[..]),
                 game.zones[zone_index(game.zone)].table.offering -> {
@@ -6005,7 +6046,7 @@ machine animate(
     transition game.playing {
         true -> {
             transition {
-                game.inventory_menu.open -> {},
+                game.pause_menu.open || game.inventory_menu.open -> {},
                 game.crafting.open -> {
                     transition |crafting_menu|::tick(@mutable game.crafting, @mutable game.zones[4].rewards, |floats|::F32::from_u64(budget) * 0.001) {
                         true -> {
@@ -6200,8 +6241,24 @@ machine stock(
     }
 }
 
-machine select_target(
+machine unstuck(
     game: @mutable Game
+)
+    terminates?
+{
+    let zone: u64 = zone_index(game.zone);
+    let rescued: bool = game.zones[30].rescue.completed;
+    |forest|::unstuck(@mutable game.zones[zone]);
+    |forest|::restore_exit(@mutable game.zones[zone], rescued);
+    game.actors[zone].clip = 0;
+    game.actors[zone].elapsed = 0.0;
+    game.inventory_pending = true;
+    update_actor(game, 0.0);
+}
+
+machine open_party(
+    game: @mutable Game,
+    overview: bool
 )
     terminates?
 {
@@ -6222,12 +6279,17 @@ machine select_target(
         },
         mana: game.zones[zone].life.helper_mana
     };
-    let available: u64 = |inventory|::quantity(@game.zones[4].rewards, item);
-    let count: u64 = match item == |alchemy|::INCREMENT_HEALTH_FLASK {
-        true -> available,
-        false -> |quick|::count(stock(game), item == |items|::MANA_POTION)
-    };
-    |party|::show(@mutable game.party, item, count, game.zones[10].cell.joined, player, helper, player_limit, helper_limit);
+    transition overview {
+        true -> |party|::show_overview(@mutable game.party, game.zones[10].cell.joined, player, helper, player_limit, helper_limit),
+        false -> {
+            let available: u64 = |inventory|::quantity(@game.zones[4].rewards, item);
+            let count: u64 = match item == |alchemy|::INCREMENT_HEALTH_FLASK {
+                true -> available,
+                false -> |quick|::count(stock(game), item == |items|::MANA_POTION)
+            };
+            |party|::show(@mutable game.party, item, count, game.zones[10].cell.joined, player, helper, player_limit, helper_limit);
+        }
+    }
 }
 
 machine consume_item(
@@ -6454,8 +6516,8 @@ machine stop_movement(
 )
     requires zone < |zones|::ZONE_COUNT
 {
-    transition game.inventory_menu.open || game.crafting.open || |shop|::busy(@game.zones[zone].shop) || game.pursuit.page != 0 || game.warp.open
-            || game.zones[zone].wind.control.editing || game.swim.editing || game.potion.open {
+    transition game.pause_menu.open || game.inventory_menu.open || game.crafting.open || |shop|::busy(@game.zones[zone].shop) || game.pursuit.page != 0
+            || game.warp.open || game.zones[zone].wind.control.editing || game.swim.editing || game.potion.open {
         true -> {
             game.zones[zone].left = false;
             game.zones[zone].right = false;
