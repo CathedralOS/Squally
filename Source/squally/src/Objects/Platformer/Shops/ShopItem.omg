@@ -1,5 +1,7 @@
 use src/Objects/Platformer/Shops/EndianForest/ShopPoolAlchT1.omg as alchemy;
 use src/Objects/Platformer/Shops/EndianForest/ShopPoolSmithT1.omg as smith;
+use src/Objects/Platformer/Shops/EndianForest/ShopPoolInnT1.omg as inn;
+use src/Objects/Platformer/ItemPools/Tiered/Tier1/CardPoolTier1.omg as deck;
 use src/Objects/Platformer/ItemPools/Tiered/Tier1/Tier1.omg as random;
 use src/Objects/Platformer/ItemPools/Tiered/Tier2/Tier2.omg as items;
 use src/Resources/tmx.omg;
@@ -20,11 +22,14 @@ public data Purchases [copy] {
     quartz: u16;
     wood: u16;
     coal: u16;
+    cards: u64;
 }
 
 public data Item [copy] {
     id: u64;
     item: u8;
+    card: u8;
+    sold: bool;
     x: f32;
     y: f32;
     price: u64;
@@ -48,7 +53,27 @@ public machine empty(
 public machine valid(
     purchases: Purchases
 ) -> bool {
-    spent(purchases) <= MAX_SPENT
+    |deck|::valid(purchases.cards) && spent(purchases) <= MAX_SPENT
+}
+
+public machine card_price(
+    card: u8
+) -> u64 {
+    |deck|::price(card)
+}
+
+public machine card_count(
+    cards: u64,
+    card: u8
+) -> u64 {
+    |deck|::count(cards, card)
+}
+
+public machine card_add(
+    cards: u64,
+    card: u8
+) -> u64 {
+    |deck|::add(cards, card)
 }
 
 public machine quantity(
@@ -95,7 +120,7 @@ machine total(
 ) -> u64 {
     let reagents: u64 = (purchases.clover as u64) * |alchemy|::CLOVER_PRICE + (purchases.feather as u64) * |alchemy|::FEATHER_PRICE + (purchases.gunpowder as u64) * |alchemy|::GUNPOWDER_T1_PRICE;
     let materials: u64 = (purchases.copper as u64) * |smith|::COPPER_PRICE + (purchases.quartz as u64) * |smith|::QUARTZ_PRICE + (purchases.wood as u64) * |smith|::WOOD_PRICE + (purchases.coal as u64) * |smith|::COAL_PRICE;
-    reagents + materials
+    reagents + materials + |deck|::spent(purchases.cards)
 }
 
 // All entries are guaranteed. Drawing without replacement gives the
@@ -150,6 +175,8 @@ machine bind(
                     shop.items[slot] = Item {
                         id: object.id,
                         item: item,
+                        card: 0,
+                        sold: item == 0,
                         x: |floats|::F32::from_f64(|tmx|::center(object)),
                         y: |floats|::F32::from_f64(|tmx|::anchor(map, object)),
                         price: price(item)
@@ -197,7 +224,16 @@ public machine load(
     shop.count = 0;
     mutable reagents: [u8; 3] = |alchemy|::guaranteed();
     mutable materials: [u8; 4] = |smith|::guaranteed();
+    let pool: u64 = |tmx|::find(map, |inn|::key(), "");
     transition {
+        pool > 0 && pool < map.objects.length && |tmx|::typed(map, map.objects[pool], "object") -> {
+            mutable positions: [u8; 6];
+            let loaded: bool = bind(shop, map, |inn|::key(), @positions[..], positions.length, 1);
+            restock(shop, 0);
+            transition {
+                _ -> loaded
+            }
+        },
         _ ->
             map.count < map.objects.length && populate(shop, map, |alchemy|::key(), @mutable reagents[..]) && populate(
                 shop,
@@ -205,6 +241,53 @@ public machine load(
                 |smith|::key(),
                 @mutable materials[..]
             )
+    }
+}
+
+// Keep the authored positions when the player re-enters the inn. The
+// owned counts include cards won from opponents as well as purchases.
+public machine restock(
+    shop: @mutable Shop,
+    owned: u64
+)
+    terminates?
+{
+    cancel(shop);
+    transition shop.count > 0 && shop.items[0].item == 0 {
+        true -> {
+            let stock: |inn|::Stock = |inn|::deal(owned, shop.seed);
+            shop.seed = stock.seed;
+            distribute(shop, @stock, 0);
+        },
+        false -> {}
+    }
+}
+
+machine distribute(
+    shop: @mutable Shop,
+    stock: @|inn|::Stock,
+    slot: u64
+)
+    terminates?
+{
+    transition slot < shop.count && slot < shop.items.length {
+        true -> {
+            let remaining: u64 = match slot < stock.count {
+                true -> stock.count - slot,
+                false -> 0
+            };
+            let card: u8 = match remaining > 0 && remaining <= stock.cards.length {
+                true -> stock.cards[remaining - 1],
+                false -> 0
+            };
+            shop.items[slot].card = card;
+            shop.items[slot].price = card_price(card);
+            shop.items[slot].sold = card == 0;
+            transition {
+                _ -> distribute(shop, stock, slot + 1)
+            }
+        },
+        false -> {}
     }
 }
 
@@ -235,7 +318,7 @@ machine select_item(
         true -> {
             let item: Item = shop.items[slot];
             transition {
-                x >= item.x - HALF_HITBOX && x <= item.x + HALF_HITBOX && y >= item.y - HALF_HITBOX && y <= item.y + HALF_HITBOX -> {
+                !item.sold && x >= item.x - HALF_HITBOX && x <= item.x + HALF_HITBOX && y >= item.y - HALF_HITBOX && y <= item.y + HALF_HITBOX -> {
                     shop.selected = slot;
                     shop.confirming = available >= item.price;
                     shop.insufficient = !shop.confirming;
@@ -274,12 +357,22 @@ public machine confirm(
             let prior: u16 = owned(purchases, item.item);
             cancel(shop);
             transition {
-                item.price == 0 || item.price != price(item.item) || item.price > MAX_SPENT -> false,
+                item.sold || item.price == 0 || item.price > MAX_SPENT -> false,
+                item.card == 0 && item.price != price(item.item) -> false,
+                item.card != 0 && (item.item != 0 || item.price != card_price(item.card) || !|deck|::valid(purchases.cards) || card_count(purchases.cards, item.card) >= |deck|::UNIQUE_LIMIT) ->
+                    false,
                 available < item.price || (item.price <= MAX_SPENT && total(purchases) > MAX_SPENT - item.price) -> {
                     shop.insufficient = true;
                     shop.selected = slot;
                     transition {
                         _ -> false
+                    }
+                },
+                item.card != 0 && slot < shop.items.length -> {
+                    purchases.cards = card_add(purchases.cards, item.card);
+                    shop.items[slot].sold = true;
+                    transition {
+                        _ -> true
                     }
                 },
                 (prior as u64) < MAX_PURCHASES -> {
