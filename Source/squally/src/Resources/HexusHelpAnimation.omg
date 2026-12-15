@@ -1,0 +1,616 @@
+use src/Resources/MapLoader.omg as loader;
+use src/Resources/drawing.omg as d;
+use src/Scenes/Hexus/CardData/CardList.omg as cards;
+use src/Scenes/Hexus/HelpMenus/HelpMenu.omg as help;
+use {squally_engine}/src/rendering/sprites.omg;
+use {squally_engine}/src/rendering/renderer.omg;
+use {omega}/language/core/authority/presentation_authority.omg as presentation;
+use {omega}/language/core/authority/filesystem_authority.omg as fs;
+
+const WHITE: u64 = 0;
+const GRAY: u64 = 1;
+const RED: u64 = 2;
+const GREEN: u64 = 3;
+const MINUS: u64 = 16;
+const PLUS: u64 = 17;
+const GLYPHS: u64 = 18;
+
+public data Art {
+    frame: |sprites|::SpriteHandle;
+    letters: [|sprites|::SpriteHandle; 72];
+}
+
+// Plan the letters for the current instant independently of the previous
+// frame. Changing an operand can restart an animation partway through a carry.
+data Letter [copy] {
+    glyph: u64;
+    x: u64;
+    y: u64;
+    opacity: u64;
+}
+
+data Labels {
+    count: u64;
+    letters: [Letter; 16];
+}
+
+public machine load(
+    resources: @mutable |loader|::Workspace,
+    art: @mutable Art,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32]
+) -> bool
+    reaches |d|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let painted: bool = |d|::begin(@mutable resources.canvas, 104, 48, 0) && |d|::picture(
+        @mutable resources.canvas,
+        "../Hexus/HelperTextFrame.png",
+        0,
+        0,
+        104,
+        48
+    );
+    art.frame = |loader|::finish_image(resources, arena, pool, painted);
+    transition {
+        art.frame.index == 0 -> false,
+        _ -> letters(resources, art, arena, pool, 0)
+    }
+}
+
+machine letters(
+    resources: @mutable |loader|::Workspace,
+    art: @mutable Art,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32],
+    index: u64
+) -> bool
+    reaches |d|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let shade: u64 = index / GLYPHS;
+    let digit: u64 = index % GLYPHS;
+    transition {
+        index >= art.letters.length -> true,
+        (shade == GRAY && digit > 1) || (shade == RED && digit > 9 && digit != MINUS) || (shade == GREEN && digit != 1 && digit != 6 && digit != PLUS) ->
+            letters(resources, art, arena, pool, index + 1),
+        _ -> {
+            let ink: u32 = match {
+                shade == GRAY -> 0xFFAAAAAA,
+                shade == RED -> 0xFFFF4545,
+                shade == GREEN -> 0xFF48EA61,
+                _ -> 0xFFFFFFFF
+            };
+            let code: u8 = match {
+                digit == MINUS -> 45,
+                digit == PLUS -> 43,
+                digit < 10 -> 48 + (digit as u8),
+                _ -> 55 + (digit as u8)
+            };
+            let glyph: [u8; 1] = [code];
+            let painted: bool = |d|::begin(@mutable resources.canvas, 26, 44, 0) && |d|::text(
+                resources.canvas.context,
+                @glyph[..],
+                "Consolas",
+                36.0,
+                1,
+                0xFF000000,
+                13.0,
+                22.0,
+                0.0,
+                0.0,
+                1
+            ) && |d|::text(resources.canvas.context, @glyph[..], "Consolas", 32.0, 1, ink, 13.0, 22.0, 0.0, 0.0, 1);
+            art.letters[index] = |loader|::finish_image(resources, arena, pool, painted);
+            transition {
+                art.letters[index].index == 0 -> false,
+                _ -> letters(resources, art, arena, pool, index + 1)
+            }
+        }
+    }
+}
+
+machine letter(
+    labels: @mutable Labels,
+    digit: u64,
+    shade: u64,
+    x: u64,
+    y: u64,
+    opacity: u64
+) {
+    let next: u64 = labels.count;
+    transition next < labels.letters.length && digit < GLYPHS && shade <= GREEN && opacity > 0 {
+        true -> {
+            labels.letters[next] = Letter { glyph: shade * GLYPHS + digit, x: x, y: y, opacity: opacity };
+            labels.count = next + 1;
+        },
+        false -> {}
+    }
+}
+
+machine motion(
+    ms: u64,
+    start: u64,
+    duration: u64,
+    distance: u64
+) -> u64
+    ensures result <= 255
+{
+    transition {
+        ms <= start || distance > 255 -> 0,
+        duration == 0 || ms - start >= duration -> distance,
+        _ -> {
+            let elapsed: u64 = ms - start;
+            transition {
+                elapsed <= 1000 && distance <= 255 && duration > 0 -> {
+                    let shift: u64 = (elapsed % 1001) * (distance % 256) / duration;
+                    transition {
+                        shift <= 255 -> shift,
+                        _ -> distance
+                    }
+                },
+                _ -> distance
+            }
+        }
+    }
+}
+
+machine fade(
+    ms: u64,
+    start: u64,
+    duration: u64
+) -> u64 {
+    255 - motion(ms, start, duration, 255)
+}
+
+machine mask(
+    index: u64
+) -> u64 {
+    match index {
+        0 -> 8,
+        1 -> 4,
+        2 -> 2,
+        _ -> 1
+    }
+}
+
+machine bit(
+    value: u64,
+    index: u64
+) -> u64 {
+    match (value & mask(index)) != 0 {
+        true -> 1,
+        false -> 0
+    }
+}
+
+machine bits(
+    labels: @mutable Labels,
+    value: u64,
+    y: u64,
+    opacity: u64,
+    index: u64
+)
+    terminates?
+{
+    transition index < 4 {
+        true -> {
+            letter(labels, bit(value, index), WHITE, 349 + 22 * index, y, opacity);
+            transition {
+                _ -> bits(labels, value, y, opacity, index + 1)
+            }
+        },
+        false -> {}
+    }
+}
+
+machine number(
+    labels: @mutable Labels,
+    value: u64,
+    radix: u64,
+    y: u64,
+    shade: u64,
+    opacity: u64,
+    negative: bool
+)
+    terminates?
+{
+    transition {
+        radix == |help|::BINARY -> bits(labels, value, y, opacity, 0),
+        radix == |help|::HEX -> letter(labels, value % 16, shade, 382, y, opacity),
+        _ -> {
+            let last: u64 = match {
+                negative && value >= 10 -> 404,
+                negative || value >= 10 -> 393,
+                _ -> 382
+            };
+            match negative {
+                true ->
+                    letter(
+                        labels,
+                        MINUS,
+                        shade,
+                        match value >= 10 {
+                            true -> 360,
+                            false -> 371
+                        },
+                        y,
+                        opacity
+                    ),
+                false -> {}
+            };
+            match value >= 10 {
+                true -> letter(labels, value / 10 % 10, shade, last - 22, y, opacity),
+                false -> {}
+            };
+            letter(labels, value % 10, shade, last, y, opacity);
+        }
+    }
+}
+
+machine unary(
+    labels: @mutable Labels,
+    state: @|help|::State,
+    index: u64
+)
+    terminates?
+{
+    let ms: u64 = state.elapsed;
+    let left: bool = state.id == |cards|::ROL || state.id == |cards|::SHL;
+    let rotate: bool = state.id == |cards|::ROL || state.id == |cards|::ROR;
+    let shift: bool = state.id == |cards|::SHL || state.id == |cards|::SHR;
+    transition {
+        index < 4 -> {
+            let x: u64 = 447 + 22 * index;
+            let value: u64 = bit(state.a, index);
+            let outer: bool = (left && index == 0) || (!left && index == 3);
+            let step: u64 = motion(ms, 500, 750, 22);
+            let shifted: u64 = match left {
+                true -> x - step,
+                false -> x + step
+            };
+            match {
+                rotate && outer -> {
+                    let across: u64 = motion(ms, 2000, 500, 88);
+                    let position: u64 = match left {
+                        true -> shifted + across,
+                        false -> x + step - across
+                    };
+                    let down: u64 = motion(ms, 1250, 500, 36);
+                    let up: u64 = motion(ms, 2750, 500, 36);
+                    letter(labels, value, WHITE, position, 350 + down - up, 255);
+                },
+                shift && outer && ms >= 1250 -> letter(labels, value, RED, shifted, 350, fade(ms, 2000, 250)),
+                shift || rotate -> letter(labels, value, WHITE, shifted, 350, 255),
+                |help|::applied(state) -> {
+                    let result: u64 = bit(|help|::result(state), index);
+                    let shade: u64 = match {
+                        value == result -> WHITE,
+                        result == 0 -> RED,
+                        _ -> GREEN
+                    };
+                    letter(labels, result, shade, x, 350, 255);
+                },
+                _ -> letter(labels, value, WHITE, x, 350, 255)
+            };
+            transition {
+                _ -> unary(labels, state, index + 1)
+            }
+        },
+        shift -> {
+            let x: u64 = match left {
+                true -> 513,
+                false -> 447
+            };
+            letter(labels, 0, WHITE, x, 414 - motion(ms, 1250, 500, 64), motion(ms, 1250, 500, 255));
+        },
+        _ -> {}
+    }
+}
+
+machine carry_digits(
+    labels: @mutable Labels,
+    cascade: |help|::Cascade,
+    index: u64
+)
+    terminates?
+{
+    transition index < 4 {
+        true -> {
+            let x: u64 = 349 + index * 22;
+            let ms: u64 = cascade.elapsed;
+            let carry: bool = bit(cascade.carry, index) != 0;
+            let value: u64 = bit(cascade.sum, index);
+            let incoming: bool = bit((cascade.carry % 16) * 2, index) != 0;
+            match {
+                carry && ms < 1000 -> letter(labels, 2, WHITE, x, 382, 255),
+                carry -> {
+                    letter(labels, 0, GRAY, x, 382, 255);
+                    let travel: u64 = motion(ms, 1000, 500, 22);
+                    let lift: u64 = motion(ms, 1000, 500, 32);
+                    let drop: u64 = motion(ms, 2000, 500, 32);
+                    let shade: u64 = match index == 0 && ms >= 2000 {
+                        true -> RED,
+                        false -> WHITE
+                    };
+                    letter(labels, 1, shade, x - travel, 382 - lift + drop, 255);
+                },
+                value == 0 && incoming -> letter(labels, 0, GRAY, x, 382, fade(ms, 2000, 250)),
+                value == 0 -> letter(labels, 0, GRAY, x, 382, 255),
+                _ -> letter(labels, 1, WHITE, x, 382, 255)
+            };
+            transition {
+                _ -> carry_digits(labels, cascade, index + 1)
+            }
+        },
+        false -> {}
+    }
+}
+
+// AND dims unmatched ones, XOR dims equal ones. The surviving bits descend
+// into the result row. ADD feeds overlapping ones to the carry animation.
+machine logic_digits(
+    labels: @mutable Labels,
+    state: @|help|::State,
+    index: u64
+)
+    terminates?
+{
+    transition index < 4 {
+        true -> {
+            let x: u64 = 349 + 22 * index;
+            let ms: u64 = state.elapsed;
+            let add: bool = state.id == |cards|::ADD;
+            let top: u64 = match add {
+                true -> 238,
+                false -> 230
+            };
+            let delay: u64 = match add &&
+            state.a == 15 && state.b == 15 {
+                true -> 100, false -> 1500
+            }
+            ;
+            let move: u64 = delay + 1500;
+            let a: u64 = bit(state.a, index);
+            let b: u64 = bit(state.b, index);
+            let survives: bool = match add {
+                true -> a != 0 || b != 0,
+                false -> bit(|help|::result(state), index) != 0
+            };
+            let result_alpha: u64 = match survives {
+                true -> fade(ms, move, 750),
+                false -> 255
+            };
+            letter(labels, 0, GRAY, x, top + 144, result_alpha);
+            let zeros: u64 = fade(ms, delay, 250);
+            let shade: u64 = match !survives && ms >= delay {
+                true -> GRAY,
+                false -> WHITE
+            };
+            match {
+                a == 0 -> letter(labels, 0, GRAY, x, top, zeros),
+                survives -> letter(labels, 1, WHITE, x, top + motion(ms, move, 1000, 144), 255),
+                _ -> letter(labels, 1, shade, x, top, 255)
+            };
+            match {
+                b == 0 -> letter(labels, 0, GRAY, x, top + 72, zeros),
+                survives -> letter(labels, 1, WHITE, x, top + 72 + motion(ms, move, 1000, 72), 255),
+                _ -> letter(labels, 1, shade, x, top + 72, 255)
+            };
+            transition {
+                _ -> logic_digits(labels, state, index + 1)
+            }
+        },
+        false -> {}
+    }
+}
+
+machine borrowed_digits(
+    labels: @mutable Labels,
+    borrowed: |help|::Borrow,
+    y: u64,
+    index: u64
+)
+    terminates?
+{
+    transition index < 4 {
+        true -> {
+            let x: u64 = 349 + 22 * index;
+            match (borrowed.moving & mask(index)) != 0 && borrowed.elapsed < 510 {
+                true -> {
+                    letter(labels, 0, WHITE, x, y, fade(borrowed.elapsed, 0, 250));
+                    let digit: u64 = match index == 0 {
+                        true -> 1,
+                        false -> 2
+                    };
+                    letter(labels, digit, WHITE, x - 22 + motion(borrowed.elapsed, 0, 500, 22), y, 255);
+                },
+                false -> letter(labels, borrowed.digits[index] as u64, WHITE, x, y, 255)
+            };
+            transition {
+                _ -> borrowed_digits(labels, borrowed, y, index + 1)
+            }
+        },
+        false -> {}
+    }
+}
+
+// The decimal and trivial subtraction sequences merge A into B, then
+// move the combined value into C. Subtraction borrows before this step.
+machine arithmetic(
+    labels: @mutable Labels,
+    state: @|help|::State
+)
+    terminates?
+{
+    let subtract: bool = state.id == |cards|::SUB;
+    let binary: bool = state.radix == |help|::BINARY;
+    let a: u64 = state.a % 16;
+    let b: u64 = state.b % 16;
+    let apply: u64 = |help|::apply_time(state);
+    let start: u64 = match apply >= 3020 {
+        true -> apply - 3020,
+        false -> 0
+    };
+    let ms: u64 = match
+    state.elapsed >= start {
+        true -> state.elapsed - start, false -> 0
+    }
+    ;
+    let value: u64 = match {
+        !subtract -> a + b,
+        a >= b -> a - b,
+        _ -> b - a
+    };
+    let negative: bool = subtract && a < b;
+    let shade: u64 = match negative || value >= 16 {
+        true -> RED,
+        false -> WHITE
+    };
+    number(labels, 0, state.radix, 382, WHITE, fade(ms, 1500, 1000), false);
+    transition {
+        ms < 2260 -> {
+            let y: u64 = 238 + motion(ms, 1500, 750, 72);
+            number(labels, b, state.radix, 310, WHITE, 255, false);
+            transition binary {
+                true -> borrowed_digits(labels, |help|::borrow(state), y, 0),
+                false -> number(labels, a, state.radix, y, WHITE, 255, false)
+            }
+        },
+        binary -> {
+            let shown: u64 = match ms >= 3020 {
+                true -> |help|::result(state),
+                false -> a
+            };
+            transition {
+                _ -> bits(labels, shown, 310 + motion(ms, 2260, 750, 72), 255, 0)
+            }
+        },
+        negative && ms >= 3520 -> {
+            let opacity: u64 = fade(ms, 3520, 750);
+            let y: u64 = 366 - motion(ms, 3520, 750, 32);
+            letter(labels, PLUS, GREEN, 360, y, opacity);
+            letter(labels, 1, GREEN, 382, y, opacity);
+            letter(labels, 6, GREEN, 404, y, opacity);
+            transition {
+                _ -> number(labels, |help|::result(state), state.radix, 382, WHITE, 255, false)
+            }
+        },
+        _ -> number(labels, value, state.radix, 310 + motion(ms, 2260, 750, 72), shade, 255, negative)
+    }
+}
+
+machine calculate(
+    labels: @mutable Labels,
+    state: @|help|::State
+)
+    terminates?
+{
+    transition {
+        state.id == |cards|::MOV -> {
+            number(labels, state.b, state.radix, 318, WHITE, fade(state.elapsed, 1500, 750), false);
+            transition {
+                _ -> number(labels, state.a, state.radix, 246 + motion(state.elapsed, 1500, 1000, 72), WHITE, 255, false)
+            }
+        },
+        state.id == |cards|::SUB || (state.id == |cards|::ADD && state.radix != |help|::BINARY) -> arithmetic(labels, state),
+        state.id == |cards|::ADD && |help|::applied(state) -> carry_digits(labels, |help|::cascade(state), 0),
+        state.id == |cards|::ADD || state.id == |cards|::AND || state.id == |cards|::OR || state.id == |cards|::XOR -> logic_digits(labels, state, 0),
+        _ -> unary(labels, state, 0)
+    }
+}
+
+machine blit(
+    sprite: |sprites|::SpriteHandle,
+    x: u64,
+    y: u64,
+    opacity: u64,
+    pixels: @mutable [u32],
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32]
+)
+    terminates?
+{
+    transition x < 960 && y < 540 && opacity > 0 && opacity <= 255 {
+        true -> {
+            mutable draw: |renderer|::Draw;
+            draw.sprite = sprite;
+            draw.x = x as i32;
+            draw.y = y as i32;
+            draw.opacity = opacity as u8;
+            transition {
+                _ -> |renderer|::blit(pixels, |renderer|::Size { width: 960, height: 540 }, arena, pool, draw)
+            }
+        },
+        false -> {}
+    }
+}
+
+machine draw_labels(
+    art: @Art,
+    labels: @Labels,
+    pixels: @mutable [u32],
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32],
+    index: u64
+)
+    terminates?
+{
+    transition index < labels.count && index < labels.letters.length {
+        true -> {
+            let next: Letter = labels.letters[index];
+            match next.glyph < art.letters.length && next.x >= 13 && next.y >= 22 {
+                true -> blit(art.letters[next.glyph], next.x - 13, next.y - 22, next.opacity, pixels, arena, pool),
+                false -> {}
+            };
+            transition {
+                _ -> draw_labels(art, labels, pixels, arena, pool, index + 1)
+            }
+        },
+        false -> {}
+    }
+}
+
+public machine draw(
+    art: @Art,
+    state: @|help|::State,
+    pixels: @mutable [u32],
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32]
+)
+    terminates?
+{
+    let count: u64 = |help|::count(state);
+    transition count == 1 || count == 2 {
+        true -> {
+            mutable labels: Labels;
+            // ToggleCard hides the letters until its delayed restart, while
+            // the fixed helper frames remain on screen.
+            match state.delay == 0 {
+                true -> calculate(@mutable labels, state),
+                false -> {}
+            };
+            match count == 1 {
+                true -> blit(art.frame, 428, 326, 255, pixels, arena, pool),
+                false -> {
+                    let top: u64 = |help|::card_y(state, 0);
+                    match top >= 24 && top <= 300 {
+                        true -> {
+                            blit(art.frame, 330, top - 24, 255, pixels, arena, pool);
+                            blit(art.frame, 330, top + 48, 255, pixels, arena, pool);
+                            match state.id != |cards|::MOV {
+                                true -> blit(art.frame, 330, top + 120, 255, pixels, arena, pool),
+                                false -> {}
+                            };
+                        },
+                        false -> {}
+                    };
+                }
+            };
+            transition {
+                _ -> draw_labels(art, @labels, pixels, arena, pool, 0)
+            }
+        },
+        false -> {}
+    }
+}
