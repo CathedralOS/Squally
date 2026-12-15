@@ -1,6 +1,7 @@
 use src/Scenes/Platformer/Inventory/EquipmentInventory.omg as equipment;
 use src/Objects/Platformer/ItemPools/RecipePools/EndianForest/SmithingPoolEF.omg as smith;
 use src/Scenes/Platformer/Inventory/Items/Equipment/Gear/Necklaces/TopazPendant.omg as pendant;
+use src/Scenes/Hexus/CardData/CardList.omg as card_list;
 use src/inventory.omg;
 use src/Objects/Platformer/Shops/ShopItem.omg as shop;
 use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/DataMines/Tier3DMHexusBehavior.omg as burch_duel;
@@ -177,6 +178,7 @@ public data Slot [copy] {
     troll: bool;
     explained: bool;
     guano: bool;
+    deck: |card_list|::Deck;
     helper_health_missing: u16;
     helper_mana_missing: u16;
     pocket: u8;
@@ -707,8 +709,10 @@ const EQUIPMENT_HEADER: u64 = 14;
 // SQGU leaves the entire previous record intact. Missing health and mana
 // are relative to Guano's limits at the party's saved rank.
 const PARTY_HEADER: u64 = 12;
-public const SAVE_CAPACITY: u64 = 642;
-public const READ_CAPACITY: u64 = 643;
+const PARTY_CAPACITY: u64 = 642;
+const DECK_PREFIX: u64 = 6;
+public const SAVE_CAPACITY: u64 = PARTY_CAPACITY + DECK_PREFIX + 2 * |card_list|::MAX_CARDS;
+public const READ_CAPACITY: u64 = SAVE_CAPACITY + 1;
 
 public machine party_rank(
     progress: Slot
@@ -790,14 +794,197 @@ machine valid_party(
     (!deficits || progress.guano) && progress.helper_health_missing <= limits.health && progress.helper_mana_missing <= limits.mana && |inventory|::valid_crafts(progress.crafts)
 }
 
+const MAX_DECK_HEADER: u64 = DECK_PREFIX + 2 * |card_list|::MAX_CARDS;
+// A deck stores only the ordered equipment. Rebuild ownership from saved
+// loot, shop receipts and puzzle rewards, just as the live inventory does.
+machine deck_owned(
+    progress: Slot
+) -> bool {
+    mutable bag: |inventory|::Bag;
+    bag.loot.purchases = progress.purchases;
+    bag.special_and = (progress.torches & 32) != 0;
+    bag.special_or = (progress.or_torches & 32) != 0;
+    bag.special_xor = progress.special_xor;
+    match progress.sarude >= 2 {
+        true -> |inventory|::award_sarude(@mutable bag),
+        false -> {}
+    };
+    |inventory|::shrine_rewards(
+        @mutable bag,
+        |inventory|::HexusRewards {
+            temple: progress.puzzle,
+            falls: progress.falls_puzzle,
+            chiron: progress.chiron_match.reward,
+            hall: progress.hall_puzzle,
+            lycan: progress.lycan_match.reward,
+            summit: progress.summit_puzzle,
+            robin: progress.robin_match.reward,
+            matu: progress.matu_match.reward,
+            ogre: progress.ogre_puzzle,
+            cyclops: progress.cyclops_puzzle,
+            treasure: progress.treasure_puzzle,
+            mermaid: progress.mermaid_puzzle,
+            minotaur: progress.minotaur_puzzle,
+            mummy: progress.mummy_puzzle,
+            anubis: progress.anubis_puzzle,
+            earth_golem: progress.earth_golem_puzzle,
+            forest_golem: progress.forest_golem_puzzle,
+            burch: progress.burch_match.reward,
+            tiki_golem: progress.tiki_golem_puzzle
+        }
+    );
+    transition {
+        _ -> |card_list|::valid(progress.deck, |inventory|::collection(@bag))
+    }
+}
+
+machine deck_header(
+    bytes: @[u8]
+) -> bool {
+    bytes.length >= 4 && @bytes[0..4] == "SQDK"
+}
+
 public machine save_size(
+    bytes: @[u8]
+) -> u64 {
+    transition {
+        !deck_header(bytes) -> party_size(bytes),
+        bytes.length >= DECK_PREFIX && bytes[5] == 255 - bytes[4] -> {
+            let count: u64 = bytes[4] as u64;
+            let header: u64 = DECK_PREFIX + 2 * count;
+            transition count >= |card_list|::MIN_CARDS && count <= |card_list|::MAX_CARDS && header <= bytes.length && header <= MAX_DECK_HEADER {
+                true -> {
+                    let size: u64 = party_size(@bytes[header..bytes.length]);
+                    transition {
+                        size >= 8 && size <= PARTY_CAPACITY -> header + size,
+                        _ -> 0
+                    }
+                },
+                false -> 0
+            }
+        },
+        _ -> 0
+    }
+}
+
+machine write_deck(
+    bytes: @mutable [u8],
+    deck: @|card_list|::Deck,
+    remaining: u64
+)
+    terminates by remaining
+{
+    transition remaining > 0 && remaining <= deck.ids.length && remaining <= |card_list|::MAX_CARDS {
+        true -> {
+            let offset: u64 = DECK_PREFIX + 2 * (remaining - 1);
+            match offset < MAX_DECK_HEADER && offset < bytes.length && offset + 1 < bytes.length {
+                true -> {
+                    bytes[offset] = deck.ids[remaining - 1];
+                    bytes[offset + 1] = 255 - bytes[offset];
+                },
+                false -> {}
+            };
+            transition {
+                _ -> write_deck(bytes, deck, remaining - 1)
+            }
+        },
+        false -> {}
+    }
+}
+
+public machine encode(
+    position: f32,
+    progress: Slot,
+    bytes: @mutable [u8]
+) -> u16
+    requires bytes.length >= 18
+{
+    let capacity: u64 = bytes.length;
+    let count: u64 = progress.deck.count;
+    let starter: |card_list|::Deck = |card_list|::starter();
+    transition {
+        count == 0 || (count == starter.count && count <= starter.ids.length && count <= progress.deck.ids.length && @progress.deck.ids[0..count] == @starter.ids[0..count]) ->
+            encode_party(position, progress, bytes),
+        count >= |card_list|::MIN_CARDS && count <= |card_list|::MAX_CARDS && deck_owned(progress) -> {
+            let header: u64 = DECK_PREFIX + 2 * count;
+            transition header <= MAX_DECK_HEADER && capacity >= header + 18 {
+                true -> {
+                    write_tag(bytes, "SQDK");
+                    bytes[4] = count as u8;
+                    bytes[5] = 255 - bytes[4];
+                    write_deck(bytes, @progress.deck, count);
+                    transition {
+                        _ -> encode_party(position, progress, @mutable bytes[header..capacity])
+                    }
+                },
+                false -> 0
+            }
+        },
+        _ -> 0
+    }
+}
+
+machine read_deck(
+    bytes: @[u8],
+    deck: @mutable |card_list|::Deck,
+    remaining: u64
+) -> bool
+    terminates by remaining
+{
+    transition {
+        remaining == 0 -> true,
+        remaining > 0 && remaining <= deck.ids.length && remaining <= |card_list|::MAX_CARDS -> {
+            let offset: u64 = DECK_PREFIX + 2 * (remaining - 1);
+            transition offset < MAX_DECK_HEADER && offset < bytes.length && offset + 1 < bytes.length && bytes[offset + 1] == 255 - bytes[offset] {
+                true -> {
+                    deck.ids[remaining - 1] = bytes[offset];
+                    transition {
+                        _ -> read_deck(bytes, deck, remaining - 1)
+                    }
+                },
+                false -> false
+            }
+        },
+        _ -> false
+    }
+}
+
+public machine decode(
+    bytes: @[u8],
+    widths: @[f32]
+) -> Slot {
+    transition {
+        !deck_header(bytes) -> decode_party(bytes, widths),
+        bytes.length >= DECK_PREFIX && save_size(bytes) == bytes.length -> {
+            let count: u64 = bytes[4] as u64;
+            let header: u64 = DECK_PREFIX + 2 * count;
+            transition header <= bytes.length {
+                true -> {
+                    mutable progress: Slot = decode_party(@bytes[header..bytes.length], widths);
+                    mutable deck: |card_list|::Deck;
+                    deck.count = count;
+                    let checked: bool = read_deck(bytes, @mutable deck, count);
+                    progress.deck = deck;
+                    transition {
+                        checked && !progress.unavailable && deck_owned(progress) -> progress,
+                        _ -> decode_profile(@bytes[0..0], widths)
+                    }
+                },
+                false -> decode_profile(@bytes[0..0], widths)
+            }
+        },
+        _ -> decode_profile(@bytes[0..0], widths)
+    }
+}
+
+machine party_size(
     bytes: @[u8]
 ) -> u64 {
     transition {
         bytes.length >= PARTY_HEADER && party_header(bytes) -> {
             let size: u64 = equipment_size(@bytes[PARTY_HEADER..bytes.length]);
             transition {
-                size >= 16 && size <= SAVE_CAPACITY - PARTY_HEADER -> size + PARTY_HEADER,
+                size >= 16 && size <= PARTY_CAPACITY - PARTY_HEADER -> size + PARTY_HEADER,
                 _ -> 0
             }
         },
@@ -805,7 +992,7 @@ public machine save_size(
     }
 }
 
-public machine encode(
+machine encode_party(
     position: f32,
     progress: Slot,
     bytes: @mutable [u8]
@@ -830,13 +1017,13 @@ public machine encode(
     }
 }
 
-public machine decode(
+machine decode_party(
     bytes: @[u8],
     widths: @[f32]
 ) -> Slot {
     transition {
         !party_header(bytes) -> decode_equipment(bytes, widths),
-        bytes.length >= PARTY_HEADER + 16 && save_size(bytes) == bytes.length && bytes[5] == 255 - bytes[4] && bytes[7] == 255 - bytes[6] && valid_quantity(bytes, 8) -> {
+        bytes.length >= PARTY_HEADER + 16 && party_size(bytes) == bytes.length && bytes[5] == 255 - bytes[4] && bytes[7] == 255 - bytes[6] && valid_quantity(bytes, 8) -> {
             mutable progress: Slot = decode_equipment(@bytes[PARTY_HEADER..bytes.length], widths);
             progress.helper_health_missing = bytes[4] as u16;
             progress.helper_mana_missing = bytes[6] as u16;
@@ -880,7 +1067,7 @@ machine equipment_size(
         bytes.length >= EQUIPMENT_HEADER && equipment_header(bytes) -> {
             let size: u64 = inventory_size(@bytes[EQUIPMENT_HEADER..bytes.length]);
             transition {
-                size >= 112 && size <= SAVE_CAPACITY - PARTY_HEADER - EQUIPMENT_HEADER -> size + EQUIPMENT_HEADER,
+                size >= 112 && size <= PARTY_CAPACITY - PARTY_HEADER - EQUIPMENT_HEADER -> size + EQUIPMENT_HEADER,
                 _ -> 0
             }
         },
@@ -5136,6 +5323,7 @@ machine decode_profile(
                         troll: (result_flags & 32) != 0,
                         explained: (result_flags & 64) != 0,
                         guano: (result_flags & 128) != 0,
+                        deck: |card_list|::starter(),
                         helper_health_missing: 0,
                         helper_mana_missing: 0,
                         pocket: guard & 31,
@@ -5443,6 +5631,7 @@ machine decode_profile(
                         troll: false,
                         explained: false,
                         guano: false,
+                        deck: |card_list|::starter(),
                         helper_health_missing: 0,
                         helper_mana_missing: 0,
                         pocket: 0,
@@ -5689,6 +5878,7 @@ machine decode_profile(
                 troll: false,
                 explained: false,
                 guano: false,
+                deck: |card_list|::starter(),
                 helper_health_missing: 0,
                 helper_mana_missing: 0,
                 pocket: 0,
