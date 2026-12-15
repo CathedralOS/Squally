@@ -355,6 +355,8 @@ public data Slot [copy] {
     fields_stone: u8;
     warp_origin: u64;
     lake_chest: u16;
+    inn_chest: u16;
+    dog: bool;
     gallery_chest: u16;
     lycan_gift: u8;
     lycan_loot: u8;
@@ -673,7 +675,57 @@ machine valid_ruins_layer(
     }
 }
 
+const DOG_RESCUED: u16 = 8192;
+const INN_CHEST_MASK: u16 = 8191;
+
+// An inn reward can precede the wind spell or follow a visit to the mines.
+// Keep the original, variable-length record intact behind the reward header.
+public machine save_size(
+    bytes: @[u8]
+) -> u64 {
+    transition {
+        bytes.length >= 12 && @bytes[0..4] == "SQIR" -> {
+            let size: u64 = record_size(@bytes[8..12]);
+            transition {
+                size >= 134 && size <= 476 -> size + 8,
+                _ -> 0
+            }
+        },
+        bytes.length >= 4 -> record_size(@bytes[0..4]),
+        _ -> 0
+    }
+}
+
 public machine encode(
+    position: f32,
+    progress: Slot,
+    bytes: @mutable [u8]
+) -> u16
+    requires bytes.length >= 18
+{
+    transition {
+        !progress.dog && progress.inn_chest == 0 -> encode_profile(position, progress, bytes),
+        bytes.length >= 142 && progress.elriel_rescued && (progress.inn_chest == 0 || |chest_pool|::valid(progress.inn_chest)) -> {
+            let capacity: u64 = bytes.length;
+            let x: u16 = encode_profile(position, progress, @mutable bytes[8..capacity]);
+            let rewards: u16 = progress.inn_chest | match progress.dog {
+                true -> DOG_RESCUED,
+                false -> 0
+            };
+            write_tag(bytes, "SQIR");
+            bytes[4] = (rewards % 256) as u8;
+            bytes[5] = (rewards / 256) as u8;
+            bytes[6] = 255 - bytes[4];
+            bytes[7] = 255 - bytes[5];
+            transition {
+                _ -> x
+            }
+        },
+        _ -> 0
+    }
+}
+
+machine encode_profile(
     position: f32,
     progress: Slot,
     bytes: @mutable [u8]
@@ -4376,6 +4428,30 @@ public machine decode(
     bytes: @[u8],
     widths: @[f32]
 ) -> Slot {
+    transition {
+        bytes.length >= 142 && @bytes[0..4] == "SQIR" -> {
+            mutable slot: Slot = decode_profile(@bytes[8..bytes.length], widths);
+            let rewards: u16 = (bytes[4] as u16) | ((bytes[5] as u16) * 256);
+            let chest: u16 = rewards & INN_CHEST_MASK;
+            transition {
+                slot.elriel_rescued && !slot.unavailable && bytes[6] == 255 - bytes[4] && bytes[7] == 255 - bytes[5] && rewards > 0 && rewards <= (DOG_RESCUED | INN_CHEST_MASK) && (chest == 0 || |chest_pool|::valid(chest)) -> {
+                    slot.dog = (rewards & DOG_RESCUED) != 0;
+                    slot.inn_chest = chest;
+                    transition {
+                        _ -> slot
+                    }
+                },
+                _ -> decode_profile(@bytes[0..0], widths)
+            }
+        },
+        _ -> decode_profile(bytes, widths)
+    }
+}
+
+machine decode_profile(
+    bytes: @[u8],
+    widths: @[f32]
+) -> Slot {
     transition bytes.length >= 8 && valid_header(bytes) && bytes[6] == 255 - bytes[4] && bytes[7] == 255 - bytes[5] {
         true -> {
             let x: u16 = (bytes[4] as u16) | ((bytes[5] as u16) * 256);
@@ -4711,6 +4787,8 @@ public machine decode(
                             false -> 0
                         },
                         lake_chest: lake_reward(bytes),
+                        inn_chest: 0,
+                        dog: false,
                         gallery_chest: match bytes.length >= 108 {
                             true -> gallery_mask(bytes),
                             false -> 0
@@ -4995,6 +5073,8 @@ public machine decode(
                         fields_stone: 0,
                         warp_origin: 0,
                         lake_chest: 0,
+                        inn_chest: 0,
+                        dog: false,
                         gallery_chest: 0,
                         lycan_gift: 0,
                         lycan_loot: 0,
@@ -5232,6 +5312,8 @@ public machine decode(
                 fields_stone: 0,
                 warp_origin: 0,
                 lake_chest: 0,
+                inn_chest: 0,
+                dog: false,
                 gallery_chest: 0,
                 lycan_gift: 0,
                 lycan_loot: 0,
