@@ -1,3 +1,7 @@
+use src/Scenes/Platformer/Inventory/EquipmentInventory.omg as equipment;
+use src/Scenes/Platformer/Components/Entities/Squally/Visual/SquallyEquipmentVisualBehavior.omg as equipment_visuals;
+use src/Resources/InventoryResources.omg as inventory_art;
+use src/Menus/Inventory/InventoryMenu.omg as inventory_menu;
 use src/Menus/Crafting/CraftingMenuBase.omg as crafting_menu;
 use src/Resources/CraftingResources.omg as crafting_art;
 use src/Scenes/Platformer/Components/Entities/Dialogue/EntityDialogueBehavior.omg as interaction;
@@ -215,7 +219,7 @@ data Game {
     crafting: |crafting_menu|::State;
     shop_art: |shop_resources|::Art;
     purchases: |shop|::Purchases;
-    purchase_pending: bool;
+    inventory_pending: bool;
     gauntlet_art: |gauntlet_resources|::Art;
     gauntlet_panels: |gauntlet_controls|::Panels;
     warp: |tornado|::State;
@@ -250,8 +254,9 @@ data Game {
     save_failed: bool;
     playing: bool;
     dock_links: |map_link|::DockLinks;
-    show_rewards: bool;
-    chest_page: bool;
+    inventory_menu: |inventory_menu|::State;
+    inventory_art: |inventory_art|::Art;
+    equipment_art: |equipment_visuals|::Art;
     swim: |water_spell|::State;
     potion: |quick|::State;
     potion_target: u64;
@@ -367,6 +372,8 @@ machine launch(
                 8,
             !|shop_resources|::load(@mutable game.resources, @mutable game.shop_art, @mutable game.sprites, @mutable game.pool[..]) -> 9,
             !|crafting_art|::load(@mutable game.resources, @mutable game.crafting_art, @mutable game.sprites, @mutable game.pool[..]) -> 10,
+            !|equipment_visuals|::load(@mutable game.resources.canvas, @mutable game.equipment_art, @mutable game.sprites, @mutable game.pool[..]) -> 11,
+            !|inventory_art|::load(@mutable game.resources, @mutable game.inventory_art, @mutable game.sprites, @mutable game.pool[..]) -> 12,
             _ -> load_map(game, 0)
         }
     }
@@ -835,6 +842,7 @@ machine launch(
                             mines_ridge: false,
                             tiger: false,
                             dog: false,
+                            equipment: |equipment|::empty(),
                             crafts: |inventory|::empty_crafts(),
                             purchases: |shop|::empty(),
                             drammol_stone: false,
@@ -1003,6 +1011,7 @@ machine launch(
         progress.tiger = game.zones[|sea|::MINES_TOWN].animal.rescued;
         progress.purchases = game.purchases;
         progress.crafts = game.zones[4].rewards.crafts;
+        progress.equipment = game.zones[4].rewards.equipment;
         progress.dog = game.zones[|zones|::EF_INN_UPSTAIRS].animal.rescued;
         progress.drammol_stone = game.zones[|sea|::MINES_TOWN].life.checkpoint == 1;
         progress.raccoon = game.zones[|sea|::MINES_2_3].animal.rescued;
@@ -1183,12 +1192,12 @@ machine launch(
         progress.cavern_iou = (game.zones[18].coins.taken & 1) != 0;
         progress.quick = game.potion.unlocked;
         progress.hp = match dead || game.zones[current].battle.active {
-            true -> |stats|::health(game.zones[current].life.rank),
+            true -> |equipment|::limits(progress.equipment, game.zones[current].life.rank).health,
             false -> game.zones[zone].life.health
         };
         progress.mp = match {
             fallen -> game.zones[current].life.mana,
-            dead || game.zones[current].battle.active -> |stats|::mana(game.zones[current].life.rank),
+            dead || game.zones[current].battle.active -> |equipment|::limits(progress.equipment, game.zones[current].life.rank).mana,
             _ -> game.zones[current].life.mana
         };
         progress.hippo = game.zones[|sea|::ZONE_1_0].animal.rescued;
@@ -1425,6 +1434,49 @@ machine launch(
             event && |gui|::windows_message_window(@game.message) != game.window -> blocks? pump(game),
             event && kind == 16 -> blocks? finish(game, 0),
             event && kind == 256 && key == 27 && (game.message.words[3] & 1073741824) != 0 -> blocks? pump(game),
+            event && game.playing && game.inventory_menu.open && (kind == 256 || kind == 257 || kind == 273 || kind == 512 || kind == 514 || kind == 522) -> {
+                let changed: bool = match {
+                    kind == 256 && (game.message.words[3] & 1073741824) == 0 ->
+                        |inventory_menu|::input(@mutable game.inventory_menu, @mutable game.zones[4].rewards, key),
+                    kind == 522 ->
+                        |inventory_menu|::input(
+                            @mutable game.inventory_menu,
+                            @mutable game.zones[4].rewards,
+                            match (key & 2147483648) != 0 {
+                                true -> 40,
+                                false -> 38
+                            }
+                        ),
+                    kind == 514 ->
+                        |inventory_menu|::pointer(
+                            @mutable game.inventory_menu,
+                            @mutable game.zones[4].rewards,
+                            game.message.words[3] & 65535,
+                            (game.message.words[3] / 65536) & 65535
+                        ),
+                    _ -> false
+                };
+                match changed {
+                    true -> {
+                        let zone: u64 = zone_index(game.zone);
+                        apply_equipment(game, zone);
+                        game.inventory_pending = true;
+                        update_actor(game, 0.0);
+                    },
+                    false -> {}
+                };
+                transition {
+                    _ -> blocks? pump(game)
+                }
+            },
+            event && game.playing && kind == 256 && key == 73 && (game.message.words[3] & 1073741824) == 0 && !game.crafting.open && !game.warp.open && !game.potion.open && !game.swim.editing && game.pursuit.page == 0 && !|shop|::busy(@game.zones[zone_index(game.zone)].shop) && free(@game.zones[zone_index(game.zone)]) -> {
+                let zone: u64 = zone_index(game.zone);
+                |inventory_menu|::show(@mutable game.inventory_menu, @game.zones[4].rewards);
+                stop_movement(game, zone);
+                transition {
+                    _ -> blocks? pump(game)
+                }
+            },
             event && game.playing && game.crafting.open && (kind == 256 || kind == 257 || kind == 273 || kind == 512 || kind == 514 || kind == 522) -> {
                 match {
                     kind == 522 ->
@@ -1608,7 +1660,7 @@ machine launch(
                     _ -> blocks? pump(game)
                 }
             },
-            event && game.playing && kind == 514 && (key & 4) == 0 && game.zones[zone_index(game.zone)].shop.count > 0 && !game.show_rewards && free(@game.zones[zone_index(game.zone)]) -> {
+            event && game.playing && kind == 514 && (key & 4) == 0 && game.zones[zone_index(game.zone)].shop.count > 0 && !game.inventory_menu.open && free(@game.zones[zone_index(game.zone)]) -> {
                 shop_click(game);
                 transition {
                     _ -> blocks? pump(game)
@@ -1655,19 +1707,6 @@ machine launch(
                     _ -> blocks? pump(game)
                 }
             },
-            event && game.playing && game.show_rewards && kind == 256 && (key == 37 || key == 39) && !game.zones[zone_index(game.zone)].battle.active -> {
-                game.chest_page = key == 39;
-                transition {
-                    _ -> blocks? pump(game)
-                }
-            },
-            event && game.playing && key == 73 && !game.zones[zone_index(game.zone)].battle.open && (kind == 256 || kind == 257) -> {
-                game.show_rewards = kind == 256;
-                game.chest_page = false;
-                transition {
-                    _ -> blocks? pump(game)
-                }
-            },
             event && game.playing && (kind == 256 || kind == 257) -> {
                 game.zones[zone_index(game.zone)].seed = game.last_ms;
                 game.zones[39].ram.collected = |profiles|::wheels(
@@ -1706,7 +1745,6 @@ machine launch(
             event && !game.playing && kind >= 512 && kind <= 514 -> blocks? pointer(game, kind),
             event && kind == 256 && (key == 13 || key == 32) && !game.selecting -> blocks? navigate(game, true),
             event && kind == 8 -> {
-                game.show_rewards = false;
                 let zone: u64 = zone_index(game.zone);
                 game.zones[zone].left = false;
                 game.zones[zone].right = false;
@@ -2070,7 +2108,7 @@ machine launch(
         game.zones[10].cell.pending = false;
         game.zones[10].battle.pending = false;
         game.zones[10].warning.pending = false;
-        game.show_rewards = false;
+        game.inventory_menu.open = false;
         game.zones[11].unlock_pending = false;
         game.zones[4].unlock_pending = false;
         |inventory|::restore(@mutable game.zones[4].rewards, game.slots[profile].sarude >= 2);
@@ -2516,7 +2554,8 @@ machine launch(
         game.purchases = slot.purchases;
         game.crafting.open = false;
         game.zones[4].rewards.crafts = slot.crafts;
-        game.purchase_pending = false;
+        game.zones[4].rewards.equipment = slot.equipment;
+        game.inventory_pending = false;
         |shop|::cancel(@mutable game.zones[|zones|::EF_ALCH].shop);
         |shop|::cancel(@mutable game.zones[|zones|::EF_SMITH].shop);
         let sources: |inventory|::ForestLoot = |inventory|::ForestLoot {
@@ -2687,6 +2726,7 @@ machine launch(
             true -> slot.mp,
             false -> game.zones[zone].life.mana
         };
+        apply_equipment(game, zone);
         game.playing = true;
         game.actors[zone].clip = 0;
         game.actors[zone].elapsed = 0.0;
@@ -2843,7 +2883,7 @@ machine launch(
                     false -> {}
                 };
                 game.zones[13].greeting.completed = game.zones[13].greeting.completed || (game.zones[31].greeting.pending && !game.zones[15].greeting.completed);
-                transition game.playing && (game.purchase_pending || game.potion.pending || game.zones[zone_index(game.zone)].life.pending || game.zones[4].greeting.pending
+                transition game.playing && (game.inventory_pending || game.potion.pending || game.zones[zone_index(game.zone)].life.pending || game.zones[4].greeting.pending
                         || game.zones[5].greeting.pending || game.zones[6].challenge.pending || game.zones[7].challenge.pending || game.zones[8].challenge.pending
                         || game.zones[9].challenge.pending || game.zones[33].challenge.pending || game.zones[34].challenge.pending || game.zones[28].challenge.pending
                         || game.zones[26].challenge.pending || game.zones[|sea|::ZONE_1_2_A].challenge.pending || game.zones[23].challenge.pending
@@ -2898,7 +2938,7 @@ machine launch(
                         || game.zones[3].pocket.pending) {
                     true -> {
                         let saved: bool = blocks? save(game);
-                        game.purchase_pending = false;
+                        game.inventory_pending = false;
                         game.potion.pending = false;
                         game.zones[zone_index(game.zone)].life.pending = false;
                         game.zones[4].greeting.pending = false;
@@ -3373,6 +3413,11 @@ machine render_screen(
         },
         game.playing -> {
             |forest|::render(@game.zones[zone_index(game.zone)], @mutable game.pixels[..], @game.sprites, @game.pool[..]);
+            // The smithy displays merchandise and prices across the top shelf.
+            let objective_y: i32 = match game.zone == |zones|::EF_SMITH {
+                true -> 300,
+                false -> 16
+            };
             potion_hud(game);
             swim_hint(game);
             pocket_hint(game);
@@ -3387,20 +3432,29 @@ machine render_screen(
                             true -> game.crafting_art.smithing_hint,
                             false -> game.crafting_art.hint
                         },
-                        376,
+                        prompt_x(game.zone),
                         36
                     ),
                 false -> {}
             };
             robin_speech(game);
             wind_hint(game);
-            match game.zone == |sea|::ZONE_1_3 && !game.potion.open && !game.warp.open && !game.swim.editing && !game.show_rewards && rail_hint(@game.zones[|sea|::ZONE_1_3]) {
+            match game.zone == |sea|::ZONE_1_3 && !game.potion.open && !game.warp.open && !game.swim.editing && !game.inventory_menu.open && rail_hint(@game.zones[|sea|::ZONE_1_3]) {
                 true -> |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[|sea|::ZONE_1_3].rails.hint, 376, 88),
                 false -> {}
             };
             warp_hud(game);
             transition {
                 game.warp.open -> {},
+                game.inventory_menu.open ->
+                    |inventory_art|::draw(
+                        @game.inventory_art,
+                        @game.inventory_menu,
+                        @game.zones[4].rewards,
+                        @mutable game.pixels[..],
+                        @game.sprites,
+                        @game.pool[..]
+                    ),
                 game.crafting.open ->
                     |crafting_art|::draw(@game.crafting_art, @game.crafting, @game.zones[4].rewards, @mutable game.pixels[..], @game.sprites, @game.pool[..]),
                 game.zones[zone_index(game.zone)].table.offering -> {
@@ -3502,38 +3556,6 @@ machine render_screen(
                 game.zone == 22 && game.zones[22].addition.editing -> {},
                 game.zone == 10 && (game.zones[10].warning.phase == 3 || game.zones[10].cell.editing) -> {},
                 game.zones[zone_index(game.zone)].puzzle.page != 0 || game.zones[zone_index(game.zone)].greeting.page != 0 || game.zones[zone_index(game.zone)].arrival.speaking || game.zones[zone_index(game.zone)].passage.navigation.business.speaking || game.zones[zone_index(game.zone)].guard.speaking -> {},
-                game.show_rewards && game.chest_page && !game.zones[zone_index(game.zone)].battle.active && !game.zones[zone_index(game.zone)].corridor.open -> {
-                    wallet(game);
-                    gift_panel(game);
-                    logic_rewards(game);
-                    |pocket|::materials(@game.zones[28].pocket, true, @mutable game.pixels[..], @game.sprites, @game.pool[..]);
-                    |treasure|::rewards(@game.zones[18].chest, 248, 54, @mutable game.pixels[..], @game.sprites, @game.pool[..]);
-                    |treasure|::rewards(@game.zones[19].chest, 602, 54, @mutable game.pixels[..], @game.sprites, @game.pool[..]);
-                    |treasure|::rewards(@game.zones[22].chest, 248, 180, @mutable game.pixels[..], @game.sprites, @game.pool[..]);
-                    |treasure|::rewards(@game.zones[28].chest, 602, 180, @mutable game.pixels[..], @game.sprites, @game.pool[..]);
-                    |treasure|::rewards(@game.zones[42].chest, 16, 440, @mutable game.pixels[..], @game.sprites, @game.pool[..]);
-                    |treasure|::rewards(@game.zones[41].chest, 16, 354, @mutable game.pixels[..], @game.sprites, @game.pool[..]);
-                    |treasure|::rewards(@game.zones[40].chest, 16, 268, @mutable game.pixels[..], @game.sprites, @game.pool[..]);
-                    |treasure|::rewards(@game.zones[36].chest, 602, 420, @mutable game.pixels[..], @game.sprites, @game.pool[..]);
-                    |treasure|::rewards(@game.zones[|zones|::EF_INN_UPSTAIRS].chest, 602, 300, @mutable game.pixels[..], @game.sprites, @game.pool[..]);
-                    |treasure|::ridge_rewards(@game.zones[21].chest, 306, @mutable game.pixels[..], @game.sprites, @game.pool[..]);
-                },
-                game.show_rewards && |inventory|::contains (@game.zones[4].rewards, game.zones[4].rewards.mov, 2) && !game.zones[zone_index(game.zone)].battle.active && !game.zones[zone_index(game.zone)].corridor.open -> {
-                    let i: u64 = match game.zones[|sea|::MAGES_GUILD].passage.prison.item_presented {
-                        true -> 1,
-                        false -> 0
-                    };
-                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[5].reward_panels[i], 602, 16);
-                    |pocket|::rewards(@game.zones[3].pocket, @mutable game.pixels[..], @game.sprites, @game.pool[..]);
-                    |pocket|::materials(@game.zones[21].pocket, false, @mutable game.pixels[..], @game.sprites, @game.pool[..]);
-                    wallet(game);
-                    party_rewards(game, 20, 248);
-                    party_rewards(game, 18, 602);
-                    |treasure|::rewards(@game.zones[18].chest, 248, 298, @mutable game.pixels[..], @game.sprites, @game.pool[..]);
-                    |treasure|::rewards(@game.zones[19].chest, 602, 298, @mutable game.pixels[..], @game.sprites, @game.pool[..]);
-                    |treasure|::rewards(@game.zones[22].chest, 602, 420, @mutable game.pixels[..], @game.sprites, @game.pool[..]);
-                    |treasure|::ridge_rewards(@game.zones[21].chest, 420, @mutable game.pixels[..], @game.sprites, @game.pool[..]);
-                },
                 game.zone == 28 && game.zones[28].lycan.notice > 0.0 -> gift_panel(game),
                 game.zone == 28 && game.zones[28].pocket.notice > 0.0 ->
                     |pocket|::materials(@game.zones[28].pocket, false, @mutable game.pixels[..], @game.sprites, @game.pool[..]),
@@ -3616,41 +3638,55 @@ machine render_screen(
                 game.zone == 15 && game.zones[15].spellbook.notice > 0.0 ->
                     |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[15].spellbook.panels[7], 602, 16),
                 game.zones[43].sail.visit_queen_requested && !game.zones[15].greeting.completed ->
-                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[43].sail.visit_queen, 602, 16),
+                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[43].sail.visit_queen, 602, objective_y),
                 game.zone == 15 && game.zones[15].return_to_queen_again.notice > 0.0 ->
                     |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[15].return_to_queen_again.reward, 88, 18),
                 game.zones[|sea|::HOME_APHRODITE].aphrodite.page != 0 -> {},
                 |curse|::busy(@game.zones[|sea|::TOWN_WELL].curse) || |mirror|::busy(@game.zones[|sea|::ZONE_2_7].mirror) || game.zones[|sea|::ZONE_2_7].zeus.page != 0 || (game.zone == |sea|::ZONE_2_7 && (game.zones[|sea|::ZONE_2_7].mirror.notice > 0.0 || game.zones[|sea|::ZONE_2_7].zeus.notice > 0.0)) -> {},
                 game.zones[zone_index(game.zone)].horus.page != 0 || game.zones[zone_index(game.zone)].cure.page != 0 || game.zones[zone_index(game.zone)].raise_bridge.page != 0 -> {},
                 game.zones[|sea|::ZONE_3_8].osiris.completed && !game.zones[zone_index(game.zone)].battle.active && !game.zones[zone_index(game.zone)].corridor.open ->
-                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[|sea|::ZONE_3_8].osiris.objective, 602, 16),
+                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[|sea|::ZONE_3_8].osiris.objective, 602, objective_y),
                 game.zones[|sea|::MINES_1_1].olive.completed && !game.zones[zone_index(game.zone)].battle.active && !game.zones[zone_index(game.zone)].corridor.open ->
-                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[|sea|::MINES_1_1].olive.objective, 602, 16),
+                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[|sea|::MINES_1_1].olive.objective, 602, objective_y),
                 game.zones[|sea|::ZONE_3_2].horus.completed && !game.zones[zone_index(game.zone)].battle.active && !game.zones[zone_index(game.zone)].corridor.open ->
-                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[|sea|::ZONE_3_2].horus.objective, 602, 16),
+                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[|sea|::ZONE_3_2].horus.objective, 602, objective_y),
                 game.zones[|sea|::ZONE_3_0].raise_bridge.raised && !game.zones[zone_index(game.zone)].battle.active && !game.zones[zone_index(game.zone)].corridor.open ->
-                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[|sea|::ZONE_3_0].raise_bridge.objective, 602, 16),
+                    |hacking|::draw(
+                        @mutable game.pixels[..],
+                        @game.sprites,
+                        @game.pool[..],
+                        game.zones[|sea|::ZONE_3_0].raise_bridge.objective,
+                        602,
+                        objective_y
+                    ),
                 game.zones[|sea|::HOME_HERA].cure.completed && !game.zones[zone_index(game.zone)].battle.active && !game.zones[zone_index(game.zone)].corridor.open ->
-                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[|sea|::HOME_HERA].cure.cross_bridge, 602, 16),
+                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[|sea|::HOME_HERA].cure.cross_bridge, 602, objective_y),
                 cured_residents(game) == |cure|::ALL && !game.zones[zone_index(game.zone)].battle.active && !game.zones[zone_index(game.zone)].corridor.open ->
-                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[|sea|::HOME_HERA].cure.return_to_hera, 602, 16),
+                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[|sea|::HOME_HERA].cure.return_to_hera, 602, objective_y),
                 game.zones[|sea|::ZONE_2_7].mirror.opened && !game.zones[zone_index(game.zone)].battle.active && !game.zones[zone_index(game.zone)].corridor.open ->
-                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[|sea|::ZONE_2_7].mirror.objective, 602, 16),
+                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[|sea|::ZONE_2_7].mirror.objective, 602, objective_y),
                 game.zones[|sea|::TOWN_WELL].curse.completed && !game.zones[zone_index(game.zone)].battle.active && !game.zones[zone_index(game.zone)].corridor.open ->
-                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[|sea|::TOWN_WELL].curse.objective, 602, 16),
+                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[|sea|::TOWN_WELL].curse.objective, 602, objective_y),
                 game.zone == |sea|::ATHENS && game.zones[|sea|::ATHENS].hera_notice > 0.0 ->
-                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[|sea|::HOME_HERA].hera.reward, 602, 16),
+                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[|sea|::HOME_HERA].hera.reward, 602, objective_y),
                 game.zones[|sea|::HOME_HERA].hera.page != 0 -> {},
                 game.zone == |sea|::HOME_HERA && game.zones[|sea|::HOME_HERA].hera_notice > 0.0 ->
-                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[|sea|::HOME_HERA].hera.reward, 602, 16),
+                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[|sea|::HOME_HERA].hera.reward, 602, objective_y),
                 game.zones[|sea|::HOME_HERA].hera.completed && !game.zones[zone_index(game.zone)].battle.active && !game.zones[zone_index(game.zone)].corridor.open ->
-                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[|sea|::HOME_HERA].hera.objective, 602, 16),
+                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[|sea|::HOME_HERA].hera.objective, 602, objective_y),
                 game.zones[|sea|::ATHENS].athens.completed && !game.zones[zone_index(game.zone)].battle.active && !game.zones[zone_index(game.zone)].corridor.open ->
-                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[|sea|::ATHENS].athens.objective, 602, 16),
+                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[|sea|::ATHENS].athens.objective, 602, objective_y),
                 game.zones[|sea|::ZONE_1_4].holy_book && !game.zones[zone_index(game.zone)].battle.active && !game.zones[zone_index(game.zone)].corridor.open ->
-                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[|sea|::ZONE_1_4].cleopatra.objective, 602, 16),
+                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[|sea|::ZONE_1_4].cleopatra.objective, 602, objective_y),
                 game.zones[|sea|::HOME_APHRODITE].aphrodite.completed && !game.zones[zone_index(game.zone)].battle.active && !game.zones[zone_index(game.zone)].corridor.open ->
-                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[|sea|::HOME_APHRODITE].aphrodite.objective, 602, 16),
+                    |hacking|::draw(
+                        @mutable game.pixels[..],
+                        @game.sprites,
+                        @game.pool[..],
+                        game.zones[|sea|::HOME_APHRODITE].aphrodite.objective,
+                        602,
+                        objective_y
+                    ),
                 game.zones[38].formation.loot != 0 && !game.zones[zone_index(game.zone)].battle.active && !game.zones[zone_index(game.zone)].corridor.open ->
                     |hacking|::draw(
                         @mutable game.pixels[..],
@@ -3661,7 +3697,7 @@ machine render_screen(
                             false -> game.zones[15].return_to_queen_again.return_objective
                         },
                         602,
-                        16
+                        objective_y
                     ),
                 game.zones[39].ram.started && !game.zones[zone_index(game.zone)].battle.active && !game.zones[zone_index(game.zone)].corridor.open ->
                     |hacking|::draw(
@@ -3670,43 +3706,43 @@ machine render_screen(
                         @game.pool[..],
                         game.zones[39].ram.images[match game.zones[39].ram.installed == 3 { true -> 6, false -> 5 }],
                         602,
-                        16
+                        objective_y
                     ),
                 game.zones[38].greeting.completed && !game.zones[zone_index(game.zone)].battle.active && !game.zones[zone_index(game.zone)].corridor.open ->
-                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[38].greeting.images[5], 602, 16),
+                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[38].greeting.images[5], 602, objective_y),
                 game.zones[15].spellbook.acquired && !game.zones[zone_index(game.zone)].battle.active && !game.zones[zone_index(game.zone)].corridor.open ->
-                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[15].spellbook.panels[6], 602, 16),
+                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[15].spellbook.panels[6], 602, objective_y),
                 game.zones[15].audience.hat != 0 -> {},
                 game.zones[30].rescue.completed && !game.zones[zone_index(game.zone)].battle.active && !game.zones[zone_index(game.zone)].corridor.open ->
-                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[30].next_objective, 602, 16),
+                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[30].next_objective, 602, objective_y),
                 game.zones[15].greeting.completed && !game.zones[zone_index(game.zone)].battle.active && !game.zones[zone_index(game.zone)].corridor.open ->
-                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[15].greeting.images[7], 602, 16),
+                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[15].greeting.images[7], 602, objective_y),
                 (game.zones[13].greeting.completed || game.zones[16].greeting.completed) && !game.zones[zone_index(game.zone)].battle.active && !game.zones[zone_index(game.zone)].corridor.open ->
-                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[13].greeting.images[3], 602, 16),
+                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[13].greeting.images[3], 602, objective_y),
                 game.zones[11].arrival.completed && !game.zones[zone_index(game.zone)].battle.active && !game.zones[zone_index(game.zone)].corridor.open ->
-                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[11].arrival.objective, 602, 16),
+                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[11].arrival.objective, 602, objective_y),
                 game.zones[11].visited && !game.zones[zone_index(game.zone)].battle.active && !game.zones[zone_index(game.zone)].corridor.open ->
-                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[11].next_objective, 602, 16),
+                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[11].next_objective, 602, objective_y),
                 game.zones[10].cell.explained && !game.zones[zone_index(game.zone)].battle.active && !game.zones[zone_index(game.zone)].corridor.open -> {
                     let goal: u64 = match game.zones[10].cell.joined {
                         true -> 10,
                         false -> 9
                     };
-                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[10].cell.images[goal], 602, 16);
+                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[10].cell.images[goal], 602, objective_y);
                 },
                 game.zones[5].table.result >= 2 && !game.zones[zone_index(game.zone)].battle.active && !game.zones[zone_index(game.zone)].corridor.open ->
-                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[5].table.images[111], 602, 16),
+                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[5].table.images[111], 602, objective_y),
                 game.zones[9].challenge.won && game.zone >= 6 ->
                     |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[9].next_objective, 16, 78),
                 game.zones[9].challenge.won && !game.zones[zone_index(game.zone)].battle.active && !game.zones[zone_index(game.zone)].corridor.open ->
-                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[9].next_objective, 602, 16),
+                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[9].next_objective, 602, objective_y),
                 // Keep the ceiling path clear for the inverted mage in the first room.
                 game.zone >= 6 && game.zones[5].greeting.completed ->
                     |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[5].greeting.images[10], 16, 78),
                 game.zones[5].greeting.completed && !game.zones[zone_index(game.zone)].battle.active && !game.zones[zone_index(game.zone)].corridor.open ->
-                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[5].greeting.images[10], 602, 16),
+                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[5].greeting.images[10], 602, objective_y),
                 game.zones[4].greeting.completed && !game.zones[zone_index(game.zone)].battle.active && !game.zones[zone_index(game.zone)].corridor.open ->
-                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[4].greeting.images[4], 602, 16),
+                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[4].greeting.images[4], 602, objective_y),
                 _ -> {}
             }
         },
@@ -3716,25 +3752,6 @@ machine render_screen(
         _ -> {
             |renderer|::render(@mutable game.pixels[..], size, @game.title.scene, @game.sprites, @game.pool[..], lens);
         }
-    }
-}
-
-machine logic_rewards(
-    game: @mutable Game
-)
-    terminates?
-{
-    match game.zones[4].rewards.special_xor {
-        true -> |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[|sea|::MINES_2_0].puzzle.hints[7], 16, 288),
-        false -> {}
-    };
-    match game.zones[4].rewards.special_or {
-        true -> |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[|sea|::ZONE_2_1].puzzle.hints[7], 16, 244),
-        false -> {}
-    };
-    transition {
-        game.zones[4].rewards.special_and -> |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[34].puzzle.hints[7], 16, 200),
-        _ -> {}
     }
 }
 
@@ -3775,7 +3792,7 @@ machine near_crafting_station(
 ) -> bool {
     let zone: u64 = zone_index(game.zone);
     let smithing: bool = zone == |zones|::EF_SMITH;
-    (zone == |zones|::EF_ALCH || smithing) && !game.crafting.open && !game.show_rewards && !game.warp.open && !game.potion.open && !game.swim.editing
+    (zone == |zones|::EF_ALCH || smithing) && !game.crafting.open && !game.inventory_menu.open && !game.warp.open && !game.potion.open && !game.swim.editing
         && !|shop|::busy(@game.zones[zone].shop) && free(@game.zones[zone]) && |nodes|::valid(@game.zones[zone].scene, game.zones[zone].station.icon)
         && |interaction|::near(
         game.zones[zone].station.x,
@@ -3793,18 +3810,24 @@ machine near_crafting_station(
     )
 }
 
+machine prompt_x(
+    zone: u64
+) -> i32 {
+    match zone == |zones|::EF_SMITH {
+        true -> 84,
+        false -> 376
+    }
+}
+
 machine keeper_hint(
     game: @mutable Game
 )
     terminates?
 {
     let zone: u64 = zone_index(game.zone);
-    transition !game.show_rewards && !game.warp.open && !game.potion.open && !game.swim.editing && !|shop|::busy(@game.zones[zone].shop) && |keeper|::near(
-            @game.zones[zone].shopkeeper,
-            game.zones[zone].position.x,
-            game.zones[zone].position.y
-        ) && free(@game.zones[zone]) {
-        true -> |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[zone].shopkeeper.hint, 376, 36),
+    transition !game.inventory_menu.open && !game.warp.open && !game.potion.open && !game.swim.editing && !|shop|::busy(@game.zones[zone].shop)
+            && |keeper|::near(@game.zones[zone].shopkeeper, game.zones[zone].position.x, game.zones[zone].position.y) && free(@game.zones[zone]) {
+        true -> |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[zone].shopkeeper.hint, prompt_x(zone), 36),
         false -> {}
     }
 }
@@ -3819,7 +3842,7 @@ machine pocket_hint(
         true -> 76,
         false -> 36
     };
-    transition game.zones[zone].pocket.generic && !|shop|::busy(@game.zones[zone].shop) && !game.swim.editing && !game.potion.open && !game.show_rewards
+    transition game.zones[zone].pocket.generic && !|shop|::busy(@game.zones[zone].shop) && !game.swim.editing && !game.potion.open && !game.inventory_menu.open
             && free(@game.zones[zone]) {
         true -> |pocket|::prompt(@game.zones[zone].pocket, game.zones[zone].position.x, y, @mutable game.pixels[..], @game.sprites, @game.pool[..]),
         false -> {}
@@ -3888,7 +3911,7 @@ machine warp_hud(
             };
             |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[32].shrine_gate.panels[page], 240, 182);
         },
-        warp_available(game) && !game.show_rewards -> {
+        warp_available(game) && !game.inventory_menu.open -> {
             let frame: u64 = match game.warp.hovered {
                 true -> 1,
                 false -> 0
@@ -3920,7 +3943,7 @@ machine wind_hint(
     terminates?
 {
     let zone: u64 = zone_index(game.zone);
-    transition game.zones[15].spellbook.acquired && game.zones[zone].wind.count > 0 && !game.swim.editing && !game.potion.open && !game.show_rewards
+    transition game.zones[15].spellbook.acquired && game.zones[zone].wind.count > 0 && !game.swim.editing && !game.potion.open && !game.inventory_menu.open
             && free(@game.zones[zone]) {
         true -> {
             let i: u64 = match game.zones[zone].wind.control.remaining > 0.0 {
@@ -3939,19 +3962,45 @@ machine swim_hint(
     terminates?
 {
     let zone: u64 = zone_index(game.zone);
-    transition game.zones[24].greeting.completed && !game.swim.editing && !game.potion.open && !game.show_rewards && game.zones[zone].pocket.notice <= 0.0
+    transition game.zones[24].greeting.completed && !game.swim.editing && !game.potion.open && !game.inventory_menu.open && game.zones[zone].pocket.notice <= 0.0
             && free(@game.zones[zone]) {
         true -> {
             transition {
                 game.swim.remaining > 0.0 ->
-                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[24].greeting.images[8], 376, 100),
+                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[24].greeting.images[8], prompt_x(zone), 100),
                 game.swim.cooldown <= 0.0 ->
-                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[24].greeting.images[5], 376, 100),
+                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[24].greeting.images[5], prompt_x(zone), 100),
                 _ -> {}
             }
         },
         false -> {}
     }
+}
+
+machine apply_equipment(
+    game: @mutable Game,
+    zone: u64
+)
+    requires zone < |zones|::ZONE_COUNT
+{
+    let gear: |equipment|::Loadout = game.zones[4].rewards.equipment;
+    game.zones[zone].life.equipment = gear;
+    game.zones[zone].battle.equipment = gear;
+    game.zones[zone].formation.timeline.equipment = gear;
+    let limits: |stats|::Vitals = |equipment|::limits(gear, game.zones[zone].life.rank);
+    match game.zones[zone].life.health > limits.health {
+        true -> {
+            game.zones[zone].life.health = limits.health;
+        },
+        false -> {}
+    };
+    match game.zones[zone].life.mana > limits.mana {
+        true -> {
+            game.zones[zone].life.mana = limits.mana;
+        },
+        false -> {}
+    };
+    |equipment_visuals|::update(@mutable game.rigs[|actor_rigs|::SQUALLY], @game.equipment_art, gear.mainhand, gear.hat);
 }
 
 machine apply_level(
@@ -3963,8 +4012,9 @@ machine apply_level(
             && game.zones[before].life.rank < eq {
         true -> {
             game.zones[before].life.rank = eq;
-            game.zones[before].life.health = |stats|::health(eq);
-            game.zones[before].life.mana = |stats|::mana(eq);
+            let limits: |stats|::Vitals = |equipment|::limits(game.zones[before].life.equipment, eq);
+            game.zones[before].life.health = limits.health;
+            game.zones[before].life.mana = limits.mana;
             match game.zones[before].encounter.joined {
                 true -> {
                     let helper: |stats|::Vitals = |stats|::guano(eq);
@@ -4776,6 +4826,7 @@ machine bind_actors(
     root.position.x = 114.0;
     root.position.y = 80.0;
     let title: |nodes|::NodeHandle = |nodes|::insert(@mutable game.title.scene, root);
+    |equipment_visuals|::update(@mutable game.rigs[|actor_rigs|::SQUALLY], @game.equipment_art, 0, 0);
     let title_ok: bool = |animation|::bind_parts(@game.rigs[|actor_rigs|::SQUALLY], @mutable game.title.scene, @mutable game.idle, title, true);
     let tree: |nodes|::NodeHandle = game.title.menu.tree;
     |nodes|::move_span(@mutable game.title.scene, game.idle.span, tree, true);
@@ -5135,6 +5186,7 @@ machine travel(
                 false -> {}
             };
             game.zones[dest].life.rank = party_rank(game);
+            apply_equipment(game, dest);
             match dest == |sea|::MINES_2_1 || dest == |sea|::MINES_2_2 {
                 true -> {
                     game.zones[dest].puzzle.flags = game.zones[|sea|::MINES_2_0].puzzle.flags;
@@ -5864,6 +5916,7 @@ machine return_to_stone(
     let destination: u64 = zone_index(respawn_map(game));
     game.zone = destination;
     game.zones[destination].life.rank = party_rank(game);
+    apply_equipment(game, destination);
     |forest|::load_respawn(@mutable game.zones[destination], destination, profile, joined, warned, mana);
     let rescued: bool = game.zones[30].rescue.completed;
     |forest|::restore_exit(@mutable game.zones[destination], rescued);
@@ -5885,10 +5938,11 @@ machine animate(
     transition game.playing {
         true -> {
             transition {
+                game.inventory_menu.open -> {},
                 game.crafting.open -> {
                     transition |crafting_menu|::tick(@mutable game.crafting, @mutable game.zones[4].rewards, |floats|::F32::from_u64(budget) * 0.001) {
                         true -> {
-                            game.purchase_pending = true;
+                            game.inventory_pending = true;
                             collect_rewards(game);
                         },
                         false -> {}
@@ -6048,6 +6102,7 @@ machine stock(
         false -> 0
     };
     |quick|::Stock {
+        equipment: game.zones[4].rewards.equipment,
         crafted_health: |inventory|::health_left(game.zones[4].rewards.crafts),
         crafted_mana: |inventory|::mana_left(game.zones[4].rewards.crafts),
         timeline: timeline,
@@ -6242,7 +6297,7 @@ machine shop_dialog(
         },
         kind == 514 && |shop_resources|::no(x, y) -> |shop|::cancel(@mutable game.zones[zone].shop),
         (accept || (kind == 514 && |shop_resources|::yes(x, y))) && |shop|::confirm(@mutable game.zones[zone].shop, @mutable game.purchases, balance) -> {
-            game.purchase_pending = true;
+            game.inventory_pending = true;
             collect_rewards(game);
             match zone == |zones|::EF_INN {
                 true -> refresh_inn(game),
@@ -6259,10 +6314,9 @@ machine stop_movement(
 )
     requires zone < |zones|::ZONE_COUNT
 {
-    transition game.crafting.open || |shop|::busy(@game.zones[zone].shop) || game.pursuit.page != 0 || game.warp.open || game.zones[zone].wind.control.editing
-            || game.swim.editing || game.potion.open {
+    transition game.inventory_menu.open || game.crafting.open || |shop|::busy(@game.zones[zone].shop) || game.pursuit.page != 0 || game.warp.open
+            || game.zones[zone].wind.control.editing || game.swim.editing || game.potion.open {
         true -> {
-            game.show_rewards = false;
             game.zones[zone].left = false;
             game.zones[zone].right = false;
             game.zones[zone].jump = false;

@@ -2,6 +2,7 @@ use {omega}/language/core/numeric/numeric_policy.omg;
 use src/nodes/node_arena.omg as nodes;
 use src/rendering/sprites.omg;
 use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/math/math.omg;
 
 public data Pose [copy] {
     x: f32;
@@ -26,6 +27,20 @@ data Clip {
     end: u64;
 }
 
+// A socket keeps its SCML pivot when a different-sized image replaces the part.
+// The part number is one-based, independent of the current key's draw order.
+public data Socket [copy] {
+    part: u64;
+    pivot_x: f32;
+    pivot_y: f32;
+}
+
+public data Attachment [copy] {
+    sprite: |sprites|::SpriteHandle;
+    x: f32;
+    y: f32;
+}
+
 // A single set of part textures is shared by all instances of the rig.
 public data Rig {
     count: u64;
@@ -33,6 +48,11 @@ public data Rig {
     sprites: [|sprites|::SpriteHandle; 48];
     mainhand: |sprites|::SpriteHandle;
     equipment: [bool; 48];
+    hand_socket: Socket;
+    hat_socket: Socket;
+    hand: Attachment;
+    hat: Attachment;
+    preview: Attachment;
     clips: [Clip; 8];
     // Each clip owns a half-open interval of the rig's frame arena.
     keys: [Frame; 128];
@@ -176,6 +196,25 @@ public machine play(
     }
 }
 
+machine attached_pose(
+    pose: Pose,
+    attachment: Attachment
+) -> Pose
+    terminates?
+{
+    let radians: f64 = |floats|::F64::from_f32(pose.angle) * 0.017453292519943295f64;
+    let cosine: f32 = |floats|::F32::from_f64(|math|::cos(radians));
+    let sine: f32 = |floats|::F32::from_f64(|math|::sin(radians));
+    let dx: f32 = pose.sx * attachment.x;
+    let dy: f32 = pose.sy * attachment.y;
+    mutable result: Pose = pose;
+    result.x = pose.x + dx * cosine - dy * sine;
+    result.y = pose.y + dx * sine + dy * cosine;
+    transition {
+        _ -> result
+    }
+}
+
 machine apply(
     rig: @Rig,
     scene: @mutable |nodes|::NodeArena,
@@ -193,7 +232,7 @@ machine apply(
     transition i < rig.count && i < 48 && first > 0 && first < 4096 && first + i < 4096 && first + i <= scene.count {
         true -> {
             let source: u64 = (rig.keys[k].order[i] as u64) % 48;
-            let part: Pose = interpolate(rig.keys[k].parts[source], rig.keys[next].parts[source], t);
+            mutable part: Pose = interpolate(rig.keys[k].parts[source], rig.keys[next].parts[source], t);
             let index: u64 = first + i;
             let scale: f32 = style.scale;
             let sign: f32 = match flipped {
@@ -201,10 +240,24 @@ machine apply(
                 false -> 1.0
             };
             scene.nodes[index].sprite = rig.sprites[source];
+            mutable hidden: bool = rig.equipment[source] && !style.equipped;
+            match {
+                rig.hand_socket.part == source + 1 || rig.hat_socket.part == source + 1 -> {
+                    let attachment: Attachment = match {
+                        rig.hat_socket.part == source + 1 -> rig.hat,
+                        style.equipped -> rig.preview,
+                        _ -> rig.hand
+                    };
+                    hidden = attachment.sprite.index == 0 || (style.equipped && rig.hat_socket.part == source + 1);
+                    scene.nodes[index].sprite = attachment.sprite;
+                    part = attached_pose(part, attachment);
+                },
+                _ -> {}
+            };
             let alpha: u16 in |numeric_policy|::Saturating = |floats|::U16::from_f32(part.opacity + 0.5);
             let opacity: u16 = alpha as - |numeric_policy|::Saturating;
             scene.nodes[index].opacity = match {
-                (rig.equipment[source] && !style.equipped) || part.sx <= 0.0 || part.sy <= 0.0 -> 0,
+                hidden || part.sx <= 0.0 || part.sy <= 0.0 -> 0,
                 opacity < 255 -> opacity as u8,
                 _ -> 255
             };

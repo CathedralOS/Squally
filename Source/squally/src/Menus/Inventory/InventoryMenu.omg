@@ -1,0 +1,312 @@
+use src/inventory.omg;
+use src/Objects/Platformer/ItemPools/RecipePools/EndianForest/AlchemyPoolEF.omg as alchemy;
+use src/Objects/Platformer/ItemPools/RecipePools/EndianForest/SmithingPoolEF.omg as smith;
+use src/Scenes/Platformer/Inventory/EquipmentInventory.omg as equipment;
+use src/Objects/Platformer/ItemPools/Tiered/Tier2/Tier2.omg as forest;
+use src/Objects/Platformer/ItemPools/Tiered/Tier3/Tier3.omg as mines;
+use src/Objects/Platformer/ItemPools/ChestPools/UnderflowRuins/ChestPoolURRare.omg as treasure;
+use src/Scenes/Platformer/Inventory/Items/Misc/Keys/EndianForest/MagesGuildPrisonKey.omg as prison_key;
+use src/Scenes/Platformer/Inventory/Items/Misc/Keys/EndianForest/TownKey.omg as town_key;
+use src/Scenes/Platformer/Inventory/Items/Misc/Keys/UnderflowRuins/FountainRoomKey.omg as fountain_key;
+use src/Scenes/Platformer/Inventory/Items/Misc/Keys/UnderflowRuins/MedusaMirror.omg as mirror_item;
+
+public const ALL: u64 = 0;
+public const EQUIPMENT: u64 = 1;
+public const CRAFTING: u64 = 2;
+public const CONSUMABLES: u64 = 3;
+public const MISC: u64 = 4;
+public const FILTER_COUNT: u64 = 5;
+public const VISIBLE_ROWS: u64 = 6;
+public const FILTER_X: u64 = 230;
+public const FILTER_Y: u64 = 152;
+public const FILTER_STEP: u64 = 48;
+public const ROW_X: u64 = 400;
+public const ROW_Y: u64 = 158;
+public const ROW_STEP: u64 = 44;
+
+public data State {
+    open: bool;
+    filters: bool;
+    filter: u64;
+    selected: u64;
+    scroll: u64;
+    count: u64;
+    items: [u8; 49];
+    quantities: [u64; 49];
+}
+
+// AllFilter omits Hexus cards and recipes. Gift equipment shares the
+// corresponding crafted item's identity in the inventory.
+public machine category(
+    item: u8
+) -> u64 {
+    match {
+        |equipment|::equippable(item) -> EQUIPMENT,
+        (item >= |forest|::CLOVER && item <= |forest|::QUARTZ) || (item >= |forest|::DARK_SEED && item <= |treasure|::EMERALD) || (item >= |mines|::GOLD_WEED && item <= |mines|::SAPPHIRE) ->
+            CRAFTING,
+        item == |forest|::HEALTH_POTION || item == |forest|::MANA_POTION || item == |alchemy|::INCREMENT_HEALTH_FLASK || item == |alchemy|::SMALL_BOMB ->
+            CONSUMABLES,
+        item == |prison_key|::ITEM || item == |town_key|::ITEM || item == |fountain_key|::ITEM || item == |mirror_item|::ITEM -> MISC,
+        _ -> ALL
+    }
+}
+
+machine select_row(
+    menu: @mutable State,
+    row: u64
+) {
+    transition row < menu.count && row < menu.items.length {
+        true -> {
+            menu.selected = row;
+            match {
+                row < menu.scroll -> {
+                    menu.scroll = row;
+                },
+                row + 1 >= VISIBLE_ROWS && row + 1 - VISIBLE_ROWS > menu.scroll -> {
+                    menu.scroll = row + 1 - VISIBLE_ROWS;
+                },
+                _ -> {}
+            };
+        },
+        false -> {}
+    }
+}
+
+machine append(
+    menu: @mutable State,
+    bag: @|inventory|::Bag,
+    seen: @mutable [bool; 50],
+    item: u8,
+    selected_item: u8
+)
+    terminates?
+{
+    let id: u64 = item as u64;
+    let group: u64 = category(item);
+    let row: u64 = menu.count;
+    transition id < seen.length && !seen[id] && group != ALL && (menu.filter == ALL || menu.filter == group) && row < menu.items.length {
+        true -> {
+            seen[id] = true;
+            let quantity: u64 = |inventory|::quantity(bag, item);
+            transition quantity > 0 {
+                true -> {
+                    menu.items[row] = item;
+                    menu.quantities[row] = quantity;
+                    menu.count = row + 1;
+                    transition item == selected_item {
+                        true -> select_row(menu, row),
+                        false -> {}
+                    }
+                },
+                false -> {}
+            }
+        },
+        false -> {}
+    }
+}
+
+machine populate(
+    menu: @mutable State,
+    bag: @|inventory|::Bag,
+    selected_item: u8
+)
+    terminates?
+{
+    menu.selected = 0;
+    menu.scroll = 0;
+    menu.count = 0;
+    mutable seen: [bool; 50];
+    // Equipped entries precede the inventory in InventoryMenu::populateItemList.
+    // Crafted outputs may have no physical slot in the original loot array.
+    collect(menu, bag, @mutable seen, 1, true, selected_item);
+    original_items(menu, bag, @mutable seen, 1, selected_item);
+    collect(menu, bag, @mutable seen, 1, false, selected_item);
+
+    machine collect(
+        state: @mutable State,
+        inventory_bag: @|inventory|::Bag,
+        visited: @mutable [bool; 50],
+        item: u8,
+        equipped: bool,
+        preferred: u8
+    )
+        terminates?
+    {
+        transition item <= |smith|::WOODEN_WAND {
+            true -> {
+                match |inventory|::equipped(inventory_bag, item) == equipped {
+                    true -> append(state, inventory_bag, visited, item, preferred),
+                    false -> {}
+                };
+                transition {
+                    _ -> collect(state, inventory_bag, visited, item + 1, equipped, preferred)
+                }
+            },
+            false -> {}
+        }
+    }
+
+    machine original_items(
+        state: @mutable State,
+        inventory_bag: @|inventory|::Bag,
+        visited: @mutable [bool; 50],
+        slot: u64,
+        preferred: u8
+    )
+        terminates?
+    {
+        transition slot <= inventory_bag.count && slot < inventory_bag.items.length {
+            true -> {
+                append(state, inventory_bag, visited, |equipment|::canonical(inventory_bag.items[slot]), preferred);
+                transition {
+                    _ -> original_items(state, inventory_bag, visited, slot + 1, preferred)
+                }
+            },
+            false -> {}
+        }
+    }
+}
+
+machine select_filter(
+    menu: @mutable State,
+    bag: @|inventory|::Bag,
+    filter: u64
+)
+    terminates?
+{
+    transition filter < FILTER_COUNT {
+        true -> {
+            menu.filters = true;
+            menu.filter = filter;
+            transition {
+                _ -> populate(menu, bag, 0)
+            }
+        },
+        false -> {}
+    }
+}
+
+public machine show(
+    menu: @mutable State,
+    bag: @|inventory|::Bag
+)
+    terminates?
+{
+    menu.open = true;
+    transition {
+        _ -> select_filter(menu, bag, ALL)
+    }
+}
+
+machine toggle(
+    menu: @mutable State,
+    bag: @mutable |inventory|::Bag
+) -> bool
+    terminates?
+{
+    let row: u64 = menu.selected;
+    transition row < menu.count && row < menu.items.length {
+        true -> {
+            let item: u8 = menu.items[row];
+            transition category(item) == EQUIPMENT && |inventory|::toggle(bag, item) {
+                true -> {
+                    populate(menu, bag, item);
+                    transition {
+                        _ -> true
+                    }
+                },
+                false -> false
+            }
+        },
+        false -> false
+    }
+}
+
+public machine input(
+    menu: @mutable State,
+    bag: @mutable |inventory|::Bag,
+    key: u64
+) -> bool
+    terminates?
+{
+    let filter: u64 = menu.filter;
+    let row: u64 = menu.selected;
+    let up: bool = key == 87 || key == 38;
+    let down: bool = key == 83 || key == 40;
+    transition {
+        !menu.open -> false,
+        !menu.filters && key == 32 -> toggle(menu, bag),
+        _ -> {
+            match {
+                key == 27 || key == 73 -> {
+                    menu.open = false;
+                },
+                key == 65 || key == 37 -> {
+                    menu.filters = true;
+                },
+                key == 68 || key == 39 -> {
+                    menu.filters = false;
+                },
+                menu.filters && up && filter > 0 -> select_filter(menu, bag, filter - 1),
+                menu.filters && down && filter < MISC -> select_filter(menu, bag, filter + 1),
+                menu.filters -> {},
+                up && row > 0 -> select_row(menu, row - 1),
+                down && row < menu.items.length -> select_row(menu, row + 1),
+                _ -> {}
+            };
+            transition {
+                _ -> false
+            }
+        }
+    }
+}
+
+public machine pointer(
+    menu: @mutable State,
+    bag: @mutable |inventory|::Bag,
+    x: u64,
+    y: u64
+) -> bool
+    terminates?
+{
+    let scroll: u64 = menu.scroll;
+    transition {
+        !menu.open -> false,
+        (x >= 744 && x <= 797 && y >= 60 && y <= 113) || (x >= 424 && x <= 536 && y >= 478 && y <= 534) -> input(menu, bag, 27),
+        x >= FILTER_X && x <= 390 && y >= FILTER_Y && y <= 384 && (y - FILTER_Y) % FILTER_STEP <= 40 -> {
+            select_filter(menu, bag, (y - FILTER_Y) / FILTER_STEP);
+            transition {
+                _ -> false
+            }
+        },
+        x >= 468 && x < 492 && y >= 140 && y < 156 && scroll > 0 -> {
+            menu.filters = false;
+            select_row(menu, scroll - 1);
+            transition {
+                _ -> false
+            }
+        },
+        x >= 468 && x < 492 && y >= 417 && y < 433 && scroll < menu.items.length && scroll + VISIBLE_ROWS < menu.count -> {
+            menu.filters = false;
+            select_row(menu, scroll + VISIBLE_ROWS);
+            transition {
+                _ -> false
+            }
+        },
+        x >= ROW_X && x <= 560 && y >= ROW_Y && y <= 416 && (y - ROW_Y) % ROW_STEP <= 38 && scroll < menu.items.length -> {
+            let row: u64 = scroll + (y - ROW_Y) / ROW_STEP;
+            transition row < menu.count && row < menu.items.length {
+                true -> {
+                    menu.filters = false;
+                    select_row(menu, row);
+                    transition {
+                        _ -> toggle(menu, bag)
+                    }
+                },
+                false -> false
+            }
+        },
+        !menu.filters && x >= 578 && x <= 737 && y >= 388 && y <= 424 -> toggle(menu, bag),
+        _ -> false
+    }
+}
