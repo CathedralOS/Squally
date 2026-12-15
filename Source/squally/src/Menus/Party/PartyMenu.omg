@@ -1,0 +1,174 @@
+use src/Entities/Platformer/StatsTables/StatsTables.omg as stats;
+use src/Objects/Platformer/ItemPools/Tiered/Tier2/Tier2.omg as items;
+use src/Objects/Platformer/ItemPools/RecipePools/EndianForest/AlchemyPoolEF.omg as alchemy;
+use src/Scenes/Platformer/Inventory/Items/Consumables/ThrowPotion.omg as potion;
+
+public const PLAYER: u64 = 0;
+public const HELPER: u64 = 1;
+public const NONE: u64 = 2;
+const HEAL_TICKS: u16 = 8;
+
+public data State {
+    open: bool;
+    item: u8;
+    count: u64;
+    selected: u64;
+    joined: bool;
+    members: [|stats|::Vitals; 2];
+    limits: [|stats|::Vitals; 2];
+}
+
+public machine supported(
+    item: u8
+) -> bool {
+    item == |items|::HEALTH_POTION || item == |items|::MANA_POTION || item == |alchemy|::INCREMENT_HEALTH_FLASK
+}
+
+machine can_use_on_target(
+    item: u8,
+    current: |stats|::Vitals,
+    limit: |stats|::Vitals
+) -> bool {
+    match {
+        current.health == 0 -> false,
+        item == |items|::MANA_POTION -> current.mana < limit.mana,
+        item == |items|::HEALTH_POTION || item == |alchemy|::INCREMENT_HEALTH_FLASK -> current.health < limit.health,
+        _ -> false
+    }
+}
+
+public machine can_use(
+    menu: @State,
+    index: u64
+) -> bool {
+    menu.open && menu.count > 0 && index < menu.members.length && (index == PLAYER || menu.joined) && can_use_on_target(
+        menu.item,
+        menu.members[index],
+        menu.limits[index]
+    )
+}
+
+// The two potions use the same percentages as their combat counterparts.
+// IncrementHealthFlask applies all eight ticks immediately outside combat.
+public machine use_out_of_combat(
+    item: u8,
+    current: |stats|::Vitals,
+    limit: |stats|::Vitals
+) -> |stats|::Vitals {
+    mutable result: |stats|::Vitals = current;
+    match {
+        !can_use_on_target(item, current, limit) -> {},
+        item == |items|::HEALTH_POTION -> {
+            result.health = |potion|::combat_restore(current.health, limit.health, false);
+        },
+        item == |items|::MANA_POTION -> {
+            result.mana = |potion|::combat_restore(current.mana, limit.mana, true);
+        },
+        item == |alchemy|::INCREMENT_HEALTH_FLASK -> {
+            result.health = match current.health < limit.health && limit.health - current.health > HEAL_TICKS {
+                true -> current.health + HEAL_TICKS,
+                false -> limit.health
+            };
+        },
+        _ -> {}
+    };
+    transition {
+        _ -> result
+    }
+}
+
+machine first_available(
+    menu: @State
+) -> u64 {
+    match {
+        can_use(menu, PLAYER) -> PLAYER,
+        can_use(menu, HELPER) -> HELPER,
+        _ -> NONE
+    }
+}
+
+public machine show(
+    menu: @mutable State,
+    item: u8,
+    count: u64,
+    joined: bool,
+    player: |stats|::Vitals,
+    helper: |stats|::Vitals,
+    player_limit: |stats|::Vitals,
+    helper_limit: |stats|::Vitals
+) {
+    menu.open = count > 0 && supported(item);
+    menu.item = item;
+    menu.count = count;
+    menu.joined = joined;
+    menu.members[PLAYER] = player;
+    menu.members[HELPER] = helper;
+    menu.limits[PLAYER] = player_limit;
+    menu.limits[HELPER] = helper_limit;
+    menu.selected = first_available(menu);
+}
+
+machine use_item(
+    menu: @mutable State,
+    target: u64
+) -> bool {
+    transition target < menu.members.length && menu.count > 0 && can_use(menu, target) {
+        true -> {
+            menu.members[target] = use_out_of_combat(menu.item, menu.members[target], menu.limits[target]);
+            menu.count = menu.count - 1;
+            menu.open = menu.count > 0;
+            // InventoryMenu reopens the selection for the next copy and
+            // restores the previous target only when still selectable.
+            menu.selected = match can_use(menu, target) {
+                true -> target,
+                false -> first_available(menu)
+            };
+            transition {
+                _ -> true
+            }
+        },
+        false -> false
+    }
+}
+
+public machine input(
+    menu: @mutable State,
+    key: u64
+) -> bool {
+    let target: u64 = menu.selected;
+    transition {
+        !menu.open -> false,
+        key == 32 -> use_item(menu, target),
+        key == 27 || key == 65 || key == 37 -> {
+            menu.open = false;
+            transition {
+                _ -> false
+            }
+        },
+        key == 87 || key == 38 || key == 83 || key == 40 || key == 68 || key == 39 -> {
+            // With two slots, next and previous both wrap to the other member.
+            menu.selected = match target == PLAYER && can_use(menu, HELPER) {
+                true -> HELPER,
+                false -> first_available(menu)
+            };
+            transition {
+                _ -> false
+            }
+        },
+        _ -> false
+    }
+}
+
+public machine pointer(
+    menu: @mutable State,
+    x: u64,
+    y: u64
+) -> bool {
+    transition {
+        !menu.open -> false,
+        (x >= 424 && x <= 536 && y >= 478 && y <= 534) || (x >= 744 && x <= 797 && y >= 60 && y <= 113) -> input(menu, 27),
+        x >= 250 && x <= 433 && y >= 150 && y <= 261 -> use_item(menu, PLAYER),
+        x >= 250 && x <= 433 && y >= 262 && y <= 373 -> use_item(menu, HELPER),
+        _ -> false
+    }
+}

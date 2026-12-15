@@ -1,5 +1,9 @@
 use src/Scenes/Platformer/Inventory/EquipmentInventory.omg as equipment;
 use src/Scenes/Platformer/Components/Entities/Squally/Visual/SquallyEquipmentVisualBehavior.omg as equipment_visuals;
+use src/Resources/PartyResources.omg as party_art;
+use src/Menus/Party/PartyMenu.omg as party;
+use src/Objects/Platformer/ItemPools/Tiered/Tier2/Tier2.omg as items;
+use src/Objects/Platformer/ItemPools/RecipePools/EndianForest/AlchemyPoolEF.omg as alchemy;
 use src/Resources/InventoryResources.omg as inventory_art;
 use src/Menus/Inventory/InventoryMenu.omg as inventory_menu;
 use src/Menus/Crafting/CraftingMenuBase.omg as crafting_menu;
@@ -254,6 +258,8 @@ data Game {
     save_failed: bool;
     playing: bool;
     dock_links: |map_link|::DockLinks;
+    party: |party|::State;
+    party_art: |party_art|::Art;
     inventory_menu: |inventory_menu|::State;
     inventory_art: |inventory_art|::Art;
     equipment_art: |equipment_visuals|::Art;
@@ -373,6 +379,7 @@ machine launch(
             !|shop_resources|::load(@mutable game.resources, @mutable game.shop_art, @mutable game.sprites, @mutable game.pool[..]) -> 9,
             !|crafting_art|::load(@mutable game.resources, @mutable game.crafting_art, @mutable game.sprites, @mutable game.pool[..]) -> 10,
             !|equipment_visuals|::load(@mutable game.resources.canvas, @mutable game.equipment_art, @mutable game.sprites, @mutable game.pool[..]) -> 11,
+            !|party_art|::load(@mutable game.resources, @mutable game.party_art, @mutable game.sprites, @mutable game.pool[..]) -> 12,
             !|inventory_art|::load(@mutable game.resources, @mutable game.inventory_art, @mutable game.sprites, @mutable game.pool[..]) -> 12,
             _ -> load_map(game, 0)
         }
@@ -842,6 +849,8 @@ machine launch(
                             mines_ridge: false,
                             tiger: false,
                             dog: false,
+                            helper_health_missing: 0,
+                            helper_mana_missing: 0,
                             equipment: |equipment|::empty(),
                             crafts: |inventory|::empty_crafts(),
                             purchases: |shop|::empty(),
@@ -1138,6 +1147,15 @@ machine launch(
         progress.chiron = game.zones[21].pocket.loot;
         progress.pocket = game.zones[3].pocket.loot;
         progress.guano = game.zones[10].cell.joined;
+        let companion: |stats|::Vitals = |stats|::guano(game.zones[current].life.rank);
+        progress.helper_health_missing = match progress.guano && !dead && game.zones[current].life.helper_health < companion.health {
+            true -> companion.health - game.zones[current].life.helper_health,
+            false -> 0
+        };
+        progress.helper_mana_missing = match progress.guano && !dead && game.zones[current].life.helper_mana < companion.mana {
+            true -> companion.mana - game.zones[current].life.helper_mana,
+            false -> 0
+        };
         progress.igneus = game.zones[9].challenge.won;
         progress.introduced = game.zones[5].greeting.completed;
         progress.directions = game.zones[13].greeting.completed || game.zones[16].greeting.completed;
@@ -1435,7 +1453,23 @@ machine launch(
             event && kind == 16 -> blocks? finish(game, 0),
             event && kind == 256 && key == 27 && (game.message.words[3] & 1073741824) != 0 -> blocks? pump(game),
             event && game.playing && game.inventory_menu.open && (kind == 256 || kind == 257 || kind == 273 || kind == 512 || kind == 514 || kind == 522) -> {
+                let party_open: bool = game.party.open;
+                match game.party.open {
+                    true -> {
+                        let used: bool = match {
+                            kind == 256 && (game.message.words[3] & 1073741824) == 0 -> |party|::input(@mutable game.party, key),
+                            kind == 514 -> |party|::pointer(@mutable game.party, game.message.words[3] & 65535, (game.message.words[3] / 65536) & 65535),
+                            _ -> false
+                        };
+                        match used {
+                            true -> consume_item(game),
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
                 let changed: bool = match {
+                    party_open -> false,
                     kind == 256 && (game.message.words[3] & 1073741824) == 0 ->
                         |inventory_menu|::input(@mutable game.inventory_menu, @mutable game.zones[4].rewards, key),
                     kind == 522 ->
@@ -1455,6 +1489,10 @@ machine launch(
                             (game.message.words[3] / 65536) & 65535
                         ),
                     _ -> false
+                };
+                match game.inventory_menu.use_item != 0 {
+                    true -> select_target(game),
+                    false -> {}
                 };
                 match changed {
                     true -> {
@@ -1655,7 +1693,15 @@ machine launch(
             event && ((kind == 256 && key == 27) || (kind == 273 && key == 2)) -> blocks? back(game),
             event && game.playing && (game.potion.open || potion_available(game)) && ((kind == 256 && (game.potion.open || (game.zones[zone_index(game.zone)].formation.engaged && key == 72) || (!game.zones[zone_index(game.zone)].formation.engaged && key == 80))) || kind == 512 || (kind == 514 && (game.potion.open || |quick|::icon(game.message.words[3] & 65535, (game.message.words[3] / 65536) & 65535, game.zones[zone_index(game.zone)].battle.active || game.zones[zone_index(game.zone)].formation.engaged)))) -> {
                 let point: u64 = game.message.words[3];
-                potion_event(game, kind, key, point);
+                let zone: u64 = zone_index(game.zone);
+                match !game.zones[zone].battle.active && !game.zones[zone].formation.engaged && !game.potion.open && (kind == 514 || (kind == 256
+                        && (point & 1073741824) == 0)) {
+                    true -> {
+                        |inventory_menu|::open_consumables(@mutable game.inventory_menu, @game.zones[4].rewards);
+                        stop_movement(game, zone);
+                    },
+                    false -> potion_event(game, kind, key, point)
+                };
                 transition {
                     _ -> blocks? pump(game)
                 }
@@ -2109,6 +2155,7 @@ machine launch(
         game.zones[10].battle.pending = false;
         game.zones[10].warning.pending = false;
         game.inventory_menu.open = false;
+        game.party.open = false;
         game.zones[11].unlock_pending = false;
         game.zones[4].unlock_pending = false;
         |inventory|::restore(@mutable game.zones[4].rewards, game.slots[profile].sarude >= 2);
@@ -2725,6 +2772,15 @@ machine launch(
         game.zones[zone].life.mana = match slot.quick || slot.troll {
             true -> slot.mp,
             false -> game.zones[zone].life.mana
+        };
+        let companion: |stats|::Vitals = |stats|::guano(game.zones[zone].life.rank);
+        game.zones[zone].life.helper_health = match slot.helper_health_missing <= companion.health {
+            true -> companion.health - slot.helper_health_missing,
+            false -> companion.health
+        };
+        game.zones[zone].life.helper_mana = match slot.helper_mana_missing <= companion.mana {
+            true -> companion.mana - slot.helper_mana_missing,
+            false -> companion.mana
         };
         apply_equipment(game, zone);
         game.playing = true;
@@ -3446,6 +3502,7 @@ machine render_screen(
             warp_hud(game);
             transition {
                 game.warp.open -> {},
+                game.party.open -> |party_art|::draw(@game.party_art, @game.party, @mutable game.pixels[..], @game.sprites, @game.pool[..]),
                 game.inventory_menu.open ->
                     |inventory_art|::draw(
                         @game.inventory_art,
@@ -4019,6 +4076,7 @@ machine apply_level(
                 true -> {
                     let helper: |stats|::Vitals = |stats|::guano(eq);
                     game.zones[before].life.helper_health = helper.health;
+                    game.zones[before].life.helper_mana = helper.mana;
                 },
                 false -> {}
             };
@@ -5129,6 +5187,8 @@ machine travel(
     transition ((warped || recall) && in_bounds) || portal_travel {
         true -> {
             let profile: u64 = game.zones[from].profile;
+            let helper_health: u16 = game.zones[from].life.helper_health;
+            let helper_mana: u16 = game.zones[from].life.helper_mana;
             let joined: bool = game.zones[from].encounter.joined;
             let warned: bool = game.zones[from].corridor.warned;
             let won: bool = game.zones[zone_index(to)].battle.won;
@@ -5243,6 +5303,13 @@ machine travel(
             |forest|::arrive_warp(@mutable game.zones[dest], previous_y, warped && endpoint.no_warp_camera, warped);
             // Warps stay in the same map. Only checkpoint recall heals the party.
             let crossing: bool = warped || portal_travel;
+            match crossing {
+                true -> {
+                    game.zones[dest].life.helper_health = helper_health;
+                    game.zones[dest].life.helper_mana = helper_mana;
+                },
+                false -> {}
+            };
             game.zones[dest].life.health = match crossing {
                 true -> game.zones[from].life.health,
                 false -> game.zones[dest].life.health
@@ -6129,6 +6196,79 @@ machine stock(
         mp: match timeline && target < 2 {
             true -> game.zones[zone].formation.fighters[target].mana,
             false -> game.zones[zone].life.mana
+        }
+    }
+}
+
+machine select_target(
+    game: @mutable Game
+)
+    terminates?
+{
+    let item: u8 = game.inventory_menu.use_item;
+    game.inventory_menu.use_item = 0;
+    let zone: u64 = zone_index(game.zone);
+    let rank: u16 = game.zones[zone].life.rank;
+    let helper_limit: |stats|::Vitals = |stats|::guano(rank);
+    let player_limit: |stats|::Vitals = |equipment|::limits(game.zones[zone].life.equipment, rank);
+    let player: |stats|::Vitals = |stats|::Vitals {
+        health: game.zones[zone].life.health,
+        mana: game.zones[zone].life.mana
+    };
+    let helper: |stats|::Vitals = |stats|::Vitals {
+        health: match game.zones[zone].life.helper_health < helper_limit.health {
+            true -> game.zones[zone].life.helper_health,
+            false -> helper_limit.health
+        },
+        mana: game.zones[zone].life.helper_mana
+    };
+    let available: u64 = |inventory|::quantity(@game.zones[4].rewards, item);
+    let count: u64 = match item == |alchemy|::INCREMENT_HEALTH_FLASK {
+        true -> available,
+        false -> |quick|::count(stock(game), item == |items|::MANA_POTION)
+    };
+    |party|::show(@mutable game.party, item, count, game.zones[10].cell.joined, player, helper, player_limit, helper_limit);
+}
+
+machine consume_item(
+    game: @mutable Game
+)
+    terminates?
+{
+    let item: u8 = game.party.item;
+    let zone: u64 = zone_index(game.zone);
+    let spent: u16 = game.zones[4].rewards.crafts.used_flasks;
+    let mana: bool = item == |items|::MANA_POTION;
+    let before: |quick|::Stock = stock(game);
+    mutable removed: bool = false;
+    match {
+        item == |alchemy|::INCREMENT_HEALTH_FLASK && spent < game.zones[4].rewards.crafts.made[|alchemy|::INCREMENT_HEALTH_FLASK_RECIPE] -> {
+            game.zones[4].rewards.crafts.used_flasks = spent + 1;
+            removed = true;
+        },
+        (item == |items|::HEALTH_POTION || mana) && |quick|::count(before, mana) > 0 -> {
+            set_stock(game, |quick|::consume(before, mana));
+            removed = true;
+        },
+        _ -> {}
+    };
+    match removed {
+        true -> {
+            game.zones[zone].life.health = game.party.members[|party|::PLAYER].health;
+            game.zones[zone].life.mana = game.party.members[|party|::PLAYER].mana;
+            match game.party.joined {
+                true -> {
+                    game.zones[zone].life.helper_health = game.party.members[|party|::HELPER].health;
+                    game.zones[zone].life.helper_mana = game.party.members[|party|::HELPER].mana;
+                },
+                false -> {}
+            };
+            game.inventory_pending = true;
+            collect_rewards(game);
+            |inventory_menu|::populate(@mutable game.inventory_menu, @game.zones[4].rewards, item);
+        },
+        false -> {
+            game.party.open = false;
         }
     }
 }
