@@ -1,3 +1,4 @@
+use src/Objects/Platformer/ItemPools/RecipePools/EndianForest/AlchemyPoolEF.omg as recipes;
 use src/Scenes/Platformer/Inventory/Items/Misc/Keys/EndianForest/TownKey.omg as town_key;
 use src/Objects/Platformer/ItemPools/HexusPools/DataMines/HexusPoolDMGeneric.omg as mines_prize;
 use src/Objects/Platformer/ItemPools/DropPools/DataMines/DropPoolDMGeneric.omg as mines_drops;
@@ -85,7 +86,61 @@ public data ForestLoot [copy] {
     lion_man: u32;
 }
 
+// Loot and shop rolls are immutable. Keep completed crafts separately so
+// rebuilding the bag from a save cannot restore spent ingredients.
+public data Crafts [copy] {
+    made: [u16; 6];
+    used_health: u16;
+    used_mana: u16;
+}
+
+public machine empty_crafts(
+) -> Crafts {
+    mutable empty: Crafts;
+    transition {
+        _ -> empty
+    }
+}
+
+public machine has_crafts(
+    history: Crafts
+) -> bool {
+    history.made[0] != 0 || history.made[1] != 0 || history.made[2] != 0 || history.made[3] != 0 || history.made[4] != 0 || history.made[5] != 0
+}
+
+// Each of the 429 original slots can be spent once, plus once more
+// when wood becomes coal and is subsequently used in a recipe.
+const MAX_CRAFTS: u64 = 429 * 2;
+// Copper to quartz consumes the largest stack of a single ingredient.
+const MAX_REAGENTS: u64 = 4;
+public machine valid_crafts(
+    history: Crafts
+) -> bool {
+    history.used_health <= history.made[|recipes|::HEALTH_POTION_RECIPE] && history.used_mana <= history.made[|recipes|::MANA_POTION_RECIPE] && (history.made[0] as u64) + (history.made[1] as u64) + (history.made[2] as u64) + (history.made[3] as u64) + (history.made[4] as u64) + (history.made[5] as u64) <= MAX_CRAFTS
+}
+
+public machine health_left(
+    history: Crafts
+) -> u16 {
+    let total: u16 = history.made[|recipes|::HEALTH_POTION_RECIPE];
+    match total >= history.used_health {
+        true -> total - history.used_health,
+        false -> 0
+    }
+}
+
+public machine mana_left(
+    history: Crafts
+) -> u16 {
+    let total: u16 = history.made[|recipes|::MANA_POTION_RECIPE];
+    match total >= history.used_mana {
+        true -> total - history.used_mana,
+        false -> 0
+    }
+}
+
 public data Bag {
+    crafts: Crafts;
     // One-based storage for five fixed rewards, six Endian Forest chests of up to five items each,
     // twenty-four four-item drops, four pairs of pocket items and three rare materials.
     // Grogg and Gorgon each add five guaranteed materials and up to one potion.
@@ -158,6 +213,7 @@ public machine restore(
     completed: bool
 ) {
     bag.count = 0;
+    bag.crafts = empty_crafts();
     bag.fountain_room_key.index = 0;
     bag.medusa_mirror.index = 0;
     bag.pendant.index = 0;
@@ -814,35 +870,128 @@ public machine potions(
 ) -> |ruins_pool|::Potions
     terminates?
 {
-    mutable stock: |ruins_pool|::Potions;
-    count_potions(bag, @mutable stock, 1);
-    transition {
-        _ -> stock
+    |ruins_pool|::Potions {
+        health: quantity(bag, |ruins_pool|::HEALTH_POTION),
+        mana: quantity(bag, |ruins_pool|::MANA_POTION)
     }
 }
 
-machine count_potions(
+machine original_count(
     bag: @Bag,
-    stock: @mutable |ruins_pool|::Potions,
-    index: u64
-)
+    item: u8,
+    index: u64,
+    found: u64
+) -> u64
     terminates?
 {
-    transition index <= bag.count && index < bag.items.length {
-        true -> {
-            match {
-                bag.items[index] == |ruins_pool|::HEALTH_POTION && stock.health < bag.items.length -> {
-                    stock.health = stock.health + 1;
-                },
-                bag.items[index] == |ruins_pool|::MANA_POTION && stock.mana < bag.items.length -> {
-                    stock.mana = stock.mana + 1;
-                },
-                _ -> {}
+    transition {
+        index > bag.count || index >= bag.items.length || found >= bag.items.length -> found,
+        bag.items[index] == item -> original_count(bag, item, index + 1, found + 1),
+        _ -> original_count(bag, item, index + 1, found)
+    }
+}
+
+machine balance(
+    history: Crafts,
+    item: u8,
+    index: u64,
+    owned: u64,
+    spent: u64
+) -> u64
+    terminates?
+{
+    transition {
+        index >= history.made.length ->
+            match owned >= spent {
+                true -> owned - spent,
+                false -> 0
+            },
+        history.made[index] == 0 -> balance(history, item, index + 1, owned, spent),
+        _ -> {
+            let recipe: |recipes|::Recipe = |recipes|::recipe(index);
+            let made: u64 = history.made[index] as u64;
+            let added: u64 = match recipe.output == item {
+                true -> made,
+                false -> 0
             };
+            let cost: u64 = |recipes|::cost(index, item);
             transition {
-                _ -> count_potions(bag, stock, index + 1)
+                owned <= MAX_CRAFTS && cost <= MAX_REAGENTS && spent <= MAX_CRAFTS * MAX_REAGENTS ->
+                    balance(history, item, index + 1, owned + added, spent + cost * made),
+                _ -> 0
+            }
+        }
+    }
+}
+
+public machine quantity(
+    bag: @Bag,
+    item: u8
+) -> u64
+    terminates?
+{
+    let owned: u64 = original_count(bag, item, 1, 0);
+    transition {
+        item == |ruins_pool|::HEALTH_POTION && owned <= bag.items.length -> owned + (health_left(bag.crafts) as u64),
+        item == |ruins_pool|::MANA_POTION && owned <= bag.items.length -> owned + (mana_left(bag.crafts) as u64),
+        _ -> balance(bag.crafts, item, 0, owned, 0)
+    }
+}
+
+machine possible(
+    bag: @Bag,
+    recipe: |recipes|::Recipe,
+    index: u64,
+    limit: u64
+) -> u64
+    terminates?
+{
+    transition {
+        index >= recipe.count || index >= recipe.reagents.length || limit == 0 -> limit,
+        recipe.reagents[index].count == 0 -> 0,
+        _ -> {
+            let amount: u64 = quantity(bag, recipe.reagents[index].item) / recipe.reagents[index].count;
+            transition {
+                _ ->
+                    possible(
+                        bag,
+                        recipe,
+                        index + 1,
+                        match amount < limit {
+                            true -> amount,
+                            false -> limit
+                        }
+                    )
+            }
+        }
+    }
+}
+
+public machine available(
+    bag: @Bag,
+    index: u64
+) -> u64
+    terminates?
+{
+    transition {
+        index < |recipes|::COUNT -> possible(bag, |recipes|::recipe(index), 0, 1000),
+        _ -> 0
+    }
+}
+
+public machine craft(
+    bag: @mutable Bag,
+    index: u64
+) -> bool
+    terminates?
+{
+    transition {
+        index < bag.crafts.made.length && bag.crafts.made[index] < 65535 && available(bag, index) > 0 -> {
+            bag.crafts.made[index] = bag.crafts.made[index] + 1;
+            transition {
+                _ -> true
             }
         },
-        false -> {}
+        _ -> false
     }
 }
