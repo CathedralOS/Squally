@@ -692,13 +692,16 @@ const PURCHASE_HEADER: u64 = 32;
 const CARD_HEADER: u64 = 44;
 // SQAL extends SQSC with six recipe totals and two consumed potion counts.
 const ALCHEMY_HEADER: u64 = 76;
-public const SAVE_CAPACITY: u64 = 576;
-public const READ_CAPACITY: u64 = 577;
+// SQSM retains the SQAL fields and appends checked counts in SmithingPoolEF order.
+const SMITHING_HEADER: u64 = 116;
+public const SAVE_CAPACITY: u64 = 616;
+public const READ_CAPACITY: u64 = 617;
 
 machine purchase_header(
     bytes: @[u8]
 ) -> u64 {
     match {
+        bytes.length >= SMITHING_HEADER && @bytes[0..4] == "SQSM" -> SMITHING_HEADER,
         bytes.length >= ALCHEMY_HEADER && @bytes[0..4] == "SQAL" -> ALCHEMY_HEADER,
         bytes.length >= CARD_HEADER && @bytes[0..4] == "SQSC" -> CARD_HEADER,
         bytes.length >= PURCHASE_HEADER && @bytes[0..4] == "SQSH" -> PURCHASE_HEADER,
@@ -711,7 +714,7 @@ public machine save_size(
 ) -> u64 {
     let header: u64 = purchase_header(bytes);
     transition {
-        header > 0 && header <= ALCHEMY_HEADER && header <= bytes.length -> {
+        header > 0 && header <= SMITHING_HEADER && header <= bytes.length -> {
             let size: u64 = adventure_size(@bytes[header..bytes.length]);
             transition {
                 size >= 134 && size <= 500 -> size + header,
@@ -733,20 +736,36 @@ public machine encode(
     let cards: u64 = progress.purchases.cards;
     let crafted: bool = |inventory|::has_crafts(progress.crafts);
     let header: u64 = match {
+        |inventory|::smithing_total(progress.crafts) > 0 -> SMITHING_HEADER,
         crafted -> ALCHEMY_HEADER,
         cards == 0 -> PURCHASE_HEADER,
         _ -> CARD_HEADER
     };
     transition {
         !crafted && cards == 0 && |shop|::spent(progress.purchases) == 0 -> encode_adventure(position, progress, bytes),
-        capacity >= 166 && header <= ALCHEMY_HEADER && capacity >= header + 134 && progress.elriel_rescued && |inventory|::valid_crafts(progress.crafts) && |shop|::valid(progress.purchases) -> {
+        capacity >= 166 && header <= SMITHING_HEADER && capacity >= header + 134 && progress.elriel_rescued && |inventory|::valid_crafts(progress.crafts) && |shop|::valid(progress.purchases) -> {
             let x: u16 = encode_adventure(position, progress, @mutable bytes[header..capacity]);
             match header == PURCHASE_HEADER {
                 true -> write_tag(bytes, "SQSH"),
                 false -> {
                     match crafted && capacity >= ALCHEMY_HEADER {
                         true -> {
-                            write_tag(bytes, "SQAL");
+                            match header == SMITHING_HEADER && capacity >= SMITHING_HEADER {
+                                true -> {
+                                    write_tag(bytes, "SQSM");
+                                    save_quantity(bytes, 76, progress.crafts.forged[0]);
+                                    save_quantity(bytes, 80, progress.crafts.forged[1]);
+                                    save_quantity(bytes, 84, progress.crafts.forged[2]);
+                                    save_quantity(bytes, 88, progress.crafts.forged[3]);
+                                    save_quantity(bytes, 92, progress.crafts.forged[4]);
+                                    save_quantity(bytes, 96, progress.crafts.forged[5]);
+                                    save_quantity(bytes, 100, progress.crafts.forged[6]);
+                                    save_quantity(bytes, 104, progress.crafts.forged[7]);
+                                    save_quantity(bytes, 108, progress.crafts.forged[8]);
+                                    save_quantity(bytes, 112, progress.crafts.forged[9]);
+                                },
+                                false -> write_tag(bytes, "SQAL")
+                            };
                             save_quantity(bytes, 44, progress.crafts.made[0]);
                             save_quantity(bytes, 48, progress.crafts.made[1]);
                             save_quantity(bytes, 52, progress.crafts.made[2]);
@@ -783,7 +802,7 @@ machine save_quantity(
     start: u64,
     quantity: u16
 )
-    requires bytes.length >= PURCHASE_HEADER && start <= ALCHEMY_HEADER - 4 && start + 3 < bytes.length
+    requires bytes.length >= PURCHASE_HEADER && start <= SMITHING_HEADER - 4 && start + 3 < bytes.length
 {
     bytes[start] = (quantity % 256) as u8;
     bytes[start + 1] = (quantity / 256) as u8;
@@ -795,7 +814,7 @@ machine quantity(
     bytes: @[u8],
     start: u64
 ) -> u16
-    requires bytes.length >= PURCHASE_HEADER && start <= ALCHEMY_HEADER - 4 && start + 3 < bytes.length
+    requires bytes.length >= PURCHASE_HEADER && start <= SMITHING_HEADER - 4 && start + 3 < bytes.length
 {
     (bytes[start] as u16) | ((bytes[start + 1] as u16) * 256)
 }
@@ -804,7 +823,7 @@ machine valid_quantity(
     bytes: @[u8],
     start: u64
 ) -> bool
-    requires bytes.length >= PURCHASE_HEADER && start <= ALCHEMY_HEADER - 4 && start + 3 < bytes.length
+    requires bytes.length >= PURCHASE_HEADER && start <= SMITHING_HEADER - 4 && start + 3 < bytes.length
 {
     bytes[start + 2] == 255 - bytes[start] && bytes[start + 3] == 255 - bytes[start + 1]
 }
@@ -4602,11 +4621,33 @@ public machine decode(
                 true -> (quantity(bytes, 32) as u64) | ((quantity(bytes, 36) as u64) * 65536) | ((quantity(bytes, 40) as u64) * 4294967296),
                 false -> 0
             };
-            let valid_cards: bool = header == PURCHASE_HEADER || ((cards > 0 || header == ALCHEMY_HEADER) && valid_quantity(bytes, 32) && valid_quantity(
+            let valid_cards: bool = header == PURCHASE_HEADER || ((cards > 0 || header >= ALCHEMY_HEADER) && valid_quantity(bytes, 32) && valid_quantity(
                 bytes,
                 36
             ) && valid_quantity(bytes, 40));
-            let crafted: bool = header == ALCHEMY_HEADER;
+            let crafted: bool = header >= ALCHEMY_HEADER;
+            let valid_smithing: bool = match header == SMITHING_HEADER && bytes.length >= SMITHING_HEADER {
+                true -> {
+                    slot.crafts.forged[0] = quantity(bytes, 76);
+                    slot.crafts.forged[1] = quantity(bytes, 80);
+                    slot.crafts.forged[2] = quantity(bytes, 84);
+                    slot.crafts.forged[3] = quantity(bytes, 88);
+                    slot.crafts.forged[4] = quantity(bytes, 92);
+                    slot.crafts.forged[5] = quantity(bytes, 96);
+                    slot.crafts.forged[6] = quantity(bytes, 100);
+                    slot.crafts.forged[7] = quantity(bytes, 104);
+                    slot.crafts.forged[8] = quantity(bytes, 108);
+                    slot.crafts.forged[9] = quantity(bytes, 112);
+                    valid_quantity(bytes, 76) && valid_quantity(bytes, 80) && valid_quantity(bytes, 84) && valid_quantity(bytes, 88) && valid_quantity(
+                        bytes,
+                        92
+                    ) && valid_quantity(bytes, 96) && valid_quantity(bytes, 100) && valid_quantity(bytes, 104) && valid_quantity(bytes, 108) && valid_quantity(
+                        bytes,
+                        112
+                    ) && |inventory|::smithing_total(slot.crafts) > 0
+                },
+                false -> header != SMITHING_HEADER
+            };
             let valid_crafts: bool = match crafted && bytes.length >= ALCHEMY_HEADER {
                 true -> {
                     slot.crafts.made[0] = quantity(bytes, 44);
@@ -4636,7 +4677,7 @@ public machine decode(
                 cards: cards
             };
             transition {
-                valid_cards && valid_crafts && slot.elriel_rescued && !slot.unavailable && (crafted || |shop|::spent(purchases) > 0) && |shop|::valid(purchases) -> {
+                valid_cards && valid_smithing && valid_crafts && slot.elriel_rescued && !slot.unavailable && (crafted || |shop|::spent(purchases) > 0) && |shop|::valid(purchases) -> {
                     slot.purchases = purchases;
                     transition {
                         _ -> slot

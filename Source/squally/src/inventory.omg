@@ -1,3 +1,5 @@
+use src/Scenes/Platformer/Inventory/Items/Recipes/Recipe.omg as recipe_data;
+use src/Objects/Platformer/ItemPools/RecipePools/EndianForest/SmithingPoolEF.omg as smith;
 use src/Objects/Platformer/ItemPools/RecipePools/EndianForest/AlchemyPoolEF.omg as recipes;
 use src/Scenes/Platformer/Inventory/Items/Misc/Keys/EndianForest/TownKey.omg as town_key;
 use src/Objects/Platformer/ItemPools/HexusPools/DataMines/HexusPoolDMGeneric.omg as mines_prize;
@@ -89,7 +91,8 @@ public data ForestLoot [copy] {
 // Loot and shop rolls are immutable. Keep completed crafts separately so
 // rebuilding the bag from a save cannot restore spent ingredients.
 public data Crafts [copy] {
-    made: [u16; 6];
+    made: [u16; |recipes|::COUNT];
+    forged: [u16; |smith|::COUNT];
     used_health: u16;
     used_mana: u16;
 }
@@ -102,21 +105,29 @@ public machine empty_crafts(
     }
 }
 
+public machine smithing_total(
+    history: Crafts
+) -> u64 {
+    (history.forged[0] as u64) + (history.forged[1] as u64) + (history.forged[2] as u64) + (history.forged[3] as u64) + (history.forged[4] as u64) + (history.forged[5] as u64) + (history.forged[6] as u64) + (history.forged[7] as u64) + (history.forged[8] as u64) + (history.forged[9] as u64)
+}
+
 public machine has_crafts(
     history: Crafts
 ) -> bool {
-    history.made[0] != 0 || history.made[1] != 0 || history.made[2] != 0 || history.made[3] != 0 || history.made[4] != 0 || history.made[5] != 0
+    smithing_total(history) > 0 || history.made[0] != 0 || history.made[1] != 0 || history.made[2] != 0 || history.made[3] != 0 || history.made[4] != 0
+        || history.made[5] != 0
 }
 
 // Each of the 429 original slots can be spent once, plus once more
 // when wood becomes coal and is subsequently used in a recipe.
 const MAX_CRAFTS: u64 = 429 * 2;
-// Copper to quartz consumes the largest stack of a single ingredient.
-const MAX_REAGENTS: u64 = 4;
+const MAX_REAGENTS: u64 = |smith|::MAX_REAGENTS;
 public machine valid_crafts(
     history: Crafts
 ) -> bool {
-    history.used_health <= history.made[|recipes|::HEALTH_POTION_RECIPE] && history.used_mana <= history.made[|recipes|::MANA_POTION_RECIPE] && (history.made[0] as u64) + (history.made[1] as u64) + (history.made[2] as u64) + (history.made[3] as u64) + (history.made[4] as u64) + (history.made[5] as u64) <= MAX_CRAFTS
+    let forged: u64 = smithing_total(history);
+    forged <= MAX_CRAFTS && history.used_health <= history.made[|recipes|::HEALTH_POTION_RECIPE] && history.used_mana <= history.made[|recipes|::MANA_POTION_RECIPE]
+        && (history.made[0] as u64) + (history.made[1] as u64) + (history.made[2] as u64) + (history.made[3] as u64) + (history.made[4] as u64) + (history.made[5] as u64) <= MAX_CRAFTS - forged
 }
 
 public machine health_left(
@@ -892,32 +903,41 @@ machine original_count(
 }
 
 machine balance(
-    history: Crafts,
+    history: @Crafts,
     item: u8,
+    smithing: bool,
     index: u64,
     owned: u64,
     spent: u64
 ) -> u64
     terminates?
 {
+    let made: u64 = match {
+        smithing && index < history.forged.length -> history.forged[index] as u64,
+        !smithing && index < history.made.length -> history.made[index] as u64,
+        _ -> 0
+    };
     transition {
-        index >= history.made.length ->
+        !smithing && index >= history.made.length -> balance(history, item, true, 0, owned, spent),
+        index >= history.forged.length ->
             match owned >= spent {
                 true -> owned - spent,
                 false -> 0
             },
-        history.made[index] == 0 -> balance(history, item, index + 1, owned, spent),
+        made == 0 -> balance(history, item, smithing, index + 1, owned, spent),
         _ -> {
-            let recipe: |recipes|::Recipe = |recipes|::recipe(index);
-            let made: u64 = history.made[index] as u64;
+            let recipe: |recipe_data|::Recipe = match smithing {
+                true -> |smith|::recipe(index),
+                false -> |recipes|::recipe(index)
+            };
             let added: u64 = match recipe.output == item {
                 true -> made,
                 false -> 0
             };
-            let cost: u64 = |recipes|::cost(index, item);
+            let cost: u64 = |recipe_data|::cost(recipe, item);
             transition {
-                owned <= MAX_CRAFTS && cost <= MAX_REAGENTS && spent <= MAX_CRAFTS * MAX_REAGENTS ->
-                    balance(history, item, index + 1, owned + added, spent + cost * made),
+                owned <= MAX_CRAFTS && made <= MAX_CRAFTS && cost <= MAX_REAGENTS && spent <= MAX_CRAFTS * MAX_REAGENTS ->
+                    balance(history, item, smithing, index + 1, owned + added, spent + cost * made),
                 _ -> 0
             }
         }
@@ -934,13 +954,13 @@ public machine quantity(
     transition {
         item == |ruins_pool|::HEALTH_POTION && owned <= bag.items.length -> owned + (health_left(bag.crafts) as u64),
         item == |ruins_pool|::MANA_POTION && owned <= bag.items.length -> owned + (mana_left(bag.crafts) as u64),
-        _ -> balance(bag.crafts, item, 0, owned, 0)
+        _ -> balance(@bag.crafts, item, false, 0, owned, 0)
     }
 }
 
 machine possible(
     bag: @Bag,
-    recipe: |recipes|::Recipe,
+    recipe: |recipe_data|::Recipe,
     index: u64,
     limit: u64
 ) -> u64
@@ -967,26 +987,36 @@ machine possible(
     }
 }
 
-public machine available(
+public machine craftable(
     bag: @Bag,
+    smithing: bool,
     index: u64
 ) -> u64
     terminates?
 {
     transition {
-        index < |recipes|::COUNT -> possible(bag, |recipes|::recipe(index), 0, 1000),
+        smithing && index < |smith|::COUNT -> possible(bag, |smith|::recipe(index), 0, 1000),
+        !smithing && index < |recipes|::COUNT -> possible(bag, |recipes|::recipe(index), 0, 1000),
         _ -> 0
     }
 }
 
 public machine craft(
     bag: @mutable Bag,
+    smithing: bool,
     index: u64
 ) -> bool
     terminates?
 {
     transition {
-        index < bag.crafts.made.length && bag.crafts.made[index] < 65535 && available(bag, index) > 0 -> {
+        craftable(bag, smithing, index) == 0 -> false,
+        smithing && index < bag.crafts.forged.length && bag.crafts.forged[index] < 65535 -> {
+            bag.crafts.forged[index] = bag.crafts.forged[index] + 1;
+            transition {
+                _ -> true
+            }
+        },
+        !smithing && index < bag.crafts.made.length && bag.crafts.made[index] < 65535 -> {
             bag.crafts.made[index] = bag.crafts.made[index] + 1;
             transition {
                 _ -> true
