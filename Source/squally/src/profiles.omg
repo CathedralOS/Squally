@@ -1,3 +1,4 @@
+use src/inventory.omg;
 use src/Objects/Platformer/Shops/ShopItem.omg as shop;
 use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/DataMines/Tier3DMHexusBehavior.omg as burch_duel;
 use src/Objects/Platformer/ItemPools/PocketPools/DataMines/PocketPoolDMGeneric.omg as dm_pocket;
@@ -359,6 +360,7 @@ public data Slot [copy] {
     lake_chest: u16;
     inn_chest: u16;
     dog: bool;
+    crafts: |inventory|::Crafts;
     purchases: |shop|::Purchases;
     gallery_chest: u16;
     lycan_gift: u8;
@@ -688,13 +690,16 @@ const PURCHASE_HEADER: u64 = 32;
 // SQSH ends after the seven materials. SQSC adds two bits per Hexus
 // card in tier-one pool order, stored in three checked words.
 const CARD_HEADER: u64 = 44;
-public const SAVE_CAPACITY: u64 = 544;
-public const READ_CAPACITY: u64 = 545;
+// SQAL extends SQSC with six recipe totals and two consumed potion counts.
+const ALCHEMY_HEADER: u64 = 76;
+public const SAVE_CAPACITY: u64 = 576;
+public const READ_CAPACITY: u64 = 577;
 
 machine purchase_header(
     bytes: @[u8]
 ) -> u64 {
     match {
+        bytes.length >= ALCHEMY_HEADER && @bytes[0..4] == "SQAL" -> ALCHEMY_HEADER,
         bytes.length >= CARD_HEADER && @bytes[0..4] == "SQSC" -> CARD_HEADER,
         bytes.length >= PURCHASE_HEADER && @bytes[0..4] == "SQSH" -> PURCHASE_HEADER,
         _ -> 0
@@ -706,7 +711,7 @@ public machine save_size(
 ) -> u64 {
     let header: u64 = purchase_header(bytes);
     transition {
-        header > 0 && header <= CARD_HEADER && header <= bytes.length -> {
+        header > 0 && header <= ALCHEMY_HEADER && header <= bytes.length -> {
             let size: u64 = adventure_size(@bytes[header..bytes.length]);
             transition {
                 size >= 134 && size <= 500 -> size + header,
@@ -726,18 +731,33 @@ public machine encode(
 {
     let capacity: u64 = bytes.length;
     let cards: u64 = progress.purchases.cards;
-    let header: u64 = match cards == 0 {
-        true -> PURCHASE_HEADER,
-        false -> CARD_HEADER
+    let crafted: bool = |inventory|::has_crafts(progress.crafts);
+    let header: u64 = match {
+        crafted -> ALCHEMY_HEADER,
+        cards == 0 -> PURCHASE_HEADER,
+        _ -> CARD_HEADER
     };
     transition {
-        cards == 0 && |shop|::spent(progress.purchases) == 0 -> encode_adventure(position, progress, bytes),
-        capacity >= 166 && header <= CARD_HEADER && capacity >= header + 134 && progress.elriel_rescued && |shop|::valid(progress.purchases) -> {
+        !crafted && cards == 0 && |shop|::spent(progress.purchases) == 0 -> encode_adventure(position, progress, bytes),
+        capacity >= 166 && header <= ALCHEMY_HEADER && capacity >= header + 134 && progress.elriel_rescued && |inventory|::valid_crafts(progress.crafts) && |shop|::valid(progress.purchases) -> {
             let x: u16 = encode_adventure(position, progress, @mutable bytes[header..capacity]);
-            match cards == 0 {
+            match header == PURCHASE_HEADER {
                 true -> write_tag(bytes, "SQSH"),
                 false -> {
-                    write_tag(bytes, "SQSC");
+                    match crafted && capacity >= ALCHEMY_HEADER {
+                        true -> {
+                            write_tag(bytes, "SQAL");
+                            save_quantity(bytes, 44, progress.crafts.made[0]);
+                            save_quantity(bytes, 48, progress.crafts.made[1]);
+                            save_quantity(bytes, 52, progress.crafts.made[2]);
+                            save_quantity(bytes, 56, progress.crafts.made[3]);
+                            save_quantity(bytes, 60, progress.crafts.made[4]);
+                            save_quantity(bytes, 64, progress.crafts.made[5]);
+                            save_quantity(bytes, 68, progress.crafts.used_health);
+                            save_quantity(bytes, 72, progress.crafts.used_mana);
+                        },
+                        false -> write_tag(bytes, "SQSC")
+                    };
                     save_quantity(bytes, 32, (cards % 65536) as u16);
                     save_quantity(bytes, 36, ((cards / 65536) % 65536) as u16);
                     save_quantity(bytes, 40, ((cards / 4294967296) % 65536) as u16);
@@ -763,7 +783,7 @@ machine save_quantity(
     start: u64,
     quantity: u16
 )
-    requires bytes.length >= PURCHASE_HEADER && start <= 40 && start + 3 < bytes.length
+    requires bytes.length >= PURCHASE_HEADER && start <= ALCHEMY_HEADER - 4 && start + 3 < bytes.length
 {
     bytes[start] = (quantity % 256) as u8;
     bytes[start + 1] = (quantity / 256) as u8;
@@ -775,7 +795,7 @@ machine quantity(
     bytes: @[u8],
     start: u64
 ) -> u16
-    requires bytes.length >= PURCHASE_HEADER && start <= 40 && start + 3 < bytes.length
+    requires bytes.length >= PURCHASE_HEADER && start <= ALCHEMY_HEADER - 4 && start + 3 < bytes.length
 {
     (bytes[start] as u16) | ((bytes[start + 1] as u16) * 256)
 }
@@ -784,7 +804,7 @@ machine valid_quantity(
     bytes: @[u8],
     start: u64
 ) -> bool
-    requires bytes.length >= PURCHASE_HEADER && start <= 40 && start + 3 < bytes.length
+    requires bytes.length >= PURCHASE_HEADER && start <= ALCHEMY_HEADER - 4 && start + 3 < bytes.length
 {
     bytes[start + 2] == 255 - bytes[start] && bytes[start + 3] == 255 - bytes[start + 1]
 }
@@ -4578,14 +4598,33 @@ public machine decode(
     transition {
         header > 0 && bytes.length >= 166 && header < bytes.length && save_size(bytes) == bytes.length && valid_quantity(bytes, 4) && valid_quantity(bytes, 8) && valid_quantity(bytes, 12) && valid_quantity(bytes, 16) && valid_quantity(bytes, 20) && valid_quantity(bytes, 24) && valid_quantity(bytes, 28) -> {
             mutable slot: Slot = decode_adventure(@bytes[header..bytes.length], widths);
-            let cards: u64 = match header == CARD_HEADER {
+            let cards: u64 = match header >= CARD_HEADER {
                 true -> (quantity(bytes, 32) as u64) | ((quantity(bytes, 36) as u64) * 65536) | ((quantity(bytes, 40) as u64) * 4294967296),
                 false -> 0
             };
-            let valid_cards: bool = header == PURCHASE_HEADER || (cards > 0 && valid_quantity(bytes, 32) && valid_quantity(bytes, 36) && valid_quantity(
+            let valid_cards: bool = header == PURCHASE_HEADER || ((cards > 0 || header == ALCHEMY_HEADER) && valid_quantity(bytes, 32) && valid_quantity(
                 bytes,
-                40
-            ));
+                36
+            ) && valid_quantity(bytes, 40));
+            let crafted: bool = header == ALCHEMY_HEADER;
+            let valid_crafts: bool = match crafted && bytes.length >= ALCHEMY_HEADER {
+                true -> {
+                    slot.crafts.made[0] = quantity(bytes, 44);
+                    slot.crafts.made[1] = quantity(bytes, 48);
+                    slot.crafts.made[2] = quantity(bytes, 52);
+                    slot.crafts.made[3] = quantity(bytes, 56);
+                    slot.crafts.made[4] = quantity(bytes, 60);
+                    slot.crafts.made[5] = quantity(bytes, 64);
+                    slot.crafts.used_health = quantity(bytes, 68);
+                    slot.crafts.used_mana = quantity(bytes, 72);
+                    valid_quantity(bytes, 44) && valid_quantity(bytes, 48) && valid_quantity(bytes, 52) && valid_quantity(bytes, 56) && valid_quantity(
+                        bytes,
+                        60
+                    ) && valid_quantity(bytes, 64) && valid_quantity(bytes, 68) && valid_quantity(bytes, 72) && |inventory|::valid_crafts(slot.crafts)
+                        && |inventory|::has_crafts(slot.crafts)
+                },
+                false -> !crafted
+            };
             let purchases: |shop|::Purchases = |shop|::Purchases {
                 clover: quantity(bytes, 4),
                 feather: quantity(bytes, 8),
@@ -4597,7 +4636,7 @@ public machine decode(
                 cards: cards
             };
             transition {
-                valid_cards && slot.elriel_rescued && !slot.unavailable && |shop|::spent(purchases) > 0 && |shop|::valid(purchases) -> {
+                valid_cards && valid_crafts && slot.elriel_rescued && !slot.unavailable && (crafted || |shop|::spent(purchases) > 0) && |shop|::valid(purchases) -> {
                     slot.purchases = purchases;
                     transition {
                         _ -> slot
@@ -4992,6 +5031,7 @@ machine decode_profile(
                         lake_chest: lake_reward(bytes),
                         inn_chest: 0,
                         dog: false,
+                        crafts: |inventory|::empty_crafts(),
                         purchases: |shop|::empty(),
                         gallery_chest: match bytes.length >= 108 {
                             true -> gallery_mask(bytes),
@@ -5281,6 +5321,7 @@ machine decode_profile(
                         lake_chest: 0,
                         inn_chest: 0,
                         dog: false,
+                        crafts: |inventory|::empty_crafts(),
                         purchases: |shop|::empty(),
                         gallery_chest: 0,
                         lycan_gift: 0,
@@ -5523,6 +5564,7 @@ machine decode_profile(
                 lake_chest: 0,
                 inn_chest: 0,
                 dog: false,
+                crafts: |inventory|::empty_crafts(),
                 purchases: |shop|::empty(),
                 gallery_chest: 0,
                 lycan_gift: 0,
