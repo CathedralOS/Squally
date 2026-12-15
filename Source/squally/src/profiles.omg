@@ -306,6 +306,7 @@ public data Slot [copy] {
     burch_match: |forest_duel|::Record;
     burch_chest: u32;
     burch_pocket: u8;
+    robin_pocket: u8;
     raccoon: bool;
     dm_warp_unlocked: bool;
     viewed_medium_crack: bool;
@@ -686,8 +687,8 @@ const PURCHASE_HEADER: u64 = 32;
 // SQSH ends after the seven materials. SQSC adds two bits per Hexus
 // card in tier-one pool order, stored in three checked words.
 const CARD_HEADER: u64 = 44;
-public const SAVE_CAPACITY: u64 = 528;
-public const READ_CAPACITY: u64 = 529;
+public const SAVE_CAPACITY: u64 = 530;
+public const READ_CAPACITY: u64 = 531;
 
 machine purchase_header(
     bytes: @[u8]
@@ -707,7 +708,7 @@ public machine save_size(
         header > 0 && header <= CARD_HEADER && header <= bytes.length -> {
             let size: u64 = adventure_size(@bytes[header..bytes.length]);
             transition {
-                size >= 134 && size <= 484 -> size + header,
+                size >= 134 && size <= 486 -> size + header,
                 _ -> 0
             }
         },
@@ -791,6 +792,13 @@ machine adventure_size(
     bytes: @[u8]
 ) -> u64 {
     transition {
+        bytes.length >= 14 && @bytes[0..4] == "SQIP" -> {
+            let size: u64 = record_size(@bytes[10..14]);
+            transition {
+                size >= 134 && size <= 476 -> size + 10,
+                _ -> 0
+            }
+        },
         bytes.length >= 12 && @bytes[0..4] == "SQIR" -> {
             let size: u64 = record_size(@bytes[8..12]);
             transition {
@@ -811,15 +819,27 @@ machine encode_adventure(
     requires bytes.length >= 18
 {
     transition {
-        !progress.dog && progress.inn_chest == 0 -> encode_profile(position, progress, bytes),
+        progress.robin_pocket != 0 && (bytes.length < 144 || !|pockets|::valid(progress.robin_pocket)) -> 0,
+        progress.robin_pocket == 0 && !progress.dog && progress.inn_chest == 0 -> encode_profile(position, progress, bytes),
         bytes.length >= 142 && progress.elriel_rescued && (progress.inn_chest == 0 || |chest_pool|::valid(progress.inn_chest)) -> {
             let capacity: u64 = bytes.length;
-            let x: u16 = encode_profile(position, progress, @mutable bytes[8..capacity]);
+            let offset: u64 = match progress.robin_pocket == 0 {
+                true -> 8,
+                false -> 10
+            };
+            let x: u16 = encode_profile(position, progress, @mutable bytes[offset..capacity]);
             let rewards: u16 = progress.inn_chest | match progress.dog {
                 true -> DOG_RESCUED,
                 false -> 0
             };
-            write_tag(bytes, "SQIR");
+            match progress.robin_pocket == 0 {
+                true -> write_tag(bytes, "SQIR"),
+                false -> {
+                    write_tag(bytes, "SQIP");
+                    bytes[8] = progress.robin_pocket;
+                    bytes[9] = 255 - bytes[8];
+                }
+            };
             bytes[4] = (rewards % 256) as u8;
             bytes[5] = (rewards / 256) as u8;
             bytes[6] = 255 - bytes[4];
@@ -4576,12 +4596,21 @@ machine decode_adventure(
     widths: @[f32]
 ) -> Slot {
     transition {
-        bytes.length >= 142 && @bytes[0..4] == "SQIR" -> {
-            mutable slot: Slot = decode_profile(@bytes[8..bytes.length], widths);
+        bytes.length >= 142 && (@bytes[0..4] == "SQIR" || (@bytes[0..4] == "SQIP" && bytes.length >= 144 && |pockets|::valid(bytes[8]) && bytes[9] == 255 - bytes[8])) -> {
+            let pocket: u8 = match @bytes[0..4] == "SQIP" {
+                true -> bytes[8],
+                false -> 0
+            };
+            let offset: u64 = match pocket == 0 {
+                true -> 8,
+                false -> 10
+            };
+            mutable slot: Slot = decode_profile(@bytes[offset..bytes.length], widths);
             let rewards: u16 = (bytes[4] as u16) | ((bytes[5] as u16) * 256);
             let chest: u16 = rewards & INN_CHEST_MASK;
             transition {
-                slot.elriel_rescued && !slot.unavailable && bytes[6] == 255 - bytes[4] && bytes[7] == 255 - bytes[5] && rewards > 0 && rewards <= (DOG_RESCUED | INN_CHEST_MASK) && (chest == 0 || |chest_pool|::valid(chest)) -> {
+                slot.elriel_rescued && !slot.unavailable && bytes[6] == 255 - bytes[4] && bytes[7] == 255 - bytes[5] && (pocket != 0 || rewards > 0) && rewards <= (DOG_RESCUED | INN_CHEST_MASK) && (chest == 0 || |chest_pool|::valid(chest)) -> {
+                    slot.robin_pocket = pocket;
                     slot.dog = (rewards & DOG_RESCUED) != 0;
                     slot.inn_chest = chest;
                     transition {
@@ -4852,6 +4881,7 @@ machine decode_profile(
                         },
                         burch_chest: burch_chest_rewards(bytes),
                         burch_pocket: saved_byte(bytes, 468, 470),
+                        robin_pocket: 0,
                         raccoon: (saved_byte(bytes, 470, 472) & RACCOON_RESCUED) != 0,
                         dm_warp_unlocked: (saved_byte(bytes, 470, 472) & DM_WARP_UNLOCKED) != 0,
                         viewed_medium_crack: (saved_byte(bytes, 470, 472) & VIEWED_MEDIUM_CRACK) != 0,
@@ -5171,6 +5201,7 @@ machine decode_profile(
                         burch_match: |forest_duel|::empty(),
                         burch_chest: 0,
                         burch_pocket: 0,
+                        robin_pocket: 0,
                         raccoon: false,
                         dm_warp_unlocked: false,
                         viewed_medium_crack: false,
@@ -5411,6 +5442,7 @@ machine decode_profile(
                 burch_match: |forest_duel|::empty(),
                 burch_chest: 0,
                 burch_pocket: 0,
+                robin_pocket: 0,
                 raccoon: false,
                 dm_warp_unlocked: false,
                 viewed_medium_crack: false,
