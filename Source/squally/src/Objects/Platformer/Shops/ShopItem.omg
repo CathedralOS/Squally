@@ -1,0 +1,320 @@
+use src/Objects/Platformer/Shops/EndianForest/ShopPoolAlchT1.omg as alchemy;
+use src/Objects/Platformer/Shops/EndianForest/ShopPoolSmithT1.omg as smith;
+use src/Objects/Platformer/ItemPools/Tiered/Tier1/Tier1.omg as random;
+use src/Objects/Platformer/ItemPools/Tiered/Tier2/Tier2.omg as items;
+use src/Resources/tmx.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+
+const HALF_HITBOX: f32 = 112.0;
+// Maximum IOUs: EF, UR and DM drops (9×4 + 12×8 + 6×12), bosses (2×4),
+// Hexus (9×4 + 5×8 + 4×12) and at most 65 from loose pickups.
+public const MAX_SPENT: u64 = 401;
+// Tier-one gunpowder is the cheapest stock at two IOUs.
+public const MAX_PURCHASES: u64 = 200;
+
+public data Purchases [copy] {
+    clover: u16;
+    feather: u16;
+    gunpowder: u16;
+    copper: u16;
+    quartz: u16;
+    wood: u16;
+    coal: u16;
+}
+
+public data Item [copy] {
+    id: u64;
+    item: u8;
+    x: f32;
+    y: f32;
+    price: u64;
+}
+
+public data Shop {
+    seed: u64;
+    items: [Item; 7];
+    count: u64;
+    selected: u64;
+    confirming: bool;
+    insufficient: bool;
+}
+
+public machine empty(
+) -> Purchases {
+    mutable purchases: Purchases;
+    purchases
+}
+
+public machine valid(
+    purchases: Purchases
+) -> bool {
+    spent(purchases) <= MAX_SPENT
+}
+
+public machine quantity(
+    purchases: Purchases,
+    item: u8
+) -> u16 {
+    owned(@purchases, item)
+}
+
+machine owned(
+    purchases: @Purchases,
+    item: u8
+) -> u16 {
+    match item {
+        |items|::CLOVER -> purchases.clover,
+        |items|::FEATHER -> purchases.feather,
+        |items|::GUNPOWDER_T1 -> purchases.gunpowder,
+        |items|::COPPER -> purchases.copper,
+        |items|::QUARTZ -> purchases.quartz,
+        |items|::WOOD -> purchases.wood,
+        |items|::COAL -> purchases.coal,
+        _ -> 0
+    }
+}
+
+public machine price(
+    item: u8
+) -> u64 {
+    let reagent: u64 = |alchemy|::price(item);
+    match reagent > 0 {
+        true -> reagent,
+        false -> |smith|::price(item)
+    }
+}
+
+public machine spent(
+    purchases: Purchases
+) -> u64 {
+    total(@purchases)
+}
+
+machine total(
+    purchases: @Purchases
+) -> u64 {
+    let reagents: u64 = (purchases.clover as u64) * |alchemy|::CLOVER_PRICE + (purchases.feather as u64) * |alchemy|::FEATHER_PRICE + (purchases.gunpowder as u64) * |alchemy|::GUNPOWDER_T1_PRICE;
+    let materials: u64 = (purchases.copper as u64) * |smith|::COPPER_PRICE + (purchases.quartz as u64) * |smith|::QUARTZ_PRICE + (purchases.wood as u64) * |smith|::WOOD_PRICE + (purchases.coal as u64) * |smith|::COAL_PRICE;
+    reagents + materials
+}
+
+// All entries are guaranteed. Drawing without replacement gives the
+// same distribution as reshuffling the remaining pool on each draw.
+machine shuffle(
+    stock: @mutable [u8],
+    remaining: u64,
+    seed: u64
+) -> u64
+    terminates?
+{
+    transition {
+        remaining < 2 || remaining > stock.length -> seed,
+        _ -> {
+            let next_seed: u64 = |random|::next(seed);
+            let pick: u64 = (next_seed / 65536) % remaining;
+            transition pick < stock.length && remaining > 0 && remaining <= stock.length {
+                true -> {
+                    let selected: u8 = stock[pick];
+                    stock[pick] = stock[remaining - 1];
+                    stock[remaining - 1] = selected;
+                    transition {
+                        _ -> shuffle(stock, remaining - 1, next_seed)
+                    }
+                },
+                false -> next_seed
+            }
+        }
+    }
+}
+
+machine bind(
+    shop: @mutable Shop,
+    map: @|tmx|::Map,
+    pool: @[u8],
+    stock: @[u8],
+    remaining: u64,
+    index: u64
+) -> bool
+    terminates?
+{
+    transition {
+        remaining == 0 || index > map.count -> true,
+        index >= map.objects.length -> false,
+        index < map.objects.length && |tmx|::typed(map, map.objects[index], "object") && |tmx|::named(map, map.objects[index], "shop-item") && |tmx|::has(map, map.objects[index], "pool", pool) -> {
+            let slot: u64 = shop.count;
+            transition slot < shop.items.length && remaining > 0 && remaining <= stock.length && index < map.objects.length {
+                true -> {
+                    // ShopPool::getNextItem pops the last entry. Extra pedestals stay hidden.
+                    let item: u8 = stock[remaining - 1];
+                    let object: |tmx|::Object = map.objects[index];
+                    shop.items[slot] = Item {
+                        id: object.id,
+                        item: item,
+                        x: |floats|::F32::from_f64(|tmx|::center(object)),
+                        y: |floats|::F32::from_f64(|tmx|::anchor(map, object)),
+                        price: price(item)
+                    };
+                    shop.count = slot + 1;
+                    transition {
+                        _ -> bind(shop, map, pool, stock, remaining - 1, index + 1)
+                    }
+                },
+                false -> false
+            }
+        },
+        _ -> bind(shop, map, pool, stock, remaining, index + 1)
+    }
+}
+
+machine populate(
+    shop: @mutable Shop,
+    map: @|tmx|::Map,
+    pool: @[u8],
+    stock: @mutable [u8]
+) -> bool
+    terminates?
+{
+    let index: u64 = |tmx|::find(map, pool, "");
+    transition index > 0 && index < map.objects.length && |tmx|::typed(map, map.objects[index], "object") {
+        true -> {
+            let count: u64 = stock.length;
+            shop.seed = shuffle(stock, count, shop.seed);
+            transition {
+                _ -> bind(shop, map, pool, stock, count, 1)
+            }
+        },
+        false -> true
+    }
+}
+
+public machine load(
+    shop: @mutable Shop,
+    map: @|tmx|::Map
+) -> bool
+    terminates?
+{
+    cancel(shop);
+    shop.count = 0;
+    mutable reagents: [u8; 3] = |alchemy|::guaranteed();
+    mutable materials: [u8; 4] = |smith|::guaranteed();
+    transition {
+        _ ->
+            map.count < map.objects.length && populate(shop, map, |alchemy|::key(), @mutable reagents[..]) && populate(
+                shop,
+                map,
+                |smith|::key(),
+                @mutable materials[..]
+            )
+    }
+}
+
+public machine busy(
+    shop: @Shop
+) -> bool {
+    shop.confirming || shop.insufficient
+}
+
+public machine cancel(
+    shop: @mutable Shop
+) {
+    shop.selected = 0;
+    shop.confirming = false;
+    shop.insufficient = false;
+}
+
+machine select_item(
+    shop: @mutable Shop,
+    x: f32,
+    y: f32,
+    available: u64,
+    slot: u64
+) -> bool
+    terminates?
+{
+    transition slot < shop.count && slot < shop.items.length {
+        true -> {
+            let item: Item = shop.items[slot];
+            transition {
+                x >= item.x - HALF_HITBOX && x <= item.x + HALF_HITBOX && y >= item.y - HALF_HITBOX && y <= item.y + HALF_HITBOX -> {
+                    shop.selected = slot;
+                    shop.confirming = available >= item.price;
+                    shop.insufficient = !shop.confirming;
+                    transition {
+                        _ -> true
+                    }
+                },
+                _ -> select_item(shop, x, y, available, slot + 1)
+            }
+        },
+        false -> false
+    }
+}
+
+public machine click(
+    shop: @mutable Shop,
+    x: f32,
+    y: f32,
+    available: u64
+) -> bool
+    terminates?
+{
+    !busy(shop) && select_item(shop, x, y, available, 0)
+}
+
+// A purchase grants a clone. Only Hexus cards disappear from a shop.
+public machine confirm(
+    shop: @mutable Shop,
+    purchases: @mutable Purchases,
+    available: u64
+) -> bool {
+    let slot: u64 = shop.selected;
+    transition shop.confirming && slot < shop.count && slot < shop.items.length {
+        true -> {
+            let item: Item = shop.items[slot];
+            let prior: u16 = owned(purchases, item.item);
+            cancel(shop);
+            transition {
+                item.price == 0 || item.price != price(item.item) || item.price > MAX_SPENT -> false,
+                available < item.price || (item.price <= MAX_SPENT && total(purchases) > MAX_SPENT - item.price) -> {
+                    shop.insufficient = true;
+                    shop.selected = slot;
+                    transition {
+                        _ -> false
+                    }
+                },
+                (prior as u64) < MAX_PURCHASES -> {
+                    let next_count: u16 = prior + 1;
+                    match item.item {
+                        |items|::CLOVER -> {
+                            purchases.clover = next_count;
+                        },
+                        |items|::FEATHER -> {
+                            purchases.feather = next_count;
+                        },
+                        |items|::GUNPOWDER_T1 -> {
+                            purchases.gunpowder = next_count;
+                        },
+                        |items|::COPPER -> {
+                            purchases.copper = next_count;
+                        },
+                        |items|::QUARTZ -> {
+                            purchases.quartz = next_count;
+                        },
+                        |items|::WOOD -> {
+                            purchases.wood = next_count;
+                        },
+                        |items|::COAL -> {
+                            purchases.coal = next_count;
+                        },
+                        _ -> {}
+                    };
+                    transition {
+                        _ -> true
+                    }
+                },
+                _ -> false
+            }
+        },
+        false -> false
+    }
+}
