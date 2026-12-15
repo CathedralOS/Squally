@@ -1,3 +1,4 @@
+use src/Objects/Platformer/Shops/ShopItem.omg as shop;
 use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/DataMines/Tier3DMHexusBehavior.omg as burch_duel;
 use src/Objects/Platformer/ItemPools/PocketPools/DataMines/PocketPoolDMGeneric.omg as dm_pocket;
 use src/Objects/Platformer/ItemPools/ChestPools/DataMines/ChestPoolDMGeneric.omg as dm_chest;
@@ -357,6 +358,7 @@ public data Slot [copy] {
     lake_chest: u16;
     inn_chest: u16;
     dog: bool;
+    purchases: |shop|::Purchases;
     gallery_chest: u16;
     lycan_gift: u8;
     lycan_loot: u8;
@@ -680,7 +682,86 @@ const INN_CHEST_MASK: u16 = 8191;
 
 // An inn reward can precede the wind spell or follow a visit to the mines.
 // Keep the original, variable-length record intact behind the reward header.
+// Keep the complete previous record after the material quantities. Each
+// little-endian count has a matching complement, like the chest records.
+const PURCHASE_HEADER: u64 = 32;
+public const SAVE_CAPACITY: u64 = 516;
+
 public machine save_size(
+    bytes: @[u8]
+) -> u64 {
+    transition {
+        bytes.length >= PURCHASE_HEADER && @bytes[0..4] == "SQSH" -> {
+            let size: u64 = adventure_size(@bytes[PURCHASE_HEADER..bytes.length]);
+            transition {
+                size >= 134 && size <= 484 -> size + PURCHASE_HEADER,
+                _ -> 0
+            }
+        },
+        _ -> adventure_size(bytes)
+    }
+}
+
+public machine encode(
+    position: f32,
+    progress: Slot,
+    bytes: @mutable [u8]
+) -> u16
+    requires bytes.length >= 18
+{
+    let capacity: u64 = bytes.length;
+    transition {
+        |shop|::spent(progress.purchases) == 0 -> encode_adventure(position, progress, bytes),
+        capacity >= 166 && progress.elriel_rescued && |shop|::valid(progress.purchases) -> {
+            let x: u16 = encode_adventure(position, progress, @mutable bytes[PURCHASE_HEADER..capacity]);
+            write_tag(bytes, "SQSH");
+            save_quantity(bytes, 4, progress.purchases.clover);
+            save_quantity(bytes, 8, progress.purchases.feather);
+            save_quantity(bytes, 12, progress.purchases.gunpowder);
+            save_quantity(bytes, 16, progress.purchases.copper);
+            save_quantity(bytes, 20, progress.purchases.quartz);
+            save_quantity(bytes, 24, progress.purchases.wood);
+            save_quantity(bytes, 28, progress.purchases.coal);
+            transition {
+                _ -> x
+            }
+        },
+        _ -> 0
+    }
+}
+
+machine save_quantity(
+    bytes: @mutable [u8],
+    start: u64,
+    quantity: u16
+)
+    requires bytes.length >= PURCHASE_HEADER && start <= 28
+{
+    bytes[start] = (quantity % 256) as u8;
+    bytes[start + 1] = (quantity / 256) as u8;
+    bytes[start + 2] = 255 - bytes[start];
+    bytes[start + 3] = 255 - bytes[start + 1];
+}
+
+machine quantity(
+    bytes: @[u8],
+    start: u64
+) -> u16
+    requires bytes.length >= PURCHASE_HEADER && start <= 28
+{
+    (bytes[start] as u16) | ((bytes[start + 1] as u16) * 256)
+}
+
+machine valid_quantity(
+    bytes: @[u8],
+    start: u64
+) -> bool
+    requires bytes.length >= PURCHASE_HEADER && start <= 28
+{
+    bytes[start + 2] == 255 - bytes[start] && bytes[start + 3] == 255 - bytes[start + 1]
+}
+
+machine adventure_size(
     bytes: @[u8]
 ) -> u64 {
     transition {
@@ -696,7 +777,7 @@ public machine save_size(
     }
 }
 
-public machine encode(
+machine encode_adventure(
     position: f32,
     progress: Slot,
     bytes: @mutable [u8]
@@ -4429,6 +4510,36 @@ public machine decode(
     widths: @[f32]
 ) -> Slot {
     transition {
+        bytes.length >= 166 && @bytes[0..4] == "SQSH" && save_size(bytes) == bytes.length && valid_quantity(bytes, 4) && valid_quantity(bytes, 8) && valid_quantity(bytes, 12) && valid_quantity(bytes, 16) && valid_quantity(bytes, 20) && valid_quantity(bytes, 24) && valid_quantity(bytes, 28) -> {
+            mutable slot: Slot = decode_adventure(@bytes[PURCHASE_HEADER..bytes.length], widths);
+            let purchases: |shop|::Purchases = |shop|::Purchases {
+                clover: quantity(bytes, 4),
+                feather: quantity(bytes, 8),
+                gunpowder: quantity(bytes, 12),
+                copper: quantity(bytes, 16),
+                quartz: quantity(bytes, 20),
+                wood: quantity(bytes, 24),
+                coal: quantity(bytes, 28)
+            };
+            transition {
+                slot.elriel_rescued && !slot.unavailable && |shop|::spent(purchases) > 0 && |shop|::valid(purchases) -> {
+                    slot.purchases = purchases;
+                    transition {
+                        _ -> slot
+                    }
+                },
+                _ -> decode_profile(@bytes[0..0], widths)
+            }
+        },
+        _ -> decode_adventure(bytes, widths)
+    }
+}
+
+machine decode_adventure(
+    bytes: @[u8],
+    widths: @[f32]
+) -> Slot {
+    transition {
         bytes.length >= 142 && @bytes[0..4] == "SQIR" -> {
             mutable slot: Slot = decode_profile(@bytes[8..bytes.length], widths);
             let rewards: u16 = (bytes[4] as u16) | ((bytes[5] as u16) * 256);
@@ -4789,6 +4900,7 @@ machine decode_profile(
                         lake_chest: lake_reward(bytes),
                         inn_chest: 0,
                         dog: false,
+                        purchases: |shop|::empty(),
                         gallery_chest: match bytes.length >= 108 {
                             true -> gallery_mask(bytes),
                             false -> 0
@@ -5075,6 +5187,7 @@ machine decode_profile(
                         lake_chest: 0,
                         inn_chest: 0,
                         dog: false,
+                        purchases: |shop|::empty(),
                         gallery_chest: 0,
                         lycan_gift: 0,
                         lycan_loot: 0,
@@ -5314,6 +5427,7 @@ machine decode_profile(
                 lake_chest: 0,
                 inn_chest: 0,
                 dog: false,
+                purchases: |shop|::empty(),
                 gallery_chest: 0,
                 lycan_gift: 0,
                 lycan_loot: 0,
