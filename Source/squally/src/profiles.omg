@@ -177,6 +177,8 @@ public data Slot [copy] {
     troll: bool;
     explained: bool;
     guano: bool;
+    helper_health_missing: u16;
+    helper_mana_missing: u16;
     pocket: u8;
     // 0 unseen, 1 entered Elbridge, 2 activated its life stone.
     town: u8;
@@ -702,8 +704,151 @@ const SMITHING_HEADER: u64 = 116;
 // The last two fields keep the portion of current HP/MP supplied by gear.
 // The enclosed adventure still validates against the original rank limits.
 const EQUIPMENT_HEADER: u64 = 14;
-public const SAVE_CAPACITY: u64 = 630;
-public const READ_CAPACITY: u64 = 631;
+// SQGU leaves the entire previous record intact. Missing health and mana
+// are relative to Guano's limits at the party's saved rank.
+const PARTY_HEADER: u64 = 12;
+public const SAVE_CAPACITY: u64 = 642;
+public const READ_CAPACITY: u64 = 643;
+
+public machine party_rank(
+    progress: Slot
+) -> u16 {
+    let early: u16 = |stats|::experience(
+        progress.won,
+        progress.orc,
+        progress.troll,
+        progress.trail_cleared,
+        progress.bank_loot != 0,
+        progress.waterfall_loot != 0
+    );
+    let riders: u16 = |stats|::with_riders(early, progress.riders != 0);
+    let shamans: u16 = |stats|::with_shamans(riders, progress.shaman_loot != 0);
+    let sentries: u16 = |stats|::with_sentries(shamans, progress.sentry_loot != 0);
+    let grogg: u16 = |stats|::with_grogg(sentries, progress.grogg_loot != 0);
+    let patrol: u16 = |stats|::with_patrol(grogg, progress.patrol_loot != 0);
+    let island: u16 = |stats|::with_island_guards(patrol, progress.island_loot != 0);
+    let forest: u16 = |stats|::with_gorgon(island, progress.gorgon_loot != 0);
+    |stats|::rank(|stats|::with_golem_parties(
+        forest,
+        progress.lioness_loot != 0,
+        progress.tigress_loot != 0,
+        progress.tigress_first,
+        progress.tiger_man_loot != 0,
+        progress.tiger_prior_clears,
+        progress.lion_man_loot != 0,
+        progress.lion_prior_clears,
+        progress.dark_tiger_loot != 0,
+        progress.dark_tiger_prior_clears,
+        progress.mermaid_loot != 0,
+        progress.mermaid_prior_clears,
+        progress.minotaur_loot != 0,
+        progress.minotaur_prior_clears,
+        progress.purple_mermaid_loot != 0,
+        progress.purple_mermaid_prior_clears,
+        progress.medusa_loot != 0,
+        progress.medusa_prior_clears,
+        progress.mummy_loot != 0,
+        progress.mummy_prior_clears,
+        progress.anubis_loot != 0,
+        progress.anubis_prior_clears,
+        progress.east_mummy_loot != 0,
+        progress.east_mummy_prior_clears,
+        progress.osiris_loot != 0,
+        progress.osiris_prior_clears,
+        progress.rhinoman_loot != 0,
+        progress.rhinoman_prior_clears,
+        progress.tiki_loot != 0,
+        progress.tiki_prior_clears,
+        progress.mines_shaman_loot != 0,
+        progress.mines_shaman_prior_clears,
+        progress.forest_golem_loot != 0,
+        progress.forest_golem_prior_clears,
+        progress.earth_golem_loot != 0,
+        progress.earth_golem_prior_clears,
+        progress.earth_elemental_loot != 0,
+        progress.earth_elemental_prior_clears
+    ))
+}
+
+machine party_header(
+    bytes: @[u8]
+) -> bool {
+    bytes.length >= PARTY_HEADER && @bytes[0..4] == "SQGU"
+}
+
+machine party_changed(
+    progress: Slot
+) -> bool {
+    progress.helper_health_missing != 0 || progress.helper_mana_missing != 0 || progress.crafts.used_flasks != 0
+}
+
+machine valid_party(
+    progress: Slot
+) -> bool {
+    let limits: |stats|::Vitals = |stats|::guano(party_rank(progress));
+    let deficits: bool = progress.helper_health_missing != 0 || progress.helper_mana_missing != 0;
+    (!deficits || progress.guano) && progress.helper_health_missing <= limits.health && progress.helper_mana_missing <= limits.mana && |inventory|::valid_crafts(progress.crafts)
+}
+
+public machine save_size(
+    bytes: @[u8]
+) -> u64 {
+    transition {
+        bytes.length >= PARTY_HEADER && party_header(bytes) -> {
+            let size: u64 = equipment_size(@bytes[PARTY_HEADER..bytes.length]);
+            transition {
+                size >= 16 && size <= SAVE_CAPACITY - PARTY_HEADER -> size + PARTY_HEADER,
+                _ -> 0
+            }
+        },
+        _ -> equipment_size(bytes)
+    }
+}
+
+public machine encode(
+    position: f32,
+    progress: Slot,
+    bytes: @mutable [u8]
+) -> u16
+    requires bytes.length >= 18
+{
+    let capacity: u64 = bytes.length;
+    transition {
+        !party_changed(progress) -> encode_equipment(position, progress, bytes),
+        capacity >= PARTY_HEADER + 18 && progress.helper_health_missing <= 255 && progress.helper_mana_missing <= 255 && valid_party(progress) -> {
+            write_tag(bytes, "SQGU");
+            bytes[4] = progress.helper_health_missing as u8;
+            bytes[5] = 255 - bytes[4];
+            bytes[6] = progress.helper_mana_missing as u8;
+            bytes[7] = 255 - bytes[6];
+            save_quantity(bytes, 8, progress.crafts.used_flasks);
+            transition {
+                _ -> encode_equipment(position, progress, @mutable bytes[PARTY_HEADER..capacity])
+            }
+        },
+        _ -> 0
+    }
+}
+
+public machine decode(
+    bytes: @[u8],
+    widths: @[f32]
+) -> Slot {
+    transition {
+        !party_header(bytes) -> decode_equipment(bytes, widths),
+        bytes.length >= PARTY_HEADER + 16 && save_size(bytes) == bytes.length && bytes[5] == 255 - bytes[4] && bytes[7] == 255 - bytes[6] && valid_quantity(bytes, 8) -> {
+            mutable progress: Slot = decode_equipment(@bytes[PARTY_HEADER..bytes.length], widths);
+            progress.helper_health_missing = bytes[4] as u16;
+            progress.helper_mana_missing = bytes[6] as u16;
+            progress.crafts.used_flasks = quantity(bytes, 8);
+            transition {
+                !progress.unavailable && party_changed(progress) && valid_party(progress) -> progress,
+                _ -> decode_profile(@bytes[0..0], widths)
+            }
+        },
+        _ -> decode_profile(@bytes[0..0], widths)
+    }
+}
 
 machine owned(
     progress: Slot
@@ -728,14 +873,14 @@ machine equipment_header(
     bytes.length >= EQUIPMENT_HEADER && @bytes[0..4] == "SQEQ"
 }
 
-public machine save_size(
+machine equipment_size(
     bytes: @[u8]
 ) -> u64 {
     transition {
         bytes.length >= EQUIPMENT_HEADER && equipment_header(bytes) -> {
             let size: u64 = inventory_size(@bytes[EQUIPMENT_HEADER..bytes.length]);
             transition {
-                size >= 112 && size <= SAVE_CAPACITY - EQUIPMENT_HEADER -> size + EQUIPMENT_HEADER,
+                size >= 112 && size <= SAVE_CAPACITY - PARTY_HEADER - EQUIPMENT_HEADER -> size + EQUIPMENT_HEADER,
                 _ -> 0
             }
         },
@@ -743,7 +888,7 @@ public machine save_size(
     }
 }
 
-public machine encode(
+machine encode_equipment(
     position: f32,
     progress: Slot,
     bytes: @mutable [u8]
@@ -791,13 +936,13 @@ public machine encode(
     }
 }
 
-public machine decode(
+machine decode_equipment(
     bytes: @[u8],
     widths: @[f32]
 ) -> Slot {
     transition {
         !equipment_header(bytes) -> decode_inventory(bytes, widths),
-        bytes.length >= EQUIPMENT_HEADER + 112 && save_size(bytes) == bytes.length && bytes[5] == 255 - bytes[4] && bytes[7] == 255 - bytes[6] && bytes[9] == 255 - bytes[8] && bytes[11] == 255 - bytes[10] && bytes[13] == 255 - bytes[12] -> {
+        bytes.length >= EQUIPMENT_HEADER + 112 && equipment_size(bytes) == bytes.length && bytes[5] == 255 - bytes[4] && bytes[7] == 255 - bytes[6] && bytes[9] == 255 - bytes[8] && bytes[11] == 255 - bytes[10] && bytes[13] == 255 - bytes[12] -> {
             mutable slot: Slot = decode_inventory(@bytes[EQUIPMENT_HEADER..bytes.length], widths);
             slot.equipment = |equipment|::Loadout { mainhand: bytes[4], hat: bytes[6], necklace: bytes[8] };
             let bonus: |equipment|::Stats = |equipment|::bonuses(slot.equipment);
@@ -924,7 +1069,7 @@ machine save_quantity(
     start: u64,
     quantity: u16
 )
-    requires bytes.length >= PURCHASE_HEADER && start <= SMITHING_HEADER - 4 && start + 3 < bytes.length
+    requires bytes.length >= PARTY_HEADER && start <= SMITHING_HEADER - 4 && start + 3 < bytes.length
 {
     bytes[start] = (quantity % 256) as u8;
     bytes[start + 1] = (quantity / 256) as u8;
@@ -936,7 +1081,7 @@ machine quantity(
     bytes: @[u8],
     start: u64
 ) -> u16
-    requires bytes.length >= PURCHASE_HEADER && start <= SMITHING_HEADER - 4 && start + 3 < bytes.length
+    requires bytes.length >= PARTY_HEADER && start <= SMITHING_HEADER - 4 && start + 3 < bytes.length
 {
     (bytes[start] as u16) | ((bytes[start + 1] as u16) * 256)
 }
@@ -945,7 +1090,7 @@ machine valid_quantity(
     bytes: @[u8],
     start: u64
 ) -> bool
-    requires bytes.length >= PURCHASE_HEADER && start <= SMITHING_HEADER - 4 && start + 3 < bytes.length
+    requires bytes.length >= PARTY_HEADER && start <= SMITHING_HEADER - 4 && start + 3 < bytes.length
 {
     bytes[start + 2] == 255 - bytes[start] && bytes[start + 3] == 255 - bytes[start + 1]
 }
@@ -1253,7 +1398,7 @@ machine encode_profile(
             // With the town-location bit set, room zero selects SkyDock_1
             // on land and Zone_1_2 on the voyage route.
             // Without it, zero still means a save outside Elbridge.
-            // Room codes 1–9 extend the route beyond the original 11–15.
+            // Room codes 1â€“9 extend the route beyond the original 11â€“15.
             let room: u8 = match {
                 interior -> shop_room(progress.zone, progress.high_ledge),
                 progress.zone == |sea|::RUINS && progress.shore_rear -> RUINS_DOCKS_REAR,
@@ -4991,6 +5136,8 @@ machine decode_profile(
                         troll: (result_flags & 32) != 0,
                         explained: (result_flags & 64) != 0,
                         guano: (result_flags & 128) != 0,
+                        helper_health_missing: 0,
+                        helper_mana_missing: 0,
                         pocket: guard & 31,
                         queen: (court & 16) != 0,
                         directions: (court & 32) != 0,
@@ -5296,6 +5443,8 @@ machine decode_profile(
                         troll: false,
                         explained: false,
                         guano: false,
+                        helper_health_missing: 0,
+                        helper_mana_missing: 0,
                         pocket: 0,
                         town: 0,
                         arrived: false,
@@ -5540,6 +5689,8 @@ machine decode_profile(
                 troll: false,
                 explained: false,
                 guano: false,
+                helper_health_missing: 0,
+                helper_mana_missing: 0,
                 pocket: 0,
                 town: 0,
                 arrived: false,
