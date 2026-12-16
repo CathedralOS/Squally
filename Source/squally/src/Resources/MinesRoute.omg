@@ -56,6 +56,7 @@ public data Track [copy] {
     right: f32;
     top: f32;
     bottom: f32;
+    top_only: bool;
 }
 
 public machine track_upper(
@@ -160,6 +161,7 @@ machine tracks(
                 },
                 (rear || object.z == 0.0) && |tmx|::typed(map, object, "terrain") && |tmx|::named(map, object, "mines") && !|tmx|::has(map, object, "collision", "none") -> {
                     let block: Track = Track {
+                        top_only: false,
                         left: |floats|::F32::from_f64(object.x),
                         right: |floats|::F32::from_f64(right),
                         top: |floats|::F32::from_f64(top),
@@ -469,6 +471,50 @@ public data Gallery {
     count: u64;
 }
 
+// The ramp in Zone_3_5 runs west to east until the outline turns
+// back below the map. Keep the slope vertices in Tiled order.
+machine ramp(
+    layer: @mutable |ruins|::Layer,
+    map: @|tmx|::Map,
+    object: |tmx|::Object
+) -> bool
+    terminates?
+{
+    mutable outline: |contours|::Shape;
+    transition |contours|::polygon(@mutable outline, map, object, false) && outline.count >= 3 && outline.p[0].x <= 0.0 {
+        true -> {
+            layer.west = 0.0;
+            layer.east = |floats|::F32::from_f64(map.width);
+            layer.platforms = false;
+            layer.points[0] = outline.p[0];
+            transition {
+                _ -> slope(layer, @outline, map.width, 1)
+            }
+        },
+        false -> false
+    }
+    machine slope(
+        layer: @mutable |ruins|::Layer,
+        outline: @|contours|::Shape,
+        width: f64,
+        index: u64
+    ) -> bool
+        terminates?
+    {
+        transition index > 0 && index < outline.count && index < outline.p.length && index < layer.points.length && outline.p[index].x > outline.p[index - 1].x {
+            true -> {
+                layer.points[index] = outline.p[index];
+                layer.count = index + 1;
+                transition {
+                    outline.p[index].x >= width -> true,
+                    _ -> slope(layer, outline, width, index + 1)
+                }
+            },
+            false -> false
+        }
+    }
+}
+
 machine read_gallery(
     room: @mutable Gallery,
     layer: @mutable |ruins|::Layer,
@@ -478,23 +524,30 @@ machine read_gallery(
     terminates?
 {
     transition {
-        index > map.count -> layer.count == 2 && room.count > 0 && layer.east > layer.west,
+        index > map.count -> layer.count >= 2 && room.count > 0 && layer.east > layer.west,
         index < map.objects.length -> {
             let object: |tmx|::Object = map.objects[index];
             let right: f64 = object.x + object.width;
             let top: f64 = map.height - object.y;
             let bottom: f64 = top - object.height;
             let slot: u64 = room.count;
+            let top_only: bool = |tmx|::has(map, object, "top-only", "true");
             transition {
                 object.z != 0.0 || !|tmx|::typed(map, object, "terrain") || !|tmx|::named(map, object, "mines") || |tmx|::has(map, object, "collision", "none") ->
                     read_gallery(room, layer, map, index + 1),
-                bottom <= 0.0 && object.x < 0.0 -> {
+                object.width == 0.0 && object.height == 0.0 -> {
+                    transition ramp(layer, map, object) {
+                        true -> read_gallery(room, layer, map, index + 1),
+                        false -> false
+                    }
+                },
+                !top_only && bottom <= 0.0 && object.x < 0.0 -> {
                     layer.west = |floats|::F32::from_f64(right);
                     transition {
                         _ -> read_gallery(room, layer, map, index + 1)
                     }
                 },
-                bottom <= 0.0 && right >= map.width -> {
+                !top_only && bottom <= 0.0 && right >= map.width -> {
                     layer.points[0] = |contours|::Point { x: object.x, y: top };
                     layer.points[1] = |contours|::Point { x: right, y: top };
                     layer.count = 2;
@@ -506,6 +559,7 @@ machine read_gallery(
                 },
                 slot < room.bounds.length -> {
                     room.bounds[slot] = Track {
+                        top_only: top_only,
                         left: |floats|::F32::from_f64(object.x),
                         right: |floats|::F32::from_f64(right),
                         top: |floats|::F32::from_f64(top),
@@ -583,7 +637,7 @@ public machine gallery_side(
                 let west: f32 = block.left - 64.0;
                 let east: f32 = block.right + 64.0;
                 transition {
-                    y + 112.0 <= block.bottom || y - 176.0 >= block.top -> side(room, x, target, y, index + 1),
+                    block.top_only || y + 112.0 <= block.bottom || y - 176.0 >= block.top -> side(room, x, target, y, index + 1),
                     x <= west && target > west -> west,
                     x >= east && target < east -> east,
                     _ -> side(room, x, target, y, index + 1)
@@ -617,7 +671,7 @@ public machine gallery_ceiling(
         transition index < room.count && index < room.bounds.length {
             true -> {
                 let block: Track = room.bounds[index];
-                let next: f32 = match x >= block.left && x <= block.right && y < block.bottom && block.bottom < limit {
+                let next: f32 = match !block.top_only && x >= block.left && x <= block.right && y < block.bottom && block.bottom < limit {
                     true -> block.bottom,
                     false -> limit
                 };
@@ -713,6 +767,7 @@ machine rail_tunnel(
                         },
                         !rear && object.x < 0.0 -> {
                             state.overhang = Track {
+                                top_only: false,
                                 left: |floats|::F32::from_f64(object.x),
                                 right: |floats|::F32::from_f64(right),
                                 top: |floats|::F32::from_f64(top),
@@ -757,9 +812,10 @@ public machine branch(
     terminates?
 {
     transition {
-        map.zone == |zones|::MINES_3_4 -> {
+        map.zone == |zones|::MINES_3_4 || map.zone == |zones|::MINES_3_5 -> {
             state.gallery.count = 0;
             state.gallery.height = |floats|::F32::from_f64(map.height);
+            path.layers[0].count = 0;
             transition {
                 _ -> read_gallery(@mutable state.gallery, @mutable path.layers[0], map, 1)
             }
