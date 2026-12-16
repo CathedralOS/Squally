@@ -41,6 +41,8 @@ use src/Objects/Platformer/Interactables/HexusShrine/HexusShrine.omg as shrine;
 use src/Resources/MinesRoute.omg as mines;
 use src/Objects/Platformer/Interactables/Doors/MineDoor/MineDoor.omg as mine_door;
 use src/Resources/Drammol.omg as drammol;
+use src/Scenes/Platformer/Components/Objects/RepairableBehavior.omg as repairable;
+use src/Objects/Platformer/Interactables/Mounts/MineCart/MineCart.omg as mine_cart;
 use src/Resources/MineCavern.omg as cavern;
 use src/Scenes/Platformer/Quests/DataMines/MinesPerceptronEncounter/MinesPerceptronEncounter.omg as mine_chase;
 use src/Scenes/Platformer/Quests/DataMines/DefeatRhinoman/DefeatRhinoman.omg as rhinoman;
@@ -274,6 +276,9 @@ public data Level {
     wall: |magic|::Wall;
     ram: |repair|::Repair;
     camera_distance: f32;
+    repairable: |repairable|::State;
+    mine_cart: |mine_cart|::State;
+    upper_lift: |lifts|::CartLift;
     cart: |lifts|::CartLift;
     arrival: |arrival|::State;
     guard: |exit_guard|::State;
@@ -700,6 +705,13 @@ public machine apply_record(
         },
         kind == 148 && |logic|::describe(@mutable level.puzzle, w, h, word(bytes, at + 6), word(bytes, at + 10), word(bytes, at + 12) != 0, |floats|::F32::from_u16(word(bytes, at + 8))) ->
             true,
+        kind == 146 && level.cart.travel > 0.0 && level.upper_lift.travel == 0.0 && w > 96 && h > 0 -> {
+            level.upper_lift.travel = |floats|::F32::from_u16(w) - 96.0;
+            level.upper_lift.speed = |floats|::F32::from_u16(h);
+            transition {
+                _ -> true
+            }
+        },
         kind == 146 && level.cart.travel == 0.0 && w > 96 && h > 0 -> {
             // CartLift pads each end of the track by 48 world units.
             level.cart.travel = |floats|::F32::from_u16(w) - 96.0;
@@ -968,6 +980,7 @@ machine spawn(
         },
         kind >= |tomb|::BRAZIER_FRAME && kind <= |tomb|::AMBIENT_BRAZIER -> |tomb|::attach(@mutable level.tomb, @mutable level.scene, node, kind),
         kind >= 149 && kind <= 155 -> |logic|::image(@mutable level.puzzle, @mutable level.scene, node, kind),
+        kind == 147 && level.cart.platform.index > 0 -> |lifts|::bind(@mutable level.upper_lift, @mutable level.scene, node, level.width, level.height),
         kind == 147 -> |lifts|::bind(@mutable level.cart, @mutable level.scene, node, level.width, level.height),
         kind == 143 -> |tornado|::image(@mutable level.shrine_gate, node.sprite),
         kind == 142 -> |gusts|::image(@mutable level.wind.panels, node.sprite),
@@ -1275,6 +1288,7 @@ public machine ground(
     terminates?
 {
     transition {
+        level.passage.zone == |sea|::MINES_3_0 && x > level.passage.mine.shaft.floor_right -> 0.0,
         |sea|::layered(@level.passage) -> |sea|::ground_at(@level.passage, x),
         _ -> segment(level, x, 1)
     }
@@ -1382,6 +1396,10 @@ public machine load_profile(
     |platformer_map|::enter(@mutable level.passage.navigation);
     |platformer_map|::sync(@level.passage.navigation, @mutable level.scene);
     |logic|::tick(@mutable level.puzzle, @mutable level.scene, 0.0, true);
+    |lifts|::reset(@mutable level.upper_lift);
+    |mine_cart|::reset(@mutable level.mine_cart, @mutable level.scene);
+    let repaired: bool = level.repairable.repaired;
+    |repairable|::restore(@mutable level.repairable, repaired);
     |lifts|::reset(@mutable level.cart);
     |training|::reset(@mutable level.battle, won);
     match level.battle.shamans {
@@ -1567,6 +1585,22 @@ public machine tick(
     };
     |indicator|::tick(@mutable level.station, @mutable level.scene, dt);
     match {
+        level.passage.zone == |sea|::MINES_TOWN || level.passage.zone == |sea|::MINES_3_0 -> {
+            let active: bool = level.party.current in |recruitable|::Helper::Gecky;
+            |mine_door|::update_repair(@mutable level.repairable, @mutable level.scene, active, dt);
+            match level.passage.zone == |sea|::MINES_TOWN {
+                true -> {
+                    |mine_door|::sync(@mutable level.mine_door, @mutable level.scene, level.repairable.repaired, active);
+                    let was_open: bool = level.mine_door.opened;
+                    |mine_door|::tick(@mutable level.mine_door, @mutable level.scene, dt);
+                    match !was_open && level.mine_door.opened {
+                        true -> |portal|::signal(@mutable level.passage.navigation.portals, "lever"),
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+        },
         level.passage.zone == |sea|::MINES_2_3 -> |crack|::tick(@mutable level.crack, dt),
         level.passage.zone == |sea|::MINES_1_0 -> update_mines(level, dt),
         level.passage.zone == |sea|::MINES_2_0 -> |sea|::mine_door(@mutable level.passage, @mutable level.scene, level.position.x, level.position.y, true, dt),
@@ -1617,6 +1651,21 @@ public machine tick(
             level.jump = false;
             level.punch = false;
             level.requested = 0;
+        },
+        level.mine_cart.mounted -> {
+            |mine_cart|::tick(@mutable level.mine_cart, @mutable level.scene, level.width - 64.0, dt);
+            level.position.x = level.mine_cart.x;
+            level.position.y = level.mine_cart.y + |mine_cart|::RIDER_OFFSET + 176.0;
+            level.jump = false;
+            level.velocity_y = 0.0;
+            level.grounded = false;
+            let heading: f32 = match level.mine_cart.left {
+                true -> -1.0,
+                false -> 1.0
+            };
+            sync(level, heading);
+            let rail_depth: f32 = |sea|::depth(@level.passage);
+            |platformer_map|::update(@mutable level.passage.navigation, level.position.x, level.position.y, rail_depth, dt);
         },
         mines_busy(level) -> {},
         level.osiris.awakening -> {
@@ -2189,6 +2238,7 @@ public machine animate_residents(
                 level.hera.resident == i + 1 -> |hera|::clip(@level.hera, level.residents[i].patrol.walking),
                 level.ram.actor == i + 1 && |repair|::rolling(@level.ram) -> 1,
                 level.opening.active && i == level.greeting.resident -> 1,
+                level.mine_door.lever == i + 1 -> |mine_door|::clip(@level.mine_door),
                 level.bridge.lever == i + 1 -> |bridges|::clip(@level.bridge),
                 level.residents[i].patrol.walking -> 1,
                 level.formation.loot != 0 && |after|::is_mage(@level.after_fight, i + 1) -> 2,
@@ -2575,6 +2625,7 @@ machine move_player(
     let guarded: f32 = |exit_guard|::contact(@mutable level.guard, level.position.x, wanted, level.position.y, dt);
     let next: f32 = match {
         level.terrain.count > 0 -> |terrain_object|::side(@level.terrain, |collision|::movement(level.position.x, level.position.y, depth), guarded, 0),
+        level.passage.zone == |sea|::MINES_3_0 -> |mines|::shaft_side(@level.passage.mine, level.position.x, guarded, level.position.y),
         level.passage.zone == |sea|::MINES_2_3 -> |cavern|::tunnel_side(@level.passage.mine.cave, level.position.x, guarded, level.position.y),
         _ -> |sea|::mine_side(@level.passage, level.position.x, guarded)
     };
@@ -2643,7 +2694,8 @@ machine move_player(
         true -> 0.0,
         false -> dt
     };
-    let lift_floor: f32 = |lifts|::advance(@mutable level.cart, @mutable level.scene, lift_dt, x, level.position.y - 176.0, ledge);
+    let lower_floor: f32 = |lifts|::advance(@mutable level.cart, @mutable level.scene, lift_dt, x, level.position.y - 176.0, ledge);
+    let lift_floor: f32 = |lifts|::advance(@mutable level.upper_lift, @mutable level.scene, lift_dt, x, level.position.y - 176.0, lower_floor);
     let support: f32 = match {
         level.passage.zone == |sea|::MINES_TOWN && level.passage.ruins.layer != |drammol|::MARKET -> ledge,
         level.passage.zone != |sea|::MINES_2_5 -> lift_floor,
@@ -2745,7 +2797,8 @@ machine move_player(
             || level.passage.ruins.layer == |ruins|::PYRAMID_FRONT),
         |sea|::depth(@level.passage)
     );
-    match |crusher|::tick(@mutable level.passage.crusher, @mutable level.scene, x, level.position.y, level.passage.rear, dt) || |electricity|::touching(
+    match (level.passage.zone == |sea|::MINES_3_0 && x >= level.passage.mine.shaft.kill_left && level.position.y - 176.0 <= level.passage.mine.shaft.kill_top)
+            || |crusher|::tick(@mutable level.passage.crusher, @mutable level.scene, x, level.position.y, level.passage.rear, dt) || |electricity|::touching(
             @level.electricity,
             x,
             level.position.y
@@ -3209,6 +3262,8 @@ public machine use_action(
     let depth: f32 = |sea|::depth(@level.passage);
     transition {
         level.table.offering || |keeper|::busy(@level.shopkeeper) || cinematic(level) || level.passage.navigation.business.speaking || |curse|::busy(@level.curse) || cistern_dialogue(level) || level.horus.page != 0 || level.cure.page != 0 || level.raise_bridge.page != 0 || level.medusa.page != 0 || level.poseidon.page != 0 || level.rupert.page != 0 || level.hera.page != 0 || level.aphrodite.page != 0 || level.sail.page != 0 || level.after_fight.speaking || level.return_to_queen_again.page != 0 || level.greeting.page != 0 || level.puzzle.page != 0 -> {},
+        |mine_door|::pull(@mutable level.mine_door, level.passage.ruins.layer, level.position.x, level.position.y) -> {},
+        |mine_cart|::interact(@mutable level.mine_cart, level.repairable.repaired, level.position.x, level.position.y) -> {},
         |keeper|::interact(@mutable level.shopkeeper, level.position.x, level.position.y) -> pause_for_dialogue(level),
         (level.passage.zone != |sea|::MINES_2_1 || !level.passage.rear) && |logic|::target (@level.puzzle, level.position.x, level.position.y) > 0 -> {
             let id: u64 = |logic|::target (@level.puzzle, level.position.x, level.position.y);
@@ -3670,12 +3725,27 @@ public machine render(
     let page: u64 = |scrappy|::page(@level.encounter);
     let door: |warps|::Handle = nearby(level);
     let cure_hint: |sprites|::SpriteHandle = |cure|::hint(@level.cure, @level.hera, level.position.x, level.position.y, |sea|::depth(@level.passage));
+    let repair_help: |sprites|::SpriteHandle = |mine_door|::help(@level.mine_door, level.passage.ruins.layer, level.position.x, level.position.y);
     let door_hint: |sprites|::SpriteHandle = |mine_door|::prompt(@level.mine_door, level.passage.ruins.layer, level.position.x, level.position.y);
     let torch_hint: |sprites|::SpriteHandle = match level.passage.zone == |sea|::MINES_2_1 && level.passage.rear {
         true -> |sprites|::SpriteHandle { index: 0 },
         false -> |logic|::hint(@level.puzzle, |logic|::target (@level.puzzle, level.position.x, level.position.y))
     };
     transition {
+        repair_help.index > 0 -> |hacking|::draw(pixels, arena, pool, repair_help, 88, 18),
+        level.mine_cart.mounted -> |hacking|::draw(pixels, arena, pool, level.mine_cart.exit_hint, 376, 36),
+        |mine_cart|::near(@level.mine_cart, level.position.x, level.position.y) ->
+            |hacking|::draw(
+                pixels,
+                arena,
+                pool,
+                match level.repairable.repaired {
+                    true -> level.mine_cart.hint,
+                    false -> level.repairable.repairable
+                },
+                376,
+                36
+            ),
         level.passage.navigation.business.speaking -> |hacking|::draw(pixels, arena, pool, level.passage.navigation.business.dialogue, 88, 18),
         |dawn|::busy(@level.dawn) -> {},
         level.grounded && level.pocket.remaining <= 0.0 && |dawn|::near(@level.dawn, level.position.x, level.position.y) ->
@@ -3961,6 +4031,7 @@ public machine companion(
         ms: f32
     ) {
         transition {
+            level.party.gecky_found && |repairable|::tick(@mutable level.repairable, @mutable level.helper, ms) -> {},
             level.pocket.enabled && level.pocket.remaining > 0.0 -> |pocket|::move_to_guard(@mutable level.pocket, @mutable level.helper, ms),
             level.pocket.enabled && level.pocket.notice > 2000.0 -> |pocket|::return_to_party(@mutable level.helper, level.position.x, ms),
             _ -> |guano|::follow(@mutable level.helper, level.position.x, level.width, ms)
@@ -3988,9 +4059,11 @@ public machine companion(
                     true -> summit(level, x),
                     false -> gallery(level, x, 0)
                 };
-                let y: f32 = match (level.on_summit || level.on_gallery) && ledge > 0.0 {
-                    true -> ledge,
-                    false -> ground(level, x)
+                let y: f32 = match {
+                    level.mine_cart.mounted -> level.mine_cart.y + |mine_cart|::RIDER_OFFSET,
+                    (level.on_summit || level.on_gallery) && ledge > 0.0 -> ledge,
+                    level.on_platform && platform (level, x, 0) > 0.0 -> platform (level, x, 0),
+                    _ -> ground(level, x)
                 };
                 level.scene.nodes[id].position.x = x * 0.5;
                 level.scene.nodes[id].position.y = y * 0.5;

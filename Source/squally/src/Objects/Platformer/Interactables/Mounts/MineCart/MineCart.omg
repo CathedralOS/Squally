@@ -1,0 +1,158 @@
+use src/Resources/tmx.omg;
+use src/Resources/xml.omg;
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {squally_engine}/src/rendering/sprites.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+
+const HALF_WIDTH: f32 = 120.0;
+const HALF_HEIGHT: f32 = 92.0;
+const STOP_HALF_WIDTH: f32 = 94.0;
+public const RIDER_OFFSET: f32 = 32.0;
+public data State {
+    root: |nodes|::NodeHandle;
+    hint: |sprites|::SpriteHandle;
+    exit_hint: |sprites|::SpriteHandle;
+    x: f32;
+    y: f32;
+    home: f32;
+    speed: f32;
+    stop_x: f32;
+    left: bool;
+    starts_left: bool;
+    mounted: bool;
+}
+
+public machine bind(
+    cart: @mutable State,
+    map: @|tmx|::Map,
+    object: |tmx|::Object
+) -> bool
+    terminates?
+{
+    cart.home = |floats|::F32::from_f64(|tmx|::center(object));
+    cart.x = cart.home;
+    cart.y = |floats|::F32::from_f64(|tmx|::anchor(map, object));
+    cart.speed = |floats|::F32::from_f64(|xml|::value(@map.bytes[..], |tmx|::prop(map, object, "speed"), 512.0));
+    cart.starts_left = |tmx|::has(map, object, "direction", "left");
+    cart.left = cart.starts_left;
+    transition {
+        cart.root.index == 0 || cart.speed <= 0.0 -> false,
+        _ -> find_stop(cart, map, 1)
+    }
+}
+
+machine find_stop(
+    cart: @mutable State,
+    map: @|tmx|::Map,
+    start: u64
+) -> bool
+    terminates?
+{
+    let slot: u64 = |tmx|::search(map, "cart-stop", "", 0, start);
+    transition slot > 0 && slot < map.objects.length {
+        true -> {
+            let stop: |tmx|::Object = map.objects[slot];
+            let y: f32 = |floats|::F32::from_f64(|tmx|::anchor(map, stop));
+            transition y >= cart.y - HALF_HEIGHT && y <= cart.y + HALF_HEIGHT {
+                true -> {
+                    cart.stop_x = |floats|::F32::from_f64(|tmx|::center(stop));
+                    transition {
+                        _ -> true
+                    }
+                },
+                false -> find_stop(cart, map, slot + 1)
+            }
+        },
+        false -> true
+    }
+}
+
+public machine near(
+    cart: @State,
+    x: f32,
+    y: f32
+) -> bool {
+    cart.root.index > 0 && x >= cart.x - HALF_WIDTH - 64.0 && x <= cart.x + HALF_WIDTH + 64.0 && y >= cart.y - HALF_HEIGHT - 64.0 && y <= cart.y + HALF_HEIGHT + 64.0
+}
+public machine interact(
+    cart: @mutable State,
+    repaired: bool,
+    x: f32,
+    y: f32
+) -> bool {
+    transition repaired && (cart.mounted || near(cart, x, y)) {
+        true -> {
+            cart.mounted = !cart.mounted;
+            transition {
+                _ -> true
+            }
+        },
+        false -> false
+    }
+}
+
+machine position(
+    cart: @State,
+    scene: @mutable |nodes|::NodeArena
+) {
+    let index: u64 = cart.root.index;
+    match index < scene.nodes.length && |nodes|::valid(scene, cart.root) {
+        true -> {
+            scene.nodes[index].position.x = cart.x * 0.5;
+        },
+        false -> {}
+    };
+}
+public machine reset(
+    cart: @mutable State,
+    scene: @mutable |nodes|::NodeArena
+) {
+    cart.x = cart.home;
+    cart.left = cart.starts_left;
+    cart.mounted = false;
+    position(cart, scene);
+}
+
+public machine tick(
+    cart: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    right_edge: f32,
+    dt: f32
+) {
+    transition {
+        !cart.mounted || dt <= 0.0 -> {},
+        !|nodes|::valid(scene, cart.root) -> {
+            cart.mounted = false;
+        },
+        _ -> {
+            let dx: f32 = cart.speed * dt;
+            let next: f32 = match cart.left {
+                true -> cart.x - dx,
+                false -> cart.x + dx
+            };
+            let gap: f32 = HALF_WIDTH + STOP_HALF_WIDTH;
+            match {
+                cart.left && cart.stop_x > 0.0 && cart.x >= cart.stop_x && next <= cart.stop_x + gap -> {
+                    cart.x = cart.stop_x + gap;
+                    cart.left = false;
+                    cart.mounted = false;
+                },
+                !cart.left && cart.stop_x > cart.x && next >= cart.stop_x - gap -> {
+                    cart.x = cart.stop_x - gap;
+                    cart.left = true;
+                    cart.mounted = false;
+                },
+                next > right_edge -> {
+                    cart.x = right_edge;
+                },
+                next < HALF_WIDTH -> {
+                    cart.x = HALF_WIDTH;
+                },
+                _ -> {
+                    cart.x = next;
+                }
+            };
+            position(cart, scene);
+        }
+    }
+}

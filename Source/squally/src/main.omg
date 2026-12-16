@@ -48,6 +48,9 @@ use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/DataMines/Puzzles/D
 use src/Scenes/Platformer/Quests/LambdaCrypts/CraftDemonHeart/CraftDemonHeart.omg as drak;
 use src/Resources/DrakResources.omg as drak_resources;
 use src/Resources/MineDoorResources.omg as mine_door_resources;
+use src/Objects/Platformer/Interactables/Doors/MineDoor/MineDoor.omg as mine_door;
+use src/Scenes/Platformer/Components/Objects/RepairableBehavior.omg as repairable;
+use src/Scenes/Platformer/Components/Entities/Helpers/Recruitable/RecruitableBehavior.omg as recruitable;
 use src/Resources/ForgeResources.omg as forge;
 use src/Resources/CrackResources.omg as crack_resources;
 use src/Scenes/Platformer/Quests/EndianForest/MagesWarpLock/MagesWarpLock.omg as warp_lock;
@@ -495,6 +498,8 @@ machine launch(
                 256,
             zone == |zones|::EF_INN_UPSTAIRS && !|animal_resources|::load(@mutable game.resources, @mutable game.zones[|zones|::EF_INN_UPSTAIRS], @mutable game.sprites, @mutable game.pool[..], @game.zones[23]) ->
                 258,
+            zone == |sea|::MINES_3_0 && !|mine_door_resources|::cart(@mutable game.resources, @mutable game.zones[|sea|::MINES_3_0], @mutable game.sprites, @mutable game.pool[..]) ->
+                261,
             zone == |sea|::MINES_TOWN && !|mine_door_resources|::load(@mutable game.resources, @mutable game.zones[|sea|::MINES_TOWN], @mutable game.sprites, @mutable game.pool[..]) ->
                 257,
             zone == |sea|::MINES_2_3 && !|animal_resources|::load(@mutable game.resources, @mutable game.zones[|sea|::MINES_2_3], @mutable game.sprites, @mutable game.pool[..], @game.zones[23]) ->
@@ -718,7 +723,8 @@ machine launch(
                     game.zones[|zones|::EF_INN_UPSTAIRS].width,
                     game.zones[|zones|::EF_SMITH].width,
                     game.zones[|sea|::MINES_1_1_A].width,
-                    game.zones[|sea|::MINES_HOME_DAWN].width
+                    game.zones[|sea|::MINES_HOME_DAWN].width,
+                    game.zones[|sea|::MINES_3_0].width
                 ];
                 let slot: |profiles|::Slot = match {
                     count >= 8 && count <= (|profiles|::SAVE_CAPACITY as i64) && closed == 0 -> |profiles|::decode(@bytes[0..(count as u64)], @widths[..]),
@@ -883,6 +889,10 @@ machine launch(
                             equipment: |equipment|::empty(),
                             crafts: |inventory|::empty_crafts(),
                             purchases: |shop|::empty(),
+                            lever_repaired: false,
+                            mine_open: false,
+                            cart_repaired: false,
+                            shaft_stone: false,
                             drammol_stone: false,
                             raccoon: false,
                             dm_warp_unlocked: false,
@@ -1056,14 +1066,20 @@ machine launch(
         progress.equipment = game.zones[4].rewards.equipment;
         progress.deck = game.cards_menu.deck;
         progress.dog = game.zones[|zones|::EF_INN_UPSTAIRS].animal.rescued;
+        progress.lever_repaired = game.zones[|sea|::MINES_TOWN].repairable.repaired;
+        progress.mine_open = game.zones[|sea|::MINES_TOWN].mine_door.opened;
+        progress.cart_repaired = game.zones[|sea|::MINES_3_0].repairable.repaired;
+        progress.shaft_stone = game.zones[|sea|::MINES_3_0].life.checkpoint == 1;
         progress.drammol_stone = game.zones[|sea|::MINES_TOWN].life.checkpoint == 1;
         progress.raccoon = game.zones[|sea|::MINES_2_3].animal.rescued;
         progress.viewed_medium_crack = game.zones[|sea|::MINES_2_3].crack.viewed;
         progress.dm_warp_unlocked = game.zones[|ur_gate|::MAGES_WARP].dm_warp_unlocked;
         progress.turtle = game.zones[|sea|::MINES_2_0].animal.rescued;
-        progress.mines_upper = (zone == |sea|::MINES_TOWN && !dead && !game.zones[|sea|::MINES_TOWN].life.pending && game.zones[|sea|::MINES_TOWN].on_platform)
-            || (zone == |sea|::MINES_2_0 && game.zones[|sea|::MINES_2_0].on_platform) || (zone == |sea|::MINES_2_3 && game.zones[|sea|::MINES_2_3].on_platform);
-        progress.mines_ridge = zone == |sea|::MINES_2_0 && game.zones[|sea|::MINES_2_0].on_gallery;
+        let in_shaft: bool = zone == |sea|::MINES_3_0 && !dead && !game.zones[|sea|::MINES_3_0].life.pending;
+        progress.mines_upper = (in_shaft && game.zones[|sea|::MINES_3_0].on_platform) || (zone == |sea|::MINES_TOWN && !dead && !game.zones[|sea|::MINES_TOWN].life.pending
+            && game.zones[|sea|::MINES_TOWN].on_platform) || (zone == |sea|::MINES_2_0 && game.zones[|sea|::MINES_2_0].on_platform) || (zone == |sea|::MINES_2_3
+            && game.zones[|sea|::MINES_2_3].on_platform);
+        progress.mines_ridge = (in_shaft && game.zones[|sea|::MINES_3_0].on_gallery) || (zone == |sea|::MINES_2_0 && game.zones[|sea|::MINES_2_0].on_gallery);
         progress.forest_golem_loot = game.zones[|sea|::MINES_2_0].forest_golem_loot;
         progress.forest_golem_prior_clears = game.zones[|sea|::MINES_2_0].forest_golem_prior_clears;
         progress.earth_golem_loot = game.zones[|sea|::MINES_2_0].earth_golem_loot;
@@ -1885,6 +1901,30 @@ machine launch(
                     _ -> blocks? pump(game)
                 }
             },
+            event && game.playing && kind == 514 && (key & 4) != 0 && game.zones[zone_index(game.zone)].repairable.object_id > 0 && free(@game.zones[zone_index(game.zone)]) -> {
+                let zone: u64 = zone_index(game.zone);
+                let packed: u64 = game.message.words[3];
+                let eye: |nodes|::NodeHandle = game.zones[zone].eye;
+                let zoom: f32 = game.zones[zone].camera_distance;
+                let depth: f32 = |sea|::depth(@game.zones[zone].passage);
+                let active: bool = game.zones[zone].party.current in |recruitable|::Helper::Gecky;
+                let helper_x: f32 = game.zones[zone].helper.x;
+                let requested: bool = |repairable|::click(
+                    @mutable game.zones[zone].repairable,
+                    @game.zones[zone].scene,
+                    eye,
+                    zoom,
+                    packed & 65535,
+                    (packed / 65536) & 65535,
+                    true,
+                    active,
+                    depth,
+                    helper_x
+                );
+                transition {
+                    _ -> blocks? pump(game)
+                }
+            },
             event && game.playing && game.zones[zone_index(game.zone)].pocket.root.index > 0 && kind == 514 && (key & 4) != 0 && game.zones[10].cell.joined && free(@game.zones[zone_index(game.zone)]) -> {
                 let zone: u64 = zone_index(game.zone);
                 let packed: u64 = game.message.words[3];
@@ -2393,6 +2433,15 @@ machine launch(
             true -> 1,
             false -> 0
         };
+        game.zones[|sea|::MINES_3_0].life.checkpoint = match slot.shaft_stone {
+            true -> 1,
+            false -> 0
+        };
+        |repairable|::restore(@mutable game.zones[|sea|::MINES_TOWN].repairable, slot.lever_repaired);
+        |repairable|::restore(@mutable game.zones[|sea|::MINES_3_0].repairable, slot.cart_repaired);
+        |mine_door|::restore(@mutable game.zones[|sea|::MINES_TOWN].mine_door, @mutable game.zones[|sea|::MINES_TOWN].scene, slot.mine_open);
+        let mine_gate: |portal|::Handle = |portal|::listener(@game.zones[|sea|::MINES_TOWN].passage.navigation.portals, "lever", 0);
+        |portal|::restore_lock(@mutable game.zones[|sea|::MINES_TOWN].passage.navigation.portals, mine_gate, !slot.mine_open);
         game.zones[|sea|::MINES_TOWN].life.checkpoint = match slot.drammol_stone {
             true -> 1,
             false -> 0
@@ -2653,6 +2702,10 @@ machine launch(
         game.zones[|sea|::MINES_1_1_A].ruins_chests.pending = false;
         game.zones[|sea|::MINES_TOWN].animal.pending = false;
         game.zones[|zones|::EF_INN_UPSTAIRS].animal.pending = false;
+        game.zones[|sea|::MINES_TOWN].mine_door.pending = false;
+        game.zones[|sea|::MINES_TOWN].repairable.pending = false;
+        game.zones[|sea|::MINES_3_0].repairable.pending = false;
+        game.zones[|sea|::MINES_3_0].passage.pending = false;
         game.zones[|sea|::MINES_TOWN].passage.pending = false;
         game.zones[|sea|::MINES_2_5].passage.pending = false;
         game.zones[|sea|::MINES_2_5].challenge.pending = false;
@@ -2890,6 +2943,7 @@ machine launch(
         let checkpoint: u64 = game.zones[zone].life.checkpoint;
         let won: bool = game.zones[zone].battle.won;
         game.zones[zone].life.rank = party_rank(game);
+        game.zones[|sea|::MINES_3_0].on_gallery = slot.mines_ridge;
         game.zones[|sea|::MINES_2_0].on_gallery = slot.mines_ridge;
         |forest|::load_profile(
             @mutable game.zones[zone],
@@ -3136,25 +3190,27 @@ machine launch(
                         || game.zones[|sea|::ZONE_1_2].vases.pending || game.zones[22].vases.pending || game.zones[30].formation.pending || game.zones[|sea|::ZONE_2_2].formation.pending
                         || game.zones[|sea|::ZONE_2_2].poseidon.pending || game.zones[|sea|::ZONE_3_4].formation.pending || game.zones[|sea|::ZONE_3_6].formation.pending
                         || game.zones[|sea|::MINES_1_0].formation.pending || game.zones[|sea|::MINES_1_1].formation.pending || game.zones[|sea|::MINES_2_0].passage.pending
-                        || game.zones[|sea|::MINES_TOWN].passage.pending || game.zones[|sea|::MINES_1_1_A].animal.pending || game.zones[|sea|::MINES_1_1_A].passage.pending
-                        || game.zones[|sea|::MINES_1_1_A].challenge.pending || game.zones[|sea|::MINES_1_1_A].ruins_chests.pending || game.zones[|sea|::MINES_TOWN].animal.pending
-                        || game.zones[|sea|::MINES_2_5].passage.pending || game.zones[|zones|::EF_INN_UPSTAIRS].animal.pending || game.zones[|sea|::MINES_2_5].challenge.pending
-                        || game.zones[|sea|::MINES_2_1].passage.pending || game.zones[|sea|::MINES_2_1].challenge.pending || game.zones[|sea|::MINES_HOME_DAWN].dawn.pending
-                        || game.zones[|sea|::MINES_HOME_DAWN].pocket.pending || game.zones[|sea|::MINES_HOME_DAWN].passage.pending || game.zones[|sea|::MINES_HOME_BURCH].burch.pending
-                        || game.zones[|sea|::MINES_HOME_BURCH].pocket.pending || game.zones[|sea|::MINES_HOME_BURCH].ruins_chests.pending || game.zones[|sea|::MINES_HOME_BURCH].table.pending
-                        || game.zones[|sea|::MINES_2_3].animal.pending || game.zones[|sea|::MINES_2_3].crack.pending || game.zones[|sea|::MINES_2_0].animal.pending
-                        || game.zones[|sea|::MINES_2_0].formation.pending || game.zones[|sea|::MINES_2_0].puzzle.pending || game.zones[|sea|::MINES_1_2].formation.pending
-                        || game.zones[|sea|::ZONE_3_8].formation.pending || game.zones[|sea|::ZONE_3_3].formation.pending || game.zones[|sea|::ZONE_2_5].formation.pending
-                        || game.zones[|sea|::ZONE_2_4].formation.pending || game.zones[|sea|::ZONE_2_1].formation.pending || game.zones[|sea|::ZONE_1_3].formation.pending
-                        || game.zones[|sea|::ZONE_1_2].formation.pending || game.zones[|sea|::ZONE_1_1].formation.pending || game.zones[|sea|::ZONE_1_0].formation.pending
-                        || game.zones[38].formation.pending || game.zones[38].after_fight.pending || game.zones[15].return_to_queen_again.pending
-                        || game.zones[30].vases.pending || game.zones[29].vases.pending || game.zones[28].coins.pending || game.zones[28].vases.pending
-                        || game.zones[27].vases.pending || game.zones[26].vases.pending || game.zones[18].chest.pending || game.zones[19].chest.pending
-                        || game.zones[21].chest.pending || game.zones[42].chest.pending || game.zones[39].ram.pending || game.zones[42].greeting.pending
-                        || game.zones[41].chest.pending || game.zones[40].chest.pending || game.zones[36].chest.pending || game.zones[|zones|::EF_INN_UPSTAIRS].chest.pending
-                        || game.zones[28].chest.pending || game.zones[22].chest.pending || game.zones[31].greeting.pending || game.zones[38].greeting.pending
-                        || game.zones[30].greeting.pending || game.zones[28].greeting.pending || game.zones[28].pocket.pending || game.zones[37].pocket.pending
-                        || game.zones[|zones|::EF_INN].pocket.pending || game.zones[21].pocket.pending || game.zones[3].pocket.pending) {
+                        || game.zones[|sea|::MINES_TOWN].mine_door.pending || game.zones[|sea|::MINES_TOWN].repairable.pending || game.zones[|sea|::MINES_3_0].repairable.pending
+                        || game.zones[|sea|::MINES_3_0].passage.pending || game.zones[|sea|::MINES_TOWN].passage.pending || game.zones[|sea|::MINES_1_1_A].animal.pending
+                        || game.zones[|sea|::MINES_1_1_A].passage.pending || game.zones[|sea|::MINES_1_1_A].challenge.pending || game.zones[|sea|::MINES_1_1_A].ruins_chests.pending
+                        || game.zones[|sea|::MINES_TOWN].animal.pending || game.zones[|sea|::MINES_2_5].passage.pending || game.zones[|zones|::EF_INN_UPSTAIRS].animal.pending
+                        || game.zones[|sea|::MINES_2_5].challenge.pending || game.zones[|sea|::MINES_2_1].passage.pending || game.zones[|sea|::MINES_2_1].challenge.pending
+                        || game.zones[|sea|::MINES_HOME_DAWN].dawn.pending || game.zones[|sea|::MINES_HOME_DAWN].pocket.pending || game.zones[|sea|::MINES_HOME_DAWN].passage.pending
+                        || game.zones[|sea|::MINES_HOME_BURCH].burch.pending || game.zones[|sea|::MINES_HOME_BURCH].pocket.pending || game.zones[|sea|::MINES_HOME_BURCH].ruins_chests.pending
+                        || game.zones[|sea|::MINES_HOME_BURCH].table.pending || game.zones[|sea|::MINES_2_3].animal.pending || game.zones[|sea|::MINES_2_3].crack.pending
+                        || game.zones[|sea|::MINES_2_0].animal.pending || game.zones[|sea|::MINES_2_0].formation.pending || game.zones[|sea|::MINES_2_0].puzzle.pending
+                        || game.zones[|sea|::MINES_1_2].formation.pending || game.zones[|sea|::ZONE_3_8].formation.pending || game.zones[|sea|::ZONE_3_3].formation.pending
+                        || game.zones[|sea|::ZONE_2_5].formation.pending || game.zones[|sea|::ZONE_2_4].formation.pending || game.zones[|sea|::ZONE_2_1].formation.pending
+                        || game.zones[|sea|::ZONE_1_3].formation.pending || game.zones[|sea|::ZONE_1_2].formation.pending || game.zones[|sea|::ZONE_1_1].formation.pending
+                        || game.zones[|sea|::ZONE_1_0].formation.pending || game.zones[38].formation.pending || game.zones[38].after_fight.pending
+                        || game.zones[15].return_to_queen_again.pending || game.zones[30].vases.pending || game.zones[29].vases.pending || game.zones[28].coins.pending
+                        || game.zones[28].vases.pending || game.zones[27].vases.pending || game.zones[26].vases.pending || game.zones[18].chest.pending
+                        || game.zones[19].chest.pending || game.zones[21].chest.pending || game.zones[42].chest.pending || game.zones[39].ram.pending
+                        || game.zones[42].greeting.pending || game.zones[41].chest.pending || game.zones[40].chest.pending || game.zones[36].chest.pending
+                        || game.zones[|zones|::EF_INN_UPSTAIRS].chest.pending || game.zones[28].chest.pending || game.zones[22].chest.pending
+                        || game.zones[31].greeting.pending || game.zones[38].greeting.pending || game.zones[30].greeting.pending || game.zones[28].greeting.pending
+                        || game.zones[28].pocket.pending || game.zones[37].pocket.pending || game.zones[|zones|::EF_INN].pocket.pending || game.zones[21].pocket.pending
+                        || game.zones[3].pocket.pending) {
                     true -> {
                         let saved: bool = blocks? save(game);
                         game.inventory_pending = false;
@@ -3304,6 +3360,10 @@ machine launch(
                         game.zones[|sea|::MINES_1_1_A].ruins_chests.pending = false;
                         game.zones[|sea|::MINES_TOWN].animal.pending = false;
                         game.zones[|zones|::EF_INN_UPSTAIRS].animal.pending = false;
+                        game.zones[|sea|::MINES_TOWN].mine_door.pending = false;
+                        game.zones[|sea|::MINES_TOWN].repairable.pending = false;
+                        game.zones[|sea|::MINES_3_0].repairable.pending = false;
+                        game.zones[|sea|::MINES_3_0].passage.pending = false;
                         game.zones[|sea|::MINES_TOWN].passage.pending = false;
                         game.zones[|sea|::MINES_2_5].passage.pending = false;
                         game.zones[|sea|::MINES_2_5].challenge.pending = false;
@@ -6177,6 +6237,7 @@ machine inferred_stone(
     game: @Game
 ) -> u64 {
     match {
+        game.zones[|sea|::MINES_3_0].life.checkpoint != 0 -> |sea|::MINES_3_0,
         game.zones[|sea|::MINES_TOWN].life.checkpoint != 0 -> |sea|::MINES_TOWN,
         game.zones[|sea|::MINES_1_2].life.checkpoint != 0 -> |sea|::MINES_1_2,
         game.zones[|sea|::MINES_1_0].life.checkpoint != 0 -> |sea|::MINES_1_0,

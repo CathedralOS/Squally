@@ -1,0 +1,133 @@
+use src/Resources/tmx.omg;
+use src/Scenes/Platformer/Components/Entities/Helpers/Gecky/GeckyRepairBehavior.omg as gecky;
+use src/guano.omg as follower;
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {squally_engine}/src/rendering/camera.omg;
+use {squally_engine}/src/rendering/sprites.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+
+const DEPTH_TOLERANCE: f32 = 16.0;
+
+public data State {
+    object_id: u64;
+    x: f32;
+    y: f32;
+    z: f32;
+    width: f32;
+    height: f32;
+    icon: |nodes|::NodeHandle;
+    smoke: |nodes|::NodeHandle;
+    smoke_sprite: |sprites|::SpriteHandle;
+    smoke_time: f32;
+    repairable: |sprites|::SpriteHandle;
+    task: |gecky|::Task;
+    repaired: bool;
+    pending: bool;
+}
+
+public machine bind(
+    state: @mutable State,
+    map: @|tmx|::Map,
+    object: |tmx|::Object
+) -> bool
+    terminates?
+{
+    transition state.object_id == 0 && object.id != 0 && object.width > 0.0 && object.height > 0.0 && |tmx|::contains (map, object, "components", "repairable") {
+        true -> {
+            state.object_id = object.id;
+            state.x = |floats|::F32::from_f64(|tmx|::center(object));
+            state.y = |floats|::F32::from_f64(|tmx|::anchor(map, object));
+            state.z = |floats|::F32::from_f64(object.z);
+            state.width = |floats|::F32::from_f64(object.width);
+            state.height = |floats|::F32::from_f64(object.height);
+            transition {
+                _ -> true
+            }
+        },
+        false -> false
+    }
+}
+
+public machine restore(
+    state: @mutable State,
+    repaired: bool
+) {
+    |gecky|::cancel(@mutable state.task);
+    state.repaired = repaired;
+    state.pending = false;
+    state.smoke_time = 0.0;
+}
+
+// RepairableBehavior displays the icon for Gecky even on another plane.
+// Only selection checks the helper's depth against the object.
+public machine visible(
+    state: @State,
+    active: bool
+) -> bool {
+    active && state.object_id != 0 && !state.repaired
+}
+
+public machine click(
+    state: @mutable State,
+    scene: @|nodes|::NodeArena,
+    eye: |nodes|::NodeHandle,
+    camera_distance: f32,
+    x: u64,
+    y: u64,
+    shift: bool,
+    active: bool,
+    depth: f32,
+    helper_x: f32
+) -> bool
+    terminates?
+{
+    transition shift && visible(state, active) && !state.task.repairing && depth >= state.z - DEPTH_TOLERANCE && depth <= state.z + DEPTH_TOLERANCE
+            && x < 960 && y < 540 && |nodes|::valid(scene, eye) {
+        true -> {
+            mutable lens: |camera|::Camera = |camera|::perspective(eye);
+            lens.zoom = match camera_distance > 0.0 {
+                true -> 1.0 / camera_distance,
+                false -> 1.0
+            };
+            let view: |camera|::View = |camera|::resolve(scene, lens, 960, 540);
+            let center: |nodes|::Vec3 = |nodes|::Vec3 { x: state.x * 0.5, y: state.y * 0.5, z: state.z * 0.5 };
+            let projected: |camera|::Projection = |camera|::project(view, center, false);
+            let dx: f32 = |floats|::F32::from_u64(x) - projected.x;
+            let dy: f32 = 540.0 - |floats|::F32::from_u64(y) - projected.y_up;
+            // ObjectSelectionBehavior uses the full TMX rectangle, including
+            // the cart body above its narrower collision strip.
+            let half_width: f32 = state.width * 0.25 * projected.scale;
+            let half_height: f32 = state.height * 0.25 * projected.scale;
+            let target: f32 = state.x;
+            transition {
+                _ -> dx >= -half_width && dx <= half_width && dy >= -half_height && dy <= half_height && |gecky|::request(@mutable state.task, helper_x, target)
+            }
+        },
+        false -> false
+    }
+}
+
+// True consumes this frame's follower movement, including the last step.
+// Repair unlocks the target. The lever's send-event requires a separate pull.
+public machine tick(
+    state: @mutable State,
+    helper: @mutable |follower|::Follower,
+    ms: f32
+) -> bool {
+    let target: f32 = state.x;
+    transition state.task.repairing {
+        true -> {
+            match |gecky|::advance(@mutable state.task, helper, target, ms) {
+                true -> {
+                    state.repaired = true;
+                    state.pending = true;
+                },
+                false -> {}
+            };
+            transition {
+                _ -> true
+            }
+        },
+        false -> false
+    }
+}
