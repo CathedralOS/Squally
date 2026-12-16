@@ -1,0 +1,252 @@
+use src/Resources/tmx.omg;
+use src/Resources/xml.omg;
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {squally_engine}/src/rendering/sprites.omg;
+use {omega}/language/core/math/math.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+
+const BUCKET_COUNT: u64 = 5;
+const TURN_SECONDS: f32 = 16.0;
+const ANCHOR_X: f32 = 0.868;
+const ANCHOR_Y: f32 = 0.782;
+
+public data Art [copy] {
+    crane: |sprites|::SpriteHandle;
+    width: f32;
+    height: f32;
+    fill1: |sprites|::SpriteHandle;
+    fill2: |sprites|::SpriteHandle;
+    fill3: |sprites|::SpriteHandle;
+}
+
+data Bucket [copy] {
+    crane: |nodes|::NodeHandle;
+    fill: |nodes|::NodeHandle;
+    fill_x: f32;
+}
+
+public data State {
+    wheel: |nodes|::NodeHandle;
+    buckets: [Bucket; BUCKET_COUNT];
+    speed: f32;
+    elapsed: f32;
+    anchor_x: f32;
+    anchor_y: f32;
+    seed: u64;
+}
+
+// Insert at the TMX object's draw position. The crane sprites are attached
+// here after image loading, before the next foreground or terrain node.
+public machine place(
+    state: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    map: @|tmx|::Map,
+    wheel: |sprites|::SpriteHandle
+) -> bool
+    terminates?
+{
+    let index: u64 = |tmx|::find(map, "mine-wheel", "");
+    transition index > 0 && index < map.objects.length && wheel.index != 0 {
+        true -> {
+            let object: |tmx|::Object = map.objects[index];
+            state.speed = |floats|::F32::from_f64(|xml|::value(@map.bytes[..], |tmx|::prop(map, object, "speed"), 1.0));
+            mutable node: |nodes|::Node;
+            node.position.x = |floats|::F32::from_f64(|tmx|::center(object) * 0.5);
+            node.position.y = |floats|::F32::from_f64(|tmx|::anchor(map, object) * 0.5);
+            node.position.z = |floats|::F32::from_f64(object.z * 0.5);
+            node.opacity = 255;
+            node.sprite = wheel;
+            state.wheel = |nodes|::insert(scene, node);
+            transition {
+                _ -> state.wheel.index != 0
+            }
+        },
+        false -> false
+    }
+}
+
+machine create_bucket(
+    bucket: @mutable Bucket,
+    scene: @mutable |nodes|::NodeArena,
+    wheel: |nodes|::NodeHandle,
+    crane: |sprites|::SpriteHandle,
+    fill: |sprites|::SpriteHandle,
+    fill_x: f32
+) -> bool {
+    mutable part: |nodes|::Node;
+    part.parent = wheel;
+    part.opacity = 255;
+    bucket.fill = |nodes|::none();
+    bucket.fill_x = fill_x;
+    match fill.index != 0 {
+        true -> {
+            part.sprite = fill;
+            bucket.fill = |nodes|::insert(scene, part);
+        },
+        false -> {}
+    };
+    part.sprite = crane;
+    bucket.crane = |nodes|::insert(scene, part);
+    transition {
+        _ -> bucket.crane.index != 0
+    }
+}
+
+public machine bind(
+    state: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    art: Art,
+    seed: u64
+) -> bool
+    terminates?
+{
+    let wheel: |nodes|::NodeHandle = state.wheel;
+    mutable empty: |sprites|::SpriteHandle;
+    transition |nodes|::valid(scene, wheel) && art.crane.index > 0 && art.fill1.index > 0 && art.fill2.index > 0 && art.fill3.index > 0 && create_bucket(
+            @mutable state.buckets[0],
+            scene,
+            wheel,
+            art.crane,
+            empty,
+            0.0
+        ) && create_bucket(@mutable state.buckets[1], scene, wheel, art.crane, art.fill1, -16.0) && create_bucket(
+            @mutable state.buckets[2],
+            scene,
+            wheel,
+            art.crane,
+            art.fill2,
+            -12.0
+        ) && create_bucket(@mutable state.buckets[3], scene, wheel, art.crane, art.fill3, -16.0) && create_bucket(
+            @mutable state.buckets[4],
+            scene,
+            wheel,
+            art.crane,
+            empty,
+            0.0
+        ) {
+        true -> {
+            state.anchor_x = art.width * ANCHOR_X;
+            state.anchor_y = art.height * ANCHOR_Y;
+            state.seed = seed;
+            let span: |nodes|::HandleSpan = |nodes|::HandleSpan { first: state.buckets[0].crane, length: BUCKET_COUNT + 3 };
+            |nodes|::move_span(scene, span, wheel, true);
+            reset(state, scene, 0);
+            transition {
+                _ -> true
+            }
+        },
+        false -> false
+    }
+}
+
+// The five positions contain two empty buckets and one of each fill.
+// Draw the Fisher-Yates choices from the mixed-radix digits of the seed.
+machine shuffle(
+    state: @mutable State,
+    count: u64,
+    seed: u64
+)
+    terminates?
+{
+    transition count > 1 && count <= BUCKET_COUNT {
+        true -> {
+            let selected: u64 = seed % count;
+            let last: u64 = count - 1;
+            let bucket: Bucket = state.buckets[selected];
+            state.buckets[selected] = state.buckets[last];
+            state.buckets[last] = bucket;
+            transition {
+                _ -> shuffle(state, last, seed / count)
+            }
+        },
+        false -> {}
+    }
+}
+
+public machine reset(
+    state: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    seed: u64
+)
+    terminates?
+{
+    transition |nodes|::valid(scene, state.wheel) {
+        true -> {
+            let order: u64 = state.seed ^ seed;
+            shuffle(state, BUCKET_COUNT, order);
+            state.elapsed = 0.0;
+            transition {
+                _ -> tick(state, scene, 0.0)
+            }
+        },
+        false -> {}
+    }
+}
+
+machine rotate(
+    scene: @mutable |nodes|::NodeArena,
+    part: |nodes|::NodeHandle,
+    x: f32,
+    y: f32,
+    angle: f32,
+    cosine: f32,
+    sine: f32
+) {
+    let index: u64 = part.index;
+    match index < scene.nodes.length && |nodes|::valid(scene, part) {
+        true -> {
+            scene.nodes[index].rotation_deg = angle;
+            scene.nodes[index].position.x = (x * cosine - y * sine) * 0.5;
+            scene.nodes[index].position.y = (x * sine + y * cosine) * 0.5;
+        },
+        false -> {}
+    };
+}
+
+machine position_buckets(
+    state: @State,
+    scene: @mutable |nodes|::NodeArena,
+    index: u64,
+    angle: f32
+)
+    terminates?
+{
+    transition index < BUCKET_COUNT {
+        true -> {
+            let bucket: Bucket = state.buckets[index];
+            let radians: f64 = |floats|::F64::from_f32(angle) * 0.017453292519943295f64;
+            let cosine: f32 = |floats|::F32::from_f64(|math|::cos(radians));
+            let sine: f32 = |floats|::F32::from_f64(|math|::sin(radians));
+            // The original anchor is relative to the crane's image size.
+            // Each sprite's center is a child offset in that container.
+            rotate(scene, bucket.crane, -state.anchor_x, -state.anchor_y, angle, cosine, sine);
+            rotate(scene, bucket.fill, bucket.fill_x - state.anchor_x, 64.0 - state.anchor_y, angle, cosine, sine);
+            transition {
+                _ -> position_buckets(state, scene, index + 1, angle - 360.0 / |floats|::F32::from_u64(BUCKET_COUNT))
+            }
+        },
+        false -> {}
+    }
+}
+
+public machine tick(
+    state: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    dt: f32
+)
+    terminates?
+{
+    let index: u64 = state.wheel.index;
+    transition index < scene.nodes.length && |nodes|::valid(scene, state.wheel) {
+        true -> {
+            state.elapsed = state.elapsed + dt;
+            // Cocos rotations are clockwise, while renderer angles are CCW.
+            let angle: f32 = -90.0 - state.elapsed * (360.0 / TURN_SECONDS) * state.speed;
+            scene.nodes[index].rotation_deg = angle;
+            transition {
+                _ -> position_buckets(state, scene, 0, angle)
+            }
+        },
+        false -> {}
+    }
+}
