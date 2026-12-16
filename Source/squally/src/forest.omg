@@ -42,6 +42,11 @@ use src/Resources/MinesRoute.omg as mines;
 use src/Objects/Platformer/Interactables/Doors/MineDoor/MineDoor.omg as mine_door;
 use src/Resources/Drammol.omg as drammol;
 use src/Scenes/Platformer/Components/Objects/RepairableBehavior.omg as repairable;
+use src/Scenes/Platformer/Components/Entities/Friendly/DataMines/RakaBehavior.omg as raka;
+use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/DataMines/Tier4DMHexusBehavior.omg as raka_duel;
+use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/DataMines/Puzzles/DMPuzzleFBehavior.omg as mines_f;
+use src/Objects/Platformer/Physics/Lifts/MineElevatorLift.omg as elevators;
+use src/Objects/Platformer/Decor/MineWinch.omg as winch;
 use src/Objects/Platformer/Interactables/Doors/Mayan/MayanDoor.omg as mayan;
 use src/Objects/Platformer/Interactables/Doors/Mayan/MayanDoorArt.omg as mayan_art;
 use src/Objects/Platformer/Interactables/Spawns/CartSpawn.omg as cart_spawn;
@@ -164,6 +169,7 @@ data Edge {
 }
 
 public data Resident {
+    winch: |winch|::State;
     pick_pocket: bool;
     helper: |recruitable|::Helper;
     patrol: |pacing|::Patrol;
@@ -314,6 +320,8 @@ public data Level {
     curse: |curse|::State;
     mine_door: |mine_door|::State;
     drak: |drak|::Conversation;
+    raka: |raka|::Conversation;
+    elevators: |elevators|::Pair;
     burch: |burch|::Conversation;
     greeting: |welcome|::State;
     grogg: |grogg|::Encounter;
@@ -1408,9 +1416,15 @@ public machine load_profile(
     entry.gallery = level.on_gallery;
     entry.summit = level.on_summit;
     level.entry = entry;
+
     |platformer_map|::enter(@mutable level.passage.navigation);
+    match level.passage.zone == |sea|::MINES_3_3 {
+        true -> |mines|::mayan_door(@mutable level.passage.navigation.portals, level.mayan.unlocked),
+        false -> {}
+    };
     |platformer_map|::sync(@level.passage.navigation, @mutable level.scene);
     |logic|::tick(@mutable level.puzzle, @mutable level.scene, 0.0, true);
+    |elevators|::reset(@mutable level.elevators);
     |lifts|::reset(@mutable level.upper_lift);
     |mine_cart|::reset(@mutable level.upper_cart, @mutable level.scene);
     match {
@@ -1617,6 +1631,7 @@ public machine tick(
             let secret: bool = level.mayan.secret;
             match |mayan|::tick(@mutable level.mayan, dt) {
                 true -> {
+                    |mines|::mayan_door(@mutable level.passage.navigation.portals, true);
                     level.passage.pending = true;
                 },
                 false -> {}
@@ -2259,7 +2274,7 @@ machine update_patrol(
         level.spellbook.actor == i + 1 -> |spellbook|::walk(@mutable level.spellbook, @mutable level.residents[i].patrol, @mutable level.scene, dt),
         level.rescue.actor == i + 1 -> |elriel|::walk(@mutable level.rescue, @mutable level.residents[i].patrol, @mutable level.scene, dt),
         level.warning.actor == i + 1 -> |prison|::tick(@mutable level.warning, @mutable level.residents[i].patrol, @mutable level.scene, dt),
-        (level.dawn.resident == i + 1 && |dawn|::busy(@level.dawn)) || (level.burch.resident == i + 1 && level.burch.page.index > 0) || (level.aphrodite.actor == i + 1 && level.aphrodite.page != 0) -> {
+        (level.dawn.resident == i + 1 && |dawn|::busy(@level.dawn)) || (level.raka.resident == i + 1 && level.raka.page.index > 0) || (level.burch.resident == i + 1 && level.burch.page.index > 0) || (level.aphrodite.actor == i + 1 && level.aphrodite.page != 0) -> {
             level.residents[i].patrol.walking = false;
             level.residents[i].patrol.left = level.position.x < level.residents[i].patrol.x;
         },
@@ -2278,7 +2293,7 @@ public machine animate_residents(
 {
     transition i < 8 && i < level.resident_count {
         true -> {
-            match level.burch.resident == i + 1 {
+            match level.burch.resident == i + 1 || level.raka.resident == i + 1 {
                 true -> {
                     level.pocket.x = level.residents[i].patrol.x;
                 },
@@ -2293,11 +2308,14 @@ public machine animate_residents(
                 level.ambush.struck && level.ambush.commander == i + 1 -> level.position.x < level.residents[i].patrol.home,
                 _ -> |look|::left(@level.residents[i].patrol, level.position.x, level.residents[i].face_squally, cinematic)
             };
+            let elapsed: f32 = level.residents[i].playback.elapsed;
+            let duration: f32 = level.residents[i].rig.clips[0].length;
             let clip: u64 = match {
                 level.curse.resident == i + 1 -> |curse|::clip(@level.curse),
                 level.hera.resident == i + 1 -> |hera|::clip(@level.hera, level.residents[i].patrol.walking),
                 level.ram.actor == i + 1 && |repair|::rolling(@level.ram) -> 1,
                 level.opening.active && i == level.greeting.resident -> 1,
+                level.residents[i].winch.active -> |winch|::clip(@mutable level.residents[i].winch, elapsed, duration, ms, level.seed),
                 level.mayan_art.lever == i + 1 -> |mayan|::lever_clip(@level.mayan),
                 level.mine_door.lever == i + 1 -> |mine_door|::clip(@level.mine_door),
                 level.bridge.lever == i + 1 -> |bridges|::clip(@level.bridge),
@@ -2433,6 +2451,7 @@ machine platform(
 {
     transition {
         level.terrain.count > 0 -> |terrain_object|::platform (@level.terrain, x),
+        level.passage.zone == |sea|::MINES_3_4 -> |mines|::gallery(@level.passage.mine, x),
         level.passage.zone == |sea|::MINES_3_1 -> |mines|::track_upper(@level.passage.mine, x, level.passage.ruins.layer),
         level.passage.zone == |sea|::MINES_TOWN -> |drammol|::upper(@level.passage.drammol, level.passage.ruins.layer, x),
         level.passage.zone == |sea|::MINES_2_3 -> |cavern|::ridge(@level.passage.mine.cave, x, level.passage.ruins.layer),
@@ -2771,6 +2790,7 @@ machine move_player(
     let guarded: f32 = |exit_guard|::contact(@mutable level.guard, level.position.x, wanted, level.position.y, dt);
     let next: f32 = match {
         level.terrain.count > 0 -> |terrain_object|::side(@level.terrain, |collision|::movement(level.position.x, level.position.y, depth), guarded, 0),
+        level.passage.zone == |sea|::MINES_3_4 -> |mines|::gallery_side(@level.passage.mine, level.position.x, guarded, level.position.y),
         level.passage.zone == |sea|::MINES_3_1 ->
             |mines|::track_side(@level.passage.mine, level.position.x, guarded, level.position.y, level.passage.ruins.layer),
         level.passage.zone == |sea|::MINES_3_0 -> |mines|::shaft_side(@level.passage.mine, level.position.x, guarded, level.position.y),
@@ -2846,6 +2866,7 @@ machine move_player(
     let lift_floor: f32 = |lifts|::advance(@mutable level.upper_lift, @mutable level.scene, lift_dt, x, level.position.y - 176.0, lower_floor);
     let support: f32 = match {
         level.passage.zone == |sea|::MINES_TOWN && level.passage.ruins.layer != |drammol|::MARKET -> ledge,
+        level.passage.zone == |sea|::MINES_3_4 -> |elevators|::advance(@mutable level.elevators, @mutable level.scene, dt, x, level.position.y - 176.0, ledge),
         level.passage.zone == |sea|::MINES_3_1 && !level.passage.rear -> ledge,
         level.passage.zone != |sea|::MINES_2_5 -> lift_floor,
         !level.passage.rear -> ledge,
@@ -2863,7 +2884,9 @@ machine move_player(
         _ -> clamp(level.velocity_y + (gust - level.gravity) * dt, -840.0, 720.0)
     };
     let y: f32 = level.position.y + vy * dt;
+
     let limit_y: f32 = match {
+        level.passage.zone == |sea|::MINES_3_4 -> |mines|::gallery_ceiling(@level.passage.mine, x, level.position.y, level.height) - headroom,
         (level.passage.zone == |sea|::MINES_3_1 || level.passage.zone == |sea|::MINES_3_2 || level.passage.zone == |sea|::MINES_3_3) ->
             |mines|::track_ceiling(@level.passage.mine, x, level.position.y, level.passage.ruins.layer, level.height) - headroom,
         level.passage.zone == |sea|::MINES_2_3 -> |cavern|::tunnel_roof(@level.passage.mine.cave, x, on_top, level.height - 112.0),
@@ -3080,6 +3103,12 @@ machine can_talk(
     )
 }
 
+machine near_raka(
+    level: @Level
+) -> bool {
+    level.raka.resident > 0 && !level.passage.rear && level.grounded && level.pocket.remaining <= 0.0 && level.position.x >= level.pocket.x - 144.0
+        && level.position.x <= level.pocket.x + 144.0
+}
 machine near_burch(
     level: @Level
 ) -> bool {
@@ -3110,6 +3139,8 @@ machine near_table(
                         _ -> |entity_dialogue|::near(origin.x * 2.0, origin.y * 2.0 + 80.0, 112.0, 160.0, level.position.x, level.position.y)
                     }
                 },
+                level.table.game.forest_tier == |raka_duel|::RAKA ->
+                    level.table.loaded == |raka_duel|::IMAGE_COUNT && near_raka(level) && level.table.result < 2,
                 _ -> level.table.loaded == |burch_duel|::IMAGE_COUNT && near_burch(level) && level.table.result < 2
             }
         }
@@ -3135,9 +3166,10 @@ machine near_challenger(
                 level.challenge.loaded
             )) || (level.passage.zone == |sea|::MINES_2_5 && !level.passage.rear && |mines_d|::ready(level.challenge.tutorial, level.challenge.loaded))
                 || (level.passage.zone == |sea|::MINES_2_1 && level.passage.rear && |mines_c|::ready(level.challenge.tutorial, level.challenge.loaded))
-                || (level.passage.zone == |sea|::MINES_3_1 && !level.passage.rear && |mines_e|::ready(level.challenge.tutorial, level.challenge.loaded))
-                || (level.passage.zone == |sea|::MINES_1_1_A && |mines_b|::ready(level.challenge.tutorial, level.challenge.loaded)) || (level.passage.zone == |sea|::MINES_1_2
-                && !level.passage.rear && |mines_a|::ready(level.challenge.tutorial, level.challenge.loaded)) || |forest_puzzle|::ready(
+                || (level.passage.zone == |sea|::MINES_3_4 && |mines_f|::ready(level.challenge.tutorial, level.challenge.loaded)) || (level.passage.zone == |sea|::MINES_3_1
+                && !level.passage.rear && |mines_e|::ready(level.challenge.tutorial, level.challenge.loaded)) || (level.passage.zone == |sea|::MINES_1_1_A
+                && |mines_b|::ready(level.challenge.tutorial, level.challenge.loaded)) || (level.passage.zone == |sea|::MINES_1_2 && !level.passage.rear
+                && |mines_a|::ready(level.challenge.tutorial, level.challenge.loaded)) || |forest_puzzle|::ready(
                 level.challenge.tutorial,
                 level.challenge.loaded
             ) || |puzzle_c|::ready(level.challenge.tutorial, level.challenge.loaded) || |puzzle_e|::ready(level.challenge.tutorial, level.challenge.loaded)
@@ -3166,7 +3198,8 @@ public machine challenge_opponent(
 )
     terminates?
 {
-    transition near_table(level) && (level.table.game.forest_tier == |burch_duel|::BURCH || (level.table.game.forest_tier == 3 && can_talk(level))) {
+    transition near_table(level) && (level.table.game.forest_tier == |burch_duel|::BURCH || level.table.game.forest_tier == |raka_duel|::RAKA
+            || (level.table.game.forest_tier == 3 && can_talk(level))) {
         true -> start_match(level),
         false -> {}
     }
@@ -3300,7 +3333,7 @@ public machine settle_boss(
 public machine mines_busy(
     level: @Level
 ) -> bool {
-    level.drak.page.index > 0 || level.crack.active || level.burch.page.index > 0 || level.mine_chase.running || level.mine_chase.page.index > 0
+    level.drak.page.index > 0 || level.crack.active || level.raka.page.index > 0 || level.burch.page.index > 0 || level.mine_chase.running || level.mine_chase.page.index > 0
         || |dawn|::busy(@level.dawn) || level.olive.page.index > 0 || level.rhinoman.waking || level.rhinoman.speaking || level.mine_cart.editing
         || level.upper_cart.editing || level.passage.crusher.editing
 }
@@ -3461,13 +3494,14 @@ public machine use_action(
         },
         |drak|::talk(@mutable level.drak, level.passage.rear, level.position.x, level.position.y) -> pause_for_dialogue(level),
         level.grounded && level.pocket.remaining <= 0.0 && |dawn|::begin(@mutable level.dawn, level.position.x, level.position.y) -> pause_for_dialogue(level),
+        near_raka(level) && |raka|::talk(@mutable level.raka, level.mayan.unlocked) -> pause_for_dialogue(level),
         near_burch(level) && |burch|::talk(@mutable level.burch, level.ruins_chests.water.loot != 0) -> pause_for_dialogue(level),
         level.table.game.forest_tier == |robin_duel|::ROBIN && near_table(level) -> {
             level.table.offering = true;
             level.table.speech_ms = 0;
             pause_for_dialogue(level);
         },
-        level.table.game.forest_tier != 3 && level.burch.resident == 0 && near_table(level) -> start_match(level),
+        level.table.game.forest_tier != 3 && level.burch.resident == 0 && level.raka.resident == 0 && near_table(level) -> start_match(level),
         near_challenger(level) -> {
             level.left = false;
             level.right = false;
@@ -4031,6 +4065,17 @@ public machine render(
         level.greeting.page > 0 && level.greeting.page <= 9 -> |hacking|::draw(pixels, arena, pool, level.greeting.images[level.greeting.page], 88, 18),
         level.drak.page.index > 0 -> |hacking|::draw(pixels, arena, pool, level.drak.page, 88, 356),
         |drak|::near(@level.drak, level.passage.rear, level.position.x, level.position.y) -> |hacking|::draw(pixels, arena, pool, level.drak.hint, 376, 36),
+        level.raka.page.index > 0 -> |hacking|::draw(pixels, arena, pool, level.raka.page, 88, 356),
+        near_raka(level) -> {
+            match |raka|::available(@level.raka, level.mayan.unlocked) {
+                true -> |hacking|::draw(pixels, arena, pool, level.raka.hint, 376, 36),
+                false -> {}
+            };
+            transition near_table(level) {
+                true -> |hacking|::draw(pixels, arena, pool, level.table.images[1], 376, 76),
+                false -> {}
+            }
+        },
         level.burch.page.index > 0 -> |hacking|::draw(pixels, arena, pool, level.burch.page, 88, 356),
         near_burch(level) -> {
             match |burch|::available(@level.burch, level.ruins_chests.water.loot != 0) {
@@ -4152,7 +4197,7 @@ public machine companion(
         joined -> |recruitable|::Helper::Guano,
         _ -> |recruitable|::Helper::None
     };
-    level.pocket.enabled = joined && !gecky && !petrified && (level.lycan.loaded == 0 || level.on_gallery);
+    level.pocket.enabled = (level.raka.resident == 0 || !level.passage.rear) && joined && !gecky && !petrified && (level.lycan.loaded == 0 || level.on_gallery);
     level.pocket.notice = match level.pocket.notice > ms {
         true -> level.pocket.notice - ms,
         false -> 0.0
