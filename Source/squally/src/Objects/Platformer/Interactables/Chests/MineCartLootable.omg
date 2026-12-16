@@ -6,24 +6,41 @@ use src/Resources/records.omg;
 use {squally_engine}/src/nodes/node_arena.omg as nodes;
 use {omega}/language/core/float/float_operations.omg as floats;
 
-// The two coal draws each need two bits. Guaranteed single-item pools
-// need only an opened flag. Zero in any field means the cart is full.
+// Each coal draw needs two bits. The gold and diamond flags keep their
+// original positions in SQIX. Zero in any field means the cart is full.
 const FIRST_COAL: u8 = 3;
 const SECOND_COAL: u8 = 12;
 const GOLD: u8 = 16;
 const DIAMOND: u8 = 32;
-const ALL_CARTS: u8 = FIRST_COAL | SECOND_COAL | GOLD | DIAMOND;
+const THIRD_COAL: u8 = 192;
+const SWITCHBACK: u8 = FIRST_COAL | SECOND_COAL | GOLD | DIAMOND;
+const SHAFT: u8 = FIRST_COAL | GOLD | DIAMOND;
+const TRACK: u8 = FIRST_COAL | GOLD;
+const GALLERY: u8 = FIRST_COAL | SECOND_COAL | THIRD_COAL | GOLD;
+
+public data Rewards [copy] {
+    shaft: u8;
+    track: u8;
+    mayan: u8;
+    gallery: u8;
+}
+
+public machine valid_earlier(
+    rewards: Rewards
+) -> bool {
+    (rewards.shaft & SHAFT) == rewards.shaft && (rewards.track & TRACK) == rewards.track && (rewards.mayan & TRACK) == rewards.mayan && (rewards.gallery & GALLERY) == rewards.gallery
+}
 
 public machine valid(
     loot: u8
 ) -> bool {
-    (loot & ALL_CARTS) == loot
+    (loot & SWITCHBACK) == loot
 }
 
 public machine coal_count(
     loot: u8
 ) -> u16 {
-    ((loot & FIRST_COAL) as u16) + ((loot & SECOND_COAL) as u16) / 4
+    ((loot & FIRST_COAL) as u16) + ((loot & SECOND_COAL) as u16) / 4 + ((loot & THIRD_COAL) as u16) / 64
 }
 
 public machine gold_count(
@@ -47,6 +64,7 @@ public machine diamond_count(
 data Cart [copy] {
     x: f32;
     y: f32;
+    depth: f32;
     field: u8;
     fill: |nodes|::NodeHandle;
 }
@@ -102,8 +120,12 @@ machine remember(
 {
     let slot: u64 = index.count;
     let field: u8 = match {
-        |tmx|::has(map, cart, "reward-pool", |coal|::name()) && (index.assigned & FIRST_COAL) == 0 -> FIRST_COAL,
-        |tmx|::has(map, cart, "reward-pool", |coal|::name()) -> SECOND_COAL,
+        |tmx|::has(map, cart, "reward-pool", |coal|::name()) ->
+            match {
+                (index.assigned & FIRST_COAL) == 0 -> FIRST_COAL,
+                (index.assigned & SECOND_COAL) == 0 -> SECOND_COAL,
+                _ -> THIRD_COAL
+            },
         |tmx|::has(map, cart, "reward-pool", |gold|::name()) -> GOLD,
         |tmx|::has(map, cart, "reward-pool", |diamond|::name()) -> DIAMOND,
         _ -> 0
@@ -112,6 +134,7 @@ machine remember(
         true -> {
             index.carts[slot].x = |floats|::F32::from_f64(|tmx|::center(cart));
             index.carts[slot].y = |floats|::F32::from_f64(|tmx|::anchor(map, cart));
+            index.carts[slot].depth = |floats|::F32::from_f64(cart.z);
             index.carts[slot].field = field;
             index.records[slot] = record;
             index.assigned = index.assigned | field;
@@ -128,8 +151,7 @@ public machine build_cart(
     index: @mutable Index,
     map: @|tmx|::Map,
     stream: @mutable |records|::Stream,
-    cart: |tmx|::Object,
-    interactive: bool
+    cart: |tmx|::Object
 ) -> bool
     terminates?
 {
@@ -146,15 +168,14 @@ public machine build_cart(
         true -> "Objects/Interactive/MineCarts/Body2",
         false -> "Objects/Interactive/MineCarts/Body1"
     };
-    painted && (!interactive || stream.used == fill_record || remember(index, map, cart, fill_record)) && |records|::art(stream, 2, body, x, y, cart.z)
-        && |records|::art(stream, 2, "Objects/Interactive/MineCarts/WheelFront", x + 32.0, y - 69.0, cart.z) && |records|::art(
+    painted && (stream.used == fill_record || remember(index, map, cart, fill_record)) && |records|::art(stream, 2, body, x, y, cart.z) && |records|::art(
         stream,
         2,
-        "Objects/Interactive/MineCarts/WheelBack",
-        x - 32.0,
-        y - 64.0,
+        "Objects/Interactive/MineCarts/WheelFront",
+        x + 32.0,
+        y - 69.0,
         cart.z
-    )
+    ) && |records|::art(stream, 2, "Objects/Interactive/MineCarts/WheelBack", x - 32.0, y - 64.0, cart.z)
 }
 
 machine display(
@@ -218,10 +239,20 @@ machine overlaps(
     (beyond <= body && dy >= -reach && dy <= reach) || (beyond <= player_half_size - 16.0 && dy >= hover_top - cart_half_height && dy <= hover_bottom + cart_half_height)
 }
 
+// CollisionResolver intersects the depth intervals of the two colliders.
+const COLLISION_HALF_DEPTH: f32 = 12.0;
+machine same_plane(
+    player: f32,
+    cart: f32
+) -> bool {
+    player + COLLISION_HALF_DEPTH >= cart - COLLISION_HALF_DEPTH && cart + COLLISION_HALF_DEPTH >= player - COLLISION_HALF_DEPTH
+}
+
 machine closest(
     state: @State,
     x: f32,
     y: f32,
+    depth: f32,
     slot: u64,
     best: u64,
     distance: f32
@@ -235,9 +266,9 @@ machine closest(
             let dy: f32 = y - cart.y;
             let squared: f32 = dx * dx + dy * dy;
             transition {
-                (state.loot & cart.field) == 0 && overlaps(dx, dy) && (best >= state.carts.length || squared < distance) ->
-                    closest(state, x, y, slot + 1, slot, squared),
-                _ -> closest(state, x, y, slot + 1, best, distance)
+                (state.loot & cart.field) == 0 && same_plane(depth, cart.depth) && overlaps(dx, dy) && (best >= state.carts.length || squared < distance) ->
+                    closest(state, x, y, depth, slot + 1, slot, squared),
+                _ -> closest(state, x, y, depth, slot + 1, best, distance)
             }
         },
         false -> best
@@ -247,11 +278,12 @@ machine closest(
 public machine near(
     state: @State,
     x: f32,
-    y: f32
+    y: f32,
+    depth: f32
 ) -> bool
     terminates?
 {
-    closest(state, x, y, 0, state.carts.length, 0.0) < state.carts.length
+    closest(state, x, y, depth, 0, state.carts.length, 0.0) < state.carts.length
 }
 
 public machine open(
@@ -259,11 +291,12 @@ public machine open(
     scene: @mutable |nodes|::NodeArena,
     x: f32,
     y: f32,
+    depth: f32,
     seed: u64
 ) -> bool
     terminates?
 {
-    let slot: u64 = closest(state, x, y, 0, state.carts.length, 0.0);
+    let slot: u64 = closest(state, x, y, depth, 0, state.carts.length, 0.0);
     transition slot < state.carts.length && |nodes|::valid(scene, state.carts[slot].fill) {
         true -> {
             let cart: Cart = state.carts[slot];
@@ -280,6 +313,7 @@ public machine open(
             let reward: u8 = match {
                 cart.field == FIRST_COAL -> count,
                 cart.field == SECOND_COAL -> (count & FIRST_COAL) << 2,
+                cart.field == THIRD_COAL -> (count & FIRST_COAL) << 6,
                 _ -> cart.field
             };
             state.loot = state.loot | reward;
