@@ -1,8 +1,33 @@
 use src/Resources/Drammol.omg as drammol;
+use src/Scenes/Platformer/Components/Objects/RepairableBehavior.omg as repairable;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/numeric/numeric_policy.omg as numeric;
 use {squally_engine}/src/nodes/node_arena.omg as nodes;
 use {squally_engine}/src/rendering/sprites.omg;
 
+public const WIDTH: f32 = 192.0;
+public const HEIGHT: f32 = 528.0;
+public const SMOKE_COUNT: u64 = 48;
+const PULL_BACK: f32 = 0.3;
+const RESET: f32 = 0.8;
+const RISE: f32 = 5.0;
+
 public data State {
+    lever: u64;
+    pulling: bool;
+    elapsed: f32;
+    raised: f32;
+    repaired: bool;
+    opened: bool;
+    pending: bool;
+    found: bool;
+    totem_x: f32;
+    totem_y: f32;
+    activated: |sprites|::SpriteHandle;
+    inactive: |sprites|::SpriteHandle;
+    instruction: |sprites|::SpriteHandle;
+    pull_hint: |sprites|::SpriteHandle;
+    frames: [|sprites|::SpriteHandle; 161];
     door_x: f32;
     door_y: f32;
     lever_x: f32;
@@ -25,9 +50,240 @@ public machine prompt(
     let none: |sprites|::SpriteHandle = |sprites|::SpriteHandle { index: 0 };
     match {
         state.door.index == 0 || layer != |drammol|::MINE -> none,
-        overlaps(state.lever_x, state.lever_y, 177.0, 205.0, x, y) -> state.repairable,
-        overlaps(state.door_x, state.door_y, 192.0, 528.0, x, y) -> state.locked,
+        overlaps(state.lever_x, state.lever_y, 177.0, 205.0, x, y) && !state.repaired -> state.repairable,
+        can_pull(state, layer, x, y) -> state.pull_hint,
+        !state.opened && overlaps(state.door_x, state.door_y, WIDTH, HEIGHT, x, y) -> state.locked,
         _ -> none
+    }
+}
+
+public machine help(
+    state: @State,
+    layer: u8,
+    x: f32,
+    y: f32
+) -> |sprites|::SpriteHandle {
+    match state.found && layer == |drammol|::MINE && overlaps(state.totem_x, state.totem_y, 248.0, 248.0, x, y) {
+        true -> state.instruction,
+        false -> |sprites|::SpriteHandle { index: 0 }
+    }
+}
+
+machine can_pull(
+    state: @State,
+    layer: u8,
+    x: f32,
+    y: f32
+) -> bool {
+    state.lever > 0 && state.repaired && !state.pulling && layer == |drammol|::MINE && overlaps(state.lever_x, state.lever_y, 177.0, 205.0, x, y)
+}
+
+public machine pull(
+    state: @mutable State,
+    layer: u8,
+    x: f32,
+    y: f32
+) -> bool {
+    transition can_pull(state, layer, x, y) {
+        true -> {
+            state.pulling = true;
+            state.elapsed = 0.0;
+            transition {
+                _ -> true
+            }
+        },
+        false -> false
+    }
+}
+
+public machine clip(
+    state: @State
+) -> u64 {
+    match {
+        !state.pulling -> 0,
+        state.elapsed < PULL_BACK -> 1,
+        _ -> 2
+    }
+}
+
+public machine sync(
+    state: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    repaired: bool,
+    gecky_found: bool
+) {
+    state.repaired = repaired;
+    state.found = gecky_found;
+    let index: u64 = state.totem.index;
+    transition index < scene.nodes.length && |nodes|::valid(scene, state.totem) {
+        true -> {
+            scene.nodes[index].sprite = match gecky_found {
+                true -> state.activated,
+                false -> state.inactive
+            };
+        },
+        false -> {}
+    }
+}
+
+machine position(
+    state: @State,
+    scene: @mutable |nodes|::NodeArena
+) {
+    let index: u64 = state.door.index;
+    transition index < scene.nodes.length && |nodes|::valid(scene, state.door) {
+        true -> {
+            let rise: u16 in |numeric|::Saturating = |floats|::U16::from_f32(state.raised * 32.0);
+            let pixels: u16 = rise as - |numeric|::Saturating;
+            let frame: u64 = pixels as u64;
+            match frame < state.frames.length && state.frames[frame].index != 0 {
+                true -> {
+                    scene.nodes[index].sprite = state.frames[frame];
+                },
+                false -> {}
+            };
+            scene.nodes[index].opacity = match
+            state.raised >= RISE {
+                true -> 0, false -> 255
+            }
+            ;
+        },
+        false -> {}
+    }
+}
+
+public machine restore(
+    state: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    opened: bool
+) {
+    state.opened = opened;
+    state.pending = false;
+    state.elapsed = 0.0;
+    state.pulling = false;
+    state.raised = match opened {
+        true -> RISE,
+        false -> 0.0
+    };
+    position(state, scene);
+}
+
+public machine tick(
+    state: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    dt: f32
+) {
+    transition dt > 0.0 {
+        true -> {
+            mutable delta: f32 = dt;
+            match state.pulling {
+                true -> {
+                    state.elapsed = state.elapsed + dt;
+                    state.pulling = state.elapsed < PULL_BACK + RESET;
+                    match state.elapsed >= PULL_BACK && !state.opened {
+                        true -> {
+                            state.opened = true;
+                            state.pending = true;
+                            delta = state.elapsed - PULL_BACK;
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+            transition state.opened && state.raised < RISE {
+                true -> {
+                    state.raised = match
+                    state.raised + delta >= RISE {
+                        true -> RISE, false -> state.raised + delta
+                    }
+                    ;
+                    position(state, scene);
+                },
+                false -> {}
+            }
+        },
+        false -> {}
+    }
+}
+
+// Smoke.plist uses a continuous gravity emitter. The 48 puffs share the
+// embedded texture, with evenly spaced ages and independent horizontal offsets.
+const SMOKE_LIFE: f32 = 2.0801234;
+public machine update_repair(
+    state: @mutable |repairable|::State,
+    scene: @mutable |nodes|::NodeArena,
+    gecky: bool,
+    dt: f32
+)
+    terminates?
+{
+    let icon: u64 = state.icon.index;
+    let visible: bool = |repairable|::visible(state, gecky);
+    transition icon < scene.nodes.length && |nodes|::valid(scene, state.icon) && |nodes|::valid(scene, state.smoke) {
+        true -> {
+            scene.nodes[icon].opacity = match visible {
+                true -> 255,
+                false -> 0
+            };
+            let elapsed: f32 = state.smoke_time + dt;
+            state.smoke_time = match {
+                !visible || elapsed < 0.0 || elapsed >= SMOKE_LIFE * 2.0 -> 0.0,
+                elapsed >= SMOKE_LIFE -> elapsed - SMOKE_LIFE,
+                _ -> elapsed
+            };
+            transition {
+                _ -> smoke(state, scene, visible, 0)
+            }
+        },
+        false -> {}
+    }
+}
+
+machine smoke(
+    state: @|repairable|::State,
+    scene: @mutable |nodes|::NodeArena,
+    visible: bool,
+    slot: u64
+)
+    terminates?
+{
+    let first: u64 = state.smoke.index;
+    transition slot < SMOKE_COUNT && first < scene.nodes.length && first + slot < scene.nodes.length && first + slot <= scene.count {
+        true -> {
+            let index: u64 = first + slot;
+            match visible {
+                true -> {
+                    let phase: f32 = state.smoke_time + |floats|::F32::from_u64(slot) * (SMOKE_LIFE / 48.0);
+                    let age: f32 = match phase >= SMOKE_LIFE {
+                        true -> phase - SMOKE_LIFE,
+                        false -> phase
+                    };
+                    let progress: f32 = age / SMOKE_LIFE;
+                    let fade: f32 = 1.0 - progress;
+                    let brightness: u16 in |numeric|::Saturating = |floats|::U16::from_f32(94.0 * fade * fade);
+                    let alpha: u16 = brightness as - |numeric|::Saturating;
+                    let spread: f32 = |floats|::F32::from_u64((slot * 29 + 7) % 65) - 32.0;
+                    let start: f32 = 36.0 + |floats|::F32::from_u64((slot * 17) % 25);
+                    let end: f32 = 32.0 + |floats|::F32::from_u64((slot * 37) % 65);
+                    scene.nodes[index].position.x = (state.x + spread) * 0.5;
+                    scene.nodes[index].position.y = (state.y + 8.0 * age + 59.21 * age * age) * 0.5;
+                    scene.nodes[index].sprite_scale = (start * fade + end * progress) / 128.0;
+                    scene.nodes[index].rotation_deg = (|floats|::F32::from_u64((slot * 139) % 720) - 360.0) * fade;
+                    scene.nodes[index].opacity = match alpha < 255 {
+                        true -> alpha as u8,
+                        false -> 255
+                    };
+                },
+                false -> {
+                    scene.nodes[index].opacity = 0;
+                }
+            };
+            transition {
+                _ -> smoke(state, scene, visible, slot + 1)
+            }
+        },
+        false -> {}
     }
 }
 

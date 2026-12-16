@@ -1,5 +1,8 @@
 use src/Resources/MapLoader.omg as loader;
 use src/Resources/drawing.omg;
+use src/Resources/PrincessDawnResources.omg as dawn;
+use src/Scenes/Platformer/Components/Objects/RepairableBehavior.omg as repairable;
+use src/Objects/Platformer/Interactables/Mounts/MineCart/MineCart.omg as cart;
 use src/Resources/tmx.omg;
 use src/forest.omg;
 use src/Objects/Platformer/Interactables/Doors/MineDoor/MineDoor.omg as mine_door;
@@ -19,22 +22,18 @@ public machine load(
     terminates?
 {
     let tunnel: |sprites|::SpriteHandle = image(resources, arena, pool, "Decor/Mines/MineDoorTunnel.png");
-    // MineDoor.cpp clips to 212 x 290 at y = -50, with the closed
-    // sprite centered in that clip. Both sprites are 435 x 389.
-    let painted: bool = |drawing|::begin(@mutable resources.canvas, 106, 145, 0) && |drawing|::picture(
-        @mutable resources.canvas,
-        "Decor/Mines/MineDoorClosed.png",
-        -56,
-        -25,
-        218,
-        195
-    );
-    let door: |sprites|::SpriteHandle = |loader|::finish_image(resources, arena, pool, painted);
+    let painted: bool = sliding_door(@mutable resources.canvas, @mutable level.mine_door, arena, pool);
+    let door: |sprites|::SpriteHandle = level.mine_door.frames[0];
     let totem: |sprites|::SpriteHandle = image(resources, arena, pool, "Objects/Interactive/Help/HelpTotemDeactivated.png");
+    level.mine_door.activated = image(resources, arena, pool, "Objects/Interactive/Help/HelpTotem.png");
+    let instructions: bool = |dawn|::notice(@mutable resources.canvas, false);
+    level.mine_door.instruction = |loader|::finish_image(resources, arena, pool, instructions);
+    level.mine_door.pull_hint = prompt(resources, arena, pool, "V   Pull lever");
     level.mine_door.repairable = hint(resources, arena, pool, "Objects/Doors/Repairable.json");
     level.mine_door.locked = hint(resources, arena, pool, "Objects/Doors/Locked.json");
     let first: u64 = level.scene.count;
-    transition level.mine_door.locked.index > 0 && level.mine_door.repairable.index > 0 && bind(
+    transition painted && level.mine_door.activated.index > 0 && level.mine_door.instruction.index > 0 && level.mine_door.pull_hint.index > 0
+            && level.mine_door.locked.index > 0 && level.mine_door.repairable.index > 0 && bind(
             @resources.scene,
             @mutable level.mine_door,
             @mutable level.scene,
@@ -44,8 +43,9 @@ public machine load(
         ) {
         true -> {
             order_mine(level, first);
+            let lever: u64 = |tmx|::find(@resources.scene, "lever", "");
             transition {
-                _ -> true
+                _ -> repair_art(resources, level, arena, pool, lever)
             }
         },
         false -> false
@@ -82,6 +82,235 @@ machine order_mine(
             }
         },
         false -> {}
+    }
+}
+
+// A 212 x 290 window reveals successive rows as the door rises by
+// 320 world units. All 161 half-resolution views share one pixel strip.
+machine sliding_door(
+    canvas: @mutable |drawing|::Canvas,
+    state: @mutable |mine_door|::State,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32]
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let painted: bool = |drawing|::begin(canvas, 106, 305, 0) && |drawing|::picture(canvas, "Decor/Mines/MineDoorClosed.png", -56, -25, 218, 195);
+    transition |drawing|::finish(canvas) && painted {
+        true -> {
+            let strip: |sprites|::SpriteHandle = |sprites|::upload_bgra(arena, pool, 106, 305, @canvas.pixels[0..106 * 305 * 4]);
+            transition {
+                strip.index > 0 && strip.index < arena.sprites.length -> {
+                    let start: u64 = arena.sprites[strip.index].offset as u64;
+                    transition {
+                        _ -> window(state, arena, start, 0)
+                    }
+                },
+                _ -> false
+            }
+        },
+        false -> false
+    }
+}
+
+machine window(
+    state: @mutable |mine_door|::State,
+    arena: @mutable |sprites|::SpriteArena,
+    start: u64,
+    row: u64
+) -> bool
+    terminates?
+{
+    transition {
+        row == state.frames.length -> true,
+        row < state.frames.length && arena.count < arena.sprites.length - 1 && start <= 4294967295 && start + row * 106 <= 4294967295 && start + row * 106 + 106 * 145 <= arena.used -> {
+            let next: u64 = arena.count + 1;
+            arena.sprites[next] = |sprites|::Sprite {
+                offset: (start + row * 106) as u32,
+                width: 106,
+                height: 145,
+                opaque: false,
+                columns: 0
+            };
+            arena.count = next;
+            state.frames[row] = |sprites|::SpriteHandle { index: next };
+            transition {
+                _ -> window(state, arena, start, row + 1)
+            }
+        },
+        _ -> false
+    }
+}
+
+machine prompt(
+    resources: @mutable |loader|::Workspace,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32],
+    label: @[u8]
+) -> |sprites|::SpriteHandle
+    reaches |drawing|::Native + |presentation|::SurfacePresentation
+    terminates?
+{
+    let drawn: bool = |drawing|::hint(@mutable resources.canvas, label);
+    |loader|::finish_image(resources, arena, pool, drawn)
+}
+
+machine repair_art(
+    resources: @mutable |loader|::Workspace,
+    level: @mutable |forest|::Level,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32],
+    index: u64
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    transition index > 0 && index < resources.scene.objects.length {
+        true -> {
+            let object: |tmx|::Object = resources.scene.objects[index];
+            transition |tmx|::has(@resources.scene, object, "locked-text-key", "repairable") && |repairable|::bind(
+                    @mutable level.repairable,
+                    @resources.scene,
+                    object
+                ) {
+                true -> {
+                    let icon: bool = |drawing|::begin(@mutable resources.canvas, 60, 60, 0) && |drawing|::picture(
+                        @mutable resources.canvas,
+                        "../UI/HUD/EmblemGlow.png",
+                        0,
+                        0,
+                        60,
+                        60
+                    ) && |drawing|::picture(@mutable resources.canvas, "../UI/Menus/Icons/RobotArm.png", 18, 18, 24, 24);
+                    let arm: |sprites|::SpriteHandle = |loader|::finish_image(resources, arena, pool, icon);
+                    let smoke: bool = |drawing|::particle(@mutable resources.canvas, "../../Public/Particles/Objects/Smoke.plist");
+                    level.repairable.smoke_sprite = |loader|::finish_image(resources, arena, pool, smoke);
+                    level.repairable.repairable = hint(resources, arena, pool, "Objects/Doors/Repairable.json");
+                    let first: u64 = level.scene.count;
+                    transition arm.index > 0 && level.repairable.repairable.index > 0 && level.repairable.smoke_sprite.index > 0 && particles(
+                            @mutable level.repairable,
+                            @mutable level.scene,
+                            0
+                        ) {
+                        true -> {
+                            let state_x: f32 = level.repairable.x;
+                            let state_y: f32 = level.repairable.y - level.repairable.height * 0.5 - 32.0;
+                            level.repairable.icon = place(@mutable level.scene, arm, state_x, state_y, level.repairable.z);
+                            |mine_door|::update_repair(@mutable level.repairable, @mutable level.scene, false, 0.0);
+                            match level.mine_door.lever > 0 && level.resident_count > 0 && first < level.scene.nodes.length {
+                                true -> {
+                                    let span: |nodes|::HandleSpan = |nodes|::HandleSpan {
+                                        first: level.repairable.smoke,
+                                        length: |mine_door|::SMOKE_COUNT + 1
+                                    };
+                                    |nodes|::move_span(@mutable level.scene, span, level.residents[0].patrol.root, true);
+                                },
+                                false -> {}
+                            };
+                            transition {
+                                _ -> level.repairable.icon.index > 0
+                            }
+                        },
+                        false -> false
+                    }
+                },
+                false -> false
+            }
+        },
+        false -> false
+    }
+}
+
+machine particles(
+    state: @mutable |repairable|::State,
+    scene: @mutable |nodes|::NodeArena,
+    index: u64
+) -> bool
+    terminates?
+{
+    transition index < |mine_door|::SMOKE_COUNT {
+        true -> {
+            mutable puff: |nodes|::Node;
+            puff.position = |nodes|::Vec3 { x: state.x * 0.5, y: state.y * 0.5, z: state.z * 0.5 };
+            puff.sprite = state.smoke_sprite;
+            puff.additive = true;
+            let handle: |nodes|::NodeHandle = |nodes|::insert(scene, puff);
+            match index == 0 {
+                true -> {
+                    state.smoke = handle;
+                },
+                false -> {}
+            };
+            transition {
+                handle.index > 0 -> particles(state, scene, index + 1),
+                _ -> false
+            }
+        },
+        false -> true
+    }
+}
+
+public machine cart(
+    resources: @mutable |loader|::Workspace,
+    level: @mutable |forest|::Level,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32]
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let index: u64 = |tmx|::find(@resources.scene, "mine-cart", "");
+    transition index > 0 && index < resources.scene.objects.length {
+        true -> {
+            let object: |tmx|::Object = resources.scene.objects[index];
+            let path: @[u8] = match |tmx|::has(@resources.scene, object, "color", "blue") {
+                true -> "Objects/Interactive/MineCarts/Body2.png",
+                false -> "Objects/Interactive/MineCarts/Body1.png"
+            };
+            let body: |sprites|::SpriteHandle = image(resources, arena, pool, path);
+            let front: |sprites|::SpriteHandle = image(resources, arena, pool, "Objects/Interactive/MineCarts/WheelFront.png");
+            let back: |sprites|::SpriteHandle = image(resources, arena, pool, "Objects/Interactive/MineCarts/WheelBack.png");
+            let x: f32 = |floats|::F32::from_f64(|tmx|::center(object));
+            let y: f32 = |floats|::F32::from_f64(|tmx|::anchor(@resources.scene, object));
+            let z: f32 = |floats|::F32::from_f64(object.z);
+            level.mine_cart.root = place(@mutable level.scene, body, x, y, z);
+            level.mine_cart.hint = prompt(resources, arena, pool, "V   Ride cart");
+            level.mine_cart.exit_hint = prompt(resources, arena, pool, "V   Dismount");
+            transition {
+                _ ->
+                    body.index > 0 && level.mine_cart.hint.index > 0 && level.mine_cart.exit_hint.index > 0 && |cart|::bind(
+                        @mutable level.mine_cart,
+                        @resources.scene,
+                        object
+                    ) && wheel(@mutable level.scene, level.mine_cart.root, front, 32.0, -69.0) && wheel(
+                        @mutable level.scene,
+                        level.mine_cart.root,
+                        back,
+                        -32.0,
+                        -64.0
+                    ) && repair_art(resources, level, arena, pool, index)
+            }
+        },
+        false -> false
+    }
+}
+
+machine wheel(
+    scene: @mutable |nodes|::NodeArena,
+    root: |nodes|::NodeHandle,
+    sprite: |sprites|::SpriteHandle,
+    x: f32,
+    y: f32
+) -> bool {
+    mutable child: |nodes|::Node;
+    child.parent = root;
+    child.position = |nodes|::Vec3 { x: x * 0.5, y: y * 0.5, z: 0.0 };
+    child.sprite = sprite;
+    child.opacity = 255;
+    let handle: |nodes|::NodeHandle = |nodes|::insert(scene, child);
+    transition {
+        _ -> sprite.index > 0 && handle.index > 0
     }
 }
 
@@ -152,16 +381,14 @@ public machine bind(
                     state.door_y = |floats|::F32::from_f64(|tmx|::anchor(map, gate));
                     state.lever_x = |floats|::F32::from_f64(|tmx|::center(handle));
                     state.lever_y = |floats|::F32::from_f64(|tmx|::anchor(map, handle));
+                    state.lever = 1;
+                    state.inactive = totem;
+                    state.totem_x = |floats|::F32::from_f64(|tmx|::center(marker));
+                    state.totem_y = |floats|::F32::from_f64(|tmx|::anchor(map, marker));
                     let depth: f32 = |floats|::F32::from_f64(gate.z);
                     let back: |nodes|::NodeHandle = place(scene, tunnel, state.door_x, state.door_y, depth);
                     state.door = place(scene, door, state.door_x, state.door_y - 50.0, depth);
-                    state.totem = place(
-                        scene,
-                        totem,
-                        |floats|::F32::from_f64(|tmx|::center(marker)),
-                        |floats|::F32::from_f64(|tmx|::anchor(map, marker)),
-                        depth
-                    );
+                    state.totem = place(scene, totem, state.totem_x, state.totem_y, depth);
                     transition {
                         _ -> (back.index > 0 && state.door.index > 0 && state.totem.index > 0)
                     }
