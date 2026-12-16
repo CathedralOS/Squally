@@ -1,3 +1,4 @@
+use src/Objects/Platformer/Projectiles/Enemy/OverworldShadowBolt.omg as shadow_bolt;
 use src/prison.omg;
 use src/Resources/MinesRoute.omg as mines;
 use src/Resources/SeaRoute.omg as sea;
@@ -10,6 +11,10 @@ use {squally_engine}/src/rendering/sprites.omg;
 
 const IDLE: u64 = 0;
 const ATTACK: u64 = 1;
+const ATTACK_CAST: u64 = 2;
+const CAST_ONSET: f32 = 0.2;
+const CAST_SUSTAIN: f32 = 0.15;
+const CAST_COOLDOWN: f32 = 3.5;
 const WALK: u64 = 4;
 const AGRO_RANGE_X: f32 = 720.0;
 const AGRO_RANGE_Y: f32 = 512.0;
@@ -35,6 +40,7 @@ public data Group {
     y: f32;
     width: f32;
     height: f32;
+    casts_shadow_bolt: bool;
     melee: bool;
     weapon_width: f32;
     weapon_height: f32;
@@ -66,6 +72,10 @@ public data Desert {
     medusa: bool;
     rhinoman: bool;
     tiki_golems: bool;
+    necromancers: bool;
+    helper: |nodes|::NodeHandle;
+    helper_alive: bool;
+    bolt: |shadow_bolt|::Bolt;
     shaman: bool;
     osiris: bool;
     osiris_opacity: u8;
@@ -153,7 +163,8 @@ machine pose(
                 false -> 0
             };
             let clip: u64 = match {
-                group.attacking && group.swing * 1000.0 < group.rig.clips[1].length -> ATTACK,
+                group.casts_shadow_bolt && group.attacking && group.swing * 1000.0 < group.rig.clips[ATTACK_CAST].length -> ATTACK_CAST,
+                !group.casts_shadow_bolt && group.attacking && group.swing * 1000.0 < group.rig.clips[ATTACK].length -> ATTACK,
                 group.speed > 0.0 -> WALK,
                 _ -> IDLE
             };
@@ -193,6 +204,7 @@ public machine reset(
 )
     terminates?
 {
+    |shadow_bolt|::reset(@mutable desert.bolt, scene);
     desert.elapsed = 0.0;
     desert.first_strike = false;
     desert.attacking_tigress = false;
@@ -310,6 +322,95 @@ machine pursue(
     }
 }
 
+// GoblinShamanOutOfCombatAttackBehavior disables chasing. The warning
+// and attack begin together, with facing locked through AttackCast.
+machine cast(
+    group: @mutable Group,
+    bolt: @mutable |shadow_bolt|::Bolt,
+    player: |interactions|::Player,
+    dt: f32
+) -> f32 {
+    let dx: f32 = player.x - group.x;
+    let dy: f32 = player.y - group.y - group.height * 0.5;
+    let nearby: bool = within(dx, AGRO_RANGE_X) && within(dy, AGRO_RANGE_Y);
+    let previous: f32 = group.swing;
+    match group.attacking {
+        true -> {
+            group.swing = group.swing + dt;
+            group.attacking = group.swing < CAST_ONSET + CAST_SUSTAIN + CAST_COOLDOWN;
+        },
+        false -> {}
+    };
+    match {
+        group.attacking && group.swing * 1000.0 < group.rig.clips[ATTACK_CAST].length -> {},
+        group.warning > 0.0 -> {
+            group.warning = group.warning - dt;
+        },
+        !nearby -> {
+            group.chasing = false;
+        },
+        _ -> {
+            match !group.chasing {
+                true -> {
+                    group.warning = ENGAGE_DELAY;
+                },
+                false -> {}
+            };
+            group.chasing = true;
+            group.left = dx < 0.0;
+        }
+    };
+    transition {
+        previous < CAST_ONSET && group.swing >= CAST_ONSET -> {
+            |shadow_bolt|::launch(bolt, group.x, group.y + group.height * 0.5, group.left);
+            transition {
+                _ -> group.swing - CAST_ONSET
+            }
+        },
+        group.chasing && !group.attacking -> {
+            group.attacking = true;
+            group.swing = 0.0;
+            transition {
+                _ -> dt
+            }
+        },
+        _ -> dt
+    }
+}
+
+machine ranged_encounter(
+    desert: @mutable Desert,
+    scene: @mutable |nodes|::NodeArena,
+    route: @|sea|::Passage,
+    player: |interactions|::Player,
+    dt: f32
+) -> bool
+    terminates?
+{
+    transition {
+        desert.group_a.defeated || !|nodes|::valid(scene, desert.group_a.root) || desert.group_a.layer != route.ruins.layer -> false,
+        _ -> {
+            desert.elapsed = desert.elapsed + dt;
+            let flight_time: f32 = match desert.elapsed >= INITIAL_DELAY {
+                true -> cast(@mutable desert.group_a, @mutable desert.bolt, player, dt),
+                false -> dt
+            };
+            pose(@mutable desert.group_a, scene, dt);
+            let struck: bool = |shadow_bolt|::tick(@mutable desert.bolt, scene, player.x, player.y, desert.helper, desert.helper_alive, flight_time);
+            desert.first_strike = !struck && punched(@desert.group_a, player);
+            transition {
+                struck || desert.first_strike -> true,
+                desert.elapsed < CONTACT_DELAY -> false,
+                within(desert.group_a.x - player.x, 64.0 + desert.group_a.width * 0.5) && within(desert.group_a.y + desert.group_a.height * 0.5 - player.y, 64.0 + desert.group_a.height * 0.5) ->
+                    true,
+                desert.group_a.attacking && desert.group_a.swing >= CAST_ONSET && desert.group_a.swing < CAST_ONSET + CAST_SUSTAIN ->
+                    weapon_contact(@desert.group_a, scene, player, desert.group_a.playback.span.first.index, desert.group_a.playback.span.length),
+                _ -> false
+            }
+        }
+    }
+}
+
 machine punched(
     group: @Group,
     player: |interactions|::Player
@@ -415,6 +516,7 @@ public machine tick(
     terminates?
 {
     transition {
+        desert.group_a.casts_shadow_bolt -> ranged_encounter(desert, scene, route, player, dt),
         desert.cavern -> {
             desert.elapsed = desert.elapsed + dt;
             let elapsed: f32 = desert.elapsed;
@@ -486,6 +588,8 @@ public machine select(
         desert.mummy -> |combat|::select_mummies(formation, desert.group_a.leader, desert.group_a.ally, desert.first_strike),
         desert.rhinoman -> |combat|::select_rhinoman(formation, desert.group_a.leader, desert.group_a.ally, desert.group_a.second_ally),
         desert.tiki_golems -> |combat|::select_tiki(formation, desert.group_a.leader, desert.group_a.ally, desert.first_strike),
+        desert.necromancers ->
+            |combat|::select_necromancers(formation, desert.group_a.leader, desert.group_a.ally, desert.group_a.second_ally, desert.first_strike),
         desert.shaman -> |combat|::select_shamans(formation, desert.group_a.leader, desert.group_a.ally, desert.first_strike),
         desert.osiris -> |combat|::select_osiris(formation, desert.group_a.leader, desert.group_a.ally, desert.group_a.second_ally),
         desert.medusa -> |combat|::select_medusa(formation),
@@ -505,6 +609,7 @@ public machine defeat(
 )
     terminates?
 {
+    |shadow_bolt|::reset(@mutable desert.bolt, scene);
     desert.elapsed = 0.0;
     transition {
         desert.fighting_elementals -> {

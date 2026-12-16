@@ -79,6 +79,8 @@ const CAST_ANCIENTS: u64 = 14;
 use src/Scenes/Platformer/Components/Entities/Enemies/Combat/DataMines/GolemCombatBehavior.omg as golem;
 const CAST_GOLEM_SPELL: u64 = 12;
 const CAST_SHADOW_BOMB: u64 = 12;
+use src/Scenes/Platformer/Components/Entities/Enemies/Combat/DataMines/SkeletalNecromancerCombatBehavior.omg as necromancer;
+use src/Scenes/Platformer/Level/Combat/Attacks/Buffs/PactOfTheAncients/PactOfTheAncients.omg as pact;
 const MINES_CAST_TIME: f32 = 0.7;
 const OSIRIS: u64 = 2;
 const PRIEST_ALLY: u64 = 3;
@@ -122,6 +124,8 @@ public data Timeline {
     rhinoman: bool;
     tiki_golems: bool;
     shaman: bool;
+    necromancers: bool;
+    pact_damage: u16;
     golems: bool;
     rock_slide: bool;
     regeneration: bool;
@@ -298,6 +302,23 @@ public machine start_golems(
     start_pair(t, first_strike, 1.25, |stats|::mine_golem());
 }
 
+public machine start_necromancers(
+    t: @mutable Timeline,
+    rank: u16,
+    first_strike: bool
+) {
+    initialize(t, rank, first_strike);
+    t.desert = true;
+    t.necromancers = true;
+    let enemy: |stats|::Vitals = |stats|::skeletal_necromancer();
+    start_pair(t, first_strike, |necromancer|::SPEED, enemy);
+    t.limits[4] = enemy;
+    t.entries[4] = match first_strike {
+        true -> entry(0.075, |necromancer|::SPEED),
+        false -> entry(0.2, |necromancer|::SPEED + 0.01)
+    };
+}
+
 public machine start_shamans(
     t: @mutable Timeline,
     rank: u16,
@@ -449,6 +470,8 @@ machine initialize(
     t.rhinoman = false;
     t.tiki_golems = false;
     t.shaman = false;
+    t.necromancers = false;
+    t.pact_damage = |pact|::DEFAULT_DAMAGE;
     t.golems = false;
     t.rock_slide = false;
     t.regeneration = false;
@@ -690,6 +713,7 @@ machine desert_action(
         false -> NO_TARGET
     };
     let delay: f32 = match {
+        t.necromancers -> |necromancer|::CAST_TIME,
         t.golems || t.rhinoman || t.tiki_golems || t.shaman -> MINES_CAST_TIME,
         t.anubis -> |fog|::CAST_TIME,
         t.osiris && fighter == OSIRIS && draining >= 2 -> 1.2,
@@ -709,6 +733,12 @@ machine desert_action(
     attack.impact = delay;
     attack.recover = delay + 1.0;
     match {
+        t.necromancers -> {
+            attack.clip = 1;
+            attack.label = SLASH;
+            attack.damage = |necromancer|::slash(roll_damage);
+            attack.recover = delay + |necromancer|::RECOVERY;
+        },
         brittle_target < 2 -> {
             attack.label = CAST_BRITTLE_BONES;
             attack.cost = |brittle|::COST;
@@ -960,6 +990,7 @@ public machine desert_hack(
 ) -> u64 {
     match {
         !t.desert || t.won || t.lost -> NO_EDIT,
+        t.necromancers && (fighters[2].health > 0 || fighters[3].health > 0 || fighters[4].health > 0) -> 0,
         t.golems && t.spell.remaining > 0 && !t.spell.bypassed -> 0,
         t.shaman && |shadow_bomb|::active(@t.shadow_bombs) -> 0,
         fighters[2].health > 0 && t.ancients[2].remaining > 0.0 && !t.ancients[2].edited -> 2,
@@ -1001,6 +1032,14 @@ machine edit_desert(
         key == 27 || key == 9 -> {
             t.editing = false;
         },
+        t.necromancers && key == 13 && t.typed <= 9 -> {
+            t.pact_damage = t.typed as u16;
+            t.editing = false;
+        },
+        t.necromancers && key >= 48 && key <= 57 -> {
+            t.typed = key - 48;
+        },
+        t.necromancers -> {},
         t.golems && key == 13 && t.typed == 3 -> {
             t.spell.bypassed = true;
             t.editing = false;
@@ -1207,7 +1246,10 @@ public machine input(
         key == 9 && effect < NO_EDIT -> {
             t.affected = effect;
             t.reflect_edit = |mummy|::original();
-            t.typed = 0;
+            t.typed = match t.necromancers {
+                true -> t.pact_damage as u64,
+                false -> 0
+            };
             t.editing = true;
         },
         t.editing && (key == 27 || key == 9) -> {
@@ -1411,7 +1453,7 @@ machine apply(
         t.dark_tiger && t.actor >= 2 && a.label == CAST_FEAR && j < 2 -> {
             t.fear[j] = |fear|::cast();
         },
-        t.desert && !t.golems && !t.rhinoman && !t.tiki_golems && !t.shaman && !t.anubis && !t.osiris && !t.mummy && !t.minotaur && !t.mermaid && !t.dark_tiger && !t.tiger_man && !t.lion_man && t.actor >= 2 && a.label == ARROW_RAIN -> {
+        t.desert && !t.necromancers && !t.golems && !t.rhinoman && !t.tiki_golems && !t.shaman && !t.anubis && !t.osiris && !t.mummy && !t.minotaur && !t.mermaid && !t.dark_tiger && !t.tiger_man && !t.lion_man && t.actor >= 2 && a.label == ARROW_RAIN -> {
             t.rain = |rain|::cast();
         },
         (t.osiris || t.tigress || t.anubis) && t.actor >= 2 && a.label == INVERSION && j < 5 -> {
@@ -1431,9 +1473,10 @@ machine apply(
             t.entries[j].bypassed = false;
         },
         _ -> {
-            match t.minotaur && t.actor < 2 && j >= 2 {
-                true -> |health_link|::share(v, a.damage, t.linked_bypassed),
-                false -> {}
+            match {
+                t.necromancers && t.actor < 2 && j >= 2 && v[j].health > 0 -> |pact|::share(v, a.damage, t.pact_damage),
+                t.minotaur && t.actor < 2 && j >= 2 -> |health_link|::share(v, a.damage, t.linked_bypassed),
+                _ -> {}
             };
             let hp: u16 = v[j].health;
             // TimelineEntry applies stat modifiers before combat buffs.
