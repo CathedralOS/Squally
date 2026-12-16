@@ -20,6 +20,8 @@ public data Span [copy] {
 }
 
 public data State {
+    cove_front_zoom: f32;
+    cove_rear_zoom: f32;
     shaft: Shaft;
     gallery: Gallery;
     front_track: Track;
@@ -809,6 +811,139 @@ machine rail_tunnel(
     }
 }
 
+public machine cove_zoom(
+    state: @State,
+    layer: u8
+) -> f32 {
+    match layer == REAR {
+        true -> state.cove_rear_zoom,
+        false -> state.cove_front_zoom
+    }
+}
+
+machine player_zoom(
+    map: @|tmx|::Map,
+    warp: |tmx|::Object
+) -> f32
+    terminates?
+{
+    let zoom: |xml|::Span = |tmx|::property(@map.bytes[..], warp.group, warp.node.start, "zoom");
+    |floats|::F32::from_f64(|xml|::value(@map.bytes[..], zoom, 1.0))
+}
+
+// GameMap only dispatches typed object layers. The untyped water group
+// in Zone_3_7 would otherwise cover the entire foreground at depth zero.
+public machine water_layer(
+    map: @|tmx|::Map,
+    object: |tmx|::Object
+) -> bool
+    terminates?
+{
+    |xml|::equals(@map.bytes[..], |tmx|::property(@map.bytes[..], object.group, object.node.start, "type"), "objects")
+}
+
+// Follow the two player layers linked by the bridge. Deeper layers also
+// contain rails, rock and water, but never interact with the player.
+machine cove_layer(
+    layer: @mutable |ruins|::Layer,
+    roof: @mutable Track,
+    map: @|tmx|::Map,
+    warp: |tmx|::Object,
+    index: u64
+) -> bool
+    terminates?
+{
+    let center: f64 = |tmx|::center(warp);
+    match index == 1 {
+        true -> {
+            layer.count = 0;
+            layer.waterline = 0.0;
+            layer.west = 0.0;
+            layer.east = |floats|::F32::from_f64(map.width);
+            layer.depth = |floats|::F32::from_f64(warp.z);
+            layer.platforms = true;
+        },
+        false -> {}
+    };
+    transition {
+        index > map.count -> layer.count == 2 && layer.west < layer.east,
+        index < map.objects.length -> {
+            let object: |tmx|::Object = map.objects[index];
+            let top: f64 = map.height - object.y;
+            let right: f64 = object.x + object.width;
+            match {
+                object.z != warp.z -> {},
+                |tmx|::typed(map, object, "collision") && |tmx|::named(map, object, "solid") -> {
+                    match {
+                        right <= center && |floats|::F32::from_f64(right) > layer.west -> {
+                            layer.west = |floats|::F32::from_f64(right);
+                        },
+                        object.x >= center && |floats|::F32::from_f64(object.x) < layer.east -> {
+                            layer.east = |floats|::F32::from_f64(object.x);
+                        },
+                        _ -> {}
+                    };
+                },
+                |tmx|::named(map, object, "water") && water_layer(map, object) -> {
+                    layer.waterline = |floats|::F32::from_f64(top);
+                },
+                object.x <= center && right >= center && |tmx|::typed(map, object, "terrain") && (|tmx|::named(map, object, "mines") || |tmx|::named(map, object, "rails")) && !|tmx|::has(map, object, "collision", "none") -> {
+                    match {
+                        object.y < 0.0 -> {
+                            roof.top_only = false;
+                            roof.left = |floats|::F32::from_f64(object.x);
+                            roof.right = |floats|::F32::from_f64(right);
+                            roof.top = |floats|::F32::from_f64(top);
+                            roof.bottom = |floats|::F32::from_f64(top - object.height);
+                        },
+                        layer.count == 0 || top > layer.points[0].y -> {
+                            layer.points[0] = |contours|::Point { x: object.x, y: top };
+                            layer.points[1] = |contours|::Point { x: right, y: top };
+                            layer.count = 2;
+                        },
+                        _ -> {}
+                    };
+                },
+                _ -> {}
+            };
+            transition {
+                _ -> cove_layer(layer, roof, map, warp, index + 1)
+            }
+        },
+        _ -> false
+    }
+}
+
+machine cove(
+    state: @mutable State,
+    path: @mutable |ruins|::Path,
+    map: @|tmx|::Map
+) -> bool
+    terminates?
+{
+    let front: u64 = |ruins|::warp(map, "bridge-front-B", "bridge-back-B", 1);
+    let rear: u64 = |ruins|::warp(map, "bridge-back-B", "bridge-front-B", 1);
+    transition front > 0 && rear > 0 && front < map.objects.length && rear < map.objects.length {
+        true -> {
+            let entry: |tmx|::Object = map.objects[front];
+            let exit: |tmx|::Object = map.objects[rear];
+            state.cove_front_zoom = player_zoom(map, entry);
+            state.cove_rear_zoom = player_zoom(map, exit);
+            transition {
+                _ ->
+                    entry.z != exit.z && cove_layer(@mutable path.layers[0], @mutable state.overhang, map, entry, 1) && cove_layer(
+                        @mutable path.layers[1],
+                        @mutable state.overhang,
+                        map,
+                        exit,
+                        1
+                    ) && |ruins|::pair(path, map, 0, FRONT, REAR, "bridge-front-B", "bridge-back-B")
+            }
+        },
+        false -> false
+    }
+}
+
 public machine branch(
     state: @mutable State,
     path: @mutable |ruins|::Path,
@@ -817,6 +952,7 @@ public machine branch(
     terminates?
 {
     transition {
+        map.zone == |zones|::MINES_3_7 -> cove(state, path, map),
         map.zone == |zones|::MINES_3_4 || map.zone == |zones|::MINES_3_5 -> {
             state.gallery.count = 0;
             state.gallery.height = |floats|::F32::from_f64(map.height);
