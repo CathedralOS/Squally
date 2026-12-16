@@ -1,0 +1,206 @@
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {squally_engine}/src/rendering/sprites.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/numeric/numeric_policy.omg as numeric;
+
+// GoblinShamanOutOfCombatAttackBehavior launches at 10 or 170 degrees.
+// Velocity components at 2048 units per second.
+const SPEED_X: f32 = 2016.886278;
+const SPEED_Y: f32 = 355.631468;
+const LIFETIME: f32 = 3.0;
+const FADE_DURATION: f32 = 0.15;
+const FRAME_TIME: f32 = 0.05;
+const HALF_SIZE: f32 = 24.0;
+
+public data Bolt {
+    root: |nodes|::NodeHandle;
+    flight: [|sprites|::SpriteHandle; 4];
+    explosion: [|sprites|::SpriteHandle; 9];
+    x: f32;
+    y: f32;
+    left: bool;
+    elapsed: f32;
+    active: bool;
+    impact: bool;
+}
+
+public machine bind(
+    bolt: @mutable Bolt,
+    scene: @mutable |nodes|::NodeArena
+) -> bool {
+    mutable node: |nodes|::Node;
+    node.opacity = 0;
+    node.sprite_scale = 0.5;
+    bolt.root = |nodes|::insert(scene, node);
+    transition {
+        _ -> bolt.root.index > 0
+    }
+}
+
+public machine reset(
+    bolt: @mutable Bolt,
+    scene: @mutable |nodes|::NodeArena
+) {
+    bolt.active = false;
+    bolt.impact = false;
+    bolt.elapsed = 0.0;
+    let index: u64 = bolt.root.index;
+    match index < scene.nodes.length && |nodes|::valid(scene, bolt.root) {
+        true -> {
+            scene.nodes[index].opacity = 0;
+        },
+        false -> {}
+    };
+}
+
+public machine launch(
+    bolt: @mutable Bolt,
+    x: f32,
+    center_y: f32,
+    left: bool
+) {
+    bolt.x = match left {
+        true -> x - 128.0,
+        false -> x + 128.0
+    };
+    bolt.y = center_y - 8.0;
+    bolt.left = left;
+    bolt.elapsed = 0.0;
+    bolt.active = true;
+    bolt.impact = false;
+}
+
+// Sweep the bolt across the current step. In the launch direction both
+// velocity components are positive, so entry and exit share one formula.
+machine contact(
+    bolt: @Bolt,
+    x: f32,
+    y: f32,
+    half_width: f32,
+    dt: f32
+) -> f32 {
+    let dx: f32 = match bolt.left {
+        true -> bolt.x - x,
+        false -> x - bolt.x
+    };
+    let dy: f32 = y - bolt.y;
+    let width: f32 = half_width + HALF_SIZE;
+    let height: f32 = 64.0 + HALF_SIZE;
+    let horizontal: f32 = (dx - width) / SPEED_X;
+    let vertical: f32 = (dy - height) / SPEED_Y;
+    let entry: f32 = match {
+        horizontal > vertical && horizontal > 0.0 -> horizontal,
+        vertical > 0.0 -> vertical,
+        _ -> 0.0
+    };
+    match entry <= dt && entry * SPEED_X <= dx + width && entry * SPEED_Y <= dy + height {
+        true -> entry,
+        false -> LIFETIME + 1.0
+    }
+}
+
+machine opacity(
+    elapsed: f32
+) -> u8 {
+    let alpha: u16 in |numeric|::Saturating = |floats|::U16::from_f32((LIFETIME - elapsed) * (255.0 / FADE_DURATION));
+    let value: u16 = alpha as - |numeric|::Saturating;
+    match value < 255 {
+        true -> value as u8,
+        false -> 255
+    }
+}
+
+machine paint(
+    bolt: @Bolt,
+    scene: @mutable |nodes|::NodeArena
+) {
+    let index: u64 = bolt.root.index;
+    let raw: u16 in |numeric|::Saturating = |floats|::U16::from_f32(bolt.elapsed / FRAME_TIME);
+    let frame: u16 = raw as - |numeric|::Saturating;
+    match index < scene.nodes.length && |nodes|::valid(scene, bolt.root) {
+        true -> {
+            scene.nodes[index].position.x = bolt.x * 0.5;
+            scene.nodes[index].position.y = bolt.y * 0.5;
+            scene.nodes[index].sprite = match bolt.impact {
+                true -> bolt.explosion[(frame as u64) % 9],
+                false -> bolt.flight[(frame as u64) % 4]
+            };
+            scene.nodes[index].opacity = opacity(bolt.elapsed);
+            scene.nodes[index].rotation_deg = match bolt.left {
+                true -> -10.0,
+                false -> -170.0
+            };
+            scene.nodes[index].flip_x = !bolt.impact;
+        },
+        false -> {}
+    };
+}
+
+public machine tick(
+    bolt: @mutable Bolt,
+    scene: @mutable |nodes|::NodeArena,
+    player_x: f32,
+    player_y: f32,
+    helper: |nodes|::NodeHandle,
+    helper_alive: bool,
+    dt: f32
+) -> bool {
+    let actor: u64 = helper.index;
+    transition {
+        !bolt.active -> false,
+        !|nodes|::valid(scene, bolt.root) -> {
+            reset(bolt, scene);
+            transition {
+                _ -> false
+            }
+        },
+        bolt.impact -> {
+            bolt.elapsed = bolt.elapsed + dt;
+            match bolt.elapsed >= 9.0 * FRAME_TIME {
+                true -> reset(bolt, scene),
+                false -> paint(bolt, scene)
+            };
+            transition {
+                _ -> false
+            }
+        },
+        _ -> {
+            let remaining: f32 = LIFETIME - bolt.elapsed;
+            let step: f32 = match dt > remaining {
+                true -> remaining,
+                false -> dt
+            };
+            let hero: f32 = contact(bolt, player_x, player_y, 64.0, step);
+            let ally: f32 = match helper_alive && actor < scene.nodes.length && |nodes|::valid(scene, helper) {
+                true -> contact(bolt, scene.nodes[actor].position.x * 2.0, scene.nodes[actor].position.y * 2.0 + 64.0, 32.0, step),
+                false -> LIFETIME + 1.0
+            };
+            let hit: f32 = match hero < ally {
+                true -> hero,
+                false -> ally
+            };
+            let travel: f32 = match hit <= step {
+                true -> hit,
+                false -> step
+            };
+            bolt.x = match bolt.left {
+                true -> bolt.x - SPEED_X * travel,
+                false -> bolt.x + SPEED_X * travel
+            };
+            bolt.y = bolt.y + SPEED_Y * travel;
+            bolt.elapsed = bolt.elapsed + travel;
+            match {
+                hit <= step -> {
+                    bolt.impact = true;
+                    bolt.elapsed = 0.0;
+                    paint(bolt, scene);
+                },
+                bolt.elapsed >= LIFETIME -> reset(bolt, scene),
+                _ -> paint(bolt, scene)
+            };
+            transition {
+                _ -> hit <= step
+            }
+        }
+    }
+}
