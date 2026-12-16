@@ -5,15 +5,23 @@ use {squally_engine}/src/nodes/node_arena.omg as nodes;
 use {squally_engine}/src/rendering/sprites.omg;
 use {omega}/language/core/float/float_operations.omg as floats;
 
-const HALF_WIDTH: f32 = 120.0;
-const HALF_HEIGHT: f32 = 92.0;
+public const HALF_WIDTH: f32 = 120.0;
+public const HALF_HEIGHT: f32 = 92.0;
 const STOP_HALF_WIDTH: f32 = 94.0;
 const STOP_HALF_HEIGHT: f32 = 84.5;
+const HACK_DURATION: f32 = 2.5;
 public const RIDER_OFFSET: f32 = 32.0;
 public data State {
     root: |nodes|::NodeHandle;
     hint: |sprites|::SpriteHandle;
     exit_hint: |sprites|::SpriteHandle;
+    halt_hint: |sprites|::SpriteHandle;
+    move_hint: |sprites|::SpriteHandle;
+    paused_hint: |sprites|::SpriteHandle;
+    editing: bool;
+    halt: bool;
+    paused: bool;
+    remaining: f32;
     x: f32;
     y: f32;
     home: f32;
@@ -26,6 +34,69 @@ public data State {
     left: bool;
     starts_left: bool;
     mounted: bool;
+}
+
+// MineCart::updateCanMove compares the movement flag against 1. Comparing
+// against 0 instead clears the movement override for the hack duration.
+public machine input(
+    cart: @mutable State,
+    key: u64
+) -> bool {
+    transition {
+        !cart.mounted -> false,
+        !cart.editing && key == 9 -> {
+            cart.editing = true;
+            cart.halt = cart.remaining > 0.0;
+            transition {
+                _ -> true
+            }
+        },
+        cart.editing -> {
+            match key {
+                48 -> {
+                    cart.halt = true;
+                },
+                49 -> {
+                    cart.halt = false;
+                },
+                13 -> {
+                    cart.remaining = match cart.halt {
+                        true -> HACK_DURATION,
+                        false -> 0.0
+                    };
+                    cart.editing = false;
+                },
+                27 -> {
+                    cart.editing = false;
+                },
+                _ -> {}
+            };
+            transition {
+                _ -> true
+            }
+        },
+        _ -> false
+    }
+}
+
+public machine hint(
+    cart: @State
+) -> |sprites|::SpriteHandle {
+    match {
+        cart.editing && cart.halt -> cart.halt_hint,
+        cart.editing -> cart.move_hint,
+        cart.paused -> cart.paused_hint,
+        _ -> cart.exit_hint
+    }
+}
+
+machine clear_hack(
+    cart: @mutable State
+) {
+    cart.editing = false;
+    cart.halt = false;
+    cart.paused = false;
+    cart.remaining = 0.0;
 }
 
 public machine bind(
@@ -96,6 +167,7 @@ public machine interact(
     transition cart.mounted || ((!cart.requires_repair || repaired) && near(cart, x, y)) {
         true -> {
             cart.mounted = !cart.mounted;
+            clear_hack(cart);
             transition {
                 _ -> true
             }
@@ -121,6 +193,7 @@ public machine reset(
     scene: @mutable |nodes|::NodeArena
 ) {
     cart.x = cart.home;
+    clear_hack(cart);
     cart.left = cart.starts_left;
     cart.mounted = false;
     position(cart, scene);
@@ -135,6 +208,7 @@ public machine mount_at(
     transition |nodes|::valid(scene, cart.root) {
         true -> {
             cart.x = x;
+            clear_hack(cart);
             cart.left = left;
             cart.mounted = true;
             position(cart, scene);
@@ -185,40 +259,61 @@ public machine tick(
     dt: f32
 ) {
     transition {
-        !cart.mounted || dt <= 0.0 -> {},
+        !cart.mounted || dt <= 0.0 || cart.editing -> {},
         !|nodes|::valid(scene, cart.root) -> {
             cart.mounted = false;
+            clear_hack(cart);
         },
         _ -> {
-            let dx: f32 = cart.speed * dt;
-            let next: f32 = match cart.left {
-                true -> cart.x - dx,
-                false -> cart.x + dx
+            // The original reads last frame's comparison before running
+            // this frame's edit. The cart still moves on the apply frame.
+            let paused: bool = cart.paused;
+            cart.paused = cart.remaining > 0.0;
+            cart.remaining = match cart.remaining > dt {
+                true -> cart.remaining - dt,
+                false -> 0.0
             };
-            let gap: f32 = HALF_WIDTH + STOP_HALF_WIDTH;
-            let stop_x: f32 = nearest_stop(cart, cart.stop_count, 0.0);
-            match {
-                cart.left && stop_x > 0.0 && next <= stop_x + gap -> {
-                    cart.x = stop_x + gap;
-                    cart.left = false;
-                    cart.mounted = false;
-                },
-                !cart.left && stop_x > 0.0 && next >= stop_x - gap -> {
-                    cart.x = stop_x - gap;
-                    cart.left = true;
-                    cart.mounted = false;
-                },
-                next > right_edge -> {
-                    cart.x = right_edge;
-                },
-                next < HALF_WIDTH -> {
-                    cart.x = HALF_WIDTH;
-                },
-                _ -> {
-                    cart.x = next;
-                }
-            };
-            position(cart, scene);
+            transition {
+                paused -> {},
+                _ -> move_cart(cart, scene, right_edge, dt)
+            }
         }
     }
+}
+
+machine move_cart(
+    cart: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    right_edge: f32,
+    dt: f32
+) {
+    let dx: f32 = cart.speed * dt;
+    let next: f32 = match cart.left {
+        true -> cart.x - dx,
+        false -> cart.x + dx
+    };
+    let gap: f32 = HALF_WIDTH + STOP_HALF_WIDTH;
+    let stop_x: f32 = nearest_stop(cart, cart.stop_count, 0.0);
+    match {
+        cart.left && stop_x > 0.0 && next <= stop_x + gap -> {
+            cart.x = stop_x + gap;
+            cart.left = false;
+            cart.mounted = false;
+        },
+        !cart.left && stop_x > 0.0 && next >= stop_x - gap -> {
+            cart.x = stop_x - gap;
+            cart.left = true;
+            cart.mounted = false;
+        },
+        next > right_edge -> {
+            cart.x = right_edge;
+        },
+        next < HALF_WIDTH -> {
+            cart.x = HALF_WIDTH;
+        },
+        _ -> {
+            cart.x = next;
+        }
+    };
+    position(cart, scene);
 }

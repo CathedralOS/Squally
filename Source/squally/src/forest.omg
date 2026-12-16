@@ -42,6 +42,8 @@ use src/Resources/MinesRoute.omg as mines;
 use src/Objects/Platformer/Interactables/Doors/MineDoor/MineDoor.omg as mine_door;
 use src/Resources/Drammol.omg as drammol;
 use src/Scenes/Platformer/Components/Objects/RepairableBehavior.omg as repairable;
+use src/Objects/Platformer/Interactables/Doors/Mayan/MayanDoor.omg as mayan;
+use src/Objects/Platformer/Interactables/Doors/Mayan/MayanDoorArt.omg as mayan_art;
 use src/Objects/Platformer/Interactables/Spawns/CartSpawn.omg as cart_spawn;
 use src/Objects/Platformer/Traps/Stalactite/Stalactite.omg as stalactite;
 use src/Objects/Platformer/Interactables/Mounts/MineCart/MineCart.omg as mine_cart;
@@ -173,6 +175,8 @@ public data Resident {
 }
 
 data MapEntry [copy] {
+    riding_cart: bool;
+    cart_left: bool;
     spawn: |spawns|::Handle;
     x: u16;
     layer: u8;
@@ -281,6 +285,9 @@ public data Level {
     camera_distance: f32;
     repairable: |repairable|::State;
     upper_cart: |mine_cart|::State;
+    stalactites: |stalactite|::Group;
+    mayan: |mayan|::State;
+    mayan_art: |mayan_art|::State;
     stalactite: |stalactite|::State;
     mine_cart: |mine_cart|::State;
     upper_lift: |lifts|::CartLift;
@@ -1293,7 +1300,9 @@ public machine ground(
     terminates?
 {
     transition {
-        level.passage.zone == |sea|::MINES_3_1 && !level.passage.rear && x < level.passage.mine.shaft.floor_left -> 0.0,
+        level.passage.zone == |sea|::MINES_3_2 -> 0.0,
+        (level.passage.zone == |sea|::MINES_3_1 || level.passage.zone == |sea|::MINES_3_3) && !level.passage.rear && x < level.passage.mine.shaft.floor_left ->
+            0.0,
         level.passage.zone == |sea|::MINES_3_0 && x > level.passage.mine.shaft.floor_right -> 0.0,
         |sea|::layered(@level.passage) -> |sea|::ground_at(@level.passage, x),
         _ -> segment(level, x, 1)
@@ -1404,9 +1413,17 @@ public machine load_profile(
     |logic|::tick(@mutable level.puzzle, @mutable level.scene, 0.0, true);
     |lifts|::reset(@mutable level.upper_lift);
     |mine_cart|::reset(@mutable level.upper_cart, @mutable level.scene);
-    match level.passage.zone == |sea|::MINES_3_1 {
-        true -> |stalactite|::reset(@mutable level.stalactite, @mutable level.scene),
-        false -> {}
+    match {
+        level.passage.zone == |sea|::MINES_3_1 -> |stalactite|::reset(@mutable level.stalactite, @mutable level.scene),
+        level.passage.zone == |sea|::MINES_3_2 -> |stalactite|::reset_all(@mutable level.stalactites, @mutable level.scene),
+        level.passage.zone == |sea|::MINES_3_3 -> {
+            let unlocked: bool = level.mayan.unlocked;
+            let secret: bool = level.mayan.secret;
+            |mayan|::restore(@mutable level.mayan, unlocked);
+            level.mayan.secret = secret;
+            |mayan_art|::update(@mutable level.mayan_art, @level.mayan, @mutable level.scene, level.passage.rear);
+        },
+        _ -> {}
     };
     |mine_cart|::reset(@mutable level.mine_cart, @mutable level.scene);
     let repaired: bool = level.repairable.repaired;
@@ -1563,6 +1580,24 @@ public machine restore_exit(
 }
 
 // Physics uses full logical pixels. The scene uses half-resolution artwork.
+machine falling_rocks(
+    level: @mutable Level,
+    dt: f32
+) -> bool
+    terminates?
+{
+    transition {
+        level.passage.zone == |sea|::MINES_3_2 ->
+            |stalactite|::tick_all(@mutable level.stalactites, @mutable level.scene, level.position.x, level.position.y, !level.passage.rear, dt)
+                || (level.mine_cart.mounted && |stalactite|::group_hits_cart(@level.stalactites, @level.scene, level.mine_cart.x, level.mine_cart.y)),
+        level.passage.zone == |sea|::MINES_3_1 ->
+            |stalactite|::tick(@mutable level.stalactite, @mutable level.scene, level.position.x, level.position.y, !level.passage.rear, dt) || (level.mine_cart.mounted
+                && |stalactite|::hits_cart(@level.stalactite, @level.scene, level.mine_cart.x, level.mine_cart.y)) || (level.upper_cart.mounted
+                && |stalactite|::hits_cart(@level.stalactite, @level.scene, level.upper_cart.x, level.upper_cart.y)),
+        _ -> false
+    }
+}
+
 public machine tick(
     level: @mutable Level,
     dt: f32
@@ -1577,14 +1612,26 @@ public machine tick(
     |gulls|::tick(@mutable level.gulls, @mutable level.scene, dt);
     |ruins_chests|::tick(@mutable level.ruins_chests, @mutable level.scene, |sea|::depth(@level.passage), dt);
     |repair|::tick(@mutable level.ram, dt);
-    match level.passage.zone == |sea|::MINES_3_1 && !level.fallen && |stalactite|::tick(
-            @mutable level.stalactite,
-            @mutable level.scene,
-            level.position.x,
-            level.position.y,
-            !level.passage.rear,
-            dt
-        ) {
+    match level.passage.zone == |sea|::MINES_3_3 {
+        true -> {
+            let secret: bool = level.mayan.secret;
+            match |mayan|::tick(@mutable level.mayan, dt) {
+                true -> {
+                    level.passage.pending = true;
+                },
+                false -> {}
+            };
+            match !secret && level.mayan.secret {
+                true -> {
+                    level.passage.pending = true;
+                },
+                false -> {}
+            };
+            |mayan_art|::update(@mutable level.mayan_art, @level.mayan, @mutable level.scene, level.passage.rear);
+        },
+        false -> {}
+    };
+    match !level.fallen && falling_rocks(level, dt) {
         true -> {
             level.fallen = true;
             level.life.health = 0;
@@ -2251,6 +2298,7 @@ public machine animate_residents(
                 level.hera.resident == i + 1 -> |hera|::clip(@level.hera, level.residents[i].patrol.walking),
                 level.ram.actor == i + 1 && |repair|::rolling(@level.ram) -> 1,
                 level.opening.active && i == level.greeting.resident -> 1,
+                level.mayan_art.lever == i + 1 -> |mayan|::lever_clip(@level.mayan),
                 level.mine_door.lever == i + 1 -> |mine_door|::clip(@level.mine_door),
                 level.bridge.lever == i + 1 -> |bridges|::clip(@level.bridge),
                 level.residents[i].patrol.walking -> 1,
@@ -2423,7 +2471,12 @@ public machine resume_cart(
         false -> |mine_cart|::mount_at(@mutable level.mine_cart, @mutable level.scene, x, left)
     };
     match mounted {
-        true -> ride(level, 0.0),
+        true -> {
+            level.entry.riding_cart = true;
+            level.entry.cart_left = left;
+            level.entry.upper = upper;
+            ride(level, 0.0);
+        },
         false -> {}
     };
 }
@@ -2549,7 +2602,10 @@ public machine unstuck(
         _ -> |sea|::restore(@mutable level.passage, entry.rear)
     };
     load_profile(level, profile, entry.x, joined, checkpoint, warned, won, entry.upper);
-    on_player_spawn(level, spawn);
+    match spawn.id == 0 && entry.riding_cart {
+        true -> resume_cart(level, entry.upper, entry.cart_left),
+        false -> on_player_spawn(level, spawn)
+    };
     level.life.health = health;
     level.life.mana = mana;
     level.life.helper_health = helper_health;
@@ -2808,7 +2864,7 @@ machine move_player(
     };
     let y: f32 = level.position.y + vy * dt;
     let limit_y: f32 = match {
-        level.passage.zone == |sea|::MINES_3_1 ->
+        (level.passage.zone == |sea|::MINES_3_1 || level.passage.zone == |sea|::MINES_3_2 || level.passage.zone == |sea|::MINES_3_3) ->
             |mines|::track_ceiling(@level.passage.mine, x, level.position.y, level.passage.ruins.layer, level.height) - headroom,
         level.passage.zone == |sea|::MINES_2_3 -> |cavern|::tunnel_roof(@level.passage.mine.cave, x, on_top, level.height - 112.0),
         level.passage.zone == |sea|::MINES_2_0 || level.passage.zone == |sea|::MINES_HOME_BURCH ->
@@ -2884,9 +2940,9 @@ machine move_player(
         level.position.y,
         dt,
         level.encounter.joined,
-        (level.passage.zone != |sea|::MINES_3_1 || !level.passage.rear) && (level.passage.zone != |sea|::MINES_TOWN || level.passage.ruins.layer == |drammol|::FRONT)
-            && (level.passage.zone != |sea|::MINES_1_0 || !level.passage.rear) && (level.passage.zone != |sea|::MINES_1_2 || level.passage.rear)
-            && (!(level.passage.zone == |sea|::ZONE_3_3 || level.passage.zone == |sea|::ZONE_3_7) || level.passage.ruins.layer == |temple_route|::MIDDLE)
+        ((level.passage.zone != |sea|::MINES_3_1 && level.passage.zone != |sea|::MINES_3_3) || !level.passage.rear) && (level.passage.zone != |sea|::MINES_TOWN
+            || level.passage.ruins.layer == |drammol|::FRONT) && (level.passage.zone != |sea|::MINES_1_0 || !level.passage.rear) && (level.passage.zone != |sea|::MINES_1_2
+            || level.passage.rear) && (!(level.passage.zone == |sea|::ZONE_3_3 || level.passage.zone == |sea|::ZONE_3_7) || level.passage.ruins.layer == |temple_route|::MIDDLE)
             && (level.passage.zone != |sea|::ZONE_2_2 || level.passage.ruins.layer == |junction|::MIDDLE) && (level.passage.zone != |sea|::ATHENS
             || level.passage.ruins.layer == |ruins|::ATHENS_FRONT) && (level.passage.zone != |sea|::ZONE_1_0 || level.passage.ruins.layer == |ruins|::STONE)
             && (level.passage.zone != |sea|::ZONE_1_2 || level.passage.ruins.layer == |ruins|::PYRAMID_FRONT),
@@ -2894,7 +2950,8 @@ machine move_player(
     );
     // Portal arrivals and save restores place the player before CartSpawn
     // attaches the rider. Test the pit only after a movement step.
-    match (dt > 0.0 && level.passage.zone == |sea|::MINES_3_1 && !level.passage.rear && x <= level.passage.mine.shaft.kill_right && level.position.y - 176.0 <= level.passage.mine.shaft.kill_top)
+    match (dt > 0.0 && (level.passage.zone == |sea|::MINES_3_1 || level.passage.zone == |sea|::MINES_3_2 || level.passage.zone == |sea|::MINES_3_3)
+            && !level.passage.rear && x >= level.passage.mine.shaft.kill_left && x <= level.passage.mine.shaft.kill_right && level.position.y - 176.0 <= level.passage.mine.shaft.kill_top)
             || (dt > 0.0 && level.passage.zone == |sea|::MINES_3_0 && x >= level.passage.mine.shaft.kill_left && level.position.y - 176.0 <= level.passage.mine.shaft.kill_top)
             || |crusher|::tick(@mutable level.passage.crusher, @mutable level.scene, x, level.position.y, level.passage.rear, dt) || |electricity|::touching(
             @level.electricity,
@@ -3244,7 +3301,8 @@ public machine mines_busy(
     level: @Level
 ) -> bool {
     level.drak.page.index > 0 || level.crack.active || level.burch.page.index > 0 || level.mine_chase.running || level.mine_chase.page.index > 0
-        || |dawn|::busy(@level.dawn) || level.olive.page.index > 0 || level.rhinoman.waking || level.rhinoman.speaking || level.passage.crusher.editing
+        || |dawn|::busy(@level.dawn) || level.olive.page.index > 0 || level.rhinoman.waking || level.rhinoman.speaking || level.mine_cart.editing
+        || level.upper_cart.editing || level.passage.crusher.editing
 }
 
 machine update_mines(
@@ -3825,6 +3883,10 @@ public machine render(
     let page: u64 = |scrappy|::page(@level.encounter);
     let door: |warps|::Handle = nearby(level);
     let cure_hint: |sprites|::SpriteHandle = |cure|::hint(@level.cure, @level.hera, level.position.x, level.position.y, |sea|::depth(@level.passage));
+    let stone: u64 = match level.passage.zone == |sea|::MINES_3_3 && !level.passage.rear {
+        true -> |mayan|::near(@level.mayan, level.position.x, level.position.y),
+        false -> |mayan|::NONE
+    };
     let repair_help: |sprites|::SpriteHandle = |mine_door|::help(@level.mine_door, level.passage.ruins.layer, level.position.x, level.position.y);
     let door_hint: |sprites|::SpriteHandle = |mine_door|::prompt(@level.mine_door, level.passage.ruins.layer, level.position.x, level.position.y);
     let torch_hint: |sprites|::SpriteHandle = match level.passage.zone == |sea|::MINES_2_1 && level.passage.rear {
@@ -3832,9 +3894,11 @@ public machine render(
         false -> |logic|::hint(@level.puzzle, |logic|::target (@level.puzzle, level.position.x, level.position.y))
     };
     transition {
+        stone == |mayan|::LEVER -> |hacking|::draw(pixels, arena, pool, level.mayan_art.lever_hint, 376, 36),
+        stone < |mayan|::LEVER -> |hacking|::draw(pixels, arena, pool, level.mayan_art.register_hint, 376, 36),
         repair_help.index > 0 -> |hacking|::draw(pixels, arena, pool, repair_help, 88, 18),
-        level.mine_cart.mounted -> |hacking|::draw(pixels, arena, pool, level.mine_cart.exit_hint, 376, 36),
-        level.upper_cart.mounted -> |hacking|::draw(pixels, arena, pool, level.upper_cart.exit_hint, 376, 36),
+        level.mine_cart.mounted -> |hacking|::draw(pixels, arena, pool, |mine_cart|::hint(@level.mine_cart), 376, 36),
+        level.upper_cart.mounted -> |hacking|::draw(pixels, arena, pool, |mine_cart|::hint(@level.upper_cart), 376, 36),
         !level.passage.rear && |mine_cart|::near(@level.upper_cart, level.position.x, level.position.y) ->
             |hacking|::draw(
                 pixels,
