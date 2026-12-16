@@ -1,5 +1,6 @@
 use src/Resources/tmx.omg;
 use src/Resources/xml.omg;
+use src/Objects/Platformer/Interactables/Spawns/PortalSpawn.omg as spawns;
 use {squally_engine}/src/nodes/node_arena.omg as nodes;
 use {squally_engine}/src/rendering/sprites.omg;
 use {omega}/language/core/float/float_operations.omg as floats;
@@ -7,6 +8,7 @@ use {omega}/language/core/float/float_operations.omg as floats;
 const HALF_WIDTH: f32 = 120.0;
 const HALF_HEIGHT: f32 = 92.0;
 const STOP_HALF_WIDTH: f32 = 94.0;
+const STOP_HALF_HEIGHT: f32 = 84.5;
 public const RIDER_OFFSET: f32 = 32.0;
 public data State {
     root: |nodes|::NodeHandle;
@@ -16,7 +18,11 @@ public data State {
     y: f32;
     home: f32;
     speed: f32;
-    stop_x: f32;
+    tag: [u8; 64];
+    tag_length: u64;
+    requires_repair: bool;
+    stops: [f32; 16];
+    stop_count: u64;
     left: bool;
     starts_left: bool;
     mounted: bool;
@@ -35,8 +41,11 @@ public machine bind(
     cart.speed = |floats|::F32::from_f64(|xml|::value(@map.bytes[..], |tmx|::prop(map, object, "speed"), 512.0));
     cart.starts_left = |tmx|::has(map, object, "direction", "left");
     cart.left = cart.starts_left;
+    cart.requires_repair = |tmx|::contains (map, object, "components", "repairable");
+    cart.tag_length = |spawns|::property(map, object, "tag", @mutable cart.tag[..]);
+    cart.stop_count = 0;
     transition {
-        cart.root.index == 0 || cart.speed <= 0.0 -> false,
+        cart.root.index == 0 || cart.speed <= 0.0 || cart.tag_length > cart.tag.length -> false,
         _ -> find_stop(cart, map, 1)
     }
 }
@@ -53,14 +62,18 @@ machine find_stop(
         true -> {
             let stop: |tmx|::Object = map.objects[slot];
             let y: f32 = |floats|::F32::from_f64(|tmx|::anchor(map, stop));
-            transition y >= cart.y - HALF_HEIGHT && y <= cart.y + HALF_HEIGHT {
-                true -> {
-                    cart.stop_x = |floats|::F32::from_f64(|tmx|::center(stop));
+            let distance: f32 = HALF_HEIGHT + STOP_HALF_HEIGHT;
+            let index: u64 = cart.stop_count;
+            transition {
+                y < cart.y - distance || y > cart.y + distance -> find_stop(cart, map, slot + 1),
+                index < cart.stops.length -> {
+                    cart.stops[index] = |floats|::F32::from_f64(|tmx|::center(stop));
+                    cart.stop_count = index + 1;
                     transition {
-                        _ -> true
+                        _ -> find_stop(cart, map, slot + 1)
                     }
                 },
-                false -> find_stop(cart, map, slot + 1)
+                _ -> false
             }
         },
         false -> true
@@ -80,7 +93,7 @@ public machine interact(
     x: f32,
     y: f32
 ) -> bool {
-    transition repaired && (cart.mounted || near(cart, x, y)) {
+    transition cart.mounted || ((!cart.requires_repair || repaired) && near(cart, x, y)) {
         true -> {
             cart.mounted = !cart.mounted;
             transition {
@@ -113,6 +126,58 @@ public machine reset(
     position(cart, scene);
 }
 
+public machine mount_at(
+    cart: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    x: f32,
+    left: bool
+) -> bool {
+    transition |nodes|::valid(scene, cart.root) {
+        true -> {
+            cart.x = x;
+            cart.left = left;
+            cart.mounted = true;
+            position(cart, scene);
+            transition {
+                _ -> true
+            }
+        },
+        false -> false
+    }
+}
+
+// The same rail can have several disconnected runs. Re-evaluate the
+// nearest stop after a spawn moves the cart to a different part of it.
+machine nearest_stop(
+    cart: @State,
+    remaining: u64,
+    nearest: f32
+) -> f32
+    terminates by remaining
+{
+    transition remaining > 0 && remaining <= cart.stops.length {
+        true -> {
+            let stop: f32 = cart.stops[remaining - 1];
+            let closer: bool = match cart.left {
+                true -> stop <= cart.x && (nearest == 0.0 || stop > nearest),
+                false -> stop > cart.x && (nearest == 0.0 || stop < nearest)
+            };
+            transition {
+                _ ->
+                    nearest_stop(
+                        cart,
+                        remaining - 1,
+                        match closer {
+                            true -> stop,
+                            false -> nearest
+                        }
+                    )
+            }
+        },
+        false -> nearest
+    }
+}
+
 public machine tick(
     cart: @mutable State,
     scene: @mutable |nodes|::NodeArena,
@@ -131,14 +196,15 @@ public machine tick(
                 false -> cart.x + dx
             };
             let gap: f32 = HALF_WIDTH + STOP_HALF_WIDTH;
+            let stop_x: f32 = nearest_stop(cart, cart.stop_count, 0.0);
             match {
-                cart.left && cart.stop_x > 0.0 && cart.x >= cart.stop_x && next <= cart.stop_x + gap -> {
-                    cart.x = cart.stop_x + gap;
+                cart.left && stop_x > 0.0 && next <= stop_x + gap -> {
+                    cart.x = stop_x + gap;
                     cart.left = false;
                     cart.mounted = false;
                 },
-                !cart.left && cart.stop_x > cart.x && next >= cart.stop_x - gap -> {
-                    cart.x = cart.stop_x - gap;
+                !cart.left && stop_x > 0.0 && next >= stop_x - gap -> {
+                    cart.x = stop_x - gap;
                     cart.left = true;
                     cart.mounted = false;
                 },

@@ -1,0 +1,170 @@
+use src/Resources/tmx.omg;
+use src/Resources/xml.omg;
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {squally_engine}/src/rendering/sprites.omg;
+use {omega}/language/core/math/math.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+
+public data State {
+    root: |nodes|::NodeHandle;
+    x: f32;
+    home_y: f32;
+    y: f32;
+    left: f32;
+    right: f32;
+    bottom: f32;
+    top: f32;
+    activated: bool;
+    elapsed: f32;
+    falling: bool;
+}
+
+const RUMBLE_DURATION: f32 = 0.95;
+const FALL_SPEED: f32 = 768.0;
+const PLAYER_HALF_WIDTH: f32 = 58.88;
+const PLAYER_HIT_RADIUS: f32 = 52.992;
+const HALF_WIDTH: f32 = 20.0;
+const HALF_HEIGHT: f32 = 56.0;
+
+machine sender(
+    map: @|tmx|::Map,
+    event: @[u8],
+    start: u64
+) -> u64
+    terminates?
+{
+    let index: u64 = |tmx|::search(map, "trigger", "", 0, start);
+    transition {
+        index == 0 || index >= map.objects.length -> 0,
+        index < map.objects.length && |tmx|::has(map, map.objects[index], "send-event", event) -> index,
+        _ -> sender(map, event, index + 1)
+    }
+}
+
+public machine bind(
+    state: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    map: @|tmx|::Map,
+    sprite: |sprites|::SpriteHandle
+) -> bool
+    terminates?
+{
+    let index: u64 = |tmx|::find(map, "stalactite", "");
+    transition sprite.index > 0 && index > 0 && index < map.objects.length {
+        true -> {
+            let object: |tmx|::Object = map.objects[index];
+            let event: |xml|::Span = |tmx|::prop(map, object, "listen-event");
+            let trigger: u64 = match {
+                event.start < event.end && event.end <= map.bytes.length -> sender(map, @map.bytes[event.start..event.end], 1),
+                _ -> 0
+            };
+            transition trigger > 0 && trigger < map.objects.length {
+                true -> {
+                    let area: |tmx|::Object = map.objects[trigger];
+                    state.left = |floats|::F32::from_f64(area.x);
+                    state.right = |floats|::F32::from_f64(area.x + area.width);
+                    state.top = |floats|::F32::from_f64(map.height - area.y);
+                    state.bottom = |floats|::F32::from_f64(map.height - area.y - area.height);
+                    state.x = |floats|::F32::from_f64(|tmx|::center(object));
+                    state.home_y = |floats|::F32::from_f64(|tmx|::anchor(map, object));
+                    mutable node: |nodes|::Node;
+                    node.sprite = sprite;
+                    node.sprite_scale = 1.0;
+                    node.opacity = 255;
+                    node.position = |nodes|::Vec3 {
+                        x: state.x * 0.5,
+                        y: state.home_y * 0.5,
+                        z: |floats|::F32::from_f64(object.z) * 0.5
+                    };
+                    state.root = |nodes|::insert(scene, node);
+                    reset(state, scene);
+                    transition {
+                        _ -> state.root.index > 0
+                    }
+                },
+                false -> false
+            }
+        },
+        false -> false
+    }
+}
+
+machine cosine(
+    turns: f32
+) -> f32 {
+    |floats|::F32::from_f64(|math|::cos(|floats|::F64::from_f32(turns) * 3.141592653589793f64))
+}
+
+// RotateTo: two half strokes around nine full sine-eased oscillations.
+machine shake(
+    seconds: f32
+) -> f32 {
+    match {
+        seconds <= 0.0 || seconds >= RUMBLE_DURATION -> 0.0,
+        seconds < 0.025 -> 1.25 * (1.0 - cosine(seconds / 0.025)),
+        seconds >= 0.925 -> 1.25 * (1.0 + cosine((seconds - 0.925) / 0.025)),
+        _ -> 2.5 * cosine((seconds - 0.025) / 0.05)
+    }
+}
+
+public machine reset(
+    state: @mutable State,
+    scene: @mutable |nodes|::NodeArena
+) {
+    state.activated = false;
+    state.falling = false;
+    state.elapsed = 0.0;
+    state.y = state.home_y;
+    let index: u64 = state.root.index;
+    transition index < scene.nodes.length && |nodes|::valid(scene, state.root) {
+        true -> {
+            scene.nodes[index].position.y = state.y * 0.5;
+            scene.nodes[index].rotation_deg = 0.0;
+        },
+        false -> {}
+    }
+}
+
+public machine tick(
+    state: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    x: f32,
+    y: f32,
+    active: bool,
+    dt: f32
+) -> bool {
+    let index: u64 = state.root.index;
+    transition index < scene.nodes.length && |nodes|::valid(scene, state.root) {
+        true -> {
+            // The trigger fires once. Changing planes doesn't pause the fall.
+            match active && !state.activated && x + PLAYER_HALF_WIDTH >= state.left && x - PLAYER_HALF_WIDTH <= state.right && y + PLAYER_HALF_WIDTH >= state.bottom
+                    && y - PLAYER_HALF_WIDTH <= state.top {
+                true -> {
+                    state.activated = true;
+                },
+                false -> {}
+            };
+            match state.activated && dt > 0.0 {
+                true -> {
+                    state.elapsed = state.elapsed + dt;
+                    scene.nodes[index].rotation_deg = shake(state.elapsed);
+                    match state.elapsed >= RUMBLE_DURATION {
+                        true -> {
+                            state.falling = true;
+                            state.y = state.home_y - FALL_SPEED * (state.elapsed - RUMBLE_DURATION);
+                            scene.nodes[index].position.y = state.y * 0.5;
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+            transition {
+                _ ->
+                    active && x >= state.x - HALF_WIDTH - PLAYER_HIT_RADIUS && x <= state.x + HALF_WIDTH + PLAYER_HIT_RADIUS && y >= state.y - HALF_HEIGHT - PLAYER_HIT_RADIUS
+                        && y <= state.y + HALF_HEIGHT + PLAYER_HIT_RADIUS
+            }
+        },
+        false -> false
+    }
+}
