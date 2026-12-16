@@ -1,5 +1,6 @@
 use src/Scenes/Hexus/CardData/CardList.omg as cards;
 use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/DataMines/Tier3DMHexusBehavior.omg as burch_duel;
+use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/DataMines/Tier4DMHexusBehavior.omg as raka_duel;
 use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/EndianForest/Tier4EFHexusBehavior.omg as robin_duel;
 
 public const CARD_SLOTS: u64 = 107;
@@ -68,10 +69,12 @@ data Choice [copy] {
 
 data Search {
     length: u64;
-    visited: [bool; 1431];
+    // Nine candidates per attack. The Data Mines cap is seven and the largest target is 147.
+    mines: bool;
+    visited: [bool; 9324];
     values: [u64; 26];
     count: u64;
-    pending: [Choice; 27];
+    pending: [Choice; 63];
 }
 
 // Keep the inclusion branch on a fixed stack while exploring exclusion.
@@ -84,10 +87,10 @@ machine subset(
 )
     terminates?
 {
-    let slot: u64 = (index % 27) * 53 + remaining % 53;
+    let slot: u64 = (index % 63) * 148 + remaining % 148;
     transition {
-        index >= 27 || remaining == 0 || remaining > 52 || depth > 25 || depth > work.length || (depth != 0 && work.visited[slot]) -> {
-            transition stack > 0 && stack <= 27 {
+        index >= 63 || (!work.mines && index >= 27) || remaining == 0 || remaining > 147 || depth > 25 || depth > work.length || (depth != 0 && work.visited[slot]) -> {
+            transition stack > 0 && stack <= 63 {
                 true -> {
                     let choice: Choice = work.pending[stack - 1];
                     work.values[choice.depth % 26] = choice.value;
@@ -99,14 +102,17 @@ machine subset(
             }
         },
         _ -> {
-            let value: u64 = 3 - index / 9;
+            let value: u64 = match index < 27 && !work.mines {
+                true -> 3 - index / 9,
+                false -> 7 - index / 9
+            };
             work.visited[slot] = true;
             transition {
                 value == remaining && depth + 1 >= work.length -> {
                     work.values[depth] = value;
                     work.count = depth + 1;
                 },
-                value < remaining && stack < 27 && depth < 25 && depth < work.length -> {
+                value < remaining && stack < 63 && depth < 25 && depth < work.length -> {
                     work.pending[stack] = Choice {
                         index: index + 1,
                         remaining: remaining - value,
@@ -266,7 +272,8 @@ machine opponent(
                 |robin_duel|::ROBIN -> 39,
                 5 -> 39,
                 3 -> 36,
-                |burch_duel|::BURCH -> 49,
+                |burch_duel|::BURCH -> 29 + |burch_duel|::GUARANTEED_COUNT,
+                |raka_duel|::RAKA -> 29 + |raka_duel|::GUARANTEED_COUNT,
                 _ -> 29
             };
             game.cards[i + first] = Card { suit: suit, base: value, value: value, side: 1, zone: 1 };
@@ -499,51 +506,42 @@ machine strongest_available_numbers(
     }
 }
 
-machine burch_deck(
+machine mines_deck(
     game: @mutable Game,
     index: u64
 )
     terminates?
 {
-    transition index < 20 {
+    let raka: bool = game.forest_tier == |raka_duel|::RAKA;
+    let count: u64 = match raka {
+        true -> |raka_duel|::GUARANTEED_COUNT,
+        false -> |burch_duel|::GUARANTEED_COUNT
+    };
+    transition index < count && index < OPPONENT_SLOTS {
         true -> {
-            game.cards[29 + index] = Card {
-                suit: |burch_duel|::guaranteed(index),
-                base: 0,
-                value: 0,
-                side: 1,
-                zone: 1
+            let suit: u64 = match raka {
+                true -> |raka_duel|::guaranteed(index),
+                false -> |burch_duel|::guaranteed(index)
             };
+            game.cards[29 + index] = Card { suit: suit, base: 0, value: 0, side: 1, zone: 1 };
             push(@mutable game.sides[1].deck, 29 + index);
             transition {
-                _ -> burch_deck(game, index + 1)
+                _ -> mines_deck(game, index + 1)
             }
         },
         false -> {
             mutable work: Search;
-            work.count = 26;
-            burch_numbers(@mutable work, 0);
+            work.mines = true;
+            work.length = 25;
+            let attack: u64 = match raka {
+                true -> |raka_duel|::ATTACK,
+                false -> |burch_duel|::ATTACK
+            };
+            subset(@mutable work, 0, attack, 0, 0);
             transition {
                 _ -> opponent(game, @work, 0, 0)
             }
         }
-    }
-}
-
-machine burch_numbers(
-    work: @mutable Search,
-    index: u64
-)
-    terminates?
-{
-    transition index < 26 {
-        true -> {
-            work.values[index] = |burch_duel|::attack(index);
-            transition {
-                _ -> burch_numbers(work, index + 1)
-            }
-        },
-        false -> {}
     }
 }
 
@@ -692,7 +690,8 @@ machine build_deck(
         3 -> lycan_deck(game, 0),
         |robin_duel|::ROBIN -> robin_or_matu_deck(game, 0),
         5 -> robin_or_matu_deck(game, 0),
-        |burch_duel|::BURCH -> burch_deck(game, 0),
+        |burch_duel|::BURCH -> mines_deck(game, 0),
+        |raka_duel|::RAKA -> mines_deck(game, 0),
         _ -> {
             mutable work: Search;
             work.length = 20;
@@ -1410,6 +1409,7 @@ public machine reply(
     let threshold: u64 = match game.forest_tier {
         2 -> 5,
         |burch_duel|::BURCH -> 17,
+        |raka_duel|::RAKA -> 17,
         _ -> 7
     };
     let count: u64 = game.sides[1].hand.count;

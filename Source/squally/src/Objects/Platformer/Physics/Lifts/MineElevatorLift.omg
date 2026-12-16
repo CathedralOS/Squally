@@ -1,0 +1,183 @@
+use src/Resources/tmx.omg;
+use src/Resources/xml.omg;
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {squally_engine}/src/rendering/sprites.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+
+// MineElevatorBase.png, in unscaled map coordinates.
+public const BASE_HEIGHT: f64 = 760.0;
+const HALF_WIDTH: f32 = 273.0;
+const HALF_HEIGHT: f32 = 32.0;
+const PADDING: f32 = 48.0;
+
+public data Lift {
+    base: |nodes|::NodeHandle;
+    gear: |nodes|::NodeHandle;
+    shaft: |nodes|::NodeHandle;
+    x: f32;
+    low: f32;
+    high: f32;
+    speed: f32;
+    y: f32;
+    rotation: f32;
+    descending: bool;
+}
+
+public data Pair {
+    first: Lift;
+    second: Lift;
+}
+
+public data Art [copy] {
+    base: |sprites|::SpriteHandle;
+    gear: |sprites|::SpriteHandle;
+    shaft: |sprites|::SpriteHandle;
+}
+
+machine attach(
+    lift: @mutable Lift,
+    scene: @mutable |nodes|::NodeArena,
+    map: @|tmx|::Map,
+    object: |tmx|::Object,
+    art: Art
+) -> bool
+    terminates?
+{
+    let center: f32 = |floats|::F32::from_f64(|tmx|::anchor(map, object));
+    let travel: f32 = |floats|::F32::from_f64(object.height * 0.5) - PADDING;
+    lift.low = center - travel;
+    lift.high = center + travel;
+    lift.x = |floats|::F32::from_f64(|tmx|::center(object));
+    lift.speed = |floats|::F32::from_f64(|xml|::value(@map.bytes[..], |tmx|::prop(map, object, "speed"), 1.0) * 256.0);
+    lift.y = lift.low;
+    mutable node: |nodes|::Node;
+    node.opacity = 255;
+    node.position.x = lift.x * 0.5;
+    node.position.z = |floats|::F32::from_f64(object.z * 0.5);
+    node.sprite = art.shaft;
+    lift.shaft = |nodes|::insert(scene, node);
+    node.sprite = art.gear;
+    lift.gear = |nodes|::insert(scene, node);
+    node.sprite = art.base;
+    lift.base = |nodes|::insert(scene, node);
+    pose(lift, scene);
+    transition {
+        _ -> travel > 0.0 && lift.speed > 0.0 && lift.base.index != 0
+    }
+}
+
+public machine bind(
+    pair: @mutable Pair,
+    scene: @mutable |nodes|::NodeArena,
+    map: @|tmx|::Map,
+    art: Art,
+    player: |nodes|::NodeHandle
+) -> bool
+    terminates?
+{
+    let first: u64 = |tmx|::find(map, "mine-elevator", "");
+    let second: u64 = match first > 0 && first < map.objects.length {
+        true -> |tmx|::search(map, "mine-elevator", "", 0, first + 1),
+        false -> 0
+    };
+    transition first > 0 && first < map.objects.length && second > 0 && second < map.objects.length && art.shaft.index > 0 && art.gear.index > 0
+            && art.base.index > 0 && attach(@mutable pair.first, scene, map, map.objects[first], art) && attach(
+            @mutable pair.second,
+            scene,
+            map,
+            map.objects[second],
+            art
+        ) {
+        true -> {
+            let span: |nodes|::HandleSpan = |nodes|::HandleSpan { first: pair.first.shaft, length: 6 };
+            |nodes|::move_span(scene, span, player, false);
+            transition {
+                _ -> true
+            }
+        },
+        false -> false
+    }
+}
+
+public machine reset(
+    pair: @mutable Pair
+) {
+    pair.first.y = pair.first.low;
+    pair.first.rotation = 0.0;
+    pair.first.descending = false;
+    pair.second.y = pair.second.low;
+    pair.second.rotation = 0.0;
+    pair.second.descending = false;
+}
+
+machine pose(
+    lift: @Lift,
+    scene: @mutable |nodes|::NodeArena
+) {
+    let base: u64 = lift.base.index;
+    let gear: u64 = lift.gear.index;
+    let shaft: u64 = lift.shaft.index;
+    let y: f32 = lift.y + |floats|::F32::from_f64(BASE_HEIGHT * 0.5) - HALF_HEIGHT;
+    match base < scene.nodes.length && gear < scene.nodes.length && shaft < scene.nodes.length && |nodes|::valid(scene, lift.base) && |nodes|::valid(
+            scene,
+            lift.shaft
+        ) && |nodes|::valid(scene, lift.gear) {
+        true -> {
+            scene.nodes[base].position.y = y * 0.5;
+            scene.nodes[gear].position.y = (y + 356.0) * 0.5;
+            scene.nodes[gear].rotation_deg = -lift.rotation;
+            scene.nodes[shaft].position.y = (y + 296.0) * 0.5;
+        },
+        false -> {}
+    };
+}
+
+machine move_lift(
+    lift: @mutable Lift,
+    scene: @mutable |nodes|::NodeArena,
+    dt: f32,
+    x: f32,
+    feet: f32,
+    ground: f32
+) -> f32 {
+    transition |nodes|::valid(scene, lift.base) {
+        true -> {
+            let top: f32 = lift.y + HALF_HEIGHT;
+            let next: f32 = match lift.descending {
+                true -> lift.y - dt * lift.speed,
+                false -> lift.y + dt * lift.speed
+            };
+            lift.descending = next >= lift.high || (next > lift.low && lift.descending);
+            lift.y = match {
+                next >= lift.high -> lift.high,
+                next <= lift.low -> lift.low,
+                _ -> next
+            };
+            let angle: f32 = lift.rotation + dt * 180.0;
+            lift.rotation = match angle >= 360.0 {
+                true -> angle - 360.0,
+                false -> angle
+            };
+            pose(lift, scene);
+            transition {
+                x >= lift.x - HALF_WIDTH && x <= lift.x + HALF_WIDTH && feet >= top - 0.01 && lift.y + HALF_HEIGHT > ground -> lift.y + HALF_HEIGHT,
+                _ -> ground
+            }
+        },
+        false -> ground
+    }
+}
+
+public machine advance(
+    pair: @mutable Pair,
+    scene: @mutable |nodes|::NodeArena,
+    dt: f32,
+    x: f32,
+    feet: f32,
+    ground: f32
+) -> f32 {
+    let floor: f32 = move_lift(@mutable pair.first, scene, dt, x, feet, ground);
+    transition {
+        _ -> move_lift(@mutable pair.second, scene, dt, x, feet, floor)
+    }
+}
