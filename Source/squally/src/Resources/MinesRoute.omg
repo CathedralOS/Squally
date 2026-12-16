@@ -20,6 +20,9 @@ public data Span [copy] {
 
 public data State {
     shaft: Shaft;
+    front_track: Track;
+    rear_track: Track;
+    overhang: Track;
     cave: |cavern|::Cavern;
     pieces: [Span; 7];
     raised: bool;
@@ -39,9 +42,173 @@ public data Shaft {
     west_top: f32;
     east_wall: f32;
     east_bottom: f32;
+    floor_left: f32;
     floor_right: f32;
     kill_left: f32;
+    kill_right: f32;
     kill_top: f32;
+}
+
+public data Track [copy] {
+    left: f32;
+    right: f32;
+    top: f32;
+    bottom: f32;
+}
+
+public machine track_upper(
+    state: @State,
+    x: f32,
+    layer: u8
+) -> f32 {
+    let track: Track = match layer == REAR {
+        true -> state.rear_track,
+        false -> state.front_track
+    };
+    match x >= track.left && x <= track.right {
+        true -> track.top,
+        false -> 0.0
+    }
+}
+
+public machine track_side(
+    state: @State,
+    x: f32,
+    target: f32,
+    y: f32,
+    layer: u8
+) -> f32 {
+    let track: Track = match layer == REAR {
+        true -> state.rear_track,
+        false -> state.front_track
+    };
+    let wall: f32 = state.shaft.west_wall + 64.0;
+    let side: f32 = track.right + 64.0;
+    let head: f32 = y + 112.0;
+    let feet: f32 = y - 176.0;
+    let roof: Track = state.overhang;
+    match {
+        layer == FRONT && x >= wall && target < wall -> wall,
+        head > track.bottom && feet < track.top && x >= side && target < side -> side,
+        layer == FRONT && head > roof.bottom && x <= roof.left - 64.0 && target > roof.left - 64.0 -> roof.left - 64.0,
+        layer == FRONT && head > roof.bottom && x >= roof.right + 64.0 && target < roof.right + 64.0 -> roof.right + 64.0,
+        _ -> target
+    }
+}
+
+public machine track_ceiling(
+    state: @State,
+    x: f32,
+    y: f32,
+    layer: u8,
+    fallback: f32
+) -> f32 {
+    let shelf: Track = state.front_track;
+    let roof: Track = state.overhang;
+    match {
+        layer != FRONT -> fallback,
+        x >= shelf.left && x <= shelf.right && y < shelf.bottom -> shelf.bottom,
+        x >= roof.left && x <= roof.right && y < roof.bottom -> roof.bottom,
+        _ -> fallback
+    }
+}
+
+// The bridge planks occupy intermediate depths. Only terrain on the
+// player's plane or the lift's plane can support the party.
+machine tracks(
+    state: @mutable State,
+    path: @mutable |ruins|::Path,
+    map: @|tmx|::Map,
+    lift: |tmx|::Object,
+    index: u64
+) -> bool
+    terminates?
+{
+    transition {
+        index > map.count -> {
+            path.layers[0].west = 0.0;
+            path.layers[0].east = |floats|::F32::from_f64(map.width);
+            path.layers[0].depth = 0.0;
+            path.layers[1].depth = |floats|::F32::from_f64(lift.z);
+            transition {
+                _ ->
+                    path.layers[0].count == 2 && path.layers[1].count == 2 && path.layers[1].west > 0.0 && path.layers[1].east > path.layers[1].west
+                        && state.front_track.top > 0.0 && state.rear_track.top > 0.0 && state.shaft.west_wall > 0.0 && state.overhang.bottom > state.front_track.top
+                        && state.shaft.kill_top > 0.0 && state.shaft.kill_right > state.shaft.floor_left && |ruins|::pair(
+                        path,
+                        map,
+                        0,
+                        FRONT,
+                        REAR,
+                        "bridge-front-A",
+                        "bridge-back-A"
+                    ) && |ruins|::pair(path, map, 2, FRONT, REAR, "bridge-front-B", "bridge-back-B")
+            }
+        },
+        index < map.objects.length -> {
+            let object: |tmx|::Object = map.objects[index];
+            let top: f64 = map.height - object.y;
+            let right: f64 = object.x + object.width;
+            let rear: bool = object.z == lift.z;
+            match {
+                object.z == 0.0 && |tmx|::typed(map, object, "collision") && |tmx|::named(map, object, "kill") -> {
+                    state.shaft.kill_left = |floats|::F32::from_f64(object.x);
+                    state.shaft.kill_right = |floats|::F32::from_f64(right);
+                    state.shaft.kill_top = |floats|::F32::from_f64(top);
+                },
+                (rear || object.z == 0.0) && |tmx|::typed(map, object, "terrain") && |tmx|::named(map, object, "mines") && !|tmx|::has(map, object, "collision", "none") -> {
+                    let block: Track = Track {
+                        left: |floats|::F32::from_f64(object.x),
+                        right: |floats|::F32::from_f64(right),
+                        top: |floats|::F32::from_f64(top),
+                        bottom: |floats|::F32::from_f64(top - object.height)
+                    };
+                    match {
+                        object.y < 0.0 && object.x < 0.0 && rear -> {
+                            path.layers[1].west = block.right;
+                        },
+                        object.y < 0.0 && object.x < 0.0 -> {
+                            state.shaft.west_wall = block.right;
+                        },
+                        object.y < 0.0 && rear -> {
+                            path.layers[1].east = block.left;
+                        },
+                        object.y < 0.0 -> {
+                            state.overhang = block;
+                        },
+                        rear && top > |tmx|::anchor(map, lift) -> {
+                            state.rear_track = block;
+                        },
+                        !rear && top > |tmx|::anchor(map, lift) -> {
+                            state.front_track = block;
+                        },
+                        _ -> {
+                            let plane: u64 = match rear {
+                                true -> 1,
+                                false -> 0
+                            };
+                            path.layers[plane].points[0] = |contours|::Point { x: object.x, y: top };
+                            path.layers[plane].points[1] = |contours|::Point { x: right, y: top };
+                            path.layers[plane].count = 2;
+                            path.layers[plane].platforms = true;
+                            match !rear {
+                                true -> {
+                                    state.shaft.floor_left = block.left;
+                                    state.shaft.floor_right = block.right;
+                                },
+                                false -> {}
+                            };
+                        }
+                    };
+                },
+                _ -> {}
+            };
+            transition {
+                _ -> tracks(state, path, map, lift, index + 1)
+            }
+        },
+        _ -> false
+    }
 }
 
 public machine shaft_side(
@@ -298,6 +465,12 @@ public machine branch(
     terminates?
 {
     transition {
+        map.zone == |zones|::MINES_3_1 -> {
+            let lift: u64 = |tmx|::find(map, "cart-lift", "");
+            transition {
+                _ -> lift > 0 && lift < map.objects.length && map.objects[lift].z < 0.0 && tracks(state, path, map, map.objects[lift], 1)
+            }
+        },
         map.zone == |zones|::MINES_3_0 -> shaft(@mutable state.shaft, @mutable path.layers[0], map, 1),
         // The ground in each side room shares the doorway's plane. In
         // Zone_1_1_a the steps behind the tunnel are scenery.
