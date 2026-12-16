@@ -1,0 +1,465 @@
+use src/Resources/tmx.omg;
+use src/Objects/Platformer/Interactables/Doors/Mayan/RegisterStone.omg as stones;
+use src/Objects/Platformer/Interactables/Doors/Mayan/StoneStack.omg as stack;
+use {omega}/language/core/float/float_operations.omg as floats;
+
+public const LEVER: u64 = 6;
+public const NONE: u64 = 7;
+const IDLE: u64 = 0;
+const PUSH: u64 = 1;
+const POP: u64 = 2;
+const CHECKING: u64 = 3;
+const RESETTING: u64 = 4;
+const PULL_BACK: f32 = 0.3;
+const LEVER_RESET: f32 = 0.8;
+const OPEN_TIME: f32 = 5.0;
+const STROKE: f32 = 0.5;
+const REGISTER_TRAVEL: f32 = 1024.0;
+const STACK_TRAVEL: f32 = 1536.0;
+
+public data State {
+    registers: [|stones|::Register; 6];
+    stack: |stack|::Stack;
+    x: f32;
+    y: f32;
+    lever_x: f32;
+    lever_y: f32;
+    bound: bool;
+    unlocked: bool;
+    secret: bool;
+    opening: f32;
+    angle: f32;
+    phase: u64;
+    elapsed: f32;
+    selected: u64;
+    moving: bool;
+    moving_x: f32;
+    moving_y: f32;
+    moving_value: u64;
+    reset_count: u64;
+    reset_offset: f32;
+}
+
+machine restore_registers(
+    state: @mutable State,
+    index: u64
+)
+    terminates?
+{
+    transition index < state.registers.length {
+        true -> {
+            state.registers[index].glow = 0.0;
+            let value: u64 = match
+            state.unlocked {
+                true -> state.registers[index].correct, false -> state.registers[index].original
+            }
+            ;
+            state.registers[index].value = value;
+            transition {
+                _ -> restore_registers(state, index + 1)
+            }
+        },
+        false -> {}
+    }
+}
+
+public machine restore(
+    state: @mutable State,
+    unlocked: bool
+)
+    terminates?
+{
+    state.phase = IDLE;
+    state.unlocked = unlocked;
+    state.secret = false;
+    state.opening = match unlocked {
+        true -> 1.0,
+        false -> 0.0
+    };
+    state.angle = 0.0;
+    state.elapsed = 0.0;
+    state.moving = false;
+    state.reset_offset = 0.0;
+    |stack|::reset(@mutable state.stack);
+    restore_registers(state, 0);
+}
+
+machine discover(
+    state: @mutable State,
+    map: @|tmx|::Map,
+    index: u64
+) -> bool
+    terminates?
+{
+    transition {
+        index >= state.registers.length -> true,
+        index < state.registers.length && |stones|::bind(@mutable state.registers[index], map, |stones|::name(index)) -> discover(state, map, index + 1),
+        _ -> false
+    }
+}
+
+public machine bind(
+    state: @mutable State,
+    map: @|tmx|::Map
+) -> bool
+    terminates?
+{
+    let door: u64 = |tmx|::find(map, "mayan-door", "");
+    let lever: u64 = |tmx|::find(map, "lever", "mayan-door-unlock");
+    state.bound = false;
+    transition door > 0 && door < map.objects.length && lever > 0 && lever < map.objects.length && |tmx|::has(
+            map,
+            map.objects[lever],
+            "send-event",
+            "mayan-door-unlock"
+        ) && |stack|::bind(@mutable state.stack, map) && discover(state, map, 0) {
+        true -> {
+            state.x = |floats|::F32::from_f64(|tmx|::center(map.objects[door]));
+            state.y = |floats|::F32::from_f64(|tmx|::anchor(map, map.objects[door]));
+            state.lever_x = |floats|::F32::from_f64(|tmx|::center(map.objects[lever]));
+            state.lever_y = |floats|::F32::from_f64(|tmx|::anchor(map, map.objects[lever]));
+            state.bound = true;
+            restore(state, !|tmx|::has(map, map.objects[door], "is-locked", "true"));
+            transition {
+                _ -> true
+            }
+        },
+        false -> false
+    }
+}
+
+machine overlaps(
+    dx: f32,
+    dy: f32,
+    width: f32,
+    height: f32
+) -> bool {
+    let horizontal: f32 = width * 0.5 + 64.0;
+    let vertical: f32 = height * 0.5 + 64.0;
+    dx >= -horizontal && dx <= horizontal && dy >= -vertical && dy <= vertical
+}
+
+machine register_at(
+    state: @State,
+    x: f32,
+    y: f32,
+    index: u64
+) -> u64
+    terminates?
+{
+    transition {
+        index < state.registers.length && overlaps(x - state.registers[index].x, y - state.registers[index].y, 100.0, 118.0) -> index,
+        index < state.registers.length -> register_at(state, x, y, index + 1),
+        _ -> NONE
+    }
+}
+
+public machine near(
+    state: @State,
+    x: f32,
+    y: f32
+) -> u64
+    terminates?
+{
+    transition {
+        !state.bound || state.unlocked || state.phase != IDLE -> NONE,
+        overlaps(x - state.lever_x, y - state.lever_y, 177.0, 205.0) -> LEVER,
+        _ -> register_at(state, x, y, 0)
+    }
+}
+
+public machine lever_clip(
+    state: @State
+) -> u64 {
+    match {
+        state.phase != CHECKING -> 0,
+        state.elapsed < PULL_BACK -> 1,
+        state.elapsed < PULL_BACK + LEVER_RESET -> 2,
+        _ -> 0
+    }
+}
+
+public machine input(
+    state: @mutable State,
+    x: f32,
+    y: f32,
+    key: u64
+) -> bool
+    terminates?
+{
+    let target: u64 = near(state, x, y);
+    transition {
+        target == LEVER && key == 86 -> {
+            state.elapsed = 0.0;
+            state.phase = CHECKING;
+            transition {
+                _ -> true
+            }
+        },
+        target < state.registers.length && (key == 67 || key == 86) -> {
+            match {
+                key == 67 -> {
+                    state.phase = PUSH;
+                    state.moving_value = state.registers[target].value;
+                },
+                state.stack.count > 0 -> {
+                    state.phase = POP;
+                    state.moving_value = |stack|::pop(@mutable state.stack);
+                },
+                _ -> {}
+            };
+            state.elapsed = 0.0;
+            state.selected = target;
+            transition {
+                _ -> true
+            }
+        },
+        _ -> false
+    }
+}
+
+machine transfer(
+    state: @mutable State
+) {
+    let index: u64 = state.selected;
+    let pushing: bool = state.phase == PUSH;
+    let first: bool = state.elapsed < STROKE;
+    let fraction: f32 = state.elapsed / STROKE;
+    let progress: f32 = match first {
+        true -> fraction,
+        false -> 2.0 - fraction
+    };
+    transition {
+        index >= state.registers.length -> {},
+        index < state.registers.length && state.elapsed >= 2.0 * STROKE -> {
+            match pushing {
+                true -> {
+                    |stack|::push(@mutable state.stack, state.moving_value);
+                },
+                false -> {
+                    state.registers[index].value = state.moving_value;
+                }
+            };
+            state.phase = IDLE;
+            state.moving = false;
+        },
+        index < state.registers.length && pushing == first -> {
+            state.moving = true;
+            state.moving_x = state.registers[index].x;
+            state.moving_y = state.registers[index].y + 12.5 + REGISTER_TRAVEL * progress;
+        },
+        _ -> {
+            state.moving = true;
+            state.moving_x = state.stack.x;
+            state.moving_y = |stack|::position(@state.stack, state.stack.count) + STACK_TRAVEL * progress;
+        }
+    }
+}
+
+// Each RotateTo takes the shorter arc, with one quarter second per
+// position, then pauses half a second even on repeated values.
+machine dial(
+    state: @mutable State,
+    index: u64,
+    previous: f32,
+    seconds: f32
+) -> f32
+    terminates?
+{
+    let target: f32 = match {
+        index < state.registers.length -> |floats|::F32::from_u64(state.registers[index].value),
+        _ -> 0.0
+    };
+    let delta: f32 = target -previous;
+    let arc: f32 = match {
+        delta > 6.0 -> delta - 12.0,
+        delta < -6.0 -> delta + 12.0,
+        _ -> delta
+    };
+    let duration: f32 = match {
+        arc < 0.0 -> -arc * 0.25,
+        arc > 0.0 -> arc * 0.25,
+        _ -> 0.25
+    };
+    let remaining: f32 = seconds - duration - 0.5;
+    match seconds >= 0.0 && remaining < 0.0 {
+        true -> {
+            let progress: f32 = match seconds < duration {
+                true -> seconds / duration,
+                false -> 1.0
+            };
+            state.angle = -30.0 * (previous + arc * progress);
+        },
+        false -> {}
+    };
+    transition index < state.registers.length {
+        true -> {
+            state.registers[index].glow = match {
+                seconds < 0.0 || seconds >= 1.25 -> 0.0,
+                seconds < 0.5 -> seconds * 2.0,
+                seconds < 0.75 -> 1.0,
+                _ -> (1.25 - seconds) * 2.0
+            };
+            transition {
+                _ -> dial(state, index + 1, target, remaining)
+            }
+        },
+        false -> remaining
+    }
+}
+
+machine solved(
+    state: @State,
+    index: u64
+) -> bool
+    terminates?
+{
+    transition {
+        index >= state.registers.length -> true,
+        index < state.registers.length && state.registers[index].value == state.registers[index].correct -> solved(state, index + 1),
+        _ -> false
+    }
+}
+
+machine pirate_hat(
+    state: @State
+) -> bool {
+    state.registers[0].value == 0 && state.registers[1].value == 0 && state.registers[2].value == 0 && state.registers[3].value == 6 && state.registers[4].value == 6
+        && state.registers[5].value == 6
+}
+
+// Reset removes the stack top first, then restores the authored list
+// bottom first. The six original register blocks descend simultaneously.
+machine refill(
+    state: @mutable State,
+    seconds: f32,
+    index: u64
+)
+    terminates?
+{
+    transition {
+        index < state.stack.size && index < state.stack.initial.length && seconds < STROKE -> {
+            state.stack.count = index;
+            state.moving = true;
+            state.moving_value = state.stack.initial[index];
+            state.moving_y = |stack|::position(@state.stack, index) + STACK_TRAVEL * (1.0 - seconds / STROKE);
+        },
+        index < state.stack.size && index < state.stack.initial.length -> {
+            state.stack.values[index] = state.stack.initial[index];
+            transition {
+                _ -> refill(state, seconds - STROKE, index + 1)
+            }
+        },
+        _ -> {
+            state.phase = IDLE;
+            state.moving = false;
+            |stack|::reset(@mutable state.stack);
+        }
+    }
+}
+
+machine drain(
+    state: @mutable State,
+    seconds: f32,
+    count: u64
+)
+    terminates?
+{
+    transition {
+        count > 0 && count <= state.stack.values.length && seconds < STROKE -> {
+            state.stack.count = count - 1;
+            state.moving = true;
+            state.moving_value = state.stack.values[count - 1];
+            state.moving_y = |stack|::position(@state.stack, count - 1) + STACK_TRAVEL * (seconds / STROKE);
+        },
+        count > 0 && count <= state.stack.values.length -> drain(state, seconds - STROKE, count - 1),
+        _ -> refill(state, seconds, 0)
+    }
+}
+
+machine reset_puzzle(
+    state: @mutable State
+)
+    terminates?
+{
+    state.moving_x = state.stack.x;
+    let elapsed: f32 = state.elapsed;
+    let count: u64 = state.reset_count;
+    state.reset_offset = match elapsed < STROKE {
+        true -> REGISTER_TRAVEL * (1.0 - elapsed / STROKE),
+        false -> 0.0
+    };
+    drain(state, elapsed, count);
+}
+
+machine open_progress(
+    seconds: f32
+) -> f32 {
+    match seconds >= OPEN_TIME {
+        true -> 1.0,
+        false -> seconds / OPEN_TIME
+    }
+}
+
+public machine tick(
+    state: @mutable State,
+    dt: f32
+) -> bool
+    terminates?
+{
+    transition {
+        !state.bound || dt <= 0.0 -> false,
+        state.unlocked -> {
+            state.opening = open_progress(state.opening * OPEN_TIME + dt);
+            transition {
+                _ -> false
+            }
+        },
+        state.phase == IDLE -> false,
+        _ -> {
+            state.elapsed = state.elapsed + dt;
+            transition {
+                state.phase == PUSH || state.phase == POP -> {
+                    transfer(state);
+                    transition {
+                        _ -> false
+                    }
+                },
+                state.phase == RESETTING -> {
+                    reset_puzzle(state);
+                    transition {
+                        _ -> false
+                    }
+                },
+                _ -> {
+                    let elapsed: f32 = state.elapsed - PULL_BACK;
+                    let remaining: f32 = dial(state, 0, 0.0, elapsed);
+                    transition {
+                        remaining < 0.0 -> false,
+                        solved(state, 0) -> {
+                            state.unlocked = true;
+                            state.phase = IDLE;
+                            state.angle = 0.0;
+                            state.opening = open_progress(remaining);
+                            transition {
+                                _ -> true
+                            }
+                        },
+                        _ -> {
+                            state.secret = state.secret || pirate_hat(state);
+                            state.phase = RESETTING;
+                            state.angle = 0.0;
+                            state.reset_count = state.stack.count;
+                            state.elapsed = remaining;
+                            restore_registers(state, 0);
+                            reset_puzzle(state);
+                            transition {
+                                _ -> false
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
