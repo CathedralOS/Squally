@@ -16,6 +16,8 @@ use src/Objects/Platformer/ItemPools/HexusPools/EndianForest/HexusPoolEFGeneric.
 use src/hacker_mode.omg as ui;
 use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/DataMines/Puzzles/DMPuzzleDBehavior.omg as mines_d;
 use src/duel.omg;
+use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/CastleValgrind/Puzzles/CVPuzzleABehavior.omg as castle_a;
+use src/Objects/Platformer/ItemPools/HexusPools/CastleValgrind/HexusPoolCVGeneric.omg as castle_prize;
 use src/Scenes/Hexus/CardData/CardList.omg as card_list;
 use {squally_engine}/src/rendering/sprites.omg;
 
@@ -33,6 +35,7 @@ const ROTATE_RIGHT: u64 = 13;
 const SUBTRACT: u64 = 14;
 const LOGICAL_OR: u64 = 15;
 const INVERSE: u64 = 16;
+const POP: u64 = 17;
 const THIRD_ACTION: u64 = 65;
 const FIRST_ACTION: u64 = 11;
 const SECOND_ACTION: u64 = 64;
@@ -67,7 +70,7 @@ public data Match {
     rows: [Row; 6];
     hand: [u64; 7];
     images: [|sprites|::SpriteHandle; 119];
-    // The guild lessons and the three regions' puzzles share the same table.
+    // The guild lessons and regional puzzles share the same table.
     tutorial: u64;
     // MOV stages the source handle before selecting a different destination.
     source: u64;
@@ -76,6 +79,8 @@ public data Match {
     player_lives: u64;
     enemy_lives: u64;
     enemy_hand: u64;
+    // Castle A has one POP and no draws. Only the top discard can return.
+    graveyard_top: u64;
     loaded: u64;
     opponent: u64;
     active: bool;
@@ -357,7 +362,7 @@ machine first_hand_slot(
     tutorial: u64
 ) -> bool {
     tutorial == |puzzle_c|::PUZZLE_C || tutorial == |puzzle_d|::PUZZLE_D || tutorial == |puzzle_e|::PUZZLE_E || tutorial == |puzzle_f|::PUZZLE_F
-        || mines_puzzle(tutorial)
+        || mines_puzzle(tutorial) || tutorial == |castle_a|::PUZZLE_A
 }
 
 machine mines_puzzle(
@@ -549,6 +554,28 @@ machine mines_puzzle_c_deal(
     game.hand[2] = 9;
 }
 
+machine castle_puzzle_a_deal(
+    game: @mutable Match
+) {
+    deal(game, 1, PLAYER_DECIMAL, 15, |castle_a|::DECIMAL_15);
+    deal(game, 2, ENEMY_BINARY, 0, |castle_a|::BINARY_0);
+    game.cards[3] = Card { suit: PLAYER_HEX % 3, value: 6, face: |castle_a|::HEX_6 };
+    game.original[3] = 6;
+    game.graveyard_top = 3;
+    game.cards[4] = Card { suit: PUSH, value: 0, face: FIRST_ACTION };
+    game.cards[5] = Card { suit: POP, value: 0, face: SECOND_ACTION };
+    game.hand[0] = 4;
+    game.hand[1] = 5;
+    game.staged_slot = 0;
+
+    // The Thug opens with AND. Binary 0 and Decimal 15 are the only
+    // source and target. Both decks and the opponent's hand are now empty.
+    let result: u64 = game.cards[1].value & game.cards[2].value;
+    game.cards[1].value = result;
+    game.rows[PLAYER_DECIMAL].total = result;
+    game.rows[PLAYER_DECIMAL].shifted = true;
+}
+
 machine mines_puzzle_a_deal(
     game: @mutable Match
 ) {
@@ -583,7 +610,7 @@ machine ruins_puzzle_f_deal(
 machine individual_targets(
     tutorial: u64
 ) -> bool {
-    tutorial == |puzzle_a|::PUZZLE_A || tutorial == |puzzle_e|::PUZZLE_E || tutorial == |puzzle_f|::PUZZLE_F || mines_puzzle(tutorial)
+    tutorial == |puzzle_a|::PUZZLE_A || tutorial == |puzzle_e|::PUZZLE_E || tutorial == |puzzle_f|::PUZZLE_F || mines_puzzle(tutorial) || tutorial == |castle_a|::PUZZLE_A
 }
 
 machine selectable(
@@ -631,7 +658,20 @@ machine target_card(
                     let before: u64 = game.cards[id].value;
                     let remaining: u64 = total - before;
                     transition {
+                        // Binary 0 is immune. PUSH itself still goes on the discard pile.
+                        action.suit == PUSH && row % 3 == 0 && game.original[id] == 0 -> {
+                            game.graveyard_top = game.hand[game.staged_slot % 7];
+                            transition {
+                                _ -> consume(game)
+                            }
+                        },
                         action.suit == PUSH -> {
+                            // GameState clears operations on insertion into either graveyard.
+                            game.cards[id].value = game.original[id];
+                            game.graveyard_top = match row >= PLAYER_BINARY {
+                                true -> id,
+                                false -> game.hand[game.staged_slot % 7]
+                            };
                             game.rows[row].total = remaining;
                             remove_card(@mutable game.rows[row], column);
                             transition {
@@ -882,6 +922,7 @@ public machine begin(
     game.hand[5] = 0;
     game.hand[6] = 0;
     game.enemy_hand = 0;
+    game.graveyard_top = 0;
     game.source = 0;
     game.staged_slot = 1;
     game.changed = 0;
@@ -898,6 +939,7 @@ public machine begin(
         game.tutorial == |puzzle_d|::PUZZLE_D -> ruins_puzzle_d_deal(game),
         game.tutorial == |puzzle_e|::PUZZLE_E -> ruins_puzzle_e_deal(game),
         game.tutorial == |puzzle_f|::PUZZLE_F -> ruins_puzzle_f_deal(game),
+        game.tutorial == |castle_a|::PUZZLE_A -> castle_puzzle_a_deal(game),
         game.tutorial == |mines_a|::PUZZLE_A -> mines_puzzle_a_deal(game),
         game.tutorial == |mines_b|::PUZZLE_B -> mines_puzzle_b_deal(game),
         game.tutorial == |mines_c|::PUZZLE_C -> mines_puzzle_c_deal(game),
@@ -987,6 +1029,7 @@ machine finish_round(
             game.first_win = game.tutorial >= |forest_puzzle|::PUZZLE_A && !game.won;
             game.reward = match {
                 !game.first_win -> game.reward,
+                game.tutorial == |castle_a|::PUZZLE_A -> |castle_prize|::sample(game.seed),
                 mines_puzzle(game.tutorial) -> |mines_prize|::sample(game.seed),
                 ruins_puzzle(game.tutorial) -> |ruins_pool|::sample(game.seed),
                 _ -> |puzzle_pool|::sample(game.seed)
@@ -1232,6 +1275,37 @@ public machine input(
     }
 }
 
+// POP goes underneath the other discards. A number card returns to its
+// original row. A special card takes POP's slot in the hand.
+machine pop_card(
+    game: @mutable Match,
+    slot: u64
+)
+    requires slot < 7
+{
+    let top: u64 = game.graveyard_top;
+    transition {
+        top > 0 && top < 32 && game.cards[top].suit < 3 -> {
+            let row: u64 = PLAYER_BINARY + game.cards[top].suit;
+            transition place(game, top, row) {
+                true -> {
+                    game.graveyard_top = 0;
+                    transition {
+                        _ -> consume(game)
+                    }
+                },
+                false -> {}
+            }
+        },
+        top > 0 && top < 32 -> {
+            game.hand[slot] = top;
+            game.graveyard_top = 0;
+            game.page = 7;
+        },
+        _ -> {}
+    }
+}
+
 machine select_action(
     game: @mutable Match,
     slot: u64
@@ -1241,10 +1315,15 @@ machine select_action(
             let cancel: bool = game.page != 7 && game.staged_slot == slot;
             game.source = 0;
             game.staged_slot = slot;
-            game.page = match cancel {
-                true -> 7,
-                false -> TARGET
-            };
+            transition {
+                cancel -> {
+                    game.page = 7;
+                },
+                slot < 7 && game.hand[slot] < 32 && game.cards[game.hand[slot]].suit == POP -> pop_card(game, slot),
+                _ -> {
+                    game.page = TARGET;
+                }
+            }
         },
         false -> {}
     }
@@ -1342,6 +1421,7 @@ machine preview_key(
         suit == FLIP_FOUR -> |card_list|::FLIP4,
         suit == STEAL -> |card_list|::STEAL,
         suit == PUSH -> |card_list|::PUSH,
+        suit == POP -> |card_list|::POP,
         suit == ROTATE_LEFT -> |card_list|::ROL,
         suit == ROTATE_RIGHT -> |card_list|::ROR,
         suit == SUBTRACT -> |card_list|::SUB,
@@ -1540,6 +1620,7 @@ public machine render(
     let panel: u64 = match {
         game.tutorial == |puzzle_a|::PUZZLE_A && game.page == 17 -> |puzzle_a|::DRAW_PANEL,
         first_hand_slot(game.tutorial) && game.page == 17 -> 69,
+        game.tutorial == |castle_a|::PUZZLE_A && game.page == 7 && game.hand[1] == 0 -> |castle_a|::LAST_CARD,
         game.tutorial == |mines_b|::PUZZLE_B && game.page == 7 && game.hand[1] == 0 -> |mines_b|::LAST_CARD,
         first_hand_slot(game.tutorial) && game.page == 7 -> 42,
         first_hand_slot(game.tutorial) && game.page == TARGET && action.face == THIRD_ACTION -> 68,
@@ -1843,9 +1924,40 @@ public machine prize(
     terminates?
 {
     transition {
+        game.tutorial == |castle_a|::PUZZLE_A -> draw_castle_prize(game, reward, pixels, arena, pool),
         mines_puzzle(game.tutorial) -> draw_mines_prize(game, reward, pixels, arena, pool),
         ruins_puzzle(game.tutorial) -> ruins_prize(game, reward, pixels, arena, pool),
         _ -> forest_prize(game, reward, pixels, arena, pool)
+    }
+}
+
+machine draw_castle_prize(
+    game: @Match,
+    reward: u8,
+    pixels: @mutable [u32],
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32]
+)
+    terminates?
+{
+    let coins: u64 = |castle_prize|::coins(reward) as u64;
+    let card: u64 = |castle_prize|::card(reward) as u64;
+    match coins >= 12 && coins <= 16 {
+        true -> |ui|::draw(pixels, arena, pool, game.images[|castle_a|::IOU_REWARDS + (coins - 12)], 329, 461),
+        false -> {}
+    };
+    transition {
+        card >= 1 && card <= 30 -> {
+            let suit: u64 = match {
+                card <= 10 -> 9,
+                card <= 20 -> 10,
+                _ -> 12
+            };
+            |ui|::draw(pixels, arena, pool, game.images[suit % 70], 487, 461);
+            number(game, pixels, arena, pool, (card - 1) % 10, 25, 615, 469);
+        },
+        card >= 31 && card <= 46 -> |ui|::draw(pixels, arena, pool, game.images[|castle_a|::SPECIAL_REWARDS + (card - 31)], 487, 461),
+        _ -> {}
     }
 }
 
