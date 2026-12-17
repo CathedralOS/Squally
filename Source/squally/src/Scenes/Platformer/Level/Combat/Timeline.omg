@@ -81,6 +81,13 @@ const CAST_GOLEM_SPELL: u64 = 12;
 const CAST_SHADOW_BOMB: u64 = 12;
 use src/Scenes/Platformer/Components/Entities/Enemies/Combat/DataMines/SkeletalNecromancerCombatBehavior.omg as necromancer;
 use src/Scenes/Platformer/Level/Combat/Attacks/Buffs/PactOfTheAncients/PactOfTheAncients.omg as pact;
+use src/Scenes/Platformer/Components/Entities/Enemies/Combat/DataMines/KrampusCombatBehavior.omg as crew;
+use src/Scenes/Platformer/Level/Combat/Attacks/Buffs/Fury/Fury.omg as fury;
+use src/Scenes/Platformer/Level/Combat/Attacks/Buffs/BlessingOfTheAncients/BlessingOfTheAncients.omg as blessing;
+use src/Scenes/Platformer/Level/Combat/Attacks/Debuffs/Blind/Blind.omg as blind;
+const CAST_FURY: u64 = 12;
+const CAST_BLIND: u64 = 14;
+const CAST_BLESSING: u64 = 15;
 const MINES_CAST_TIME: f32 = 0.7;
 const OSIRIS: u64 = 2;
 const PRIEST_ALLY: u64 = 3;
@@ -124,6 +131,8 @@ public data Timeline {
     rhinoman: bool;
     tiki_golems: bool;
     shaman: bool;
+    krampus: bool;
+    crew_effects: [|crew|::Effect; 5];
     necromancers: bool;
     pact_damage: u16;
     golems: bool;
@@ -302,6 +311,19 @@ public machine start_golems(
     start_pair(t, first_strike, 1.25, |stats|::mine_golem());
 }
 
+public machine start_krampus(
+    t: @mutable Timeline,
+    rank: u16
+) {
+    initialize(t, rank, false);
+    t.desert = true;
+    t.krampus = true;
+    start_pair(t, false, |crew|::SPEED, |stats|::krampus());
+    t.limits[|crew|::PIRATE] = |stats|::skeletal_pirate();
+    t.limits[|crew|::WARRIOR] = |stats|::skeletal_warrior();
+    t.entries[|crew|::WARRIOR] = entry(0.2, |crew|::SPEED + 0.01);
+}
+
 public machine start_necromancers(
     t: @mutable Timeline,
     rank: u16,
@@ -470,6 +492,9 @@ machine initialize(
     t.rhinoman = false;
     t.tiki_golems = false;
     t.shaman = false;
+    t.krampus = false;
+    mutable no_crew_effects: [|crew|::Effect; 5];
+    t.crew_effects = no_crew_effects;
     t.necromancers = false;
     t.pact_damage = |pact|::DEFAULT_DAMAGE;
     t.golems = false;
@@ -713,6 +738,7 @@ machine desert_action(
         false -> NO_TARGET
     };
     let delay: f32 = match {
+        t.krampus -> |crew|::CAST_TIME,
         t.necromancers -> |necromancer|::CAST_TIME,
         t.golems || t.rhinoman || t.tiki_golems || t.shaman -> MINES_CAST_TIME,
         t.anubis -> |fog|::CAST_TIME,
@@ -733,6 +759,29 @@ machine desert_action(
     attack.impact = delay;
     attack.recover = delay + 1.0;
     match {
+        t.krampus && fighter == |crew|::BOSS && mp >= |fury|::COST && t.crew_effects[fighter].remaining <= 0.0 -> {
+            attack.label = CAST_FURY;
+            attack.cost = |fury|::COST;
+            attack.target = fighter;
+        },
+        t.krampus && fighter == |crew|::WARRIOR && mp >= |blessing|::COST && t.crew_effects[fighter].remaining <= 0.0 -> {
+            attack.label = CAST_BLESSING;
+            attack.cost = |blessing|::COST;
+            attack.target = fighter;
+        },
+        t.krampus && fighter == |crew|::PIRATE && mp >= |blind|::COST && ((fighters[0].health > 0 && t.crew_effects[0].remaining <= 0.0) || (fighters[1].health > 0 && t.crew_effects[1].remaining <= 0.0)) -> {
+            attack.label = CAST_BLIND;
+            attack.cost = |blind|::COST;
+            attack.target = match fighters[0].health > 0 && t.crew_effects[0].remaining <= 0.0 {
+                true -> 0,
+                false -> 1
+            };
+        },
+        t.krampus -> {
+            attack.clip = 1;
+            attack.label = SLASH;
+            attack.damage = |crew|::slash(fighter, roll_damage);
+        },
         t.necromancers -> {
             attack.clip = 1;
             attack.label = SLASH;
@@ -990,6 +1039,10 @@ public machine desert_hack(
 ) -> u64 {
     match {
         !t.desert || t.won || t.lost -> NO_EDIT,
+        t.krampus && fighters[0].health > 0 && t.crew_effects[0].remaining > 0.0 && !t.crew_effects[0].edited -> 0,
+        t.krampus && fighters[1].health > 0 && t.crew_effects[1].remaining > 0.0 && !t.crew_effects[1].edited -> 1,
+        t.krampus && fighters[2].health > 0 && t.crew_effects[2].remaining > 0.0 && !t.crew_effects[2].edited -> 2,
+        t.krampus && fighters[4].health > 0 && t.crew_effects[4].remaining > 0.0 && !t.crew_effects[4].edited -> 4,
         t.necromancers && (fighters[2].health > 0 || fighters[3].health > 0 || fighters[4].health > 0) -> 0,
         t.golems && t.spell.remaining > 0 && !t.spell.bypassed -> 0,
         t.shaman && |shadow_bomb|::active(@t.shadow_bombs) -> 0,
@@ -1031,6 +1084,31 @@ machine edit_desert(
     transition {
         key == 27 || key == 9 -> {
             t.editing = false;
+        },
+        t.krampus && t.affected < 2 && key == 13 && t.typed <= 65535 -> {
+            t.crew_effects[t.affected].replacement = t.typed as u16;
+            t.crew_effects[t.affected].edited = true;
+            t.editing = false;
+        },
+        t.krampus && t.affected < 2 && key == 8 -> {
+            t.typed = t.typed / 10;
+        },
+        t.krampus && t.affected < 2 && key >= 48 && key <= 57 && t.typed <= 6553 -> {
+            let next: u64 = t.typed * 10 + (key - 48);
+            match next <= 65535 {
+                true -> {
+                    t.typed = next;
+                },
+                false -> {}
+            };
+        },
+        t.krampus && t.affected < 2 -> {},
+        t.krampus && t.affected < 5 && key == 13 && t.typed == 3 -> {
+            t.crew_effects[t.affected].edited = true;
+            t.editing = false;
+        },
+        t.krampus -> {
+            t.typed = |hacking|::edit(t.typed, key, 78, 79, 80);
         },
         t.necromancers && key == 13 && t.typed <= 9 -> {
             t.pact_damage = t.typed as u16;
@@ -1415,6 +1493,19 @@ machine apply(
     t.hit = true;
     transition {
         j >= 5 -> {},
+        t.krampus && t.actor == |crew|::BOSS && a.label == CAST_FURY && j == |crew|::BOSS -> {
+            t.crew_effects[|crew|::BOSS] = |crew|::Effect { remaining: |fury|::DURATION, edited: false, replacement: 0 };
+        },
+        t.krampus && t.actor == |crew|::PIRATE && a.label == CAST_BLIND && j < 2 -> {
+            t.crew_effects[j] = |crew|::Effect { remaining: |blind|::DURATION, edited: false, replacement: 0 };
+        },
+        t.krampus && t.actor == |crew|::WARRIOR && a.label == CAST_BLESSING && j == |crew|::WARRIOR -> {
+            t.crew_effects[|crew|::WARRIOR] = |crew|::Effect {
+                remaining: |blessing|::DURATION,
+                edited: false,
+                replacement: 0
+            };
+        },
         t.anubis && t.actor == ANUBIS_WARRIOR && a.label == CAST_FOG -> {
             t.fog.active = true;
             t.fog.seed = t.seed;
@@ -1453,7 +1544,7 @@ machine apply(
         t.dark_tiger && t.actor >= 2 && a.label == CAST_FEAR && j < 2 -> {
             t.fear[j] = |fear|::cast();
         },
-        t.desert && !t.necromancers && !t.golems && !t.rhinoman && !t.tiki_golems && !t.shaman && !t.anubis && !t.osiris && !t.mummy && !t.minotaur && !t.mermaid && !t.dark_tiger && !t.tiger_man && !t.lion_man && t.actor >= 2 && a.label == ARROW_RAIN -> {
+        t.desert && !t.krampus && !t.necromancers && !t.golems && !t.rhinoman && !t.tiki_golems && !t.shaman && !t.anubis && !t.osiris && !t.mummy && !t.minotaur && !t.mermaid && !t.dark_tiger && !t.tiger_man && !t.lion_man && t.actor >= 2 && a.label == ARROW_RAIN -> {
             t.rain = |rain|::cast();
         },
         (t.osiris || t.tigress || t.anubis) && t.actor >= 2 && a.label == INVERSION && j < 5 -> {
@@ -1486,6 +1577,11 @@ machine apply(
                 false -> a.damage
             };
             let damage: u16 = match {
+                t.krampus && t.actor < 2 && t.crew_effects[t.actor].remaining > 0.0 -> |blind|::damage(base_damage, t.crew_effects[t.actor].replacement),
+                t.krampus && t.actor == |crew|::BOSS && t.crew_effects[|crew|::BOSS].remaining > 0.0 && !t.crew_effects[|crew|::BOSS].edited ->
+                    |fury|::damage(base_damage),
+                t.krampus && t.actor == |crew|::WARRIOR && t.crew_effects[|crew|::WARRIOR].remaining > 0.0 && !t.crew_effects[|crew|::WARRIOR].edited ->
+                    |blessing|::damage(base_damage),
                 (t.rhinoman || t.tiki_golems) && t.actor < 2 && j >= 2 && j < 5 ->
                     |ancients|::damage(t.ancients[j], |brittle|::damage(t.brittle_bones[t.actor], a.damage)),
                 (t.rhinoman || t.tiki_golems) && t.actor >= 2 && t.actor < 5 -> |ancients|::damage(t.ancients[t.actor], base_damage),
@@ -1662,6 +1758,10 @@ machine advance_desert(
     let helper_mana: u16 = fighters[1].mana;
     fighters[0].mana = |mana_drain|::advance(@mutable t.drains[0], player_mana, dt);
     fighters[1].mana = |mana_drain|::advance(@mutable t.drains[1], helper_mana, dt);
+    |crew|::advance(@mutable t.crew_effects[0], dt);
+    |crew|::advance(@mutable t.crew_effects[1], dt);
+    |crew|::advance(@mutable t.crew_effects[2], dt);
+    |crew|::advance(@mutable t.crew_effects[4], dt);
     |brittle|::advance(@mutable t.brittle_bones[0], dt);
     |brittle|::advance(@mutable t.brittle_bones[1], dt);
     |ancients|::advance(@mutable t.ancients[2], dt);
