@@ -1,0 +1,156 @@
+use src/Resources/tmx.omg;
+use src/Resources/xml.omg;
+use src/Objects/Platformer/Decor/MagicWall.omg as magic;
+use src/Objects/Platformer/Interactables/Doors/Portal.omg as portal;
+use src/Scenes/Platformer/Components/Objects/Illusions/IllusionBehavior.omg as illusion;
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/numeric/numeric_policy.omg as numeric;
+
+const FADE_SECONDS: f32 = 0.25;
+
+// The wall, tower and portal share one persistent dispel event in Zone_1_2.
+public data Illusion {
+    tower: |nodes|::NodeHandle;
+    door: |portal|::Handle;
+    dispelled: bool;
+    elapsed: f32;
+}
+
+machine opacity(
+    scene: @mutable |nodes|::NodeArena,
+    tower: |nodes|::NodeHandle,
+    alpha: u8
+) {
+    match |nodes|::valid(scene, tower) && tower.index < scene.nodes.length {
+        true -> {
+            scene.nodes[tower.index].opacity = alpha;
+        },
+        false -> {}
+    };
+}
+
+public machine bind(
+    state: @mutable Illusion,
+    portals: @mutable |portal|::Arena,
+    scene: @mutable |nodes|::NodeArena,
+    map: @|tmx|::Map
+) -> bool
+    terminates?
+{
+    let wall: u64 = |tmx|::find(map, "magic-wall", "");
+    let tower: u64 = |tmx|::find(map, "Castle/WarpTower", "");
+    transition wall > 0 && wall < map.objects.length && tower > 0 && tower < map.objects.length && |nodes|::valid(scene, state.tower) && |tmx|::contains (
+            map,
+            map.objects[wall],
+            "components",
+            "dispel-illusion"
+        ) {
+        true -> {
+            let group: |xml|::Span = |tmx|::prop(map, map.objects[wall], "illusion-group");
+            transition group.start < group.end && group.end <= map.bytes.length && |illusion|::member(
+                    map,
+                    map.objects[tower],
+                    @map.bytes[group.start..group.end]
+                ) {
+                true -> {
+                    state.door = |illusion|::portal_owner(portals, map, @map.bytes[group.start..group.end], 0);
+                    state.dispelled = false;
+                    state.elapsed = 0.0;
+                    opacity(scene, state.tower, 0);
+                    transition {
+                        _ -> |portal|::valid(portals, state.door)
+                    }
+                },
+                false -> false
+            }
+        },
+        false -> false
+    }
+}
+
+public machine restore(
+    state: @mutable Illusion,
+    portals: @mutable |portal|::Arena,
+    scene: @mutable |nodes|::NodeArena,
+    wall: @mutable |magic|::Wall,
+    dispelled: bool
+) {
+    match |portal|::valid(portals, state.door) && |nodes|::valid(scene, state.tower) {
+        true -> {
+            state.dispelled = dispelled;
+            state.elapsed = match dispelled {
+                true -> FADE_SECONDS,
+                false -> 0.0
+            };
+            |portal|::set_disabled(portals, state.door, !dispelled);
+            opacity(
+                scene,
+                state.tower,
+                match dispelled {
+                    true -> 255,
+                    false -> 0
+                }
+            );
+            wall.opacity = match dispelled {
+                true -> 0,
+                false -> 255
+            };
+        },
+        false -> {}
+    };
+}
+
+public machine near(
+    state: @Illusion,
+    wall: @|magic|::Wall,
+    x: f32,
+    y: f32
+) -> bool {
+    !state.dispelled && state.door.generation != 0 && wall.count > 0 && x >= wall.x * 2.0 && x <= (wall.x + wall.width) * 2.0 && y >= wall.y * 2.0
+        && y <= (wall.y + wall.height) * 2.0
+}
+
+public machine activate(
+    state: @mutable Illusion,
+    portals: @mutable |portal|::Arena,
+    arcane: bool
+) -> bool {
+    transition arcane && !state.dispelled && |portal|::valid(portals, state.door) {
+        true -> {
+            state.dispelled = true;
+            state.elapsed = 0.0;
+            |portal|::set_disabled(portals, state.door, false);
+            transition {
+                _ -> true
+            }
+        },
+        false -> false
+    }
+}
+
+public machine tick(
+    state: @mutable Illusion,
+    scene: @mutable |nodes|::NodeArena,
+    wall: @mutable |magic|::Wall,
+    dt: f32
+) {
+    match state.dispelled && state.elapsed < FADE_SECONDS && dt > 0.0 && |nodes|::valid(scene, state.tower) {
+        true -> {
+            state.elapsed = state.elapsed + dt;
+            let value: u16 in |numeric|::Saturating = |floats|::U16::from_f32(state.elapsed * 255.0 / FADE_SECONDS);
+            let alpha: u16 = value as - |numeric|::Saturating;
+            match alpha >= 255 {
+                true -> {
+                    opacity(scene, state.tower, 255);
+                    wall.opacity = 0;
+                },
+                false -> {
+                    opacity(scene, state.tower, alpha as u8);
+                    wall.opacity = (255 - alpha) as u8;
+                }
+            };
+        },
+        false -> {}
+    };
+}
