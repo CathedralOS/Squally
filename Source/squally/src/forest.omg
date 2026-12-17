@@ -42,6 +42,8 @@ use src/Objects/Platformer/Liquids/Water.omg as water;
 use src/Objects/Platformer/Interactables/HexusShrine/HexusShrine.omg as shrine;
 use src/Resources/MinesRoute.omg as mines;
 use src/Scenes/Platformer/Quests/DataMines/RestorePower/RestorePower.omg as power;
+use src/Objects/Platformer/Transportation/Train.omg as train;
+use src/Scenes/Platformer/Quests/DataMines/RestorePower/BancroftTrainAccess.omg as bancroft;
 use src/Objects/Platformer/Interactables/Doors/MineDoor/MineDoor.omg as mine_door;
 use src/Resources/Drammol.omg as drammol;
 use src/Scenes/Platformer/Components/Objects/RepairableBehavior.omg as repairable;
@@ -174,6 +176,8 @@ data Edge {
 }
 
 public data Resident {
+    train_part: bool;
+    locomotive: bool;
     computer: bool;
     winch: |winch|::State;
     pick_pocket: bool;
@@ -227,6 +231,8 @@ public data Level {
     krampus_prior_clears: u8;
     ship_wheel: |wheel|::ShipWheel;
     rhinoman: |rhinoman|::State;
+    bancroft: |bancroft|::Encounter;
+    train: |train|::Train;
     dawn: |dawn|::Encounter;
     dawn_marker: |nodes|::NodeHandle;
     power_investigation: bool;
@@ -359,7 +365,7 @@ public data Level {
     return_hint: |sprites|::SpriteHandle;
     charter_ship: u64;
     charter_visible: bool;
-    residents: [Resident; 8];
+    residents: [Resident; 12];
     resident_count: u64;
     water: [|nodes|::NodeHandle; 16];
     water_count: u64;
@@ -564,7 +570,7 @@ public machine place_resident(
     let y: f32 = signed(word(bytes, at + 10));
     let z: f32 = signed(word(bytes, at + 12));
     transition {
-        (kind == 176 || kind == 177 || kind == 174 || kind == 32 || kind == 55 || kind == 33 || kind >= 38 && kind <= 41) && level.scene.count > 0 && level.objects.pending == 0 && level.resident_count < 8 -> {
+        (kind == 176 || kind == 177 || kind == 174 || kind == 32 || kind == 55 || kind == 33 || kind >= 38 && kind <= 41) && level.scene.count > 0 && level.objects.pending == 0 && level.resident_count < level.residents.length -> {
             let style: u16 = word(bytes, at + 6);
             let i: u64 = level.resident_count;
             transition (style & 32767) > 0 && (level.warning.actor != i + 1 || (kind == 32 && level.residents[i].rig.clip_count == 2 && x > level.warning.pause_x)) {
@@ -668,7 +674,7 @@ public machine apply_record(
             }
         },
         // Optional facing behavior belongs to the preceding resident.
-        kind == 101 && level.resident_count > 0 && level.resident_count <= 8 && w == 0 && h == 0 -> {
+        kind == 101 && level.resident_count > 0 && level.resident_count <= level.residents.length && w == 0 && h == 0 -> {
             let i: u64 = level.resident_count - 1;
             transition !level.residents[i].face_squally {
                 true -> {
@@ -681,7 +687,7 @@ public machine apply_record(
             }
         },
         // A nonzero foot inset also grounds the pacing rig on a sloped platform.
-        kind == 63 && w > 0 && level.resident_count > 0 && level.resident_count <= 8 -> {
+        kind == 63 && w > 0 && level.resident_count > 0 && level.resident_count <= level.residents.length -> {
             let i: u64 = level.resident_count - 1;
             transition level.residents[i].rig.clip_count == 2 && level.residents[i].patrol.radius == 0.0 {
                 true -> {
@@ -1040,7 +1046,7 @@ machine spawn(
         kind == 133 -> place(level, node, kind, width),
         kind >= 12 && level.objects.pending != 0 -> false,
         kind >= 71 && kind <= 73 -> |bridges|::piece(@mutable level.bridge, @mutable level.scene, node, (kind as u64) - 71),
-        kind == 74 && level.bridge.lever == 0 && level.resident_count > 0 && level.resident_count <= 8 && level.residents[level.resident_count - 1].rig.clip_count == 3 -> {
+        kind == 74 && level.bridge.lever == 0 && level.resident_count > 0 && level.resident_count <= level.residents.length && level.residents[level.resident_count - 1].rig.clip_count == 3 -> {
             level.bridge.lever = level.resident_count;
             level.bridge.x = node.position.x * 2.0;
             level.bridge.y = node.position.y * 2.0;
@@ -1092,7 +1098,7 @@ machine spawn(
         kind == 173 -> |arcane|::image(@mutable level.hint, node.sprite),
         kind == 67 -> |treasure|::image(@mutable level.chest, node.sprite),
         kind == 65 || kind == 66 || kind == 103 || kind == 166 -> false,
-        kind == 64 && level.guard.actor == 0 && level.resident_count > 0 && level.resident_count <= 8 -> {
+        kind == 64 && level.guard.actor == 0 && level.resident_count > 0 && level.resident_count <= level.residents.length -> {
             let x: f32 = level.residents[level.resident_count - 1].patrol.home;
             level.guard.actor = level.resident_count;
             level.guard.x = x;
@@ -1503,6 +1509,7 @@ public machine load_profile(
     level.helper.x = 0.0;
     level.after_fight.departing = false;
     level.return_to_queen_again.notice = 0.0;
+    |train|::reset(@mutable level.train);
     patrols(level, 0, 0.0, true);
     update_portal(level, 0.0);
     level.profile = profile;
@@ -1775,6 +1782,11 @@ public machine tick(
             level.punch = false;
             level.requested = 0;
         },
+        level.train.moving -> {
+            level.requested = |train|::tick(@mutable level.train, dt);
+            let speed: f32 = level.train.speed;
+            sync(level, speed);
+        },
         (level.mine_cart.mounted || level.upper_cart.mounted) && !level.fallen -> ride(level, dt),
         mines_busy(level) -> {},
         level.osiris.awakening -> {
@@ -1790,7 +1802,7 @@ public machine tick(
             |interactions|::update(@mutable level.objects, @mutable level.scene, idle, dt, false);
             debris_physics(level, dt);
         },
-        level.horus.page != 0 || level.cure.page != 0 || level.raise_bridge.page != 0 || level.medusa.page != 0 || level.poseidon.page != 0 || level.rupert.page != 0 || level.hera.page != 0 || level.aphrodite.page != 0 || level.ship_wheel.open || level.sail.page != 0 || level.after_fight.speaking || level.return_to_queen_again.page != 0 || level.greeting.page != 0 || level.puzzle.page != 0 -> {},
+        level.horus.page != 0 || level.cure.page != 0 || level.raise_bridge.page != 0 || level.medusa.page != 0 || level.poseidon.page != 0 || level.rupert.page != 0 || level.hera.page != 0 || level.aphrodite.page != 0 || level.bancroft.page.index > 0 || level.ship_wheel.open || level.sail.page != 0 || level.after_fight.speaking || level.return_to_queen_again.page != 0 || level.greeting.page != 0 || level.puzzle.page != 0 -> {},
         level.battle.active -> {
             |training|::tick(@mutable level.battle, dt);
             match level.battle.shamans && level.battle.won && !level.shaman_door.unlocked {
@@ -2248,7 +2260,7 @@ machine patrols(
 )
     terminates?
 {
-    transition i < level.resident_count && i < 8 {
+    transition i < level.resident_count && i < level.residents.length {
         true -> {
             update_patrol(level, i, dt, reset);
             ground_patrol(level, i);
@@ -2265,7 +2277,7 @@ machine ground_patrol(
     i: u64
 )
     terminates?
-    requires i < 8
+    requires i < level.residents.length
 {
     let id: u64 = level.residents[i].patrol.root.index;
     let inset: f32 = level.residents[i].foot_inset;
@@ -2291,7 +2303,7 @@ machine update_patrol(
     reset: bool
 )
     terminates?
-    requires i < 8
+    requires i < level.residents.length
 {
     let left: bool = level.residents[i].flipped;
     let guard: u64 = |introduction|::guard_index(@level.colosseum, i + 1);
@@ -2318,11 +2330,11 @@ machine update_patrol(
         level.spellbook.actor == i + 1 -> |spellbook|::walk(@mutable level.spellbook, @mutable level.residents[i].patrol, @mutable level.scene, dt),
         level.rescue.actor == i + 1 -> |elriel|::walk(@mutable level.rescue, @mutable level.residents[i].patrol, @mutable level.scene, dt),
         level.warning.actor == i + 1 -> |prison|::tick(@mutable level.warning, @mutable level.residents[i].patrol, @mutable level.scene, dt),
-        (level.dawn.resident == i + 1 && |dawn|::busy(@level.dawn)) || (level.raka.resident == i + 1 && level.raka.page.index > 0) || (level.burch.resident == i + 1 && level.burch.page.index > 0) || (level.aphrodite.actor == i + 1 && level.aphrodite.page != 0) -> {
+        (level.bancroft.mildred_resident == i + 1 && level.bancroft.page.index > 0) || (level.dawn.resident == i + 1 && |dawn|::busy(@level.dawn)) || (level.raka.resident == i + 1 && level.raka.page.index > 0) || (level.burch.resident == i + 1 && level.burch.page.index > 0) || (level.aphrodite.actor == i + 1 && level.aphrodite.page != 0) -> {
             level.residents[i].patrol.walking = false;
             level.residents[i].patrol.left = level.position.x < level.residents[i].patrol.x;
         },
-        !level.residents[i].computer && level.residents[i].rig.clip_count == 2 && (level.greeting.page == 0 || level.greeting.resident != i) ->
+        !level.residents[i].train_part && !level.residents[i].computer && level.residents[i].rig.clip_count == 2 && (level.greeting.page == 0 || level.greeting.resident != i) ->
             |pacing|::pace(@mutable level.residents[i].patrol, @mutable level.scene, dt),
         _ -> {}
     }
@@ -2335,8 +2347,27 @@ public machine animate_residents(
 )
     terminates?
 {
-    transition i < 8 && i < level.resident_count {
+    transition i < level.residents.length && i < level.resident_count {
         true -> {
+            match level.bancroft.mildred_resident == i + 1 {
+                true -> {
+                    level.bancroft.mildred_x = level.residents[i].patrol.x;
+                },
+                false -> {}
+            };
+            let root: u64 = level.residents[i].patrol.root.index;
+            let moving: bool = level.residents[i].train_part && level.train.moving && root < level.scene.nodes.length && level.scene.nodes[root].position.z == level.train.depth * 0.5;
+            match level.residents[i].train_part && root > 0 && root < level.scene.nodes.length {
+                true -> {
+                    level.scene.nodes[root].position.x = (
+                        level.residents[i].patrol.home + match moving {
+                            true -> level.train.offset,
+                            false -> 0.0
+                        }
+                    ) * 0.5;
+                },
+                false -> {}
+            };
             match level.burch.resident == i + 1 || level.raka.resident == i + 1 {
                 true -> {
                     level.pocket.x = level.residents[i].patrol.x;
@@ -2355,6 +2386,7 @@ public machine animate_residents(
             let elapsed: f32 = level.residents[i].playback.elapsed;
             let duration: f32 = level.residents[i].rig.clips[0].length;
             let clip: u64 = match {
+                moving -> 1,
                 level.residents[i].computer ->
                     match level.computers_on {
                         true -> 1,
@@ -2372,6 +2404,10 @@ public machine animate_residents(
                 level.formation.loot != 0 && |after|::is_mage(@level.after_fight, i + 1) -> 2,
                 _ -> 0
             };
+            let frame_time: f32 = match level.residents[i].locomotive && !moving {
+                true -> ms * 0.5,
+                false -> ms
+            };
             match level.ambush.commander == i + 1 {
                 true -> {
                     |rebound|::tick(@mutable level.ambush.rebound, @mutable level.scene, flipped, level.ambush.struck, ms * 0.001);
@@ -2386,7 +2422,7 @@ public machine animate_residents(
                         flipped
                     );
                 },
-                false -> |animation|::play(@level.residents[i].rig, @mutable level.scene, @mutable level.residents[i].playback, clip, ms, flipped)
+                false -> |animation|::play(@level.residents[i].rig, @mutable level.scene, @mutable level.residents[i].playback, clip, frame_time, flipped)
             };
             let guard: u64 = |introduction|::guard_index(@level.colosseum, i + 1);
             let alpha: u8 = match {
@@ -2436,7 +2472,7 @@ machine fade_resident(
 )
     terminates?
 {
-    transition i < 8 && alpha < 255 {
+    transition i < level.residents.length && alpha < 255 {
         true -> |prison|::fade(@mutable level.scene, level.residents[i].playback.span.first.index, level.residents[i].playback.span.length, alpha),
         false -> {}
     }
@@ -2783,7 +2819,8 @@ machine move_player(
         false -> {}
     };
     match level.passage.zone == |sea|::ZONE_1_0 || level.passage.zone == |sea|::ZONE_2_2 || level.passage.zone == |sea|::MINES_2_0 || level.passage.zone == |sea|::MINES_2_3
-            || level.passage.zone == |sea|::MINES_2_5 || level.passage.zone == |sea|::MINES_TOWN || level.passage.zone == |sea|::MINES_3_1 || |zones|::mine_docks(level.passage.zone) {
+            || level.passage.zone == |sea|::MINES_2_5 || level.passage.zone == |sea|::MINES_TOWN || level.passage.zone == |sea|::MINES_3_1 || (|zones|::mine_docks(level.passage.zone)
+            || |zones|::train_station(level.passage.zone)) {
         true -> {
             level.waterline = |ruins|::waterline(@level.passage.ruins);
         },
@@ -2940,7 +2977,7 @@ machine move_player(
     let limit_y: f32 = match {
         level.passage.zone == |sea|::MINES_3_4 || level.passage.zone == |sea|::MINES_3_5 ->
             |mines|::gallery_ceiling(@level.passage.mine, x, level.position.y, level.height) - headroom,
-        (level.passage.zone == |sea|::MINES_3_1 || level.passage.zone == |sea|::MINES_3_2 || level.passage.zone == |sea|::MINES_3_3 || level.passage.zone == |sea|::MINES_3_6 || |zones|::mine_docks(level.passage.zone)) ->
+        (level.passage.zone == |sea|::MINES_3_1 || level.passage.zone == |sea|::MINES_3_2 || level.passage.zone == |sea|::MINES_3_3 || level.passage.zone == |sea|::MINES_3_6 || (|zones|::mine_docks(level.passage.zone) || |zones|::train_station(level.passage.zone))) ->
             |mines|::track_ceiling(@level.passage.mine, x, level.position.y, level.passage.ruins.layer, level.height) - headroom,
         level.passage.zone == |sea|::MINES_2_3 -> |cavern|::tunnel_roof(@level.passage.mine.cave, x, on_top, level.height - 112.0),
         level.passage.zone == |sea|::MINES_2_0 || level.passage.zone == |sea|::MINES_HOME_BURCH ->
@@ -3399,8 +3436,8 @@ public machine mines_busy(
     level: @Level
 ) -> bool {
     level.drak.page.index > 0 || level.crack.active || level.raka.page.index > 0 || level.burch.page.index > 0 || level.mine_chase.running || level.mine_chase.page.index > 0
-        || |dawn|::busy(@level.dawn) || level.olive.page.index > 0 || level.krampus.speaking || level.rhinoman.waking || level.rhinoman.speaking
-        || level.mine_cart.editing || level.upper_cart.editing || level.passage.crusher.editing
+        || level.bancroft.page.index > 0 || |dawn|::busy(@level.dawn) || level.olive.page.index > 0 || level.krampus.speaking || level.rhinoman.waking
+        || level.rhinoman.speaking || level.mine_cart.editing || level.upper_cart.editing || level.passage.crusher.editing
 }
 
 machine update_mines(
@@ -3517,7 +3554,14 @@ public machine use_action(
     update_portal(level, 0.0);
     let depth: f32 = |sea|::depth(@level.passage);
     transition {
-        level.table.offering || |keeper|::busy(@level.shopkeeper) || cinematic(level) || level.passage.navigation.business.speaking || |curse|::busy(@level.curse) || cistern_dialogue(level) || level.horus.page != 0 || level.cure.page != 0 || level.raise_bridge.page != 0 || level.medusa.page != 0 || level.poseidon.page != 0 || level.rupert.page != 0 || level.hera.page != 0 || level.aphrodite.page != 0 || level.ship_wheel.open || level.sail.page != 0 || level.after_fight.speaking || level.return_to_queen_again.page != 0 || level.greeting.page != 0 || level.puzzle.page != 0 -> {},
+        level.table.offering || |keeper|::busy(@level.shopkeeper) || cinematic(level) || level.passage.navigation.business.speaking || |curse|::busy(@level.curse) || cistern_dialogue(level) || level.horus.page != 0 || level.cure.page != 0 || level.raise_bridge.page != 0 || level.medusa.page != 0 || level.poseidon.page != 0 || level.rupert.page != 0 || level.hera.page != 0 || level.aphrodite.page != 0 || level.bancroft.page.index > 0 || level.ship_wheel.open || level.sail.page != 0 || level.after_fight.speaking || level.return_to_queen_again.page != 0 || level.greeting.page != 0 || level.puzzle.page != 0 -> {},
+        level.train.moving -> {},
+        |train|::near(@level.train, level.position.x, level.position.y, |sea|::depth(@level.passage)) -> {
+            pause_for_dialogue(level);
+            level.train.moving = true;
+        },
+        level.grounded && |bancroft|::begin(@mutable level.bancroft, level.position.x, level.position.y, |sea|::depth(@level.passage)) ->
+            pause_for_dialogue(level),
         |wheel|::interact(@mutable level.ship_wheel, level.position.x, level.position.y) -> pause_for_dialogue(level),
         level.repairable.repaired && level.passage.zone == |sea|::MINES_3_8 && !level.computers_on && !level.mine_cart.mounted && !level.upper_cart.mounted && |power|::near(@level.repairable, level.position.x, level.position.y, |sea|::depth(@level.passage)) -> {
             level.computers_on = true;
@@ -3620,12 +3664,12 @@ public machine use_action(
         },
         level.passage.zone == |sea|::MINES_2_3 && |crack|::open(@mutable level.crack, level.position.x, level.position.y) -> pause_for_dialogue(level),
         |electricity|::near(@level.electricity, level.position.x, level.position.y) -> |electricity|::toggle(@mutable level.electricity, @mutable level.scene),
-        (!|zones|::mine_docks(level.passage.zone) || level.warp_cooldown <= 0.0) && |sea|::cross_bridge(@mutable level.passage, level.position.x, level.position.y) -> {
+        (!(|zones|::mine_docks(level.passage.zone) || |zones|::train_station(level.passage.zone)) || level.warp_cooldown <= 0.0) && |sea|::cross_bridge(@mutable level.passage, level.position.x, level.position.y) -> {
             let previous_y: f32 = level.position.y;
             level.position.x = |sea|::bridge_x(@level.passage);
             level.position.y = |sea|::warp_floor(@level.passage, level.position.x) + 176.0;
             match level.passage.zone == |sea|::MINES_2_0 || level.passage.zone == |sea|::MINES_2_5 || level.passage.zone == |sea|::MINES_TOWN
-                    || level.passage.zone == |sea|::MINES_3_1 || |zones|::mine_docks(level.passage.zone) {
+                    || level.passage.zone == |sea|::MINES_3_1 || (|zones|::mine_docks(level.passage.zone) || |zones|::train_station(level.passage.zone)) {
                 true -> {
                     level.on_gallery = false;
                     let ledge: f32 = platform (level, level.position.x, 0);
@@ -3637,7 +3681,7 @@ public machine use_action(
             level.velocity_y = 0.0;
             level.grounded = true;
             level.passage.pending = true;
-            match |zones|::mine_docks(level.passage.zone) {
+            match (|zones|::mine_docks(level.passage.zone) || |zones|::train_station(level.passage.zone)) {
                 true -> arrive_warp(level, previous_y, true, true),
                 false -> {}
             };
@@ -3703,7 +3747,7 @@ public machine crossing(
     let destination: u16 = |platformer_map|::destination(@level.passage.navigation, level.passage.navigation.departure);
 
     transition {
-        |curse|::busy(@level.curse) || cistern_dialogue(level) || level.horus.page != 0 || level.cure.page != 0 || level.raise_bridge.page != 0 || level.medusa.page != 0 || level.poseidon.page != 0 || level.rupert.page != 0 || level.hera.page != 0 || level.aphrodite.page != 0 || level.ship_wheel.open || level.sail.page != 0 || level.after_fight.speaking || level.return_to_queen_again.page != 0 || level.passage.navigation.business.speaking || level.guard.speaking || level.arrival.speaking || level.greeting.page != 0 || level.encounter.active || level.battle.active ->
+        |curse|::busy(@level.curse) || cistern_dialogue(level) || level.horus.page != 0 || level.cure.page != 0 || level.raise_bridge.page != 0 || level.medusa.page != 0 || level.poseidon.page != 0 || level.rupert.page != 0 || level.hera.page != 0 || level.aphrodite.page != 0 || level.bancroft.page.index > 0 || level.ship_wheel.open || level.sail.page != 0 || level.after_fight.speaking || level.return_to_queen_again.page != 0 || level.passage.navigation.business.speaking || level.guard.speaking || level.arrival.speaking || level.greeting.page != 0 || level.encounter.active || level.battle.active ->
             0,
         level.fallen -> 0,
         level.requested != 0 -> level.requested,
@@ -3897,8 +3941,15 @@ machine sync(
                     };
                 }
             };
-            level.scene.nodes[player].position.x = level.position.x * 0.5;
-            level.scene.nodes[player].position.y = level.position.y * 0.5;
+
+            level.scene.nodes[player].position.x = match level.train.moving {
+                true -> (level.train.home + level.train.offset) * 0.5,
+                false -> level.position.x * 0.5
+            };
+            level.scene.nodes[player].position.y = match level.train.moving {
+                true -> (level.train.height + |train|::RIDER_OFFSET) * 0.5,
+                false -> level.position.y * 0.5
+            };
             let facing: bool = level.scene.nodes[player].flip_x;
             level.scene.nodes[player].flip_x = match dx == 0.0 {
                 true -> facing,
@@ -3908,7 +3959,8 @@ machine sync(
             let arena_focus: bool = |sea|::focused(@level.passage, level.position.x, level.position.y);
             let focused: bool = |mages|::contains (level.siege.camera, level.position.x, level.position.y);
             level.camera_distance = match {
-                |zones|::mine_docks(level.passage.zone) -> |mines|::cove_zoom(@level.passage.mine, level.passage.ruins.layer),
+                (|zones|::mine_docks(level.passage.zone) || |zones|::train_station(level.passage.zone)) ->
+                    |mines|::bridge_zoom(@level.passage.mine, level.passage.ruins.layer),
                 level.mine_chase.running -> 1.5,
                 level.passage.zone == |sea|::MINES_1_0 -> 1.0,
                 level.passage.zone == |sea|::ZONE_2_2 ->
@@ -3930,6 +3982,7 @@ machine sync(
             let half_width: f32 = 960.0 * distance;
             let half_height: f32 = 540.0 * distance;
             level.scene.nodes[eye].position.x = match {
+                level.train.moving -> (level.train.home + level.train.offset) * 0.5,
                 level.mine_chase.running -> level.mine_chase.position * 0.5,
                 // Keep Squally visible while entering the arena camera volume.
                 athens_focus -> level.athens.focus_x * 0.5,
@@ -3942,6 +3995,7 @@ machine sync(
             let t: f32 = level.warp_cooldown * 2.0;
             let y: f32 = level.position.y + level.warp_offset_y * t * t * (3.0 - 2.0 * t);
             level.scene.nodes[eye].position.y = match {
+                level.train.moving -> (level.train.height + |train|::CAMERA_OFFSET) * 0.5,
                 level.mine_chase.running -> (712.0 + 252.0 + 192.0) * 0.5,
                 athens_focus -> level.athens.focus_y * 0.5,
                 arena_focus -> level.passage.camera.y * 0.5,
@@ -4012,6 +4066,12 @@ public machine render(
         stone == |mayan|::LEVER -> |hacking|::draw(pixels, arena, pool, level.mayan_art.lever_hint, 376, 36),
         stone < |mayan|::LEVER -> |hacking|::draw(pixels, arena, pool, level.mayan_art.register_hint, 376, 36),
         repair_help.index > 0 -> |hacking|::draw(pixels, arena, pool, repair_help, 88, 18),
+        level.train.moving -> {},
+        level.bancroft.page.index > 0 -> |hacking|::draw(pixels, arena, pool, level.bancroft.page, 88, 364),
+        level.grounded && |bancroft|::near(@level.bancroft, level.position.x, level.position.y, |sea|::depth(@level.passage)) ->
+            |hacking|::draw(pixels, arena, pool, level.bancroft.hint, 376, 36),
+        |train|::near(@level.train, level.position.x, level.position.y, |sea|::depth(@level.passage)) ->
+            |hacking|::draw(pixels, arena, pool, level.train.hint, 376, 36),
         level.mine_cart.mounted -> |hacking|::draw(pixels, arena, pool, |mine_cart|::hint(@level.mine_cart), 376, 36),
         level.upper_cart.mounted -> |hacking|::draw(pixels, arena, pool, |mine_cart|::hint(@level.upper_cart), 376, 36),
         !level.passage.rear && |mine_cart|::near(@level.upper_cart, level.position.x, level.position.y) ->
@@ -4132,7 +4192,7 @@ public machine render(
         |wheel|::near(@level.ship_wheel, level.position.x, level.position.y) -> |hacking|::draw(pixels, arena, pool, level.ship_wheel.hint, 376, 36),
         level.sail.page != 0 -> |hacking|::draw(pixels, arena, pool, |sail|::panel(@level.sail), 88, 18),
         |electricity|::near(@level.electricity, level.position.x, level.position.y) -> |hacking|::draw(pixels, arena, pool, level.electricity.hint, 376, 36),
-        (!|zones|::mine_docks(level.passage.zone) || level.warp_cooldown <= 0.0) && |sea|::bridge_near(@level.passage, level.position.x, level.position.y) ->
+        (!(|zones|::mine_docks(level.passage.zone) || |zones|::train_station(level.passage.zone)) || level.warp_cooldown <= 0.0) && |sea|::bridge_near(@level.passage, level.position.x, level.position.y) ->
             |hacking|::draw(pixels, arena, pool, level.passage.bridge_prompt, 376, 36),
         near_captain(level) -> |hacking|::draw(pixels, arena, pool, level.sail.hint, 376, 36),
         level.after_fight.speaking -> |hacking|::draw(pixels, arena, pool, level.after_fight.thanks, 88, 18),

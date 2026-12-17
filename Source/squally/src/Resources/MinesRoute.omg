@@ -20,8 +20,10 @@ public data Span [copy] {
 }
 
 public data State {
-    cove_front_zoom: f32;
-    cove_rear_zoom: f32;
+    front_zoom: f32;
+    rear_zoom: f32;
+    train_ticket: bool;
+    ticket_required: bool;
     shaft: Shaft;
     gallery: Gallery;
     front_track: Track;
@@ -811,13 +813,13 @@ machine rail_tunnel(
     }
 }
 
-public machine cove_zoom(
+public machine bridge_zoom(
     state: @State,
     layer: u8
 ) -> f32 {
     match layer == REAR {
-        true -> state.cove_rear_zoom,
-        false -> state.cove_front_zoom
+        true -> state.rear_zoom,
+        false -> state.front_zoom
     }
 }
 
@@ -844,7 +846,7 @@ public machine water_layer(
 
 // Follow the two player layers linked by the bridge. Deeper layers also
 // contain rails, rock and water, but never interact with the player.
-machine cove_layer(
+machine bridge_layer(
     layer: @mutable |ruins|::Layer,
     roof: @mutable Track,
     map: @|tmx|::Map,
@@ -871,9 +873,12 @@ machine cove_layer(
             let object: |tmx|::Object = map.objects[index];
             let top: f64 = map.height - object.y;
             let right: f64 = object.x + object.width;
+            let terrain: bool = |tmx|::typed(map, object, "terrain") && !|tmx|::has(map, object, "collision", "none");
+            // A full-height block closes the street end opposite the town exit.
+            let wall: bool = terrain && object.y <= 0.0 && object.y + object.height >= map.height && !|tmx|::has(map, object, "top-only", "true");
             match {
                 object.z != warp.z -> {},
-                |tmx|::typed(map, object, "collision") && |tmx|::named(map, object, "solid") -> {
+                wall || (|tmx|::typed(map, object, "collision") && |tmx|::named(map, object, "solid")) -> {
                     match {
                         right <= center && |floats|::F32::from_f64(right) > layer.west -> {
                             layer.west = |floats|::F32::from_f64(right);
@@ -887,7 +892,7 @@ machine cove_layer(
                 |tmx|::named(map, object, "water") && water_layer(map, object) -> {
                     layer.waterline = |floats|::F32::from_f64(top);
                 },
-                object.x <= center && right >= center && |tmx|::typed(map, object, "terrain") && (|tmx|::named(map, object, "mines") || |tmx|::named(map, object, "rails")) && !|tmx|::has(map, object, "collision", "none") -> {
+                terrain && object.x <= center && right >= center -> {
                     match {
                         object.y < 0.0 -> {
                             roof.top_only = false;
@@ -907,37 +912,40 @@ machine cove_layer(
                 _ -> {}
             };
             transition {
-                _ -> cove_layer(layer, roof, map, warp, index + 1)
+                _ -> bridge_layer(layer, roof, map, warp, index + 1)
             }
         },
         _ -> false
     }
 }
 
-machine dock_bridge(
+machine resolve_bridge(
     state: @mutable State,
     path: @mutable |ruins|::Path,
-    map: @|tmx|::Map
+    map: @|tmx|::Map,
+    front_key: @[u8],
+    rear_key: @[u8]
 ) -> bool
     terminates?
 {
-    let front: u64 = |ruins|::warp(map, "bridge-front-B", "bridge-back-B", 1);
-    let rear: u64 = |ruins|::warp(map, "bridge-back-B", "bridge-front-B", 1);
+    let front: u64 = |ruins|::warp(map, front_key, rear_key, 1);
+    let rear: u64 = |ruins|::warp(map, rear_key, front_key, 1);
     transition front > 0 && rear > 0 && front < map.objects.length && rear < map.objects.length {
         true -> {
             let entry: |tmx|::Object = map.objects[front];
             let exit: |tmx|::Object = map.objects[rear];
-            state.cove_front_zoom = player_zoom(map, entry);
-            state.cove_rear_zoom = player_zoom(map, exit);
+            state.front_zoom = player_zoom(map, entry);
+            state.rear_zoom = player_zoom(map, exit);
+            state.ticket_required = map.zone == |zones|::MINES_TRAIN && |tmx|::has(map, entry, "tag", "train-warp");
             transition {
                 _ ->
-                    entry.z != exit.z && cove_layer(@mutable path.layers[0], @mutable state.overhang, map, entry, 1) && cove_layer(
+                    entry.z != exit.z && bridge_layer(@mutable path.layers[0], @mutable state.overhang, map, entry, 1) && bridge_layer(
                         @mutable path.layers[1],
                         @mutable state.overhang,
                         map,
                         exit,
                         1
-                    ) && |ruins|::pair(path, map, 0, FRONT, REAR, "bridge-front-B", "bridge-back-B")
+                    ) && |ruins|::pair(path, map, 0, FRONT, REAR, front_key, rear_key)
             }
         },
         false -> false
@@ -952,7 +960,8 @@ public machine branch(
     terminates?
 {
     transition {
-        |zones|::mine_docks(map.zone) -> dock_bridge(state, path, map),
+        |zones|::mine_docks(map.zone) -> resolve_bridge(state, path, map, "bridge-front-B", "bridge-back-B"),
+        |zones|::train_station(map.zone) -> resolve_bridge(state, path, map, "bridge-front-C", "bridge-back-C"),
         map.zone == |zones|::MINES_3_4 || map.zone == |zones|::MINES_3_5 -> {
             state.gallery.count = 0;
             state.gallery.height = |floats|::F32::from_f64(map.height);
