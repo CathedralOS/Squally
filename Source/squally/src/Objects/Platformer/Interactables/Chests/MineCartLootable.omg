@@ -13,6 +13,8 @@ const SECOND_COAL: u8 = 12;
 const GOLD: u8 = 16;
 const DIAMOND: u8 = 32;
 const THIRD_COAL: u8 = 192;
+// Drammol's fourth coal draw is saved separately from the original loot byte.
+const FOURTH_COAL: u16 = 768;
 // The cove has a second gold and diamond cart instead of a third coal cart.
 const SECOND_GOLD: u8 = 64;
 const SECOND_DIAMOND: u8 = 128;
@@ -82,7 +84,7 @@ data Cart [copy] {
     x: f32;
     y: f32;
     depth: f32;
-    field: u8;
+    field: u16;
     fill: |nodes|::NodeHandle;
 }
 
@@ -90,13 +92,14 @@ public data Index {
     records: [u64; CART_CAPACITY];
     carts: [Cart; CART_CAPACITY];
     count: u64;
-    assigned: u8;
+    assigned: u16;
 }
 
 public data State {
     carts: [Cart; CART_CAPACITY];
     count: u64;
     loot: u8;
+    extra_coal: u8;
     pending: bool;
     item: u8;
     quantity: u8;
@@ -136,22 +139,23 @@ machine remember(
     terminates?
 {
     let slot: u64 = index.count;
-    let field: u8 = match {
+    let field: u16 = match {
         |tmx|::has(map, cart, "reward-pool", |coal|::name()) ->
             match {
-                (index.assigned & FIRST_COAL) == 0 -> FIRST_COAL,
-                (index.assigned & SECOND_COAL) == 0 -> SECOND_COAL,
-                _ -> THIRD_COAL
+                (index.assigned & (FIRST_COAL as u16)) == 0 -> (FIRST_COAL as u16),
+                (index.assigned & (SECOND_COAL as u16)) == 0 -> (SECOND_COAL as u16),
+                (index.assigned & (THIRD_COAL as u16)) == 0 -> (THIRD_COAL as u16),
+                _ -> FOURTH_COAL
             },
         |tmx|::has(map, cart, "reward-pool", |gold|::name()) ->
-            match (index.assigned & GOLD) == 0 {
-                true -> GOLD,
-                false -> SECOND_GOLD
+            match (index.assigned & (GOLD as u16)) == 0 {
+                true -> (GOLD as u16),
+                false -> (SECOND_GOLD as u16)
             },
         |tmx|::has(map, cart, "reward-pool", |diamond|::name()) ->
-            match (index.assigned & DIAMOND) == 0 {
-                true -> DIAMOND,
-                false -> SECOND_DIAMOND
+            match (index.assigned & (DIAMOND as u16)) == 0 {
+                true -> (DIAMOND as u16),
+                false -> (SECOND_DIAMOND as u16)
             },
         _ -> 0
     };
@@ -203,10 +207,17 @@ public machine build_cart(
     ) && |records|::art(stream, 2, "Objects/Interactive/MineCarts/WheelBack", x - 32.0, y - 64.0, cart.z)
 }
 
+machine cart_rewards(
+    loot: u8,
+    extra_coal: u8
+) -> u16 {
+    (loot as u16) | (((extra_coal & FIRST_COAL) as u16) << 8)
+}
+
 machine display(
     scene: @mutable |nodes|::NodeArena,
     cart: Cart,
-    loot: u8
+    loot: u16
 ) {
     let index: u64 = cart.fill.index;
     transition index < scene.nodes.length && |nodes|::valid(scene, cart.fill) {
@@ -225,17 +236,28 @@ public machine restore(
     scene: @mutable |nodes|::NodeArena,
     loot: u8
 ) {
+    restore_docks(state, scene, loot, 0);
+}
+
+public machine restore_docks(
+    state: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    loot: u8,
+    extra_coal: u8
+) {
+    let rewards: u16 = cart_rewards(loot, extra_coal);
     state.loot = loot;
+    state.extra_coal = extra_coal;
     state.pending = false;
     state.notice = 0.0;
     state.item = 0;
     state.quantity = 0;
-    display(scene, state.carts[0], loot);
-    display(scene, state.carts[1], loot);
-    display(scene, state.carts[2], loot);
-    display(scene, state.carts[3], loot);
-    display(scene, state.carts[4], loot);
-    display(scene, state.carts[5], loot);
+    display(scene, state.carts[0], rewards);
+    display(scene, state.carts[1], rewards);
+    display(scene, state.carts[2], rewards);
+    display(scene, state.carts[3], rewards);
+    display(scene, state.carts[4], rewards);
+    display(scene, state.carts[5], rewards);
 }
 
 // InteractObject subscribes to both Player and Hover. The body uses the
@@ -293,7 +315,7 @@ machine closest(
             let dy: f32 = y - cart.y;
             let squared: f32 = dx * dx + dy * dy;
             transition {
-                (state.loot & cart.field) == 0 && same_plane(depth, cart.depth) && overlaps(dx, dy) && (best >= state.carts.length || squared < distance) ->
+                (cart_rewards(state.loot, state.extra_coal) & cart.field) == 0 && same_plane(depth, cart.depth) && overlaps(dx, dy) && (best >= state.carts.length || squared < distance) ->
                     closest(state, x, y, depth, slot + 1, slot, squared),
                 _ -> closest(state, x, y, depth, slot + 1, best, distance)
             }
@@ -328,26 +350,29 @@ public machine open(
         true -> {
             let cart: Cart = state.carts[slot];
             let count: u8 = match {
-                cart.field == GOLD || cart.field == SECOND_GOLD -> |gold|::QUANTITY,
-                cart.field == DIAMOND || cart.field == SECOND_DIAMOND -> |diamond|::QUANTITY,
+                cart.field == (GOLD as u16) || cart.field == (SECOND_GOLD as u16) -> |gold|::QUANTITY,
+                cart.field == (DIAMOND as u16) || cart.field == (SECOND_DIAMOND as u16) -> |diamond|::QUANTITY,
                 _ -> |coal|::sample(seed)
             };
             state.item = match {
-                cart.field == GOLD || cart.field == SECOND_GOLD -> |gold|::ITEM,
-                cart.field == DIAMOND || cart.field == SECOND_DIAMOND -> |diamond|::ITEM,
+                cart.field == (GOLD as u16) || cart.field == (SECOND_GOLD as u16) -> |gold|::ITEM,
+                cart.field == (DIAMOND as u16) || cart.field == (SECOND_DIAMOND as u16) -> |diamond|::ITEM,
                 _ -> |coal|::ITEM
             };
-            let reward: u8 = match {
-                cart.field == FIRST_COAL -> count,
-                cart.field == SECOND_COAL -> (count & FIRST_COAL) << 2,
-                cart.field == THIRD_COAL -> (count & FIRST_COAL) << 6,
+            let reward: u16 = match {
+                cart.field == (FIRST_COAL as u16) -> count as u16,
+                cart.field == (SECOND_COAL as u16) -> ((count & FIRST_COAL) as u16) << 2,
+                cart.field == (THIRD_COAL as u16) -> ((count & FIRST_COAL) as u16) << 6,
+                cart.field == FOURTH_COAL -> ((count & FIRST_COAL) as u16) << 8,
                 _ -> cart.field
             };
-            state.loot = state.loot | reward;
+            let rewards: u16 = cart_rewards(state.loot, state.extra_coal) | reward;
+            state.loot = (rewards & 255) as u8;
+            state.extra_coal = (rewards >> 8) as u8;
             state.quantity = count;
             state.pending = true;
             state.notice = 4.0;
-            display(scene, cart, state.loot);
+            display(scene, cart, rewards);
             transition {
                 _ -> true
             }
