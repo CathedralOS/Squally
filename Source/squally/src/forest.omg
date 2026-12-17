@@ -56,6 +56,8 @@ use src/Objects/Platformer/Traps/Stalactite/Stalactite.omg as stalactite;
 use src/Objects/Platformer/Interactables/Mounts/MineCart/MineCart.omg as mine_cart;
 use src/Resources/MineCavern.omg as cavern;
 use src/Scenes/Platformer/Quests/DataMines/MinesPerceptronEncounter/MinesPerceptronEncounter.omg as mine_chase;
+use src/Scenes/Platformer/Quests/DataMines/RestorePower/DefeatKrampus.omg as krampus;
+use src/Objects/Platformer/Interactables/ShipWheel/ShipWheel.omg as wheel;
 use src/Scenes/Platformer/Quests/DataMines/DefeatRhinoman/DefeatRhinoman.omg as rhinoman;
 use src/Scenes/Platformer/Quests/DataMines/RestorePower/TalkToOlive.omg as olive;
 use src/Scenes/Platformer/Quests/DataMines/RestorePower/TalkToPrincessDawn.omg as dawn;
@@ -218,6 +220,10 @@ public data Level {
     cistern_residents: |residents|::Crowd;
     poseidon: |poseidon|::State;
     mine_chase: |mine_chase|::Encounter;
+    krampus: |krampus|::State;
+    krampus_loot: u32;
+    krampus_prior_clears: u8;
+    ship_wheel: |wheel|::ShipWheel;
     rhinoman: |rhinoman|::State;
     dawn: |dawn|::Encounter;
     dawn_marker: |nodes|::NodeHandle;
@@ -1497,6 +1503,8 @@ public machine load_profile(
     update_portal(level, 0.0);
     level.profile = profile;
     level.corridor.warned = warned;
+    |krampus|::reset(@mutable level.krampus, level.krampus_loot != 0);
+    level.ship_wheel.open = false;
     |rhinoman|::reset(@mutable level.rhinoman, level.rhinoman_loot != 0);
     level.passage.crusher.offset = 0.0;
     level.passage.crusher.up = true;
@@ -1774,7 +1782,7 @@ public machine tick(
             |interactions|::update(@mutable level.objects, @mutable level.scene, idle, dt, false);
             debris_physics(level, dt);
         },
-        level.horus.page != 0 || level.cure.page != 0 || level.raise_bridge.page != 0 || level.medusa.page != 0 || level.poseidon.page != 0 || level.rupert.page != 0 || level.hera.page != 0 || level.aphrodite.page != 0 || level.sail.page != 0 || level.after_fight.speaking || level.return_to_queen_again.page != 0 || level.greeting.page != 0 || level.puzzle.page != 0 -> {},
+        level.horus.page != 0 || level.cure.page != 0 || level.raise_bridge.page != 0 || level.medusa.page != 0 || level.poseidon.page != 0 || level.rupert.page != 0 || level.hera.page != 0 || level.aphrodite.page != 0 || level.ship_wheel.open || level.sail.page != 0 || level.after_fight.speaking || level.return_to_queen_again.page != 0 || level.greeting.page != 0 || level.puzzle.page != 0 -> {},
         level.battle.active -> {
             |training|::tick(@mutable level.battle, dt);
             match level.battle.shamans && level.battle.won && !level.shaman_door.unlocked {
@@ -1855,6 +1863,16 @@ public machine tick(
                 true -> pause_for_dialogue(level),
                 false -> {}
             }
+        },
+        level.passage.zone == |sea|::CHARTER_CAPTAIN -> {
+            move_player(level, dt);
+            match !level.formation.engaged && !level.desert.engage_krampus && |krampus|::enter(@mutable level.krampus, level.position.x, level.position.y) {
+                true -> {
+                    level.desert.group_a.left = true;
+                    pause_for_dialogue(level);
+                },
+                false -> {}
+            };
         },
         level.passage.zone == |sea|::MINES_1_0 -> {
             move_player(level, dt);
@@ -3235,6 +3253,7 @@ machine rewarded(
     level: @Level
 ) -> bool {
     transition {
+        level.formation.krampus -> level.krampus_loot != 0,
         level.formation.rhinoman -> level.rhinoman_loot != 0,
         level.formation.tiki_golems -> level.tiki_loot != 0,
         level.formation.forest_golems -> level.forest_golem_loot != 0,
@@ -3281,6 +3300,9 @@ public machine settle_boss(
             match {
                 level.formation.desert -> {
                     match {
+                        level.formation.krampus -> {
+                            level.krampus_loot = |mines_drops|::sample(level.formation.timeline.seed);
+                        },
                         level.formation.rhinoman -> {
                             level.rhinoman_loot = |mines_drops|::sample(level.formation.timeline.seed);
                         },
@@ -3364,8 +3386,8 @@ public machine mines_busy(
     level: @Level
 ) -> bool {
     level.drak.page.index > 0 || level.crack.active || level.raka.page.index > 0 || level.burch.page.index > 0 || level.mine_chase.running || level.mine_chase.page.index > 0
-        || |dawn|::busy(@level.dawn) || level.olive.page.index > 0 || level.rhinoman.waking || level.rhinoman.speaking || level.mine_cart.editing
-        || level.upper_cart.editing || level.passage.crusher.editing
+        || |dawn|::busy(@level.dawn) || level.olive.page.index > 0 || level.krampus.speaking || level.rhinoman.waking || level.rhinoman.speaking
+        || level.mine_cart.editing || level.upper_cart.editing || level.passage.crusher.editing
 }
 
 machine update_mines(
@@ -3407,6 +3429,7 @@ public machine leave_boss(
         true -> {
             |combat|::reset(@mutable level.formation);
             transition {
+                level.formation.krampus -> |krampus|::reset(@mutable level.krampus, true),
                 level.formation.rhinoman -> |rhinoman|::reset(@mutable level.rhinoman, true),
                 level.formation.osiris -> |osiris|::reset(@mutable level.osiris, @mutable level.scene, true),
                 level.formation.medusa -> |fight_medusa|::complete(@mutable level.medusa),
@@ -3481,7 +3504,8 @@ public machine use_action(
     update_portal(level, 0.0);
     let depth: f32 = |sea|::depth(@level.passage);
     transition {
-        level.table.offering || |keeper|::busy(@level.shopkeeper) || cinematic(level) || level.passage.navigation.business.speaking || |curse|::busy(@level.curse) || cistern_dialogue(level) || level.horus.page != 0 || level.cure.page != 0 || level.raise_bridge.page != 0 || level.medusa.page != 0 || level.poseidon.page != 0 || level.rupert.page != 0 || level.hera.page != 0 || level.aphrodite.page != 0 || level.sail.page != 0 || level.after_fight.speaking || level.return_to_queen_again.page != 0 || level.greeting.page != 0 || level.puzzle.page != 0 -> {},
+        level.table.offering || |keeper|::busy(@level.shopkeeper) || cinematic(level) || level.passage.navigation.business.speaking || |curse|::busy(@level.curse) || cistern_dialogue(level) || level.horus.page != 0 || level.cure.page != 0 || level.raise_bridge.page != 0 || level.medusa.page != 0 || level.poseidon.page != 0 || level.rupert.page != 0 || level.hera.page != 0 || level.aphrodite.page != 0 || level.ship_wheel.open || level.sail.page != 0 || level.after_fight.speaking || level.return_to_queen_again.page != 0 || level.greeting.page != 0 || level.puzzle.page != 0 -> {},
+        |wheel|::interact(@mutable level.ship_wheel, level.position.x, level.position.y) -> pause_for_dialogue(level),
         |mine_door|::pull(@mutable level.mine_door, level.passage.ruins.layer, level.position.x, level.position.y) -> {},
         !level.passage.rear && (|mine_cart|::interact(@mutable level.mine_cart, level.repairable.repaired, level.position.x, level.position.y) || |mine_cart|::interact(@mutable level.upper_cart, match level.passage.zone == |sea|::MINES_3_5 { true -> level.upper_repairable.repaired, false -> level.repairable.repaired }, level.position.x, level.position.y)) -> {},
         level.ore.count > 0 && |ore|::open(@mutable level.ore, @mutable level.scene, level.position.x, level.position.y, depth, level.seed) -> {},
@@ -3661,7 +3685,7 @@ public machine crossing(
     let destination: u16 = |platformer_map|::destination(@level.passage.navigation, level.passage.navigation.departure);
 
     transition {
-        |curse|::busy(@level.curse) || cistern_dialogue(level) || level.horus.page != 0 || level.cure.page != 0 || level.raise_bridge.page != 0 || level.medusa.page != 0 || level.poseidon.page != 0 || level.rupert.page != 0 || level.hera.page != 0 || level.aphrodite.page != 0 || level.sail.page != 0 || level.after_fight.speaking || level.return_to_queen_again.page != 0 || level.passage.navigation.business.speaking || level.guard.speaking || level.arrival.speaking || level.greeting.page != 0 || level.encounter.active || level.battle.active ->
+        |curse|::busy(@level.curse) || cistern_dialogue(level) || level.horus.page != 0 || level.cure.page != 0 || level.raise_bridge.page != 0 || level.medusa.page != 0 || level.poseidon.page != 0 || level.rupert.page != 0 || level.hera.page != 0 || level.aphrodite.page != 0 || level.ship_wheel.open || level.sail.page != 0 || level.after_fight.speaking || level.return_to_queen_again.page != 0 || level.passage.navigation.business.speaking || level.guard.speaking || level.arrival.speaking || level.greeting.page != 0 || level.encounter.active || level.battle.active ->
             0,
         level.fallen -> 0,
         level.requested != 0 -> level.requested,
@@ -4003,6 +4027,8 @@ public machine render(
             |hacking|::draw(pixels, arena, pool, level.dawn.hint, 376, 36),
         level.olive.page.index > 0 -> |hacking|::draw(pixels, arena, pool, level.olive.page, 88, 12),
         level.mine_chase.page.index > 0 -> |hacking|::draw(pixels, arena, pool, level.mine_chase.page, 88, 12),
+        level.krampus.speaking -> |hacking|::draw(pixels, arena, pool, level.krampus.intruders, 88, 12),
+        level.ship_wheel.open -> |hacking|::draw(pixels, arena, pool, |wheel|::panel(@level.ship_wheel), 88, 18),
         level.rhinoman.speaking -> |hacking|::draw(pixels, arena, pool, level.rhinoman.warning, 88, 12),
         level.olive.remaining > 0.0 -> |hacking|::draw(pixels, arena, pool, level.olive.notice, 310, 24),
         level.passage.crusher.editing && level.passage.crusher.zero -> |hacking|::draw(pixels, arena, pool, level.crusher_apply, 376, 36),
@@ -4073,6 +4099,7 @@ public machine render(
         level.grounded && |hera|::near(@level.hera, level.position.x, level.position.y) -> |hacking|::draw(pixels, arena, pool, level.hera.hint, 376, 36),
         level.aphrodite.page != 0 -> |hacking|::draw(pixels, arena, pool, |aphrodite|::panel(@level.aphrodite), 88, 18),
         near_aphrodite(level) -> |hacking|::draw(pixels, arena, pool, level.aphrodite.hint, 376, 36),
+        |wheel|::near(@level.ship_wheel, level.position.x, level.position.y) -> |hacking|::draw(pixels, arena, pool, level.ship_wheel.hint, 376, 36),
         level.sail.page != 0 -> |hacking|::draw(pixels, arena, pool, |sail|::panel(@level.sail), 88, 18),
         |electricity|::near(@level.electricity, level.position.x, level.position.y) -> |hacking|::draw(pixels, arena, pool, level.electricity.hint, 376, 36),
         (level.passage.zone != |sea|::MINES_3_7 || level.warp_cooldown <= 0.0) && |sea|::bridge_near(@level.passage, level.position.x, level.position.y) ->
