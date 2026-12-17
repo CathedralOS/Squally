@@ -336,6 +336,10 @@ public data Slot [copy] {
     krampus_prior_clears: u8;
     charter_return: u8;
     cove_loot: u8;
+    dock_loot: u8;
+    dock_coal: u8;
+    console_repaired: bool;
+    power_restored: bool;
     wheel_stone: bool;
     earlier_cart_loot: |ore|::Rewards;
     switchback_stone: bool;
@@ -639,6 +643,7 @@ machine extended_size(
     progress: Slot
 ) -> u64 {
     match {
+        dock_progress(progress) -> DOCK_RECORD,
         ship_progress(progress) -> SHIP_RECORD,
         cove_progress(progress) -> COVE_RECORD,
         wheel_progress(progress) -> WHEEL_RECORD,
@@ -788,7 +793,8 @@ const SWITCHBACK_RECORD: u64 = 538;
 const WHEEL_RECORD: u64 = 548;
 const COVE_RECORD: u64 = 552;
 const SHIP_RECORD: u64 = 562;
-const ADVENTURE_CAPACITY: u64 = SHIP_RECORD + INN_HEXUS + LIONESS_HEADER;
+const DOCK_RECORD: u64 = 566;
+const ADVENTURE_CAPACITY: u64 = DOCK_RECORD + INN_HEXUS + LIONESS_HEADER;
 const PARTY_CAPACITY: u64 = ADVENTURE_CAPACITY + SMITHING_HEADER + EQUIPMENT_HEADER + PARTY_HEADER;
 const DECK_PREFIX: u64 = 6;
 public const SAVE_CAPACITY: u64 = PARTY_CAPACITY + DECK_PREFIX + 2 * |card_list|::MAX_CARDS;
@@ -1421,7 +1427,7 @@ machine inn_size(
         offset > 0 && offset <= INN_HEXUS && bytes.length >= offset + 4 -> {
             let size: u64 = record_size(@bytes[offset..offset + 4]);
             transition {
-                size >= 134 && size <= SHIP_RECORD -> size + offset,
+                size >= 134 && size <= DOCK_RECORD -> size + offset,
                 _ -> 0
             }
         },
@@ -1660,7 +1666,7 @@ machine encode_profile(
     bytes[7] = 255 - bytes[5];
     // SQPC adds the current town room (zero outside town) and TalkToQueen.
     transition {
-        (cove_progress(progress) && !valid_charter(mines_map(progress.zone), progress.charter_return)) || !|ore|::valid_earlier(progress.earlier_cart_loot) || !|ore|::valid(progress.cart_loot) || !valid_gallery_rewards(progress.raka_pocket, progress.pirate_puzzle) || !valid_track(mines_map(progress.zone), progress.ruins_layer, track_flags(progress), depth_flags(progress), progress.warrior_puzzle) || (progress.mine_open && !progress.lever_repaired) || (interior && !progress.elriel_rescued) || (progress.dawn_pocket != 0 && !|dm_pocket|::valid(progress.dawn_pocket)) -> {
+        !valid_dock_progress(progress) || !|ore|::valid_earlier(progress.earlier_cart_loot) || !|ore|::valid(progress.cart_loot) || !valid_gallery_rewards(progress.raka_pocket, progress.pirate_puzzle) || !valid_track(mines_map(progress.zone), progress.ruins_layer, track_flags(progress), depth_flags(progress), progress.warrior_puzzle) || (progress.mine_open && !progress.lever_repaired) || (interior && !progress.elriel_rescued) || (progress.dawn_pocket != 0 && !|dm_pocket|::valid(progress.dawn_pocket)) -> {
             write_tag(bytes, "----");
             transition {
                 _ -> 0
@@ -2175,6 +2181,7 @@ machine landing_record(
     landing_fields(progress, bytes, size);
     let tag: @[u8] = match size {
         496 -> "SQIT",
+        566 -> "SQJB",
         562 -> "SQJA",
         552 -> "SQIZ",
         548 -> "SQIY",
@@ -2535,6 +2542,7 @@ public machine record_size(
         tag == "SQH2" -> 82,
         tag == "SQIO" -> SHAMAN_RECORD,
         tag == "SQIT" -> TRACK_RECORD,
+        tag == "SQJB" -> DOCK_RECORD,
         tag == "SQJA" -> SHIP_RECORD,
         tag == "SQIZ" -> COVE_RECORD,
         tag == "SQIY" -> WHEEL_RECORD,
@@ -2959,7 +2967,16 @@ machine write_pyramid(
         },
         false -> {}
     };
-    match size == SHIP_RECORD && bytes.length >= SHIP_RECORD {
+    match size == DOCK_RECORD && bytes.length >= DOCK_RECORD {
+        true -> {
+            bytes[562] = progress.dock_loot;
+            bytes[563] = 255 - bytes[562];
+            bytes[564] = dock_flags(progress);
+            bytes[565] = 255 - bytes[564];
+        },
+        false -> {}
+    };
+    match size >= SHIP_RECORD && bytes.length >= SHIP_RECORD {
         true -> {
             bytes[552] = match progress.zebra {
                 true -> 1,
@@ -4077,6 +4094,57 @@ const CHARTER_DECK: u8 = 22;
 const CHARTER_FOREST: u8 = 23;
 const CHARTER_HULL: u8 = 24;
 const CHARTER_CAPTAIN: u8 = 25;
+const MINES_DOCKS: u8 = 26;
+const DOCK_COAL: u8 = 3;
+const CONSOLE_REPAIRED: u8 = 4;
+const POWER_RESTORED: u8 = 8;
+
+machine dock_progress(
+    progress: Slot
+) -> bool {
+    progress.zone == |sea|::MINES_3_8 || progress.charter_return as u64 == |sea|::MINES_3_8 || progress.dock_loot != 0 || progress.dock_coal != 0
+        || progress.console_repaired || progress.power_restored
+}
+
+machine dock_flags(
+    progress: Slot
+) -> u8 {
+    progress.dock_coal | match progress.console_repaired {
+        true -> CONSOLE_REPAIRED,
+        false -> 0
+    } | match progress.power_restored {
+        true -> POWER_RESTORED,
+        false -> 0
+    }
+}
+
+machine valid_power(
+    gecky: bool,
+    repaired: bool,
+    restored: bool
+) -> bool {
+    (!repaired || gecky) && (!restored || repaired)
+}
+
+machine valid_dock_progress(
+    progress: Slot
+) -> bool {
+    progress.dock_coal <= DOCK_COAL && valid_power(progress.gecky, progress.console_repaired, progress.power_restored) && (!cove_progress(progress)
+        || valid_charter(mines_map(progress.zone), progress.charter_return, dock_progress(progress), progress.cove_loot != 0 || ship_progress(progress)))
+}
+
+machine dock_record(
+    bytes: @[u8],
+    active: u8
+) -> bool {
+    bytes.length == DOCK_RECORD && @bytes[0..4] == "SQJB" && active <= MINES_DOCKS && bytes[563] == 255 - bytes[562] && bytes[565] == 255 - bytes[564]
+        && bytes[564] <= (DOCK_COAL | CONSOLE_REPAIRED | POWER_RESTORED) && valid_power(
+        saved_byte(bytes, 486, DAWN_RECORD) == 1,
+        (bytes[564] & CONSOLE_REPAIRED) != 0,
+        (bytes[564] & POWER_RESTORED) != 0
+    ) && (active == MINES_DOCKS || bytes[548] as u64 == |sea|::MINES_3_8 || bytes[562] != 0 || bytes[564] != 0)
+}
+
 machine ship_progress(
     progress: Slot
 ) -> bool {
@@ -4094,23 +4162,30 @@ machine ship_record(
     bytes: @[u8],
     active: u8
 ) -> bool {
-    bytes.length == SHIP_RECORD && @bytes[0..4] == "SQJA" && active <= CHARTER_CAPTAIN && bytes[552] <= 1 && bytes[553] == 255 - bytes[552] && bytes[555] == 255 - bytes[554]
-        && complete_roll(@bytes[556..562]) && (active >= CHARTER_HULL || bytes[552] != 0 || krampus_rewards(bytes) != 0)
+    bytes.length >= SHIP_RECORD && ((bytes.length == SHIP_RECORD && @bytes[0..4] == "SQJA" && active <= CHARTER_CAPTAIN && (active >= CHARTER_HULL
+        || bytes[552] != 0 || krampus_rewards(bytes) != 0)) || dock_record(bytes, active)) && bytes[552] <= 1 && bytes[553] == 255 - bytes[552]
+        && bytes[555] == 255 - bytes[554] && complete_roll(@bytes[556..562])
 }
 
 machine cove_progress(
     progress: Slot
 ) -> bool {
-    ship_progress(progress) || progress.zone == |sea|::MINES_3_7 || |sea_zones|::charter_deck(progress.zone) || progress.charter_return != 0 || progress.cove_loot != 0
+    dock_progress(progress) || ship_progress(progress) || progress.zone == |sea|::MINES_3_7 || |sea_zones|::charter_deck(progress.zone) || progress.charter_return != 0
+        || progress.cove_loot != 0
 }
 machine valid_charter(
     active: u8,
-    port: u8
+    port: u8,
+    docks: bool,
+    discovered: bool
 ) -> bool {
     transition {
+        // The town entrance is usable before the player discovers a charter port.
+        port == 0 -> docks && !discovered && (active < MINES_COVE || active == MINES_DOCKS),
+        active == MINES_DOCKS -> docks && port as u64 == |sea|::MINES_3_8,
         active == MINES_COVE -> port as u64 == |sea|::MINES_3_7,
         active == CHARTER_FOREST -> port as u64 == |sea|::ELBRIDGE,
-        _ -> active <= CHARTER_CAPTAIN && (port as u64 == |sea|::MINES_3_7 || port as u64 == |sea|::ELBRIDGE)
+        _ -> active <= CHARTER_CAPTAIN && (port as u64 == |sea|::MINES_3_7 || port as u64 == |sea|::ELBRIDGE || (docks && port as u64 == |sea|::MINES_3_8))
     }
 }
 machine cove_record(
@@ -4118,7 +4193,12 @@ machine cove_record(
     active: u8
 ) -> bool {
     bytes.length >= COVE_RECORD && ((bytes.length == COVE_RECORD && @bytes[0..4] == "SQIZ" && active <= CHARTER_FOREST) || ship_record(bytes, active))
-        && valid_charter(active, bytes[548]) && bytes[549] == 255 - bytes[548] && bytes[551] == 255 - bytes[550]
+        && valid_charter(
+        active,
+        bytes[548],
+        bytes.length >= DOCK_RECORD,
+        bytes[550] != 0 || saved_byte(bytes, 552, SHIP_RECORD) != 0 || krampus_rewards(bytes) != 0
+    ) && bytes[549] == 255 - bytes[548] && bytes[551] == 255 - bytes[550]
 }
 
 machine wheel_progress(
@@ -4501,10 +4581,14 @@ machine branch_record(
             transition {
                 _ ->
                     shelf_record(bytes, active) && (active < MINES_PURPLE || active == MINES_FORGE || active == MINES_DRAMMOL || active == MINES_MAYAN
-                        || active == MINES_TRACK || active == MINES_COVE || (bytes[208] & PYRAMID_LAYER_MASK) == 0) && (bytes.length >= 472 || active >= MINES_BLUE
-                        || bytes[444] != 0 || bytes[446] != 0 || |forest_duel|::played(|dm_duel|::decode(@bytes[448..462])) || chest != 0 || bytes[468] != 0)
-                        && bytes[446] <= 1 && bytes[445] == 255 - bytes[444] && bytes[447] == 255 - bytes[446] && |dm_duel|::intact(@bytes[448..462])
-                        && complete_roll(@bytes[462..468]) && bytes[469] == 255 - bytes[468] && valid_branch_rewards(bytes[444], chest, bytes[468])
+                        || active == MINES_TRACK || active == MINES_COVE || active == MINES_DOCKS || (bytes[208] & PYRAMID_LAYER_MASK) == 0) && (bytes.length >= 472
+                        || active >= MINES_BLUE || bytes[444] != 0 || bytes[446] != 0 || |forest_duel|::played(|dm_duel|::decode(@bytes[448..462]))
+                        || chest != 0 || bytes[468] != 0) && bytes[446] <= 1 && bytes[445] == 255 - bytes[444] && bytes[447] == 255 - bytes[446]
+                        && |dm_duel|::intact(@bytes[448..462]) && complete_roll(@bytes[462..468]) && bytes[469] == 255 - bytes[468] && valid_branch_rewards(
+                        bytes[444],
+                        chest,
+                        bytes[468]
+                    )
             }
         },
         _ -> false
@@ -4563,7 +4647,7 @@ machine depth_location(
         active == MINES_TUNNEL || active == MINES_WHEEL || active == CHARTER_DECK || active == CHARTER_FOREST || active == CHARTER_HULL || active == CHARTER_CAPTAIN ->
             layer == 0 && !upper && !ridge,
         active == MINES_GALLERY || active == MINES_SWITCHBACK -> layer == 0 && !ridge,
-        active == MINES_MAYAN || active == MINES_COVE -> layer <= 1 && !upper && !ridge,
+        active == MINES_MAYAN || active == MINES_COVE || active == MINES_DOCKS -> layer <= 1 && !upper && !ridge,
         active == MINES_TRACK -> layer <= 1 && !ridge,
         active == MINES_SHAFT -> layer == 0 && (!ridge || upper),
         active == MINES_DRAMMOL -> !ridge && (!upper || layer == 1 || layer == 2),
@@ -4632,6 +4716,7 @@ machine mines_map(
         |sea|::MINES_2_5 -> MINES_FORGE,
         |sea|::MINES_1_1_A -> SHAMAN_ROOM,
         |sea|::MINES_3_2 -> MINES_TUNNEL,
+        |sea|::MINES_3_8 -> MINES_DOCKS,
         |sea|::MINES_3_7 -> MINES_COVE,
         |sea|::CHARTER_HULL -> CHARTER_HULL,
         |sea|::CHARTER_CAPTAIN -> CHARTER_CAPTAIN,
@@ -5443,7 +5528,7 @@ machine valid_repair(
                     transition {
                         bytes.length == 176 -> (@bytes[0..4] == "SQHQ" && (bytes[172] != 0 || bytes[174] != 0)),
                         bytes.length == 178 -> (@bytes[0..4] == "SQHR" && valid_gorgon(bytes)),
-                        bytes.length == 202 || bytes.length == 208 || bytes.length == 210 || bytes.length == 216 || bytes.length == 224 || bytes.length == 226 || bytes.length == 234 || bytes.length == 236 || bytes.length == 238 || bytes.length == 240 || bytes.length == 242 || bytes.length == 244 || bytes.length == 246 || bytes.length == 254 || bytes.length == 264 || bytes.length == 276 || bytes.length == 286 || bytes.length == 296 || bytes.length == 300 || bytes.length == 316 || bytes.length == 320 || bytes.length == 336 || bytes.length == 362 || bytes.length == 378 || bytes.length == 408 || bytes.length == 444 || bytes.length == 470 || bytes.length == 472 || bytes.length == 474 || bytes.length == 476 || bytes.length == SHAMAN_RECORD || bytes.length == DAWN_RECORD || bytes.length == SHAFT_RECORD || bytes.length == TRACK_RECORD || bytes.length == TUNNEL_RECORD || bytes.length == GALLERY_RECORD || bytes.length == NECROMANCER_RECORD || bytes.length == SWITCHBACK_RECORD || bytes.length == WHEEL_RECORD || bytes.length == COVE_RECORD || bytes.length == SHIP_RECORD ->
+                        bytes.length == 202 || bytes.length == 208 || bytes.length == 210 || bytes.length == 216 || bytes.length == 224 || bytes.length == 226 || bytes.length == 234 || bytes.length == 236 || bytes.length == 238 || bytes.length == 240 || bytes.length == 242 || bytes.length == 244 || bytes.length == 246 || bytes.length == 254 || bytes.length == 264 || bytes.length == 276 || bytes.length == 286 || bytes.length == 296 || bytes.length == 300 || bytes.length == 316 || bytes.length == 320 || bytes.length == 336 || bytes.length == 362 || bytes.length == 378 || bytes.length == 408 || bytes.length == 444 || bytes.length == 470 || bytes.length == 472 || bytes.length == 474 || bytes.length == 476 || bytes.length == SHAMAN_RECORD || bytes.length == DAWN_RECORD || bytes.length == SHAFT_RECORD || bytes.length == TRACK_RECORD || bytes.length == TUNNEL_RECORD || bytes.length == GALLERY_RECORD || bytes.length == NECROMANCER_RECORD || bytes.length == SWITCHBACK_RECORD || bytes.length == WHEEL_RECORD || bytes.length == COVE_RECORD || bytes.length == SHIP_RECORD || bytes.length == DOCK_RECORD ->
                             (((bytes.length == 202 && @bytes[0..4] == "SQHU") || (bytes.length >= 208 && ((bytes.length == 208 && @bytes[0..4] == "SQHV"
                                 && tiger_man_rewards(bytes) != 0) || (bytes.length >= 210 && valid_pyramid(bytes))) && bytes[205] == 255 - bytes[202]
                                 && bytes[206] == 255 - bytes[203] && bytes[207] == 255 - bytes[204])) && valid_gorgon(bytes) && bytes[179] == 255 - bytes[178]
@@ -5908,6 +5993,7 @@ machine decode_profile(
                 sailing && room == PYRAMID_ROOM && mines_active(bytes) == MINES_FORGE -> |sea|::MINES_2_5,
                 sailing && room == PYRAMID_ROOM && mines_active(bytes) == SHAMAN_ROOM -> |sea|::MINES_1_1_A,
                 sailing && room == PYRAMID_ROOM && mines_active(bytes) == MINES_TUNNEL -> |sea|::MINES_3_2,
+                sailing && room == PYRAMID_ROOM && mines_active(bytes) == MINES_DOCKS -> |sea|::MINES_3_8,
                 sailing && room == PYRAMID_ROOM && mines_active(bytes) == MINES_COVE -> |sea|::MINES_3_7,
                 sailing && room == PYRAMID_ROOM && mines_active(bytes) == CHARTER_HULL -> |sea|::CHARTER_HULL,
                 sailing && room == PYRAMID_ROOM && mines_active(bytes) == CHARTER_CAPTAIN -> |sea|::CHARTER_CAPTAIN,
@@ -6139,6 +6225,10 @@ machine decode_profile(
                         krampus_prior_clears: saved_byte(bytes, 554, SHIP_RECORD),
                         charter_return: saved_byte(bytes, 548, COVE_RECORD),
                         cove_loot: saved_byte(bytes, 550, COVE_RECORD),
+                        dock_loot: saved_byte(bytes, 562, DOCK_RECORD),
+                        dock_coal: saved_byte(bytes, 564, DOCK_RECORD) & DOCK_COAL,
+                        console_repaired: (saved_byte(bytes, 564, DOCK_RECORD) & CONSOLE_REPAIRED) != 0,
+                        power_restored: (saved_byte(bytes, 564, DOCK_RECORD) & POWER_RESTORED) != 0,
                         wheel_stone: saved_byte(bytes, 538, WHEEL_RECORD) == 1,
                         earlier_cart_loot: earlier_cart_loot(bytes),
                         switchback_stone: (saved_byte(bytes, 526, SWITCHBACK_RECORD) & SWITCHBACK_STONE) != 0,
@@ -6527,6 +6617,10 @@ machine decode_profile(
                         krampus_prior_clears: 0,
                         charter_return: 0,
                         cove_loot: 0,
+                        dock_loot: 0,
+                        dock_coal: 0,
+                        console_repaired: false,
+                        power_restored: false,
                         wheel_stone: false,
                         earlier_cart_loot: |ore|::Rewards { shaft: 0, track: 0, mayan: 0, gallery: 0 },
                         switchback_stone: false,
@@ -6811,6 +6905,10 @@ machine decode_profile(
                 krampus_prior_clears: 0,
                 charter_return: 0,
                 cove_loot: 0,
+                dock_loot: 0,
+                dock_coal: 0,
+                console_repaired: false,
+                power_restored: false,
                 wheel_stone: false,
                 earlier_cart_loot: |ore|::Rewards { shaft: 0, track: 0, mayan: 0, gallery: 0 },
                 switchback_stone: false,

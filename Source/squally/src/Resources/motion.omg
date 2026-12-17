@@ -508,6 +508,26 @@ machine pixels(
     }
 }
 
+public machine entity_span(
+    src: @[u8],
+    start: u64,
+    end: u64,
+    name: @[u8]
+) -> |xml|::Span
+    terminates?
+{
+    let node: |xml|::Span = |xml|::tag(src, start, end, "<entity ");
+    transition {
+        name.length == 0 -> |xml|::Span { start: 0, end: end },
+        node.start == end -> node,
+        |xml|::equals(src, |xml|::attr(src, node, " name=\""), name) -> |xml|::Span {
+                start: node.end,
+                end: |xml|::find(src, node.end, end, "</entity>")
+            },
+        _ -> entity_span(src, node.end, end, name)
+    }
+}
+
 machine find_animation(
     src: @[u8],
     start: u64,
@@ -589,6 +609,7 @@ public data AnimationProfile [copy] {
     case Horse;
     case Ram;
     case MineWinch;
+    case Computer;
     case Lever;
     case Squally;
     case TrainingDummy;
@@ -618,9 +639,10 @@ machine configure(
     scratch.hero = profile in AnimationProfile::Squally;
     scratch.mummy_priest = path == "Entities/Enemies/UnderflowRuins/MummyPriest/";
     // Project the distant airship at quarter scale.
-    scratch.scale = match path == "Objects/Transportation/Airship1/" || path == "Objects/Transportation/Airship2/" {
-        true -> 0.25,
-        false -> 1.0
+    scratch.scale = match {
+        profile in AnimationProfile::Computer -> 0.35,
+        path == "Objects/Transportation/Airship1/" || path == "Objects/Transportation/Airship2/" -> 0.25,
+        _ -> 1.0
     };
 }
 
@@ -636,6 +658,7 @@ machine clip_count(
         AnimationProfile::Horse -> 2,
         AnimationProfile::Ram -> 2,
         AnimationProfile::MineWinch -> 2,
+        AnimationProfile::Computer -> 2,
         AnimationProfile::Lever -> 3,
         AnimationProfile::Squally -> 8,
         AnimationProfile::TrainingDummy -> 4,
@@ -730,6 +753,7 @@ machine clip_name(
                 _ -> "ThrowItem"
             },
         AnimationProfile::MineWinch -> "Idle",
+        AnimationProfile::Computer -> "on",
         AnimationProfile::Lever ->
             match index {
                 1 -> "PullBack",
@@ -964,6 +988,64 @@ machine store_poses(
     }
 }
 
+// Computer timelines keep a fixed draw order and swap image files for
+// screen and light states. Store each file once, including repeated bulbs.
+machine store_image_key(
+    scratch: @mutable Scratch,
+    rig: @mutable |animation|::Rig,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32],
+    canvas: @mutable |d|::Canvas,
+    directory: u64,
+    frame: u64,
+    index: u64
+) -> bool
+    reaches |d|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+    requires frame < 128
+{
+    transition {
+        index == scratch.count && index > 0 && (rig.count == 0 || rig.count == index) -> {
+            rig.count = index;
+            transition {
+                _ -> true
+            }
+        },
+        index < scratch.count && index < 48 && scratch.parts[index].file < 128 -> {
+            let file: u64 = scratch.parts[index].file;
+            let shared: u64 = locate(scratch, file, 0, 0);
+            let image: u64 = match shared < 48 {
+                true -> shared,
+                false -> scratch.total
+            };
+            transition image < 48 {
+                true -> {
+                    match shared == 48 {
+                        true -> {
+                            rig.sprites[image] = match image_path(scratch, canvas, directory, file) {
+                                true -> upload_part(canvas, arena, pool, scratch.flipped),
+                                false -> |sprites|::SpriteHandle { index: 0 }
+                            };
+                            scratch.base[image] = file;
+                            scratch.total = image + 1;
+                        },
+                        false -> {}
+                    };
+                    rig.equipment[index] = false;
+                    rig.keys[frame].order[index] = image as u8;
+                    rig.keys[frame].parts[index] = project_pose(scratch.parts[index].pose, scratch.scale, scratch.flipped);
+                    transition {
+                        rig.sprites[image].index > 0 -> store_image_key(scratch, rig, arena, pool, canvas, directory, frame, index + 1),
+                        _ -> false
+                    }
+                },
+                false -> false
+            }
+        },
+        _ -> false
+    }
+}
+
 machine load_frames(
     scratch: @mutable Scratch,
     rig: @mutable |animation|::Rig,
@@ -1001,13 +1083,13 @@ machine load_frames(
             let time: u64 = |xml|::integer(@scratch.source[..], key, " time=\"", 0);
             let stop: u64 = |xml|::find(@scratch.source[..], key.end, end, "</key>");
             scratch.count = 0;
-            transition stop < end && ((first && time == 0) || (!first && time > previous)) && collect(scratch, key.end, stop, 0, 0) && (scratch.total > 0
-                    || load_parts(scratch, rig, arena, pool, canvas, directory)) && scratch.count > 0 && scratch.count <= scratch.total && store_poses(
-                    scratch,
-                    rig,
-                    frame,
-                    0,
-                    0
+            transition stop < end && ((first && time == 0) || (!first && time > previous)) && collect(scratch, key.end, stop, 0, 0) && (
+                    match rig.frame_images {
+                        true -> store_image_key(scratch, rig, arena, pool, canvas, directory, frame, 0),
+                        false ->
+                            (scratch.total > 0 || load_parts(scratch, rig, arena, pool, canvas, directory)) && scratch.count > 0 && scratch.count <= scratch.total
+                                && store_poses(scratch, rig, frame, 0, 0)
+                    }
                 ) {
                 true -> {
                     rig.keys[frame].time = |floats|::F32::from_u64(time);
@@ -1058,6 +1140,7 @@ machine load_clips(
     pool: @mutable [u32],
     canvas: @mutable |d|::Canvas,
     directory: u64,
+    start: u64,
     length: u64,
     profile: AnimationProfile,
     name: @[u8]
@@ -1066,7 +1149,7 @@ machine load_clips(
     terminates?
 {
     let clip_index: u64 = rig.clip_count;
-    let node: |xml|::Span = find_animation(@scratch.source[..], 0, length, name);
+    let node: |xml|::Span = find_animation(@scratch.source[..], start, length, name);
     let end: u64 = |xml|::find(@scratch.source[..], node.end, length, "</animation>");
     let mainline_end: u64 = |xml|::find(@scratch.source[..], node.end, end, "</mainline>");
     let duration: u64 = |xml|::integer(@scratch.source[..], node, " length=\"", 65536);
@@ -1077,7 +1160,7 @@ machine load_clips(
             transition {
                 !load_frames(scratch, rig, arena, pool, canvas, directory, clip_index, node.end, mainline_end, duration, 0) -> false,
                 next == clip_count(profile) -> true,
-                _ -> load_clips(scratch, rig, arena, pool, canvas, directory, length, profile, clip_name(profile, next))
+                _ -> load_clips(scratch, rig, arena, pool, canvas, directory, start, length, profile, clip_name(profile, next))
             }
         },
         false -> false
@@ -1098,9 +1181,30 @@ public machine load(
     reaches |d|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
     terminates?
 {
+    transition {
+        _ -> load_entity(scratch, rig, arena, pool, canvas, path, profile, initial_clip, flipped, "")
+    }
+}
+
+public machine load_entity(
+    scratch: @mutable Scratch,
+    rig: @mutable |animation|::Rig,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32],
+    canvas: @mutable |d|::Canvas,
+    path: @[u8],
+    profile: AnimationProfile,
+    initial_clip: @[u8],
+    flipped: bool,
+    entity: @[u8]
+) -> bool
+    reaches |d|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
     let base: u64 = canvas.prefix;
     configure(scratch, path, profile, flipped);
     rig.count = 0;
+    rig.frame_images = profile in AnimationProfile::Computer;
     rig.mainhand = |sprites|::SpriteHandle { index: 0 };
     rig.hand_socket.part = 0;
     rig.hat_socket.part = 0;
@@ -1114,10 +1218,14 @@ public machine load(
             let directory: u64 = base + path.length;
             let length: u64 = read(scratch, canvas, directory);
             let end: u64 = |xml|::find(@scratch.source[..], 0, length, "<entity ");
+            let span: |xml|::Span = entity_span(@scratch.source[..], 0, length, entity);
             transition {
                 _ ->
-                    (end < length && index_files(@mutable scratch.catalog, @scratch.source[..], end) && (!(profile in AnimationProfile::Gull)
-                        || gull_parts(scratch, rig, arena, pool, canvas, directory, length)) && (path != "Entities/Enemies/DataMines/TikiGolem/"
+                    (end < length && span.start < span.end && (entity.length == 0 || span.end < length) && index_files(
+                        @mutable scratch.catalog,
+                        @scratch.source[..],
+                        end
+                    ) && (!(profile in AnimationProfile::Gull) || gull_parts(scratch, rig, arena, pool, canvas, directory, length)) && (path != "Entities/Enemies/DataMines/TikiGolem/"
                         || (tiki_parts(scratch, 0) && load_parts(scratch, rig, arena, pool, canvas, directory))) && load_clips(
                         scratch,
                         rig,
@@ -1125,7 +1233,8 @@ public machine load(
                         pool,
                         canvas,
                         directory,
-                        length,
+                        span.start,
+                        span.end,
                         profile,
                         initial_clip
                     ))
