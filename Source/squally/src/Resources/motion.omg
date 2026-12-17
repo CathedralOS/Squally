@@ -32,22 +32,23 @@ data Part [copy] {
 
 // All references are indices or spans into this import's SCML buffer.
 // Keep one pose live while filling each rig key.
+public const FILE_CAPACITY: u64 = 256;
 public data Catalog {
-    files: [|xml|::Span; 128];
+    files: [|xml|::Span; FILE_CAPACITY];
     ends: [u64; 128];
     folders: u64;
     count: u64;
 }
 
 public data Scratch {
-    source: [u8; 1048576];
+    source: [u8; 2097152];
     catalog: Catalog;
     tracks: [Track; 128];
     track_count: u64;
     bones: [Transform; 64];
-    parts: [Part; 48];
+    parts: [Part; |animation|::PART_CAPACITY];
     count: u64;
-    base: [u64; 48];
+    base: [u64; |animation|::PART_CAPACITY];
     total: u64;
     hero: bool;
     mummy_priest: bool;
@@ -229,18 +230,18 @@ public machine file_index(
     folder: u64,
     id: u64
 ) -> u64 {
-    transition folder < c.folders && folder < 128 && id < 128 {
+    transition folder < c.folders && folder < 128 && id < FILE_CAPACITY {
         true -> {
             let base: u64 = match folder > 0 {
                 true -> c.ends[folder - 1],
                 false -> 0
             };
-            transition base <= 128 && base + id < c.ends[folder] {
+            transition base <= FILE_CAPACITY && base + id < c.ends[folder] && base + id < FILE_CAPACITY {
                 true -> (base + id),
-                false -> 128
+                false -> FILE_CAPACITY
             }
         },
-        false -> 128
+        false -> FILE_CAPACITY
     }
 }
 
@@ -263,7 +264,7 @@ machine files(
                 _ -> true
             }
         },
-        i < 128 && node.start < end && |xml|::integer(src, node, " id=\"", 128) == i - base -> {
+        i < FILE_CAPACITY && node.start < end && |xml|::integer(src, node, " id=\"", FILE_CAPACITY) == i - base -> {
             s.files[i] = node;
             transition {
                 _ -> files(s, src, node.end, end, base, i + 1)
@@ -334,7 +335,7 @@ machine collect(
     terminates?
 {
     let node: |xml|::Span = |xml|::tag(@s.source[..], start, end, "_ref ");
-    let bone: bool = node.start >= 5 && node.start <= 1048576 && @s.source[node.start - 5..node.start] == "<bone";
+    let bone: bool = node.start >= 5 && node.start <= 2097152 && @s.source[node.start - 5..node.start] == "<bone";
     let index: u64 = |xml|::integer(@s.source[..], node, " timeline=\"", 128);
     let parent: u64 = |xml|::integer(@s.source[..], node, " parent=\"", 128);
     let frame: u64 = |xml|::integer(@s.source[..], node, " key=\"", 65536);
@@ -408,14 +409,14 @@ machine add_part(
     let mainhand: bool = |xml|::equals(@s.source[..], hand, "mainhand");
     let hat: bool = s.hero && |xml|::equals(@s.source[..], hand, "hat");
     let socket: bool = s.hero && (mainhand || hat);
-    transition index < 128 && index < s.catalog.count {
+    transition index < FILE_CAPACITY && index < s.catalog.count {
         true -> {
             let file: |xml|::Span = s.catalog.files[index];
             let name: |xml|::Span = |xml|::attr(@s.source[..], file, " name=\"");
             let n: u64 = s.count;
             transition {
                 !socket && |xml|::find(@s.source[..], name.start, name.end, "PLACEHOLDER") < name.end -> true,
-                n < 48 && name.start < name.end -> {
+                n < |animation|::PART_CAPACITY && name.start < name.end -> {
                     // Replacement sprites are centered at playback using their
                     // own dimensions. Keep the authored origin for both slots.
                     s.parts[n].file = index;
@@ -462,10 +463,10 @@ machine locate(
     terminates?
 {
     transition {
-        i >= s.total -> 48,
-        i < 48 && s.base[i] == file && (seen & (1 << i)) == 0 -> i,
-        i < 48 -> locate(s, file, seen, i + 1),
-        _ -> 48
+        i >= s.total -> |animation|::PART_CAPACITY,
+        i < |animation|::PART_CAPACITY && s.base[i] == file && (seen & (1 << i)) == 0 -> i,
+        i < |animation|::PART_CAPACITY -> locate(s, file, seen, i + 1),
+        _ -> |animation|::PART_CAPACITY
     }
 }
 
@@ -557,9 +558,9 @@ machine read(
         false -> 18446744073709551615
     };
     mutable count: u32;
-    let ok: bool = file != 18446744073709551615 && |d|::Native::ReadFile(file, @mutable s.source, 1048576, @mutable count, 0) == 1;
+    let ok: bool = file != 18446744073709551615 && |d|::Native::ReadAnimations(file, @mutable s.source, 2097152, @mutable count, 0) == 1;
     let closed: bool = file != 18446744073709551615 && |d|::Native::CloseHandle(file) == 1;
-    transition ok && closed && count < 1048576 {
+    transition ok && closed && count < 2097152 {
         true -> count as u64,
         false -> 0
     }
@@ -573,14 +574,14 @@ public machine part_index(
     terminates?
 {
     transition {
-        i < 48 && i < s.total && s.base[i] < 128 -> {
+        i < |animation|::PART_CAPACITY && i < s.total && s.base[i] < FILE_CAPACITY -> {
             let file: |xml|::Span = s.catalog.files[s.base[i]];
             transition {
                 |xml|::equals(@s.source[..], |xml|::attr(@s.source[..], file, " name=\""), name) -> i,
                 _ -> part_index(s, name, i + 1)
             }
         },
-        _ -> 48
+        _ -> |animation|::PART_CAPACITY
     }
 }
 
@@ -591,11 +592,11 @@ machine image_path(
     file: u64
 ) -> bool
     terminates?
-    requires file < 128
+    requires file < FILE_CAPACITY
 {
     let name: |xml|::Span = |xml|::attr(@s.source[..], s.catalog.files[file], " name=\"");
     transition {
-        name.start < name.end && name.end <= 1048576 -> |d|::append(@mutable c.root, dir, @s.source[name.start..name.end], 0),
+        name.start < name.end && name.end <= 2097152 -> |d|::append(@mutable c.root, dir, @s.source[name.start..name.end], 0),
         _ -> false
     }
 }
@@ -610,6 +611,8 @@ public data AnimationProfile [copy] {
     case Ram;
     case MineWinch;
     case Computer;
+    case Locomotive;
+    case TrainCar;
     case Lever;
     case Squally;
     case TrainingDummy;
@@ -659,6 +662,8 @@ machine clip_count(
         AnimationProfile::Ram -> 2,
         AnimationProfile::MineWinch -> 2,
         AnimationProfile::Computer -> 2,
+        AnimationProfile::Locomotive -> 2,
+        AnimationProfile::TrainCar -> 2,
         AnimationProfile::Lever -> 3,
         AnimationProfile::Squally -> 8,
         AnimationProfile::TrainingDummy -> 4,
@@ -754,6 +759,16 @@ machine clip_name(
             },
         AnimationProfile::MineWinch -> "Idle",
         AnimationProfile::Computer -> "on",
+        AnimationProfile::Locomotive ->
+            match index {
+                0 -> "Idle_On",
+                _ -> "Moving_On"
+            },
+        AnimationProfile::TrainCar ->
+            match index {
+                0 -> "Idle",
+                _ -> "Moving"
+            },
         AnimationProfile::Lever ->
             match index {
                 1 -> "PullBack",
@@ -863,14 +878,14 @@ machine load_parts(
                 _ -> (index > 0)
             }
         },
-        index < 48 && scratch.parts[index].file < 128 -> {
+        index < |animation|::PART_CAPACITY && scratch.parts[index].file < FILE_CAPACITY -> {
             let part: Part = scratch.parts[index];
             let file: u64 = scratch.parts[index].file;
             let shared: u64 = locate(scratch, file, 0, 0);
             let replaceable: bool = scratch.hero && (part.mainhand || part.hat);
             let sprite: |sprites|::SpriteHandle = match {
                 replaceable -> |sprites|::SpriteHandle { index: 0 },
-                shared < 48 && !rig.equipment[shared] -> rig.sprites[shared],
+                shared < |animation|::PART_CAPACITY && !rig.equipment[shared] -> rig.sprites[shared],
                 image_path(scratch, canvas, directory, file) -> upload_part(canvas, arena, pool, scratch.flipped),
                 _ -> |sprites|::SpriteHandle { index: 0 }
             };
@@ -944,8 +959,8 @@ machine hide_unused(
 {
     transition {
         index == rig.count -> true,
-        source < 48 && (seen & (1 << source)) != 0 -> hide_unused(rig, frame, index, seen, source + 1),
-        source < 48 && source < rig.count && index < 48 -> {
+        source < |animation|::PART_CAPACITY && (seen & (1 << source)) != 0 -> hide_unused(rig, frame, index, seen, source + 1),
+        source < |animation|::PART_CAPACITY && source < rig.count && index < |animation|::PART_CAPACITY -> {
             rig.keys[frame].order[index] = source as u8;
             mutable hidden: |animation|::Pose;
             rig.keys[frame].parts[source] = hidden;
@@ -970,15 +985,16 @@ machine store_poses(
     transition {
         index == scratch.total -> true,
         index == scratch.count -> hide_unused(rig, frame, index, seen, 0),
-        index < 48 -> {
+        index < |animation|::PART_CAPACITY -> {
             let part: Part = scratch.parts[index];
             let source: u64 = locate(scratch, part.file, seen, 0);
-            transition source < 48 && scratch.base[source] == part.file && (seen & (1 << source)) == 0 && part.pose.alpha >= 0.0 && part.pose.alpha <= 1.0 {
+            transition source < |animation|::PART_CAPACITY && scratch.base[source] == part.file && (seen & (1 << source)) == 0 && part.pose.alpha >= 0.0
+                    && part.pose.alpha <= 1.0 {
                 true -> {
-                    rig.keys[frame].order[index] = (source % 48) as u8;
+                    rig.keys[frame].order[index] = (source % |animation|::PART_CAPACITY) as u8;
                     rig.keys[frame].parts[source] = project_pose(part.pose, scratch.scale, scratch.flipped);
                     transition {
-                        _ -> store_poses(scratch, rig, frame, index + 1, seen | (1 << (source % 48)))
+                        _ -> store_poses(scratch, rig, frame, index + 1, seen | (1 << (source % |animation|::PART_CAPACITY)))
                     }
                 },
                 false -> false
@@ -1011,16 +1027,16 @@ machine store_image_key(
                 _ -> true
             }
         },
-        index < scratch.count && index < 48 && scratch.parts[index].file < 128 -> {
+        index < scratch.count && index < |animation|::PART_CAPACITY && scratch.parts[index].file < FILE_CAPACITY -> {
             let file: u64 = scratch.parts[index].file;
             let shared: u64 = locate(scratch, file, 0, 0);
-            let image: u64 = match shared < 48 {
+            let image: u64 = match shared < |animation|::PART_CAPACITY {
                 true -> shared,
                 false -> scratch.total
             };
-            transition image < 48 {
+            transition image < |animation|::PART_CAPACITY {
                 true -> {
-                    match shared == 48 {
+                    match shared == |animation|::PART_CAPACITY {
                         true -> {
                             rig.sprites[image] = match image_path(scratch, canvas, directory, file) {
                                 true -> upload_part(canvas, arena, pool, scratch.flipped),
@@ -1080,7 +1096,12 @@ machine load_frames(
             }
         },
         key.start < end && frame < 128 -> {
-            let time: u64 = |xml|::integer(@scratch.source[..], key, " time=\"", 0);
+            // Several Spriter clips put the first pose one millisecond into the loop.
+            let authored: u64 = |xml|::integer(@scratch.source[..], key, " time=\"", 0);
+            let time: u64 = match first && authored == 1 {
+                true -> 0,
+                false -> authored
+            };
             let stop: u64 = |xml|::find(@scratch.source[..], key.end, end, "</key>");
             scratch.count = 0;
             transition stop < end && ((first && time == 0) || (!first && time > previous)) && collect(scratch, key.end, stop, 0, 0) && (
@@ -1105,31 +1126,68 @@ machine load_frames(
     }
 }
 
-// A gull's grounded clips omit both rear flight wings. Index the rig
-// from the first Startled key so normal pose loading can hide missing
-// parts while retaining the authored draw order for aerial clips.
-machine gull_parts(
+machine count_parts(
+    src: @[u8],
+    start: u64,
+    end: u64,
+    count: u64
+) -> u64
+    terminates?
+{
+    let part: |xml|::Span = |xml|::tag(src, start, end, "<object_ref ");
+    transition {
+        part.start < end && count <= |animation|::PART_CAPACITY -> count_parts(src, part.end, end, count + 1),
+        _ -> count
+    }
+}
+
+// The large locomotive gains a third puff of smoke after its initial pose.
+// Reserve the full draw span before storing any frames with hidden parts.
+public machine fullest_key(
+    src: @[u8],
+    start: u64,
+    end: u64,
+    best: |xml|::Span,
+    maximum: u64
+) -> |xml|::Span
+    terminates?
+{
+    let key: |xml|::Span = |xml|::tag(src, start, end, "<key ");
+    let stop: u64 = |xml|::find(src, key.end, end, "</key>");
+    transition stop < end {
+        true -> {
+            let count: u64 = count_parts(src, key.end, stop, 0);
+            transition {
+                count > maximum -> fullest_key(src, stop, end, |xml|::Span { start: key.end, end: stop }, count),
+                _ -> fullest_key(src, stop, end, best, maximum)
+            }
+        },
+        false -> best
+    }
+}
+
+machine reference_parts(
     scratch: @mutable Scratch,
     rig: @mutable |animation|::Rig,
     arena: @mutable |sprites|::SpriteArena,
     pool: @mutable [u32],
     canvas: @mutable |d|::Canvas,
     directory: u64,
-    length: u64
+    span: |xml|::Span,
+    animation_name: @[u8]
 ) -> bool
     reaches |d|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
     terminates?
 {
-    let node: |xml|::Span = find_animation(@scratch.source[..], 0, length, "Startled");
-    let end: u64 = |xml|::find(@scratch.source[..], node.end, length, "</animation>");
+    let node: |xml|::Span = find_animation(@scratch.source[..], span.start, span.end, animation_name);
+    let end: u64 = |xml|::find(@scratch.source[..], node.end, span.end, "</animation>");
     let mainline_end: u64 = |xml|::find(@scratch.source[..], node.end, end, "</mainline>");
-    let key: |xml|::Span = |xml|::tag(@scratch.source[..], node.end, mainline_end, "<key ");
-    let stop: u64 = |xml|::find(@scratch.source[..], key.end, mainline_end, "</key>");
+    let key: |xml|::Span = fullest_key(@scratch.source[..], node.end, mainline_end, |xml|::Span { start: 0, end: 0 }, 0);
     scratch.count = 0;
     transition {
         _ ->
-            (stop < mainline_end && mainline_end < end && end < length && timelines(scratch, mainline_end, end, 0) && collect(scratch, key.end, stop, 0, 0)
-                && load_parts(scratch, rig, arena, pool, canvas, directory))
+            (key.start < key.end && key.end < mainline_end && mainline_end < end && end < span.end && timelines(scratch, mainline_end, end, 0)
+                && collect(scratch, key.start, key.end, 0, 0) && load_parts(scratch, rig, arena, pool, canvas, directory))
     }
 }
 
@@ -1221,23 +1279,26 @@ public machine load_entity(
             let span: |xml|::Span = entity_span(@scratch.source[..], 0, length, entity);
             transition {
                 _ ->
-                    (end < length && span.start < span.end && (entity.length == 0 || span.end < length) && index_files(
-                        @mutable scratch.catalog,
-                        @scratch.source[..],
-                        end
-                    ) && (!(profile in AnimationProfile::Gull) || gull_parts(scratch, rig, arena, pool, canvas, directory, length)) && (path != "Entities/Enemies/DataMines/TikiGolem/"
-                        || (tiki_parts(scratch, 0) && load_parts(scratch, rig, arena, pool, canvas, directory))) && load_clips(
-                        scratch,
-                        rig,
-                        arena,
-                        pool,
-                        canvas,
-                        directory,
-                        span.start,
-                        span.end,
-                        profile,
-                        initial_clip
-                    ))
+                    (
+                        end < length && span.start < span.end && (entity.length == 0 || span.end < length) && index_files(
+                            @mutable scratch.catalog,
+                            @scratch.source[..],
+                            end
+                        ) && (
+                            match profile {
+                                AnimationProfile::Gull -> reference_parts(scratch, rig, arena, pool, canvas, directory, span, "Startled"),
+                                AnimationProfile::Locomotive -> reference_parts(scratch, rig, arena, pool, canvas, directory, span, initial_clip),
+                                _ -> true
+                            }
+                        ) && (path != "Entities/Enemies/DataMines/TikiGolem/" || (tiki_parts(scratch, 0) && load_parts(
+                            scratch,
+                            rig,
+                            arena,
+                            pool,
+                            canvas,
+                            directory
+                        ))) && load_clips(scratch, rig, arena, pool, canvas, directory, span.start, span.end, profile, initial_clip)
+                    )
             }
         },
         false -> false

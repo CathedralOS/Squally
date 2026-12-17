@@ -1,0 +1,256 @@
+use src/Scenes/Platformer/Components/Entities/Collision/EntityHoverCollisionBehavior.omg as collision;
+use src/Resources/MapResources.omg as maps;
+use src/Resources/SeaZones.omg as zones;
+use src/Resources/records.omg;
+use src/Resources/tmx.omg;
+use src/Resources/xml.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {squally_engine}/src/rendering/sprites.omg;
+
+public const RIDER_OFFSET: f32 = 1920.0;
+public const CAMERA_OFFSET: f32 = 128.0;
+const ENGINE_FRONT: f64 = 490.0;
+public const LOCOMOTIVE: u64 = 6;
+public const FLIPPED_LOCOMOTIVE: u64 = 7;
+public const CAR: u64 = 8;
+
+public data Train {
+    half_width: f32;
+    half_height: f32;
+    home: f32;
+    height: f32;
+    depth: f32;
+    speed: f32;
+    offset: f32;
+    edge: f32;
+    destination: u16;
+    moving: bool;
+    hint: |sprites|::SpriteHandle;
+}
+
+public machine part(
+    flags: u64
+) -> bool {
+    flags == LOCOMOTIVE || flags == FLIPPED_LOCOMOTIVE || flags == CAR
+}
+
+machine emit_part(
+    stream: @mutable |records|::Stream,
+    name: @[u8],
+    flags: u64,
+    x: f64,
+    y: f64,
+    z: f64
+) -> bool
+    terminates?
+{
+    |records|::record(stream, 32, |records|::num(name.length), |records|::num(flags), 512.0, x + 32768.0, y + 32768.0, z + 32768.0) && |records|::text(
+        stream,
+        name,
+        0
+    )
+}
+
+machine segments(
+    stream: @mutable |records|::Stream,
+    list: @[u8],
+    start: u64,
+    blue: bool,
+    red: bool,
+    x: f64,
+    y: f64,
+    z: f64,
+    direction: f64
+) -> bool
+    terminates?
+{
+    let end: u64 = |xml|::find(list, start, list.length, ",");
+    transition {
+        start >= list.length -> true,
+        start < end && end <= list.length -> {
+            let segment: @[u8] = @list[start..end];
+            let radius: f64 = match {
+                segment == "coal" -> 240.0,
+                segment == "wagon-l" -> 825.0,
+                segment == "wagon-s" -> 610.0,
+                _ -> 0.0
+            };
+            let name: @[u8] = match {
+                segment == "coal" ->
+                    match {
+                        blue -> "Coal_Blue",
+                        red -> "Coal_Red",
+                        _ -> "Coal_Black"
+                    },
+                segment == "wagon-l" ->
+                    match {
+                        blue -> "Wagon_Blue_Large",
+                        red -> "Wagon_Red_Large",
+                        _ -> "Wagon_Brown_Large"
+                    },
+                _ ->
+                    match {
+                        blue -> "Wagon_Blue_Small",
+                        red -> "Wagon_Red_Small",
+                        _ -> "Wagon_Brown_Small"
+                    }
+            };
+            let half: f64 = direction * radius;
+            transition {
+                radius <= 0.0 || !emit_part(stream, name, CAR, x + half, y, z) -> false,
+                end == list.length -> true,
+                _ -> segments(stream, list, end + 1, blue, red, x + half + half, y, z, direction)
+            }
+        },
+        _ -> false
+    }
+}
+
+public machine emit(
+    map: @|tmx|::Map,
+    stream: @mutable |records|::Stream,
+    object: |tmx|::Object,
+    x: f64,
+    y: f64
+) -> bool
+    terminates?
+{
+    let blue: bool = |tmx|::has(map, object, "color", "blue");
+    let red: bool = |tmx|::has(map, object, "color", "red");
+    let large: bool = |tmx|::has(map, object, "locomotive-size", "large");
+    let small: bool = |tmx|::has(map, object, "locomotive-size", "small");
+    let left: bool = |tmx|::has(map, object, "direction", "left");
+    let direction: f64 = match left {
+        true -> 1.0,
+        false -> -1.0
+    };
+    let name: @[u8] = match {
+        blue ->
+            match {
+                large -> "Train_Blue_Large",
+                small -> "Train_Blue_Small",
+                _ -> "Train_Blue_Medium"
+            },
+        red ->
+            match {
+                large -> "Train_Red_Large",
+                small -> "Train_Red_Small",
+                _ -> "Train_Red_Medium"
+            },
+        _ ->
+            match {
+                large -> "Train_Black_Large",
+                small -> "Train_Black_Small",
+                _ -> "Train_Black_Medium"
+            }
+    };
+    let list: |xml|::Span = |tmx|::prop(map, object, "segments");
+    transition {
+        list.start <= list.end && list.end <= map.bytes.length ->
+            segments(stream, @map.bytes[list.start..list.end], 0, blue, red, x + ENGINE_FRONT * direction, y, object.z, direction) && emit_part(
+                stream,
+                name,
+                match left {
+                    true -> LOCOMOTIVE,
+                    false -> FLIPPED_LOCOMOTIVE
+                },
+                x,
+                y,
+                object.z
+            ),
+        _ -> false
+    }
+}
+
+// Only the train sharing the edge portal's rail can leave the station.
+machine platform(
+    map: @|tmx|::Map,
+    edge: |tmx|::Object,
+    ride: @mutable Train,
+    start: u64
+) -> bool
+    terminates?
+{
+    let index: u64 = |tmx|::search(map, "train", "", 0, start);
+    transition {
+        index == 0 || index >= map.objects.length -> false,
+        index < map.objects.length && map.objects[index].z == edge.z -> {
+            let engine: |tmx|::Object = map.objects[index];
+            let path: |xml|::Span = |tmx|::prop(map, edge, "map");
+            let target: u64 = match path.start < path.end && path.end <= map.bytes.length {
+                true -> |maps|::lookup(@map.bytes[path.start..path.end]),
+                false -> 0
+            };
+            let speed: f64 = |xml|::value(@map.bytes[..], |tmx|::prop(map, engine, "speed"), 512.0);
+            let left: bool = |tmx|::has(map, engine, "direction", "left");
+            ride.speed = |floats|::F32::from_f64(
+                match left {
+                    true -> -speed,
+                    false -> speed
+                }
+            );
+            ride.half_width = |floats|::F32::from_f64(engine.width) * 0.5;
+            ride.half_height = |floats|::F32::from_f64(engine.height) * 0.5;
+            ride.home = |floats|::F32::from_f64(|tmx|::center(engine));
+            ride.height = |floats|::F32::from_f64(|tmx|::anchor(map, engine));
+            ride.depth = |floats|::F32::from_f64(engine.z);
+            ride.edge = |floats|::F32::from_f64(|tmx|::center(edge));
+            ride.destination = match target <= 65535 {
+                true -> target as u16,
+                false -> 0
+            };
+            transition {
+                _ -> |zones|::train_station(target) && target != map.zone && speed > 0.0
+            }
+        },
+        _ -> platform (map, edge, ride, index + 1)
+    }
+}
+public machine bind(
+    map: @|tmx|::Map,
+    ride: @mutable Train,
+    start: u64
+) -> bool
+    terminates?
+{
+    let index: u64 = |tmx|::search(map, "edge-portal", "", 0, start);
+    transition {
+        index == 0 || index >= map.objects.length -> false,
+        index < map.objects.length && |tmx|::has(map, map.objects[index], "direction", "train") -> platform (map, map.objects[index], ride, 1),
+        _ -> bind(map, ride, index + 1)
+    }
+}
+public machine reset(
+    ride: @mutable Train
+) {
+    ride.moving = false;
+    ride.offset = 0.0;
+}
+public machine near(
+    ride: @Train,
+    x: f32,
+    y: f32,
+    depth: f32
+) -> bool {
+    let player: |collision|::Body = |collision|::movement(x, y, depth);
+    let width: f32 = ride.half_width + player.half_width;
+    let height: f32 = ride.half_height + player.half_height;
+    ride.destination != 0 && !ride.moving && depth == ride.depth && x >= ride.home - width && x <= ride.home + width && y >= ride.height - height
+        && y <= ride.height + height
+}
+public machine tick(
+    ride: @mutable Train,
+    dt: f32
+) -> u16 {
+    transition ride.moving {
+        true -> {
+            ride.offset = ride.offset + ride.speed * dt;
+            let x: f32 = ride.home + ride.offset;
+            transition {
+                (ride.speed < 0.0 && x <= ride.edge) || (ride.speed > 0.0 && x >= ride.edge) -> ride.destination,
+                _ -> 0
+            }
+        },
+        false -> 0
+    }
+}

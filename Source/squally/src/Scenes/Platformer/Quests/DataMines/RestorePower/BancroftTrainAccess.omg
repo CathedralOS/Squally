@@ -1,0 +1,176 @@
+use src/Resources/tmx.omg;
+use src/Scenes/Platformer/Components/Entities/Dialogue/EntityDialogueBehavior.omg as dialogue;
+use {squally_engine}/src/rendering/sprites.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+
+public data Encounter {
+    x: f32;
+    y: f32;
+    mildred_x: f32;
+    mildred_y: f32;
+    mildred_resident: u64;
+    depth: f32;
+    bound: bool;
+    hint: |sprites|::SpriteHandle;
+    objective: |sprites|::SpriteHandle;
+    question: |sprites|::SpriteHandle;
+    leave: |sprites|::SpriteHandle;
+    blocked: [|sprites|::SpriteHandle; 5];
+    allowed: |sprites|::SpriteHandle;
+    haunted: |sprites|::SpriteHandle;
+    hero: |sprites|::SpriteHandle;
+    page: |sprites|::SpriteHandle;
+    choosing: bool;
+    goodbye: bool;
+    next_reply: u64;
+    ticket: bool;
+    crypt_key: bool;
+    asked: bool;
+    pending: bool;
+}
+
+public machine bind(
+    encounter: @mutable Encounter,
+    map: @|tmx|::Map
+) -> bool
+    terminates?
+{
+    let conductor: u64 = |tmx|::find(map, "bancroft", "");
+    let traveller: u64 = |tmx|::find(map, "mildred", "");
+    transition conductor > 0 && conductor < map.objects.length && traveller > 0 && traveller < map.objects.length {
+        true -> {
+            let bancroft: |tmx|::Object = map.objects[conductor];
+            let mildred: |tmx|::Object = map.objects[traveller];
+            encounter.x = |floats|::F32::from_f64(|tmx|::center(bancroft));
+            encounter.y = |floats|::F32::from_f64(map.height - bancroft.y - bancroft.height);
+            encounter.mildred_x = |floats|::F32::from_f64(|tmx|::center(mildred));
+            encounter.mildred_y = |floats|::F32::from_f64(map.height - mildred.y - mildred.height);
+            encounter.depth = |floats|::F32::from_f64(bancroft.z);
+            encounter.bound = bancroft.z == mildred.z && |tmx|::typed(map, bancroft, "entity") && |tmx|::typed(map, mildred, "entity") && |tmx|::has(
+                map,
+                bancroft,
+                "quest-line",
+                "restore-power"
+            ) && |tmx|::has(map, bancroft, "quest", "bancroft-train-access");
+            transition {
+                _ -> encounter.bound
+            }
+        },
+        false -> false
+    }
+}
+
+machine dismiss(
+    encounter: @mutable Encounter
+) {
+    encounter.page.index = 0;
+    encounter.choosing = false;
+    encounter.goodbye = false;
+    encounter.next_reply = 0;
+}
+
+public machine restore(
+    encounter: @mutable Encounter,
+    ticket: bool,
+    asked: bool,
+    crypt_key: bool
+) {
+    dismiss(encounter);
+    encounter.ticket = ticket;
+    encounter.asked = asked;
+    encounter.crypt_key = crypt_key;
+    encounter.pending = false;
+}
+
+machine near_bancroft(
+    encounter: @Encounter,
+    x: f32,
+    y: f32
+) -> bool {
+    |dialogue|::near(encounter.x, encounter.y + 80.0, 112.0, 160.0, x, y)
+}
+
+public machine near(
+    encounter: @Encounter,
+    x: f32,
+    y: f32,
+    depth: f32
+) -> bool {
+    encounter.bound && encounter.page.index == 0 && depth == encounter.depth && (near_bancroft(encounter, x, y) || |dialogue|::near(
+        encounter.mildred_x,
+        encounter.mildred_y + 80.0,
+        112.0,
+        160.0,
+        x,
+        y
+    ))
+}
+
+public machine begin(
+    encounter: @mutable Encounter,
+    x: f32,
+    y: f32,
+    depth: f32
+) -> bool {
+    transition near(encounter, x, y, depth) {
+        true -> {
+            encounter.choosing = near_bancroft(encounter, x, y);
+            encounter.page = match {
+                encounter.choosing -> encounter.question,
+                encounter.crypt_key -> encounter.hero,
+                _ -> encounter.haunted
+            };
+            transition {
+                _ -> encounter.page.index > 0
+            }
+        },
+        false -> false
+    }
+}
+
+public machine input(
+    encounter: @mutable Encounter,
+    key: u64
+) {
+    let confirm: bool = key == 13 || key == 32;
+    let next: u64 = encounter.next_reply;
+    transition {
+        encounter.page.index == 0 -> {},
+        encounter.choosing && (key == 27 || key == 50 || (confirm && encounter.goodbye)) -> dismiss(encounter),
+        encounter.choosing && (key == 38 || key == 40 || key == 87 || key == 83) -> {
+            encounter.goodbye = !encounter.goodbye;
+            encounter.page = match encounter.goodbye {
+                true -> encounter.leave,
+                false -> encounter.question
+            };
+        },
+        encounter.choosing && (confirm || key == 49) -> {
+            encounter.choosing = false;
+            match encounter.ticket {
+                true -> {
+                    encounter.page = encounter.allowed;
+                },
+                false -> {
+                    encounter.page = encounter.blocked[0];
+                    encounter.next_reply = 1;
+                }
+            };
+        },
+        encounter.choosing || !confirm -> {},
+        next > 0 && next < encounter.blocked.length -> {
+            encounter.page = encounter.blocked[next];
+            encounter.next_reply = next + 1;
+        },
+        _ -> {
+            // F_AskQueen changes the objective only when Bancroft finishes speaking.
+            match next == encounter.blocked.length && !encounter.asked {
+                true -> {
+                    encounter.asked = true;
+                    encounter.pending = true;
+                },
+                false -> {}
+            };
+            dismiss(encounter);
+        }
+    }
+}
