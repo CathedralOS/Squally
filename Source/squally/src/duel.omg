@@ -3,13 +3,15 @@ use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/DataMines/Tier3DMHe
 use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/DataMines/Tier4DMHexusBehavior.omg as raka_duel;
 use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/EndianForest/Tier4EFHexusBehavior.omg as robin_duel;
 
+use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/CastleValgrind/Tier1CVHexusBehavior.omg as zana_duel;
+
 public const CARD_SLOTS: u64 = 107;
 const STARTER_SLOTS: u64 = 28;
 const OPPONENT_SLOTS: u64 = 46;
 // The first seventeen suit values are already used by the original tables.
 public const FLIP1: u64 = 17;
 public const PEEK: u64 = 18;
-public const PUSH: u64 = 19;
+public const PUSH: u64 = |zana_duel|::PUSH;
 public const POP: u64 = 20;
 public const SUB: u64 = 21;
 
@@ -43,6 +45,7 @@ public data Side {
 
 public data Game {
     forest_tier: u8;
+    pass_threshold: u64;
     // Handle zero is empty. The starter uses 1..28, opponents 29..74.
     // Custom cards beyond the starter slots use 75..106.
     cards: [Card; 107];
@@ -68,14 +71,21 @@ data Choice [copy] {
     value: u64;
 }
 
+// Three copies of each number in each base. The C++ search may accept
+// one additional number when the next candidate completes the target.
+const COPIES_PER_NUMBER: u64 = 9;
+const CANDIDATES: u64 = COPIES_PER_NUMBER * |zana_duel|::MAX_ATTACK;
+const REMAINDERS: u64 = |zana_duel|::ATTACK + 1;
+const SEARCH_SIZE: u64 = CANDIDATES * REMAINDERS;
+const NUMBER_SLOTS: u64 = |zana_duel|::NUMBER_COUNT + 1;
+
 data Search {
     length: u64;
-    // Nine candidates per attack. The Data Mines cap is seven and the largest target is 147.
-    mines: bool;
-    visited: [bool; 9324];
-    values: [u64; 26];
+    max_attack: u64;
+    visited: [bool; SEARCH_SIZE];
+    values: [u64; NUMBER_SLOTS];
     count: u64;
-    pending: [Choice; 63];
+    pending: [Choice; CANDIDATES];
 }
 
 // Keep the inclusion branch on a fixed stack while exploring exclusion.
@@ -88,32 +98,30 @@ machine subset(
 )
     terminates?
 {
-    let slot: u64 = (index % 63) * 148 + remaining % 148;
+    let slot: u64 = (index % CANDIDATES) * REMAINDERS + remaining % REMAINDERS;
+    let step: u64 = index / COPIES_PER_NUMBER;
     transition {
-        index >= 63 || (!work.mines && index >= 27) || remaining == 0 || remaining > 147 || depth > 25 || depth > work.length || (depth != 0 && work.visited[slot]) -> {
-            transition stack > 0 && stack <= 63 {
+        index >= CANDIDATES || step >= work.max_attack || remaining == 0 || remaining >= REMAINDERS || depth >= NUMBER_SLOTS || depth > work.length || (depth != 0 && work.visited[slot]) -> {
+            transition stack > 0 && stack <= CANDIDATES {
                 true -> {
                     let choice: Choice = work.pending[stack - 1];
-                    work.values[choice.depth % 26] = choice.value;
+                    work.values[choice.depth % NUMBER_SLOTS] = choice.value;
                     transition {
-                        _ -> subset(work, choice.index, choice.remaining, choice.depth % 26 + 1, stack - 1)
+                        _ -> subset(work, choice.index, choice.remaining, choice.depth % NUMBER_SLOTS + 1, stack - 1)
                     }
                 },
                 false -> {}
             }
         },
         _ -> {
-            let value: u64 = match index < 27 && !work.mines {
-                true -> 3 - index / 9,
-                false -> 7 - index / 9
-            };
+            let value: u64 = work.max_attack - step;
             work.visited[slot] = true;
             transition {
                 value == remaining && depth + 1 >= work.length -> {
                     work.values[depth] = value;
                     work.count = depth + 1;
                 },
-                value < remaining && stack < 63 && depth < 25 && depth < work.length -> {
+                value < remaining && stack < CANDIDATES && depth < |zana_duel|::NUMBER_COUNT && depth < work.length -> {
                     work.pending[stack] = Choice {
                         index: index + 1,
                         remaining: remaining - value,
@@ -258,7 +266,7 @@ machine opponent(
 )
     terminates?
 {
-    transition i < work.count && i < 26 && repeat <= 26 {
+    transition i < work.count && i < NUMBER_SLOTS && repeat <= NUMBER_SLOTS {
         true -> {
             let value: u64 = work.values[i];
             let suit: u64 = match {
@@ -278,11 +286,12 @@ machine opponent(
                 3 -> 36,
                 |burch_duel|::BURCH -> 29 + |burch_duel|::GUARANTEED_COUNT,
                 |raka_duel|::RAKA -> 29 + |raka_duel|::GUARANTEED_COUNT,
+                |zana_duel|::ZANA -> 29 + |zana_duel|::GUARANTEED_COUNT,
                 _ -> 29
             };
             game.cards[i + first] = Card { suit: suit, base: value, value: value, side: 1, zone: 1 };
             push(@mutable game.sides[1].deck, i + first);
-            let next: u64 = match i < 25 && work.values[i + 1] == value {
+            let next: u64 = match i < |zana_duel|::NUMBER_COUNT && work.values[i + 1] == value {
                 true -> repeat + 1,
                 false -> 0
             };
@@ -449,6 +458,7 @@ machine lycan_deck(
         false -> {
             mutable work: Search;
             work.length = 25;
+            work.max_attack = 3;
             subset(@mutable work, 0, 52, 0, 0);
             transition {
                 _ -> opponent(game, @work, 0, 0)
@@ -510,36 +520,45 @@ machine strongest_available_numbers(
     }
 }
 
-machine mines_deck(
+machine regional_deck(
     game: @mutable Game,
     index: u64
 )
     terminates?
 {
-    let raka: bool = game.forest_tier == |raka_duel|::RAKA;
-    let count: u64 = match raka {
-        true -> |raka_duel|::GUARANTEED_COUNT,
-        false -> |burch_duel|::GUARANTEED_COUNT
+    let tier: u8 = game.forest_tier;
+    let count: u64 = match tier {
+        |zana_duel|::ZANA -> |zana_duel|::GUARANTEED_COUNT,
+        |raka_duel|::RAKA -> |raka_duel|::GUARANTEED_COUNT,
+        _ -> |burch_duel|::GUARANTEED_COUNT
     };
     transition index < count && index < OPPONENT_SLOTS {
         true -> {
-            let suit: u64 = match raka {
-                true -> |raka_duel|::guaranteed(index),
-                false -> |burch_duel|::guaranteed(index)
+            let suit: u64 = match tier {
+                |zana_duel|::ZANA -> |zana_duel|::guaranteed(index),
+                |raka_duel|::RAKA -> |raka_duel|::guaranteed(index),
+                _ -> |burch_duel|::guaranteed(index)
             };
             game.cards[29 + index] = Card { suit: suit, base: 0, value: 0, side: 1, zone: 1 };
             push(@mutable game.sides[1].deck, 29 + index);
             transition {
-                _ -> mines_deck(game, index + 1)
+                _ -> regional_deck(game, index + 1)
             }
         },
         false -> {
             mutable work: Search;
-            work.mines = true;
-            work.length = 25;
-            let attack: u64 = match raka {
-                true -> |raka_duel|::ATTACK,
-                false -> |burch_duel|::ATTACK
+            work.max_attack = match tier {
+                |zana_duel|::ZANA -> |zana_duel|::MAX_ATTACK,
+                _ -> 7
+            };
+            work.length = match tier {
+                |zana_duel|::ZANA -> |zana_duel|::NUMBER_COUNT,
+                _ -> 25
+            };
+            let attack: u64 = match tier {
+                |zana_duel|::ZANA -> |zana_duel|::ATTACK,
+                |raka_duel|::RAKA -> |raka_duel|::ATTACK,
+                _ -> |burch_duel|::ATTACK
             };
             subset(@mutable work, 0, attack, 0, 0);
             transition {
@@ -695,11 +714,13 @@ machine build_deck(
         3 -> lycan_deck(game, 0),
         |robin_duel|::ROBIN -> robin_or_matu_deck(game, 0),
         5 -> robin_or_matu_deck(game, 0),
-        |burch_duel|::BURCH -> mines_deck(game, 0),
-        |raka_duel|::RAKA -> mines_deck(game, 0),
+        |burch_duel|::BURCH -> regional_deck(game, 0),
+        |raka_duel|::RAKA -> regional_deck(game, 0),
+        |zana_duel|::ZANA -> regional_deck(game, 0),
         _ -> {
             mutable work: Search;
             work.length = 20;
+            work.max_attack = 3;
             subset(@mutable work, 0, 47, 0, 0);
             transition {
                 _ -> opponent(game, @work, 0, 0)
@@ -715,6 +736,30 @@ public machine begin(
     terminates?
 {
     begin_deck(game, seed, |cards|::starter())
+}
+
+// StateAIDecidePass uses the strongest printed attack in the original
+// deck, which can be lower than the generator's upper bound.
+machine strongest_attack(
+    game: @Game,
+    remaining: u64,
+    best: u64
+) -> u64
+    terminates by remaining
+{
+    transition remaining > 0 && remaining <= |cards|::MAX_CARDS {
+        true -> {
+            let id: u64 = game.sides[1].deck.ids[remaining - 1];
+            let attack: u64 = match id < CARD_SLOTS && game.cards[id].base > best {
+                true -> game.cards[id].base,
+                false -> best
+            };
+            transition {
+                _ -> strongest_attack(game, remaining - 1, attack)
+            }
+        },
+        false -> best
+    }
 }
 
 public machine begin_deck(
@@ -737,6 +782,7 @@ public machine begin_deck(
     player_cards(game, @deck, 0);
     build_deck(game);
     let size: u64 = game.sides[1].deck.count;
+    game.pass_threshold = (strongest_attack(game, size, 1) % 16) * 5 / 2;
     let player_size: u64 = game.sides[0].deck.count;
     shuffle(game, 0, player_size);
     shuffle(game, 1, size);
@@ -1308,6 +1354,43 @@ machine best_row(
     }
 }
 
+// HexusAIHelper::getStrongestPlayerCard visits decimal, hex, then binary.
+// Hex 0 wins ties because it gains attack at the end of each turn.
+machine push_target(
+    game: @Game,
+    move: @mutable Move,
+    lane_index: u64,
+    column: u64
+)
+    terminates?
+{
+    let row: u64 = (lane_index % 3 + 1) % 3;
+    transition {
+        lane_index >= 3 -> {},
+        column >= game.rows[row].count || column >= |cards|::MAX_CARDS -> push_target(game, move, lane_index + 1, 0),
+        _ -> {
+            let id: u64 = game.rows[row].ids[column];
+            match id > 0 && id < CARD_SLOTS {
+                true -> {
+                    let card: Card = game.cards[id];
+                    let grows: bool = card.suit == 2 && card.base == 0;
+                    match card.value > move.gain || (card.value == move.gain && grows) {
+                        true -> {
+                            move.gain = card.value;
+                            move.target = id;
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+            transition {
+                _ -> push_target(game, move, lane_index, column + 1)
+            }
+        }
+    }
+}
+
 machine evaluate(
     game: @Game,
     move: @mutable Move,
@@ -1316,6 +1399,7 @@ machine evaluate(
     terminates?
 {
     transition {
+        suit == PUSH -> push_target(game, move, 0, 0),
         row_operation(suit) -> best_row(game, move, suit, 0, 0, 0),
         rotation(suit) -> targets(game, move, suit, 0, 1),
         pair_operation(suit) -> sources(game, move, suit, 1),
@@ -1392,7 +1476,7 @@ machine choose(
                 _ -> {
                     mutable move: Move;
                     evaluate(game, @mutable move, card.suit);
-                    transition move.gain > 0 {
+                    transition move.gain > 0 || (card.suit == PUSH && move.target != 0) {
                         true -> play(game, id, move.source, move.target),
                         false -> choose(game, ids, i + 1, preferred)
                     }
@@ -1411,17 +1495,15 @@ public machine reply(
 {
     let player: u64 = score(game, 0);
     let enemy: u64 = score(game, 1);
-    let threshold: u64 = match game.forest_tier {
-        2 -> 5,
-        |burch_duel|::BURCH -> 17,
-        |raka_duel|::RAKA -> 17,
-        _ -> 7
+    let lead: u64 = match player >= enemy {
+        true -> player - enemy,
+        false -> enemy - player
     };
     let count: u64 = game.sides[1].hand.count;
     transition {
         game.phase != 2 || game.turn != 1 -> {},
         count == 0 || (game.sides[0].passed && enemy > player) -> pass(game),
-        game.sides[1].lives == 2 && (player >= enemy + threshold || enemy >= player + threshold) -> pass(game),
+        game.sides[1].lives == 2 && lead >= game.pass_threshold -> pass(game),
         game.forest_tier != 0 && count <= |cards|::MAX_CARDS -> {
             mutable ids: [u64; 60] = game.sides[1].hand.ids;
             order(game, @mutable ids, count);
