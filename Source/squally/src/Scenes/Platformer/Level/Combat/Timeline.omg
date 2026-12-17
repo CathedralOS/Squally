@@ -87,6 +87,9 @@ use src/Scenes/Platformer/Level/Combat/Attacks/Buffs/BlessingOfTheAncients/Bless
 use src/Scenes/Platformer/Level/Combat/Attacks/Debuffs/Blind/Blind.omg as blind;
 use src/Scenes/Platformer/Components/Entities/Enemies/Combat/DataMines/BarbarianCombatBehavior.omg as barbarian;
 use src/Scenes/Platformer/Level/Combat/Attacks/Buffs/DefensiveStance/DefensiveStance.omg as stance;
+use src/Scenes/Platformer/Components/Entities/Enemies/Combat/CastleValgrind/ReanimatedFighterCombatBehavior.omg as reanimated;
+use src/Scenes/Platformer/Level/Combat/Attacks/Debuffs/Diseased/Diseased.omg as diseased;
+public const CAST_DISEASED: u64 = 14;
 public const CAST_DEFENSIVE_STANCE: u64 = 14;
 use src/Scenes/Platformer/Components/Entities/Enemies/Combat/CastleValgrind/ThugCombatBehavior.omg as thug;
 use src/Scenes/Platformer/Level/Combat/Attacks/Buffs/HeavyBlade/HeavyBlade.omg as heavy_blade;
@@ -137,6 +140,8 @@ public data Timeline {
     rhinoman: bool;
     tiki_golems: bool;
     shaman: bool;
+    reanimated_fighters: bool;
+    diseased: [|diseased|::Debuff; 2];
     barbarians: bool;
     defensive_stance: [|stance|::Buff; 5];
     thugs: bool;
@@ -319,6 +324,17 @@ public machine start_golems(
     t.rock_slide = earth;
     t.regeneration = elementals;
     start_pair(t, first_strike, 1.25, |stats|::mine_golem());
+}
+
+public machine start_reanimated_fighters(
+    t: @mutable Timeline,
+    rank: u16,
+    first_strike: bool
+) {
+    initialize(t, rank, first_strike);
+    t.desert = true;
+    t.reanimated_fighters = true;
+    start_pair(t, first_strike, |reanimated|::SPEED, |stats|::reanimated_fighter());
 }
 
 public machine start_barbarians(
@@ -524,6 +540,9 @@ machine initialize(
     t.rhinoman = false;
     t.tiki_golems = false;
     t.shaman = false;
+    t.reanimated_fighters = false;
+    mutable empty_diseased: [|diseased|::Debuff; 2];
+    t.diseased = empty_diseased;
     t.barbarians = false;
     mutable empty_stances: [|stance|::Buff; 5];
     t.defensive_stance = empty_stances;
@@ -715,6 +734,30 @@ machine blade_target(
     }
 }
 
+machine disease_target(
+    t: @Timeline,
+    fighters: @[|stats|::Vitals; 5],
+    mana: u16,
+    fighter: u64
+) -> u64 {
+    let partner: u64 = match fighter == 2 {
+        true -> 3,
+        false -> 2
+    };
+    transition partner < 5 {
+        true -> {
+            let ally: Entry = t.entries[partner];
+            let pending: bool = fighters[partner].health > 0 && ally.staged && ally.action.label == CAST_DISEASED;
+            transition {
+                |reanimated|::can_cast(mana, fighters[0].health, t.diseased[0], pending && ally.action.target == 0) -> 0,
+                |reanimated|::can_cast(mana, fighters[1].health, t.diseased[1], pending && ally.action.target == 1) -> 1,
+                _ -> NO_TARGET
+            }
+        },
+        false -> NO_TARGET
+    }
+}
+
 machine fear_target(
     t: @Timeline,
     fighters: @[|stats|::Vitals; 5],
@@ -767,6 +810,10 @@ machine desert_action(
         true -> |mermaid|::target (mp, fighters, @t.limits, @t.drains),
         false -> NO_TARGET
     };
+    let disease_recipient: u64 = match t.reanimated_fighters {
+        true -> disease_target(t, fighters, mp, fighter),
+        false -> NO_TARGET
+    };
     let frightened: u64 = match t.dark_tiger {
         true -> fear_target(t, fighters, mp, fighter),
         false -> NO_TARGET
@@ -776,6 +823,7 @@ machine desert_action(
         false -> NO_TARGET
     };
     let delay: f32 = match {
+        t.reanimated_fighters -> |reanimated|::CAST_TIME,
         t.barbarians -> |barbarian|::CAST_TIME,
         t.thugs -> |thug|::CAST_TIME,
         t.krampus -> |crew|::CAST_TIME,
@@ -799,6 +847,16 @@ machine desert_action(
     attack.impact = delay;
     attack.recover = delay + 1.0;
     match {
+        t.reanimated_fighters && disease_recipient < 2 -> {
+            attack.target = disease_recipient;
+            attack.cost = |diseased|::COST;
+            attack.label = CAST_DISEASED;
+        },
+        t.reanimated_fighters -> {
+            attack.clip = 1;
+            attack.label = SLASH;
+            attack.damage = |reanimated|::slash(roll_damage);
+        },
         t.barbarians && |barbarian|::can_cast(mp, t.defensive_stance[fighter]) -> {
             attack.target = fighter;
             attack.cost = |stance|::COST;
@@ -1099,6 +1157,8 @@ public machine desert_hack(
 ) -> u64 {
     match {
         !t.desert || t.won || t.lost -> NO_EDIT,
+        t.reanimated_fighters && fighters[0].health > 0 && t.diseased[0].remaining > 0.0 && !t.diseased[0].bypassed -> 0,
+        t.reanimated_fighters && fighters[1].health > 0 && t.diseased[1].remaining > 0.0 && !t.diseased[1].bypassed -> 1,
         t.barbarians && fighters[2].health > 0 && t.defensive_stance[2].remaining > 0.0 && !t.defensive_stance[2].bypassed -> 2,
         t.barbarians && fighters[3].health > 0 && t.defensive_stance[3].remaining > 0.0 && !t.defensive_stance[3].bypassed -> 3,
         t.thugs && fighters[2].health > 0 && t.heavy_blade[2].remaining > 0.0 && !t.heavy_blade[2].bypassed -> 2,
@@ -1149,6 +1209,10 @@ machine edit_desert(
         key == 27 || key == 9 -> {
             t.editing = false;
         },
+        t.reanimated_fighters && t.affected < 2 && key == 13 && t.typed == 3 -> {
+            t.diseased[t.affected].bypassed = true;
+            t.editing = false;
+        },
         t.barbarians && t.affected < 5 && key == 13 && t.typed == 3 -> {
             t.defensive_stance[t.affected].bypassed = true;
             t.editing = false;
@@ -1157,7 +1221,7 @@ machine edit_desert(
             t.heavy_blade[t.affected].bypassed = true;
             t.editing = false;
         },
-        t.thugs || t.barbarians -> {
+        t.thugs || t.barbarians || t.reanimated_fighters -> {
             t.typed = |hacking|::edit(t.typed, key, 78, 79, 80);
         },
         t.krampus && t.affected < 2 && key == 13 && t.typed <= 65535 -> {
@@ -1588,6 +1652,9 @@ machine apply(
     t.hit = true;
     transition {
         j >= 5 -> {},
+        t.reanimated_fighters && j < 2 && t.actor >= 2 && a.label == CAST_DISEASED -> {
+            t.diseased[j] = |diseased|::cast();
+        },
         t.barbarians && j >= 2 && j < 5 && t.actor == j && a.label == CAST_DEFENSIVE_STANCE -> {
             t.defensive_stance[j] = |stance|::cast();
         },
@@ -1657,7 +1724,7 @@ machine apply(
         t.dark_tiger && t.actor >= 2 && a.label == CAST_FEAR && j < 2 -> {
             t.fear[j] = |fear|::cast();
         },
-        t.desert && !t.barbarians && !t.thugs && !t.krampus && !t.necromancers && !t.golems && !t.rhinoman && !t.tiki_golems && !t.shaman && !t.anubis && !t.osiris && !t.mummy && !t.minotaur && !t.mermaid && !t.dark_tiger && !t.tiger_man && !t.lion_man && t.actor >= 2 && a.label == ARROW_RAIN -> {
+        t.desert && !t.reanimated_fighters && !t.barbarians && !t.thugs && !t.krampus && !t.necromancers && !t.golems && !t.rhinoman && !t.tiki_golems && !t.shaman && !t.anubis && !t.osiris && !t.mummy && !t.minotaur && !t.mermaid && !t.dark_tiger && !t.tiger_man && !t.lion_man && t.actor >= 2 && a.label == ARROW_RAIN -> {
             t.rain = |rain|::cast();
         },
         (t.osiris || t.tigress || t.anubis) && t.actor >= 2 && a.label == INVERSION && j < 5 -> {
@@ -1690,6 +1757,7 @@ machine apply(
                 false -> a.damage
             };
             let damage: u16 = match {
+                t.reanimated_fighters && t.actor < 2 -> |diseased|::damage(t.diseased[t.actor], base_damage),
                 t.barbarians && j >= 2 && j < 5 -> |stance|::damage(t.defensive_stance[j], base_damage),
                 t.krampus && t.actor < 2 && t.crew_effects[t.actor].remaining > 0.0 -> |blind|::damage(base_damage, t.crew_effects[t.actor].replacement),
                 t.krampus && t.actor == |crew|::BOSS && t.crew_effects[|crew|::BOSS].remaining > 0.0 && !t.crew_effects[|crew|::BOSS].edited ->
@@ -1862,6 +1930,8 @@ machine advance_desert(
     let helper_mana: u16 = fighters[1].mana;
     fighters[0].mana = |mana_drain|::advance(@mutable t.drains[0], player_mana, dt);
     fighters[1].mana = |mana_drain|::advance(@mutable t.drains[1], helper_mana, dt);
+    |diseased|::advance(@mutable t.diseased[0], dt);
+    |diseased|::advance(@mutable t.diseased[1], dt);
     |stance|::advance(@mutable t.defensive_stance[2], dt);
     |stance|::advance(@mutable t.defensive_stance[3], dt);
     |heavy_blade|::advance(@mutable t.heavy_blade[2], dt);
