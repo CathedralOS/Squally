@@ -16,6 +16,10 @@ public const PUSH: u64 = |zana_duel|::PUSH;
 public const POP: u64 = 20;
 public const SUB: u64 = 21;
 public const STEAL: u64 = |tyracius_duel|::STEAL;
+public const RETURN_TO_HAND: u64 = 23;
+public const BONUS_MOVES: u64 = 24;
+const EXTRA_PLAYS: u64 = 3;
+const U64_MAX: u64 = 18446744073709551615;
 
 // Full Hexus matches. A handle is an index in cards, zero means absent.
 // The shuffled draw piles and the display lists refer to the same slots.
@@ -195,6 +199,7 @@ machine player_suit(
         |cards|::SUB -> SUB,
         |cards|::FLIP1 -> FLIP1,
         |cards|::FLIP2 -> |burch_duel|::FLIP2,
+        |cards|::FLIP3 -> |burch_duel|::FLIP3,
         |cards|::ROL -> |burch_duel|::ROL,
         |cards|::AND -> |burch_duel|::AND_CARD,
         |cards|::XOR -> |burch_duel|::XOR_CARD,
@@ -202,6 +207,8 @@ machine player_suit(
         |cards|::GREED -> |burch_duel|::GREED,
         |cards|::PUSH -> PUSH,
         |cards|::STEAL -> STEAL,
+        |cards|::RETURN_TO_HAND -> RETURN_TO_HAND,
+        |cards|::BONUS_MOVES -> BONUS_MOVES,
         |cards|::POP -> POP,
         |cards|::PEEK -> PEEK,
         _ -> |cards|::suit(key)
@@ -909,6 +916,16 @@ public machine replace_card(
     }
 }
 
+// Steal moves a card between rows but its original deck slot stays fixed.
+machine owner(
+    id: u64
+) -> u64 {
+    match id > STARTER_SLOTS && id <= STARTER_SLOTS + OPPONENT_SLOTS {
+        true -> 1,
+        false -> 0
+    }
+}
+
 machine reset_field(
     game: @mutable Game,
     id: u64
@@ -920,13 +937,7 @@ machine reset_field(
         game.cards[id].zone != 3 -> reset_field(game, id + 1),
         game.cards[id].suit == 0 && game.cards[id].base == 0 -> reset_field(game, id + 1),
         _ -> {
-            // Steal changes the row, not the deck owner. The original deck
-            // determines which hand receives Decimal 1 and which graveyard
-            // receives the remaining cards at the end of the round.
-            game.cards[id].side = match id > STARTER_SLOTS && id <= STARTER_SLOTS + OPPONENT_SLOTS {
-                true -> 1,
-                false -> 0
-            };
+            game.cards[id].side = owner(id);
             match game.cards[id].suit == 1 && game.cards[id].base == 1 {
                 true -> {
                     game.cards[id].zone = 2;
@@ -1199,6 +1210,14 @@ public machine play(
                 _ -> played(game)
             }
         },
+        game.cards[id].suit == BONUS_MOVES && game.moves <= U64_MAX - EXTRA_PLAYS -> {
+            // StatePlayCard awards three plays before consuming the current play.
+            game.moves = game.moves + EXTRA_PLAYS;
+            discard(game, id);
+            transition {
+                _ -> played(game)
+            }
+        },
         game.cards[id].suit == PEEK -> {
             discard(game, id);
             transition {
@@ -1207,6 +1226,22 @@ public machine play(
         },
         game.cards[id].suit == POP -> {
             revive(game, side, id);
+            transition {
+                _ -> played(game)
+            }
+        },
+        game.cards[id].suit == RETURN_TO_HAND && target > 0 && target < CARD_SLOTS && game.cards[target].zone == 3 -> {
+            let row: u64 = lane(game.cards[target]);
+            discard(game, id);
+            match !absorbed(game, row, 0) {
+                true -> {
+                    // Both hands clear operations on insert, including a stolen card's buffs.
+                    game.cards[target].side = owner(target);
+                    game.cards[target].zone = 2;
+                    game.cards[target].value = game.cards[target].base;
+                },
+                false -> {}
+            };
             transition {
                 _ -> played(game)
             }
@@ -1391,6 +1426,7 @@ machine best_row(
 machine strongest_player_card(
     game: @Game,
     move: @mutable Move,
+    augmented_only: bool,
     lane_index: u64,
     column: u64
 )
@@ -1399,14 +1435,14 @@ machine strongest_player_card(
     let row: u64 = (lane_index % 3 + 1) % 3;
     transition {
         lane_index >= 3 -> {},
-        column >= game.rows[row].count || column >= |cards|::MAX_CARDS -> strongest_player_card(game, move, lane_index + 1, 0),
+        column >= game.rows[row].count || column >= |cards|::MAX_CARDS -> strongest_player_card(game, move, augmented_only, lane_index + 1, 0),
         _ -> {
             let id: u64 = game.rows[row].ids[column];
             match id > 0 && id < CARD_SLOTS {
                 true -> {
                     let card: Card = game.cards[id];
                     let grows: bool = card.suit == 2 && card.base == 0;
-                    match card.value > move.gain || (card.value == move.gain && grows) {
+                    match (card.value > move.gain && (!augmented_only || card.value > card.base)) || (!augmented_only && card.value == move.gain && grows) {
                         true -> {
                             move.gain = card.value;
                             move.target = id;
@@ -1417,7 +1453,7 @@ machine strongest_player_card(
                 false -> {}
             };
             transition {
-                _ -> strongest_player_card(game, move, lane_index, column + 1)
+                _ -> strongest_player_card(game, move, augmented_only, lane_index, column + 1)
             }
         }
     }
@@ -1431,7 +1467,14 @@ machine evaluate(
     terminates?
 {
     transition {
-        suit == PUSH || suit == STEAL -> strongest_player_card(game, move, 0, 0),
+        suit == PUSH || suit == STEAL -> strongest_player_card(game, move, false, 0, 0),
+        suit == RETURN_TO_HAND -> {
+            // On the last life, a passed player cannot replay the returned card this round.
+            let decisive: bool = game.sides[0].passed && game.sides[1].lives == 1 && (game.sides[0].lives == 1 || game.sides[1].hand.count == 1);
+            transition {
+                _ -> strongest_player_card(game, move, !decisive, 0, 0)
+            }
+        },
         row_operation(suit) -> best_row(game, move, suit, 0, 0, 0),
         rotation(suit) -> targets(game, move, suit, 0, 1),
         pair_operation(suit) -> sources(game, move, suit, 1),
@@ -1504,7 +1547,7 @@ machine choose(
             let early: bool = (card.suit == 1 && card.base == 1) || zero != game.sides[0].passed;
             transition {
                 early != preferred -> choose(game, ids, i + 1, preferred),
-                card.suit < 3 || card.suit == |burch_duel|::GREED -> play(game, id, 0, 0),
+                card.suit < 3 || card.suit == BONUS_MOVES || card.suit == |burch_duel|::GREED -> play(game, id, 0, 0),
                 _ -> {
                     mutable move: Move;
                     evaluate(game, @mutable move, card.suit);
