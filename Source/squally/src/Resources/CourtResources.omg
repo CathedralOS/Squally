@@ -1,0 +1,173 @@
+use src/Resources/MapLoader.omg as loader;
+use src/Resources/drawing.omg;
+use src/Resources/motion.omg;
+use src/Resources/tmx.omg;
+use src/Resources/xml.omg;
+use src/forest.omg;
+use src/pocket.omg;
+use src/Scenes/Platformer/Components/Entities/Movement/EntityPacingBehavior.omg as pacing;
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {squally_engine}/src/animation.omg;
+use {squally_engine}/src/rendering/sprites.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/authority/presentation_authority.omg as presentation;
+use {omega}/language/core/authority/filesystem_authority.omg as fs;
+
+use src/Entities/Platformer/Npcs/CastleValgrind/KingRedsong.omg as king;
+use src/Entities/Platformer/Npcs/CastleValgrind/KingRedsongSlime.omg as slime;
+use src/Entities/Platformer/Npcs/CastleValgrind/Leroy.omg as leroy;
+use src/Entities/Platformer/Npcs/CastleValgrind/PrincessOpal.omg as opal;
+
+public machine load(
+    resources: @mutable |loader|::Workspace,
+    level: @mutable |forest|::Level,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32],
+    source: @|forest|::Level
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    transition {
+        _ ->
+            source.pocket.generic && source.pocket.castle && source.pocket.loaded == 13 && resident(
+                resources,
+                level,
+                arena,
+                pool,
+                |king|::name(),
+                |king|::animation_path(),
+                |king|::SCALE,
+                @source.pocket
+            ) && resident(resources, level, arena, pool, |opal|::name(), |opal|::animation_path(), |opal|::SCALE, @source.pocket) && resident(
+                resources,
+                level,
+                arena,
+                pool,
+                |slime|::name(),
+                |slime|::animation_path(),
+                |slime|::SCALE,
+                @source.pocket
+            ) && resident(resources, level, arena, pool, |leroy|::name(), |leroy|::animation_path(), |leroy|::SCALE, @source.pocket)
+    }
+}
+
+machine resident(
+    resources: @mutable |loader|::Workspace,
+    level: @mutable |forest|::Level,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32],
+    name: @[u8],
+    path: @[u8],
+    scale: f32,
+    source: @|pocket|::Task
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let slot: u64 = level.resident_count;
+    let index: u64 = |tmx|::find(@resources.scene, name, "");
+    transition slot < level.residents.length && index > 0 && index < resources.scene.objects.length {
+        true -> {
+            let object: |tmx|::Object = resources.scene.objects[index];
+            let home: f32 = |floats|::F32::from_f64(|tmx|::center(object));
+            let feet: f32 = |floats|::F32::from_f64(resources.scene.height - object.y - object.height);
+            let walks: bool = |tmx|::contains (@resources.scene, object, "components", "pacing");
+            let profile: |motion|::AnimationProfile = match walks {
+                true -> |motion|::AnimationProfile::Walking,
+                false -> |motion|::AnimationProfile::Single
+            };
+            mutable root: |nodes|::Node;
+            root.position.x = home * 0.5;
+            root.position.y = feet * 0.5;
+            root.position.z = |floats|::F32::from_f64(object.z) * 0.5;
+            let anchor: |nodes|::NodeHandle = |nodes|::insert(@mutable level.scene, root);
+            level.residents[slot].patrol.root = anchor;
+            level.residents[slot].patrol.home = home;
+            level.residents[slot].patrol.limit = level.width - 64.0;
+            level.residents[slot].patrol.radius = |floats|::F32::from_f64(|xml|::value(
+                @resources.scene.bytes[..],
+                |tmx|::prop(@resources.scene, object, "travel-distance"),
+                0.0
+            ));
+            let flipped: bool = |tmx|::has(@resources.scene, object, "flip-x", "true");
+            level.residents[slot].flipped = flipped;
+            |pacing|::reset_patrol(@mutable level.residents[slot].patrol, slot, flipped);
+            level.residents[slot].playback.appearance.scale = scale * 0.5;
+            transition anchor.index > 0 && |tmx|::typed(@resources.scene, object, "entity") && |tmx|::contains (
+                    @resources.scene,
+                    object,
+                    "components",
+                    "friendly"
+                ) && |motion|::load(
+                    @mutable resources.motion,
+                    @mutable level.residents[slot].rig,
+                    arena,
+                    pool,
+                    @mutable resources.canvas,
+                    path,
+                    profile,
+                    "Idle",
+                    false
+                ) && |animation|::bind_parts(@level.residents[slot].rig, @mutable level.scene, @mutable level.residents[slot].playback, anchor, false) {
+                true -> {
+                    level.resident_count = slot + 1;
+                    transition {
+                        name == |king|::name() -> {
+                            level.court.king = slot + 1;
+                            transition {
+                                _ -> bind_pocket(@resources.scene, object, @mutable level.court.king_pocket, source, anchor, home)
+                            }
+                        },
+                        name == |opal|::name() -> {
+                            level.court.opal = slot + 1;
+                            transition {
+                                _ -> bind_pocket(@resources.scene, object, @mutable level.court.opal_pocket, source, anchor, home)
+                            }
+                        },
+                        name == |slime|::name() -> {
+                            level.court.slime = slot + 1;
+                            transition {
+                                _ -> true
+                            }
+                        },
+                        name == |leroy|::name() -> {
+                            level.court.leroy = slot + 1;
+                            transition {
+                                _ -> true
+                            }
+                        },
+                        _ -> false
+                    }
+                },
+                false -> false
+            }
+        },
+        false -> false
+    }
+}
+
+machine bind_pocket(
+    map: @|tmx|::Map,
+    object: |tmx|::Object,
+    task: @mutable |pocket|::Task,
+    source: @|pocket|::Task,
+    root: |nodes|::NodeHandle,
+    home: f32
+) -> bool
+    terminates?
+{
+    task.generic = true;
+    task.castle = true;
+    task.images = source.images;
+    task.mine_labels = source.mine_labels;
+    task.loaded = source.loaded;
+    transition {
+        _ ->
+            |tmx|::contains (map, object, "components", "pick-pocket") && |tmx|::has(map, object, "pocket-pool", "cv-generic") && |pocket|::attach(
+                task,
+                root,
+                home
+            )
+    }
+}
