@@ -191,12 +191,19 @@ machine valid_castle_generic_chest(
     chest == 0 || |castle_generic|::valid(chest)
 }
 
+// LockedPortal saves item-presented on the crypt door, independently of receiving the key.
+machine crypt_door_record(
+    bytes: @[u8]
+) -> bool {
+    bytes.length == CRYPT_DOOR_RECORD && @bytes[0..4] == "SQJS" && bytes[792] <= 1 && bytes[793] == 255 - bytes[792] && (bytes[792] == 0 || bytes[760] == 1)
+}
+
 machine dark_inn_upstairs_record(
     bytes: @[u8],
     active: u8
 ) -> bool {
-    bytes.length == DARK_INN_UPSTAIRS_RECORD && @bytes[0..4] == "SQJR" && active <= CASTLE_DARK_INN_UPSTAIRS && bytes[784] <= 1 && bytes[785] == 255 - bytes[784]
-        && complete_roll(@bytes[786..792]) && valid_castle_generic_chest(ruins_mask(@bytes[786..792]))
+    bytes.length >= DARK_INN_UPSTAIRS_RECORD && ((bytes.length == DARK_INN_UPSTAIRS_RECORD && @bytes[0..4] == "SQJR") || crypt_door_record(bytes))
+        && active <= CASTLE_DARK_INN_UPSTAIRS && bytes[784] <= 1 && bytes[785] == 255 - bytes[784] && complete_roll(@bytes[786..792]) && valid_castle_generic_chest(ruins_mask(@bytes[786..792]))
 }
 
 machine court_progress(
@@ -719,6 +726,7 @@ public data Slot [copy] {
     court_generic: u32;
     pig: bool;
     dark_inn_chest: u32;
+    crypt_presented: bool;
     dark_study: DarkStudy;
     clock_repaired: bool;
     castle_puzzle_b: u8;
@@ -1073,6 +1081,7 @@ machine extended_size(
     progress: Slot
 ) -> u64 {
     match {
+        progress.crypt_presented -> CRYPT_DOOR_RECORD,
         dark_inn_upstairs_progress(progress) -> DARK_INN_UPSTAIRS_RECORD,
         court_progress(progress) -> COURT_RECORD,
         throne_room_progress(progress) -> THRONE_ROOM_RECORD,
@@ -1259,7 +1268,8 @@ const OUTSIDE_THRONE_RECORD: u64 = 758;
 const THRONE_ROOM_RECORD: u64 = 772;
 const COURT_RECORD: u64 = 784;
 const DARK_INN_UPSTAIRS_RECORD: u64 = 792;
-const ADVENTURE_CAPACITY: u64 = DARK_INN_UPSTAIRS_RECORD + INN_HEXUS + LIONESS_HEADER;
+const CRYPT_DOOR_RECORD: u64 = 794;
+const ADVENTURE_CAPACITY: u64 = CRYPT_DOOR_RECORD + INN_HEXUS + LIONESS_HEADER;
 const PARTY_CAPACITY: u64 = ADVENTURE_CAPACITY + SMITHING_HEADER + EQUIPMENT_HEADER + PARTY_HEADER;
 const DECK_PREFIX: u64 = 6;
 public const SAVE_CAPACITY: u64 = PARTY_CAPACITY + DECK_PREFIX + 2 * |card_list|::MAX_CARDS;
@@ -1916,7 +1926,7 @@ machine inn_size(
         offset > 0 && offset <= INN_HEXUS && bytes.length >= offset + 4 -> {
             let size: u64 = record_size(@bytes[offset..offset + 4]);
             transition {
-                size >= 134 && size <= DARK_INN_UPSTAIRS_RECORD -> size + offset,
+                size >= 134 && size <= CRYPT_DOOR_RECORD -> size + offset,
                 _ -> 0
             }
         },
@@ -2670,6 +2680,7 @@ machine landing_record(
     landing_fields(progress, bytes, size);
     let tag: @[u8] = match size {
         496 -> "SQIT",
+        794 -> "SQJS",
         792 -> "SQJR",
         784 -> "SQJQ",
         772 -> "SQJP",
@@ -3049,6 +3060,7 @@ public machine record_size(
         tag == "SQH2" -> 82,
         tag == "SQIO" -> SHAMAN_RECORD,
         tag == "SQIT" -> TRACK_RECORD,
+        tag == "SQJS" -> CRYPT_DOOR_RECORD,
         tag == "SQJR" -> DARK_INN_UPSTAIRS_RECORD,
         tag == "SQJQ" -> COURT_RECORD,
         tag == "SQJP" -> THRONE_ROOM_RECORD,
@@ -3487,6 +3499,16 @@ machine write_pyramid(
                 false -> 0
             };
             bytes[209] = 255 - bytes[208];
+        },
+        false -> {}
+    };
+    match size >= CRYPT_DOOR_RECORD && bytes.length >= CRYPT_DOOR_RECORD {
+        true -> {
+            bytes[792] = match progress.crypt_presented {
+                true -> 1,
+                false -> 0
+            };
+            bytes[793] = 255 - bytes[792];
         },
         false -> {}
     };
@@ -5089,17 +5111,14 @@ machine valid_power(
 machine valid_dock_progress(
     progress: Slot
 ) -> bool {
-    valid_castle_generic_chest(progress.dark_inn_chest) && valid_castle_chests(progress.court_rare, progress.court_generic) && valid_throne_room(
-        progress.castle_puzzle_f,
-        progress.agnes_loot,
-        progress.king_spoken,
-        progress.opal_pocket,
-        progress.king_pocket
-    ) && valid_outside_throne(progress.castle_puzzle_e, progress.tyracius_pocket, progress.throne_chest) && valid_tunnel_side(
-        progress.castle_puzzle_d,
-        progress.side_rare,
-        progress.side_generic
-    ) && valid_secret_tunnel(
+    (!progress.crypt_presented || progress.king_spoken) && valid_castle_generic_chest(progress.dark_inn_chest) && valid_castle_chests(
+        progress.court_rare,
+        progress.court_generic
+    ) && valid_throne_room(progress.castle_puzzle_f, progress.agnes_loot, progress.king_spoken, progress.opal_pocket, progress.king_pocket) && valid_outside_throne(
+        progress.castle_puzzle_e,
+        progress.tyracius_pocket,
+        progress.throne_chest
+    ) && valid_tunnel_side(progress.castle_puzzle_d, progress.side_rare, progress.side_generic) && valid_secret_tunnel(
         progress.dark_town.harvested,
         progress.unhaunted,
         progress.werewolf_loot,
@@ -6548,7 +6567,7 @@ machine valid_repair(
                     transition {
                         bytes.length == 176 -> (@bytes[0..4] == "SQHQ" && (bytes[172] != 0 || bytes[174] != 0)),
                         bytes.length == 178 -> (@bytes[0..4] == "SQHR" && valid_gorgon(bytes)),
-                        bytes.length == 202 || bytes.length == 208 || bytes.length == 210 || bytes.length == 216 || bytes.length == 224 || bytes.length == 226 || bytes.length == 234 || bytes.length == 236 || bytes.length == 238 || bytes.length == 240 || bytes.length == 242 || bytes.length == 244 || bytes.length == 246 || bytes.length == 254 || bytes.length == 264 || bytes.length == 276 || bytes.length == 286 || bytes.length == 296 || bytes.length == 300 || bytes.length == 316 || bytes.length == 320 || bytes.length == 336 || bytes.length == 362 || bytes.length == 378 || bytes.length == 408 || bytes.length == 444 || bytes.length == 470 || bytes.length == 472 || bytes.length == 474 || bytes.length == 476 || bytes.length == SHAMAN_RECORD || bytes.length == DAWN_RECORD || bytes.length == SHAFT_RECORD || bytes.length == TRACK_RECORD || bytes.length == TUNNEL_RECORD || bytes.length == GALLERY_RECORD || bytes.length == NECROMANCER_RECORD || bytes.length == SWITCHBACK_RECORD || bytes.length == WHEEL_RECORD || bytes.length == COVE_RECORD || bytes.length == SHIP_RECORD || bytes.length == DOCK_RECORD || bytes.length == STATION_RECORD || bytes.length == CASTLE_RECORD || bytes.length == BRIDGE_RECORD || bytes.length == COURTYARD_RECORD || bytes.length == GATE_RECORD || bytes.length == CASTLE_TOWN_RECORD || bytes.length == STUDY_RECORD || bytes.length == DARK_STUDY_RECORD || bytes.length == DARK_TOWN_RECORD || bytes.length == DARK_INTERIOR_RECORD || bytes.length == SECRET_TUNNEL_RECORD || bytes.length == TUNNEL_SIDE_RECORD || bytes.length == OUTSIDE_THRONE_RECORD || bytes.length == THRONE_ROOM_RECORD || bytes.length == COURT_RECORD || bytes.length == DARK_INN_UPSTAIRS_RECORD ->
+                        bytes.length == 202 || bytes.length == 208 || bytes.length == 210 || bytes.length == 216 || bytes.length == 224 || bytes.length == 226 || bytes.length == 234 || bytes.length == 236 || bytes.length == 238 || bytes.length == 240 || bytes.length == 242 || bytes.length == 244 || bytes.length == 246 || bytes.length == 254 || bytes.length == 264 || bytes.length == 276 || bytes.length == 286 || bytes.length == 296 || bytes.length == 300 || bytes.length == 316 || bytes.length == 320 || bytes.length == 336 || bytes.length == 362 || bytes.length == 378 || bytes.length == 408 || bytes.length == 444 || bytes.length == 470 || bytes.length == 472 || bytes.length == 474 || bytes.length == 476 || bytes.length == SHAMAN_RECORD || bytes.length == DAWN_RECORD || bytes.length == SHAFT_RECORD || bytes.length == TRACK_RECORD || bytes.length == TUNNEL_RECORD || bytes.length == GALLERY_RECORD || bytes.length == NECROMANCER_RECORD || bytes.length == SWITCHBACK_RECORD || bytes.length == WHEEL_RECORD || bytes.length == COVE_RECORD || bytes.length == SHIP_RECORD || bytes.length == DOCK_RECORD || bytes.length == STATION_RECORD || bytes.length == CASTLE_RECORD || bytes.length == BRIDGE_RECORD || bytes.length == COURTYARD_RECORD || bytes.length == GATE_RECORD || bytes.length == CASTLE_TOWN_RECORD || bytes.length == STUDY_RECORD || bytes.length == DARK_STUDY_RECORD || bytes.length == DARK_TOWN_RECORD || bytes.length == DARK_INTERIOR_RECORD || bytes.length == SECRET_TUNNEL_RECORD || bytes.length == TUNNEL_SIDE_RECORD || bytes.length == OUTSIDE_THRONE_RECORD || bytes.length == THRONE_ROOM_RECORD || bytes.length == COURT_RECORD || bytes.length == DARK_INN_UPSTAIRS_RECORD || bytes.length == CRYPT_DOOR_RECORD ->
                             (((bytes.length == 202 && @bytes[0..4] == "SQHU") || (bytes.length >= 208 && ((bytes.length == 208 && @bytes[0..4] == "SQHV"
                                 && tiger_man_rewards(bytes) != 0) || (bytes.length >= 210 && valid_pyramid(bytes))) && bytes[205] == 255 - bytes[202]
                                 && bytes[206] == 255 - bytes[203] && bytes[207] == 255 - bytes[204])) && valid_gorgon(bytes) && bytes[179] == 255 - bytes[178]
@@ -7271,6 +7290,7 @@ machine decode_profile(
                             true -> ruins_mask(@bytes[710..716]),
                             false -> 0
                         },
+                        crypt_presented: saved_byte(bytes, 792, CRYPT_DOOR_RECORD) != 0,
                         pig: saved_byte(bytes, 784, DARK_INN_UPSTAIRS_RECORD) != 0,
                         dark_inn_chest: match bytes.length >= DARK_INN_UPSTAIRS_RECORD {
                             true -> ruins_mask(@bytes[786..792]),
@@ -7764,6 +7784,7 @@ machine decode_profile(
                         court_generic: 0,
                         pig: false,
                         dark_inn_chest: 0,
+                        crypt_presented: false,
                         dark_study: empty_dark_study(),
                         clock_repaired: false,
                         castle_puzzle_b: 0,
@@ -8102,6 +8123,7 @@ machine decode_profile(
                 court_generic: 0,
                 pig: false,
                 dark_inn_chest: 0,
+                crypt_presented: false,
                 dark_study: empty_dark_study(),
                 clock_repaired: false,
                 castle_puzzle_b: 0,
