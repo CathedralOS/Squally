@@ -1,3 +1,6 @@
+use {omega}/language/core/float/float_operations.omg as floats;
+use src/Scenes/Platformer/Level/Combat/Attacks/Weapons/Axes/AxeSwing.omg as axe_swing;
+use src/Scenes/Platformer/Level/Combat/Attacks/Weapons/Axes/AxeCleave.omg as axe_cleave;
 use src/Scenes/Platformer/Level/Combat/Attacks/Debuffs/CursedSwings/CursedSwings.omg as swings;
 use src/Scenes/Platformer/Level/Combat/Attacks/Debuffs/Hex/Hex.omg as hex;
 use src/Scenes/Platformer/Components/Entities/Enemies/Combat/LambdaCrypts/BoneFiendCombatBehavior.omg as bone_fiend;
@@ -67,6 +70,8 @@ const CAST_MANA_DRAIN: u64 = 12;
 const CAST_FEAR: u64 = 12;
 const BROKEN_BLADE: u64 = 12;
 use src/Scenes/Platformer/Inventory/Items/Consumables/ThrowPotion.omg as potion;
+public const AXE_SWING: u64 = 18;
+public const AXE_CLEAVE: u64 = 19;
 const THROW_HEALTH: u64 = 16;
 const THROW_MANA: u64 = 17;
 const NO_TARGET: u64 = 5;
@@ -746,15 +751,7 @@ machine initialize(
     t.multiply = false;
     t.follow_up = false;
     t.bombs = fresh_bombs;
-    let level_speed: f32 = match {
-        rank >= 7 -> 0.06,
-        rank >= 6 -> 0.05,
-        rank >= 5 -> 0.04,
-        rank >= 4 -> 0.03,
-        rank >= 3 -> 0.02,
-        rank >= 2 -> 0.01,
-        _ -> 0.0
-    };
+    let level_speed: f32 = |floats|::F32::from_u16(|stats|::level_bonus(rank)) / 100.0;
     t.limits[0] = |equipment|::limits(t.equipment, rank);
     let player_speed: f32 = level_speed + |equipment|::bonuses(t.equipment).speed;
     t.limits[1] = |stats|::guano(rank);
@@ -1838,6 +1835,7 @@ public machine input(
 ) {
     let i: u64 = t.actor;
     let target: u64 = t.target;
+    let wielding_axe: bool = i == 0 && |axe_swing|::equipped(t.equipment);
     let pound: bool = key == 81 && i == 0;
     let index: u64 = cursed(t, v);
     let effect: u64 = match t.desert {
@@ -1876,6 +1874,31 @@ public machine input(
         !t.choosing || i >= 2 -> {},
         key >= 49 && key <= 51 && v[key - 47].health > 0 -> {
             t.target = key - 47;
+        },
+        wielding_axe && target >= 2 && target < 5 && v[target].health > 0 -> {
+            transition key == 32 || key == 13 || (key == 81 && v[0].mana >= |axe_cleave|::COST) {
+                true -> {
+                    mutable axe: Cast;
+                    axe.target = target;
+                    axe.clip = |axe_swing|::SLASH_CLIP;
+                    match key == 81 {
+                        true -> {
+                            axe.cost = |axe_cleave|::COST;
+                            axe.label = AXE_CLEAVE;
+                            axe.impact = |axe_cleave|::CAST_TIME;
+                        },
+                        false -> {
+                            axe.label = AXE_SWING;
+                            axe.impact = |axe_swing|::CAST_TIME;
+                        }
+                    };
+                    axe.recover = axe.impact + 1.0;
+                    t.entries[0].action = axe;
+                    t.entries[0].staged = true;
+                    t.choosing = false;
+                },
+                false -> {}
+            }
         },
         i < 2 && target >= 2 && target < 5 && v[target].health > 0 && (key == 32 || key == 13 || (pound && v[i].mana >= 5)) -> {
             let cost: u16 = match pound {
@@ -1928,7 +1951,8 @@ machine move(
     transition i < 5 {
         true -> {
             let e: Entry = t.entries[i];
-            let base_speed: f32 = |tongues|::speed(e.speed, e.curse, e.bypassed) + e.bonus;
+            // TimelineEntry applies the interrupt bonus after all speed effects.
+            let base_speed: f32 = |tongues|::speed(e.speed, e.curse, e.bypassed);
             let speed: f32 = match {
                 t.mystics && i < 2 -> |hex|::speed(t.hexes[i], base_speed),
                 t.werewolves && i < 2 -> |rabies|::speed(t.rabies[i], base_speed),
@@ -1938,7 +1962,7 @@ machine move(
                 true -> |haste|::bonus(t.haste, t.haste_bypassed),
                 false -> 0.0
             };
-            let value: f32 = e.progress + dt * (speed + bonus) * 0.175;
+            let value: f32 = e.progress + dt * (speed + bonus + e.bonus) * 0.175;
             t.entries[i].progress = match {
                 v[i].health == 0 || value < 0.0 -> 0.0,
                 value > 1.0 -> 1.0,
@@ -2240,6 +2264,27 @@ machine apply(
     }
 }
 
+machine axe_hit(
+    battle: @mutable Timeline,
+    fighters: @mutable [|stats|::Vitals; 5],
+    action: Cast,
+    target: u64
+) {
+    transition target >= 2 && target < fighters.length && fighters[target].health > 0 {
+        true -> {
+            mutable strike: Cast = action;
+            strike.target = target;
+            let seed: u64 = roll(battle);
+            strike.damage = match action.label == AXE_CLEAVE {
+                true -> |axe_cleave|::damage(battle.equipment, seed, battle.rank),
+                false -> |axe_swing|::damage(battle.equipment, seed, battle.rank)
+            };
+            apply(battle, fighters, strike);
+        },
+        false -> {}
+    }
+}
+
 machine resolve(
     t: @mutable Timeline,
     v: @mutable [|stats|::Vitals; 5],
@@ -2270,6 +2315,17 @@ machine resolve(
         false -> t.elapsed >= a.impact
     };
     transition {
+        !t.hit && arrived && i == 0 && a.label == AXE_CLEAVE -> {
+            // Each hit passes through the target's buffs, armor and cast interrupt.
+            t.hit = true;
+            axe_hit(t, v, a, 2);
+            axe_hit(t, v, a, 3);
+            axe_hit(t, v, a, 4);
+        },
+        !t.hit && arrived && i == 0 && a.label == AXE_SWING -> {
+            t.hit = true;
+            axe_hit(t, v, a, a.target);
+        },
         !t.hit && arrived -> apply(t, v, a),
         t.hit && t.follow_up && t.elapsed >= a.impact + weave -> {
             mutable second: Cast = a;
