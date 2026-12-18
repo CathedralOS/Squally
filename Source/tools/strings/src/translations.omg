@@ -1,0 +1,256 @@
+use src/host.omg as win;
+
+// A localization file is a flat JSON object of language codes and UTF-8 strings.
+data Translation [copy] {
+    key: |win|::Entry;
+    value: |win|::Entry;
+}
+
+public data Dictionary {
+    decoded: |win|::Text;
+    entries: [Translation; 128];
+    count: u64;
+}
+
+machine skip(
+    input: @[u8],
+    at: u64
+) -> u64
+    terminates?
+{
+    transition {
+        at < input.length && (input[at] == 32 || input[at] == 9 || input[at] == 10 || input[at] == 13) -> skip(input, at + 1),
+        _ -> at
+    }
+}
+
+machine byte(
+    out: @mutable |win|::Text,
+    value: u8
+) -> bool {
+    transition out.length < out.bytes.length {
+        true -> {
+            out.bytes[out.length] = value;
+            out.length = out.length + 1;
+            transition {
+                _ -> true
+            }
+        },
+        false -> false
+    }
+}
+
+machine continuation(
+    out: @mutable |win|::Text,
+    value: u64
+) -> bool {
+    byte(out, 128 + ((value % 64) as u8))
+}
+
+machine utf8(
+    out: @mutable |win|::Text,
+    value: u64
+) -> bool {
+    transition {
+        value < 128 -> byte(out, value as u8),
+        value < 2048 -> byte(out, 192 + ((value / 64) as u8)) && continuation(out, value),
+        value >= 55296 && value <= 57343 -> false,
+        value < 65536 -> byte(out, 224 + ((value / 4096) as u8)) && continuation(out, value / 64) && continuation(out, value),
+        value <= 1114111 ->
+            byte(out, 240 + ((value / 262144) as u8)) && continuation(out, value / 4096) && continuation(out, value / 64) && continuation(out, value),
+        _ -> false
+    }
+}
+
+machine hex(
+    input: @[u8],
+    at: u64,
+    remaining: u64,
+    value: u64
+) -> u64
+    terminates?
+{
+    transition {
+        remaining == 0 -> value,
+        at < input.length && value < 4096 && input[at] >= 48 && input[at] <= 57 -> hex(input, at + 1, remaining - 1, value * 16 + ((input[at] - 48) as u64)),
+        at < input.length && value < 4096 && input[at] >= 65 && input[at] <= 70 -> hex(input, at + 1, remaining - 1, value * 16 + ((input[at] - 55) as u64)),
+        at < input.length && value < 4096 && input[at] >= 97 && input[at] <= 102 -> hex(input, at + 1, remaining - 1, value * 16 + ((input[at] - 87) as u64)),
+        _ -> 65536
+    }
+}
+
+machine unicode(
+    input: @[u8],
+    at: u64,
+    out: @mutable |win|::Text
+) -> u64
+    terminates?
+{
+    let unit: u64 = hex(input, at, 4, 0);
+    transition {
+        unit >= 55296 && unit <= 56319 && at < 65536 && at + 10 <= input.length && input[at + 4] == 92 && input[at + 5] == 117 -> {
+            let low: u64 = hex(input, at + 6, 4, 0);
+            transition {
+                low >= 56320 && low <= 57343 && utf8(out, 65536 + (unit - 55296) * 1024 + (low - 56320)) -> at + 10,
+                _ -> 0
+            }
+        },
+        unit < 65536 && at < 65536 && at + 4 <= input.length && utf8(out, unit) -> at + 4,
+        _ -> 0
+    }
+}
+
+machine escape(
+    input: @[u8],
+    at: u64,
+    out: @mutable |win|::Text
+) -> u64
+    terminates?
+{
+    transition {
+        at >= input.length -> 0,
+        input[at] == 117 -> unicode(input, at + 1, out),
+        _ -> {
+            let code: u8 = match input[at] {
+                34 -> 34,
+                92 -> 92,
+                47 -> 47,
+                98 -> 8,
+                102 -> 12,
+                110 -> 10,
+                114 -> 13,
+                116 -> 9,
+                _ -> 0
+            };
+            transition {
+                code != 0 && byte(out, code) -> at + 1,
+                _ -> 0
+            }
+        }
+    }
+}
+
+machine string_body(
+    input: @[u8],
+    at: u64,
+    out: @mutable |win|::Text
+) -> u64
+    terminates?
+{
+    transition {
+        at >= input.length || input[at] < 32 -> 0,
+        input[at] == 34 -> at + 1,
+        input[at] == 92 -> {
+            let next: u64 = escape(input, at + 1, out);
+            transition {
+                next > 0 -> string_body(input, next, out),
+                _ -> 0
+            }
+        },
+        byte(out, input[at]) -> string_body(input, at + 1, out),
+        _ -> 0
+    }
+}
+
+machine string_value(
+    input: @[u8],
+    start: u64,
+    out: @mutable |win|::Text
+) -> u64
+    terminates?
+{
+    let at: u64 = skip(input, start);
+    transition {
+        at < input.length && input[at] == 34 -> string_body(input, at + 1, out),
+        _ -> 0
+    }
+}
+
+machine pair(
+    input: @[u8],
+    at: u64,
+    dict: @mutable Dictionary
+) -> u64
+    terminates?
+{
+    let start: u64 = dict.decoded.length;
+    let key_end: u64 = string_value(input, at, @mutable dict.decoded);
+    let colon: u64 = skip(input, key_end);
+    let middle: u64 = dict.decoded.length;
+    transition key_end > 0 && colon < input.length && input[colon] == 58 && dict.count < 128 {
+        true -> {
+            let end: u64 = string_value(input, colon + 1, @mutable dict.decoded);
+            dict.entries[dict.count] = Translation {
+                key: |win|::Entry { start: start, end: middle },
+                value: |win|::Entry { start: middle, end: dict.decoded.length }
+            };
+            dict.count = dict.count + 1;
+            transition {
+                _ -> end
+            }
+        },
+        false -> 0
+    }
+}
+
+machine members(
+    input: @[u8],
+    at: u64,
+    dict: @mutable Dictionary
+) -> bool
+    terminates?
+{
+    let end: u64 = pair(input, at, dict);
+    let next: u64 = skip(input, end);
+    transition {
+        end == 0 || next >= input.length -> false,
+        input[next] == 125 -> skip(input, next + 1) == input.length,
+        input[next] == 44 -> members(input, next + 1, dict),
+        _ -> false
+    }
+}
+
+public machine parse(
+    input: @[u8],
+    dict: @mutable Dictionary
+) -> bool
+    terminates?
+{
+    let start: u64 = skip(input, 0);
+    dict.count = 0;
+    dict.decoded.length = 0;
+    transition start < input.length && input[start] == 123 {
+        true -> {
+            let at: u64 = skip(input, start + 1);
+            transition {
+                at < input.length && input[at] == 125 -> skip(input, at + 1) == input.length,
+                _ -> members(input, at, dict)
+            }
+        },
+        false -> false
+    }
+}
+
+public machine substitute(
+    dict: @Dictionary,
+    token: @[u8],
+    out: @mutable |win|::Text,
+    index: u64
+) -> bool
+    terminates?
+{
+    transition {
+        index >= dict.count -> |win|::append(out, token),
+        index < 128 && token.length >= 4 -> {
+            let entry: Translation = dict.entries[index];
+            let key: |win|::Entry = entry.key;
+            let value: |win|::Entry = entry.value;
+            transition {
+                key.start <= key.end && key.end <= dict.decoded.bytes.length && @dict.decoded.bytes[key.start..key.end] == @token[2..token.length - 2] ->
+                    value.start <= value.end && value.end <= dict.decoded.bytes.length && |win|::append(out, @dict.decoded.bytes[value.start..value.end]),
+                _ -> substitute(dict, token, out, index + 1)
+            }
+        },
+        _ -> false
+    }
+}

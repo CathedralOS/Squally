@@ -1,0 +1,145 @@
+use src/base64.omg;
+use src/codec.omg;
+
+// Reuse one workspace for the entire tree. The source buffer includes a
+// sentinel byte so an oversized plist can never be written back truncated.
+public const LIMIT: u64 = 8388608;
+public data Workspace {
+    document: [u8; LIMIT + 1];
+    image: [u8; |codec|::CAPACITY];
+    converted: [u8; |codec|::CAPACITY];
+    encoded: [u8; |base64|::ENCODED_CAPACITY];
+}
+public data Result {
+    case Failed;
+    case Unchanged;
+    case Replace(start: u64, end: u64, length: u64);
+}
+
+machine starts(
+    bytes: @[u8],
+    index: u64,
+    marker: @[u8]
+) -> bool {
+    index <= bytes.length && index <= LIMIT && marker.length <= LIMIT && index + marker.length <= bytes.length && @bytes[index..index + marker.length] == marker
+}
+
+machine find(
+    bytes: @[u8],
+    index: u64,
+    marker: @[u8]
+) -> u64
+    terminates?
+{
+    transition {
+        index >= bytes.length || index >= LIMIT -> bytes.length,
+        starts(bytes, index, marker) -> index,
+        index < bytes.length && index < LIMIT && bytes[index] == 60 && starts(bytes, index, "<!--") -> {
+            let end: u64 = comment_end(bytes, index + 4);
+            transition {
+                end < bytes.length -> find(bytes, end, marker),
+                _ -> bytes.length
+            }
+        },
+        _ -> find(bytes, index + 1, marker)
+    }
+}
+machine comment_end(
+    bytes: @[u8],
+    index: u64
+) -> u64
+    terminates?
+{
+    transition {
+        index >= bytes.length || index >= LIMIT -> bytes.length,
+        starts(bytes, index, "-->") && index < LIMIT -> index + 3,
+        _ -> comment_end(bytes, index + 1)
+    }
+}
+machine skip_space(
+    bytes: @[u8],
+    index: u64
+) -> u64
+    terminates?
+{
+    transition {
+        index < bytes.length && index < LIMIT && |base64|::whitespace(bytes[index]) -> skip_space(bytes, index + 1),
+        _ -> index
+    }
+}
+machine matches_image(
+    bytes: @[u8],
+    to_png: bool
+) -> bool {
+    match to_png {
+        true -> bytes.length >= 4 && ((@bytes[0..2] == "II" && bytes[2] == 42 && bytes[3] == 0) || (@bytes[0..2] == "MM" && bytes[2] == 0 && bytes[3] == 42)),
+        false -> bytes.length >= 8 && bytes[0] == 137 && @bytes[1..4] == "PNG" && bytes[4] == 13 && bytes[5] == 10 && bytes[6] == 26 && bytes[7] == 10
+    }
+}
+
+public machine convert(
+    work: @mutable Workspace,
+    length: u64,
+    to_png: bool
+) -> Result
+    reaches |codec|::Native
+    terminates?
+{
+    transition length > 0 && length <= LIMIT && length <= work.document.length {
+        true -> {
+            let key: @[u8] = "<key>textureImageData</key>";
+            let tag: @[u8] = "<string>";
+            let index: u64 = find(@work.document[0..length], 0, key);
+            transition {
+                index == length -> Result::Unchanged,
+                index < LIMIT && key.length <= LIMIT -> {
+                    let open: u64 = skip_space(@work.document[0..length], index + key.length);
+                    transition open <= LIMIT && tag.length <= LIMIT && starts(@work.document[0..length], open, tag) {
+                        true -> {
+                            let start: u64 = open + tag.length;
+                            let end: u64 = find(@work.document[0..length], start, "</string>");
+                            transition {
+                                start == end && end < length -> Result::Unchanged,
+                                start < end && end < length && end < work.document.length -> transcode(work, start, end, to_png),
+                                _ -> Result::Failed
+                            }
+                        },
+                        false -> Result::Failed
+                    }
+                },
+                _ -> Result::Failed
+            }
+        },
+        false -> Result::Failed
+    }
+}
+
+machine transcode(
+    work: @mutable Workspace,
+    start: u64,
+    end: u64,
+    to_png: bool
+) -> Result
+    requires start < end && end < work.document.length
+    reaches |codec|::Native
+    terminates?
+{
+    let decoded: u64 = |base64|::decode(@work.document[start..end], @mutable work.image[..]);
+    transition {
+        decoded == 0 || decoded > work.image.length -> Result::Failed,
+        decoded <= work.image.length && !matches_image(@work.image[0..decoded], to_png) -> Result::Unchanged,
+        _ -> {
+            let size: u64 = |codec|::convert(@work.image, decoded, @mutable work.converted, to_png);
+            transition size > 0 && size <= work.converted.length && matches_image(@work.converted[0..size], !to_png) {
+                true -> {
+                    let used: u64 = |base64|::encode(@work.converted[0..size], @mutable work.encoded[..]);
+                    transition {
+                        used > 0 -> Result::Replace { start: start, end: end, length: used },
+                        _ -> Result::Failed
+                    }
+                },
+                false -> Result::Failed
+            }
+        }
+    }
+}

@@ -1,0 +1,382 @@
+use src/plist.omg;
+use src/codec.omg;
+use {system}/filesystem.omg as fs;
+use {system}/filesystem_host.omg as paths;
+use {system}/console.omg;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {omega}/language/core/authority/filesystem_authority.omg as auth;
+use {omega}/language/core/authority/process_authority.omg as process;
+
+const MAX_PATH_BYTES: u64 = 4096;
+public data Directory [copy] {
+    path: [u8; MAX_PATH_BYTES];
+    length: u64;
+}
+public data Queue {
+    dirs: [Directory; 1024];
+    count: u64;
+}
+machine enqueue(
+    queue: @mutable Queue,
+    path: @[u8]
+) -> bool
+    terminates?
+{
+    let next: u64 = queue.count;
+    transition next < queue.dirs.length && path.length <= MAX_PATH_BYTES && copy_bytes(@mutable queue.dirs[next].path[..], 0, path, 0) {
+        true -> {
+            queue.dirs[next].length = path.length;
+            queue.count = next + 1;
+            transition {
+                _ -> true
+            }
+        },
+        false -> false
+    }
+}
+machine copy_bytes(
+    out: @mutable [u8],
+    at: u64,
+    part: @[u8],
+    index: u64
+) -> bool
+    terminates?
+{
+    transition {
+        index == part.length -> true,
+        index < part.length && index < MAX_PATH_BYTES && at < out.length && at < MAX_PATH_BYTES -> {
+            out[at] = part[index];
+            transition {
+                _ -> copy_bytes(out, at + 1, part, index + 1)
+            }
+        },
+        _ -> false
+    }
+}
+machine write(
+    file: |fs|::File,
+    bytes: @[u8]
+) -> bool
+    reaches |auth|::FilesystemContentWrite
+    blocks?
+    terminates?
+{
+    transition bytes.length == 0 {
+        true -> true,
+        false -> {
+            let result: |fs|::IoResult = blocks? |fs|::Filesystem::write(file, bytes);
+            transition result {
+                |fs|::IoResult::Ok { count } -> {
+                    transition {
+                        count == bytes.length -> true,
+                        count > 0 && count < bytes.length -> blocks? write(file, @bytes[count..]),
+                        _ -> false
+                    }
+                },
+                _ -> false
+            }
+        }
+    }
+}
+
+// Create a sibling exclusively. A stale temporary file is never overwritten
+// or removed. Only rename after all three slices are flushed and closed.
+machine commit(
+    path: @[u8],
+    pending: @[u8],
+    prefix: @[u8],
+    payload: @[u8],
+    suffix: @[u8]
+) -> bool
+    requires |bytes|::no_nul(path)
+    requires |bytes|::no_nul(pending)
+    reaches |auth|::FilesystemContentRead + |auth|::FilesystemContentWrite + |auth|::FilesystemMetadataMutation + |auth|::FilesystemNamespaceMutation
+    blocks?
+    terminates?
+{
+    match blocks? |fs|::Filesystem::create_new(pending as + |paths|::Path) {
+        |fs|::OpenResult::Ok { file } -> {
+            let complete: bool = (blocks? write(file, prefix)) && (blocks? write(file, payload)) && (blocks? write(file, suffix));
+            let synced: bool = match blocks? |fs|::Filesystem::sync(file) {
+                |fs|::UnitResult::Ok -> true,
+                _ -> false
+            };
+            let closed: bool = match blocks? |fs|::Filesystem::close(file) {
+                |fs|::UnitResult::Ok -> true,
+                _ -> false
+            };
+            let installed: bool = match complete && synced && closed {
+                true ->
+                    match blocks? |fs|::Filesystem::rename(pending as + |paths|::Path, path as + |paths|::Path) {
+                        |fs|::UnitResult::Ok -> true,
+                        _ -> false
+                    },
+                false -> false
+            };
+            match installed {
+                true -> {},
+                false -> {
+                    _ = blocks? |fs|::Filesystem::remove(pending as + |paths|::Path);
+                }
+            };
+            installed
+        },
+        _ -> false
+    }
+}
+machine checked_commit(
+    path: @[u8],
+    pending: @[u8],
+    prefix: @[u8],
+    payload: @[u8],
+    suffix: @[u8]
+) -> bool
+    requires |bytes|::no_nul(path)
+    reaches |auth|::FilesystemContentRead + |auth|::FilesystemContentWrite + |auth|::FilesystemMetadataMutation + |auth|::FilesystemNamespaceMutation
+    blocks?
+    terminates?
+{
+    transition |bytes|::no_nul(pending) {
+        true -> blocks? commit(path, pending, prefix, payload, suffix),
+        false -> false
+    }
+}
+machine replace(
+    path: @[u8],
+    prefix: @[u8],
+    payload: @[u8],
+    suffix: @[u8]
+) -> bool
+    reaches |auth|::FilesystemContentRead + |auth|::FilesystemContentWrite + |auth|::FilesystemMetadataMutation + |auth|::FilesystemNamespaceMutation
+    blocks?
+    terminates?
+{
+    mutable temp: [u8; MAX_PATH_BYTES];
+    let extension: @[u8] = ".particles.tmp";
+    transition path.length < MAX_PATH_BYTES && extension.length < MAX_PATH_BYTES && path.length + extension.length <= temp.length && copy_bytes(
+            @mutable temp[..],
+            0,
+            path,
+            0
+        ) && copy_bytes(@mutable temp[..], path.length, extension, 0) {
+        true -> {
+            let pending: @[u8] = @temp[0..path.length + extension.length];
+            transition |bytes|::no_nul(path) {
+                true -> blocks? checked_commit(path, pending, prefix, payload, suffix),
+                false -> false
+            }
+        },
+        false -> false
+    }
+}
+
+machine process_file(
+    path: @[u8],
+    work: @mutable |plist|::Workspace,
+    to_png: bool
+) -> bool
+    requires |bytes|::no_nul(path)
+    reaches |auth|::FilesystemContentRead + |auth|::FilesystemContentWrite + |auth|::FilesystemMetadataMutation + |auth|::FilesystemNamespaceMutation + |auth|::DirectoryEnumeration + |auth|::FilesystemMetadataQuery + |process|::StandardOutput + |codec|::Native
+    blocks?
+    terminates?
+{
+    let result: |fs|::IoResult = blocks? |fs|::Filesystem::read_all(path as + |paths|::Path, @mutable work.document[..], |plist|::LIMIT + 1);
+    transition result {
+        |fs|::IoResult::Ok { count } -> {
+            let status: |plist|::Result = |plist|::convert(work, count, to_png);
+            transition status {
+                |plist|::Result::Unchanged -> true,
+                |plist|::Result::Replace { start, end, length } -> {
+                    transition start < end && end < count && count <= work.document.length && length <= work.encoded.length && (blocks? replace(
+                            path,
+                            @work.document[0..start],
+                            @work.encoded[0..length],
+                            @work.document[end..count]
+                        )) {
+                        true -> {
+                            |console|::Console::write_line(path);
+                            transition {
+                                _ -> true
+                            }
+                        },
+                        false -> false
+                    }
+                },
+                _ -> false
+            }
+        },
+        _ -> false
+    }
+}
+
+machine process_checked(
+    path: @[u8],
+    work: @mutable |plist|::Workspace,
+    to_png: bool
+) -> bool
+    reaches |auth|::FilesystemContentRead + |auth|::FilesystemContentWrite + |auth|::FilesystemMetadataMutation + |auth|::FilesystemNamespaceMutation + |auth|::DirectoryEnumeration + |auth|::FilesystemMetadataQuery + |process|::StandardOutput + |codec|::Native
+    blocks?
+    terminates?
+{
+    transition |bytes|::no_nul(path) {
+        true -> blocks? process_file(path, work, to_png),
+        false -> false
+    }
+}
+machine visit(
+    queue: @mutable Queue,
+    directory: @[u8],
+    item: @|fs|::DirEntry,
+    work: @mutable |plist|::Workspace,
+    to_png: bool
+) -> bool
+    reaches |auth|::FilesystemContentRead + |auth|::FilesystemContentWrite + |auth|::FilesystemMetadataMutation + |auth|::FilesystemNamespaceMutation + |auth|::DirectoryEnumeration + |auth|::FilesystemMetadataQuery + |process|::StandardOutput + |codec|::Native
+    blocks?
+    terminates?
+{
+    mutable joined: [u8; MAX_PATH_BYTES];
+    let size: u64 = item.name_len;
+    let base: u64 = directory.length;
+    transition {
+        !item.is_dir && !item.is_file -> true,
+        size > 0 && size <= item.name.length && base > 0 && base < MAX_PATH_BYTES && base + size + 1 <= joined.length -> {
+            let name: @[u8] = @item.name[0..size];
+            let separator: bool = directory[base - 1] != 47 && directory[base - 1] != 92;
+            let offset: u64 = match separator {
+                true -> base + 1,
+                false -> base
+            };
+            joined[base] = 47;
+            transition {
+                name == "." || name == ".." -> true,
+                !item.is_dir && (size < 6 || (size >= 6 && size <= name.length && @name[size - 6..size] != ".plist")) -> true,
+                offset <= MAX_PATH_BYTES && size <= 765 && offset + size <= joined.length && copy_bytes(@mutable joined[..], 0, directory, 0) && copy_bytes(@mutable joined[..], offset, name, 0) -> {
+                    let path: @[u8] = @joined[0..offset + size];
+                    transition {
+                        item.is_dir -> enqueue(queue, path),
+                        _ -> {
+                            let ok: bool = blocks? process_checked(path, work, to_png);
+                            match ok {
+                                true -> {},
+                                false -> {
+                                    |console|::Console::write("Failed to convert ");
+                                    |console|::Console::write_line(path);
+                                }
+                            };
+                            transition {
+                                _ -> ok
+                            }
+                        }
+                    }
+                },
+                _ -> false
+            }
+        },
+        _ -> false
+    }
+}
+machine entries(
+    queue: @mutable Queue,
+    dir: @mutable |fs|::ReadDir,
+    path: @[u8],
+    work: @mutable |plist|::Workspace,
+    to_png: bool
+) -> bool
+    reaches |auth|::FilesystemContentRead + |auth|::FilesystemContentWrite + |auth|::FilesystemMetadataMutation + |auth|::FilesystemNamespaceMutation + |auth|::DirectoryEnumeration + |auth|::FilesystemMetadataQuery + |process|::StandardOutput + |codec|::Native
+    blocks?
+    terminates?
+{
+    let next: |fs|::DirEntryResult = blocks? |fs|::Filesystem::read_dir_next(dir);
+    transition next {
+        |fs|::DirEntryResult::End -> true,
+        |fs|::DirEntryResult::Ok { entry } -> {
+            let ok: bool = blocks? visit(queue, path, @entry, work, to_png);
+            transition {
+                ok -> blocks? entries(queue, dir, path, work, to_png),
+                _ -> false
+            }
+        },
+        _ -> false
+    }
+}
+
+machine walk(
+    queue: @mutable Queue,
+    path: @[u8],
+    work: @mutable |plist|::Workspace,
+    to_png: bool
+) -> bool
+    reaches |auth|::FilesystemContentRead + |auth|::FilesystemContentWrite + |auth|::FilesystemMetadataMutation + |auth|::FilesystemNamespaceMutation + |auth|::DirectoryEnumeration + |auth|::FilesystemMetadataQuery + |process|::StandardOutput + |codec|::Native
+    blocks?
+    terminates?
+{
+    transition |bytes|::no_nul(path) {
+        true -> blocks? open_directory(queue, path, work, to_png),
+        false -> false
+    }
+}
+machine open_directory(
+    queue: @mutable Queue,
+    path: @[u8],
+    work: @mutable |plist|::Workspace,
+    to_png: bool
+) -> bool
+    requires |bytes|::no_nul(path)
+    reaches |auth|::FilesystemContentRead + |auth|::FilesystemContentWrite + |auth|::FilesystemMetadataMutation + |auth|::FilesystemNamespaceMutation + |auth|::DirectoryEnumeration + |auth|::FilesystemMetadataQuery + |process|::StandardOutput + |codec|::Native
+    blocks?
+    terminates?
+{
+    match blocks? |fs|::Filesystem::open_dir(path as + |paths|::Path) {
+        |fs|::OpenDirResult::Ok { directory } -> {
+            mutable dir: |fs|::ReadDir = move directory;
+            let ok: bool = blocks? entries(queue, @mutable dir, path, work, to_png);
+            match blocks? |fs|::Filesystem::close_dir(move dir) {
+                |fs|::UnitResult::Ok -> ok,
+                _ -> false
+            }
+        },
+        _ -> {
+            |console|::Console::write("Cannot open directory ");
+            |console|::Console::write_line(path);
+            false
+        }
+    }
+}
+public machine scan(
+    queue: @mutable Queue,
+    path: @[u8],
+    work: @mutable |plist|::Workspace,
+    to_png: bool
+) -> bool
+    reaches |auth|::FilesystemContentRead + |auth|::FilesystemContentWrite + |auth|::FilesystemMetadataMutation + |auth|::FilesystemNamespaceMutation + |auth|::DirectoryEnumeration + |auth|::FilesystemMetadataQuery + |process|::StandardOutput + |codec|::Native
+    blocks?
+    terminates?
+{
+    transition {
+        enqueue(queue, path) -> blocks? drain(queue, work, to_png, 0),
+        _ -> false
+    }
+}
+machine drain(
+    queue: @mutable Queue,
+    work: @mutable |plist|::Workspace,
+    to_png: bool,
+    index: u64
+) -> bool
+    reaches |auth|::FilesystemContentRead + |auth|::FilesystemContentWrite + |auth|::FilesystemMetadataMutation + |auth|::FilesystemNamespaceMutation + |auth|::DirectoryEnumeration + |auth|::FilesystemMetadataQuery + |process|::StandardOutput + |codec|::Native
+    blocks?
+    terminates?
+{
+    transition {
+        index == queue.count -> true,
+        index < queue.count && index < queue.dirs.length -> {
+            let current: Directory = queue.dirs[index];
+            let length: u64 = current.length;
+            transition {
+                length <= current.path.length && (blocks? walk(queue, @current.path[0..length], work, to_png)) -> blocks? drain(queue, work, to_png, index + 1),
+                _ -> false
+            }
+        },
+        _ -> false
+    }
+}

@@ -1,0 +1,480 @@
+use {omega}/language/core/memory/unsafe.omg as trust;
+use {omega}/language/core/authority/native_execution_authority.omg as native_exec;
+use {system}/arguments.omg as args;
+use {omega}/language/core/process/process_exit.omg as exit;
+use {system}/filesystem.omg as fs;
+use {system}/filesystem_host.omg as paths;
+use {system}/console.omg;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {omega}/language/core/authority/filesystem_authority.omg as auth;
+use {omega}/language/core/authority/process_authority.omg as process;
+
+const MAX_PATH_BYTES: u64 = 4096;
+machine copy_bytes(
+    out: @mutable [u8],
+    at: u64,
+    part: @[u8],
+    index: u64
+) -> bool
+    terminates?
+{
+    transition {
+        index == part.length -> true,
+        index < part.length && index < MAX_PATH_BYTES && at < out.length && at < MAX_PATH_BYTES -> {
+            out[at] = part[index];
+            transition {
+                _ -> copy_bytes(out, at + 1, part, index + 1)
+            }
+        },
+        _ -> false
+    }
+}
+
+const COMMAND_CAPACITY: u64 = 8448;
+const UTF8: u32 = 65001;
+const REJECT_INVALID: u32 = 8;
+const INFINITE: u32 = 4294967295;
+public boundary trait Win {
+    machine MultiByteToWideChar(
+        page: u32,
+        flags: u32,
+        source: @[u8; MAX_PATH_BYTES],
+        length: i32,
+        output: @mutable [u16; MAX_PATH_BYTES],
+        capacity: i32
+    ) -> i32
+        reaches Win;
+    machine CreateProcessW(
+        application: u64,
+        command: @mutable [u16; COMMAND_CAPACITY],
+        process_security: u64,
+        thread_security: u64,
+        inherit: i32,
+        flags: u32,
+        environment: u64,
+        cwd: u64,
+        startup: @mutable [u32; 26],
+        info: @mutable [u64; 3]
+    ) -> i32
+        reaches Win;
+    machine WaitForSingleObject(
+        handle: u64,
+        milliseconds: u32
+    ) -> u32
+        reaches Win;
+    machine GetExitCodeProcess(
+        handle: u64,
+        code: @mutable u32
+    ) -> i32
+        reaches Win;
+    machine CloseHandle(
+        handle: u64
+    ) -> i32
+        reaches Win;
+}
+machine append(
+    command: @mutable [u16; COMMAND_CAPACITY],
+    offset: u64,
+    part: @[u8]
+) -> u64
+    reaches Win
+    terminates?
+{
+    mutable buffer: [u8; MAX_PATH_BYTES];
+    mutable wide: [u16; MAX_PATH_BYTES];
+    transition part.length > 0 && part.length <= MAX_PATH_BYTES && copy_bytes(@mutable buffer[..], 0, part, 0) {
+        true -> {
+            let size: i32 = Win::MultiByteToWideChar(UTF8, REJECT_INVALID, @buffer, part.length as i32, @mutable wide, 4096);
+            transition {
+                size > 0 -> write_units(command, offset, @wide, size as u64, 0),
+                _ -> COMMAND_CAPACITY
+            }
+        },
+        false -> COMMAND_CAPACITY
+    }
+}
+machine write_units(
+    command: @mutable [u16; COMMAND_CAPACITY],
+    offset: u64,
+    wide: @[u16; MAX_PATH_BYTES],
+    size: u64,
+    index: u64
+) -> u64
+    terminates?
+{
+    transition {
+        offset >= command.length -> COMMAND_CAPACITY,
+        index == size -> {
+            command[offset] = 0;
+            transition {
+                _ -> offset
+            }
+        },
+        index < wide.length && offset < command.length -> {
+            command[offset] = wide[index];
+            transition {
+                _ -> write_units(command, offset + 1, wide, size, index + 1)
+            }
+        },
+        _ -> COMMAND_CAPACITY
+    }
+}
+machine encode(
+    source: @[u8],
+    pending: @[u8]
+) -> bool
+    reaches Win
+    terminates?
+{
+    mutable command: [u16; COMMAND_CAPACITY];
+    mutable startup: [u32; 26];
+    mutable info: [u64; 3];
+    startup[0] = 104;
+    mutable end: u64 = append(@mutable command, 0, "ffmpeg.exe -nostdin -v error -y -i \"");
+    end = append(@mutable command, end, source);
+    end = append(@mutable command, end, "\" -vn -c:a libvorbis -f ogg \"");
+    end = append(@mutable command, end, pending);
+    end = append(@mutable command, end, "\"");
+    transition end < command.length && Win::CreateProcessW(0, @mutable command, 0, 0, 0, 0, 0, 0, @mutable startup, @mutable info) != 0 {
+        true -> {
+            _ = Win::CloseHandle(info[1]);
+            mutable code: u32;
+            let ok: bool = Win::WaitForSingleObject(info[0], INFINITE) == 0 && Win::GetExitCodeProcess(info[0], @mutable code) != 0 && code == 0;
+            _ = Win::CloseHandle(info[0]);
+            transition {
+                _ -> ok
+            }
+        },
+        false -> false
+    }
+}
+
+// Reserve the temporary name exclusively before FFmpeg opens it. An existing Ogg survives any failed conversion.
+machine convert(
+    source: @[u8],
+    destination: @[u8],
+    pending: @[u8]
+) -> bool
+    requires |bytes|::no_nul(destination)
+    requires |bytes|::no_nul(pending)
+    reaches |auth|::FilesystemContentRead + |auth|::FilesystemContentWrite + |auth|::FilesystemMetadataMutation + |auth|::FilesystemNamespaceMutation + |auth|::DirectoryEnumeration + |auth|::FilesystemMetadataQuery + |process|::StandardOutput + Win
+    blocks?
+    terminates?
+{
+    match blocks? |fs|::Filesystem::create_new(pending as + |paths|::Path) {
+        |fs|::OpenResult::Ok { file } -> {
+            let closed: bool = match blocks? |fs|::Filesystem::close(file) {
+                |fs|::UnitResult::Ok -> true,
+                _ -> false
+            };
+            let installed: bool = match closed && (encode(source, pending)) {
+                true ->
+                    match blocks? |fs|::Filesystem::rename(pending as + |paths|::Path, destination as + |paths|::Path) {
+                        |fs|::UnitResult::Ok -> true,
+                        _ -> false
+                    },
+                false -> false
+            };
+            match installed {
+                true -> {
+                    |console|::Console::write_line(destination);
+                },
+                false -> {
+                    _ = blocks? |fs|::Filesystem::remove(pending as + |paths|::Path);
+                }
+            };
+            installed
+        },
+        _ -> false
+    }
+}
+machine install_audio(
+    source: @[u8],
+    destination: @[u8],
+    pending: @[u8]
+) -> bool
+    requires |bytes|::no_nul(destination)
+    reaches |auth|::FilesystemContentRead + |auth|::FilesystemContentWrite + |auth|::FilesystemMetadataMutation + |auth|::FilesystemNamespaceMutation + |auth|::DirectoryEnumeration + |auth|::FilesystemMetadataQuery + |process|::StandardOutput + Win
+    blocks?
+    terminates?
+{
+    transition |bytes|::no_nul(pending) {
+        true -> blocks? convert(source, destination, pending),
+        false -> false
+    }
+}
+machine check_output(
+    path: @[u8],
+    destination: @[u8],
+    pending: @[u8]
+) -> bool
+    reaches |auth|::FilesystemContentRead + |auth|::FilesystemContentWrite + |auth|::FilesystemMetadataMutation + |auth|::FilesystemNamespaceMutation + |auth|::DirectoryEnumeration + |auth|::FilesystemMetadataQuery + |process|::StandardOutput + Win
+    blocks?
+    terminates?
+{
+    transition |bytes|::no_nul(destination) {
+        true -> blocks? install_audio(path, destination, pending),
+        false -> false
+    }
+}
+machine process_file(
+    path: @[u8]
+) -> bool
+    reaches |auth|::FilesystemContentRead + |auth|::FilesystemContentWrite + |auth|::FilesystemMetadataMutation + |auth|::FilesystemNamespaceMutation + |auth|::DirectoryEnumeration + |auth|::FilesystemMetadataQuery + |process|::StandardOutput + Win
+    blocks?
+    terminates?
+{
+    mutable buffer: [u8; MAX_PATH_BYTES];
+    let suffix: @[u8] = ".ogg.tmp";
+    transition path.length > 4 && path.length < MAX_PATH_BYTES && path.length + 4 <= buffer.length && copy_bytes(@mutable buffer[..], 0, path, 0)
+            && copy_bytes(@mutable buffer[..], path.length - 4, suffix, 0) {
+        true -> {
+            let destination: @[u8] = @buffer[0..path.length];
+            let pending: @[u8] = @buffer[0..path.length + 4];
+            transition {
+                _ -> blocks? check_output(path, destination, pending)
+            }
+        },
+        false -> false
+    }
+}
+machine matches(
+    name: @[u8],
+    extension: @[u8]
+) -> bool
+    terminates?
+{
+    transition name.length > extension.length {
+        true -> same_extension(@name[name.length - extension.length..], extension, 0),
+        false -> false
+    }
+}
+machine same_extension(
+    actual: @[u8],
+    expected: @[u8],
+    index: u64
+) -> bool
+    terminates?
+{
+    transition {
+        index == expected.length -> index == actual.length,
+        index < actual.length && index < expected.length -> {
+            let character: u8 = actual[index];
+            let lower: u8 = match character >= 65 && character <= 90 {
+                true -> character + 32,
+                false -> character
+            };
+            transition {
+                lower == expected[index] -> same_extension(actual, expected, index + 1),
+                _ -> false
+            }
+        },
+        _ -> false
+    }
+}
+data Folders {
+    bytes: [u8; 262144];
+    starts: [u64; 4096];
+    count: u64;
+    used: u64;
+}
+machine push(
+    folders: @mutable Folders,
+    path: @[u8]
+) -> bool
+    terminates?
+{
+    let count: u64 = folders.count;
+    let used: u64 = folders.used;
+    transition count < folders.starts.length && used < folders.bytes.length && path.length <= MAX_PATH_BYTES && used + path.length <= folders.bytes.length
+            && copy_bytes(@mutable folders.bytes[used..], 0, path, 0) {
+        true -> {
+            folders.starts[count] = used;
+            folders.used = used + path.length;
+            folders.count = count + 1;
+            transition {
+                _ -> true
+            }
+        },
+        false -> false
+    }
+}
+machine visit(
+    folders: @mutable Folders,
+    directory: @[u8],
+    item: @|fs|::DirEntry,
+    extension: @[u8]
+) -> bool
+    reaches |auth|::FilesystemContentRead + |auth|::FilesystemContentWrite + |auth|::FilesystemMetadataMutation + |auth|::FilesystemNamespaceMutation + |auth|::DirectoryEnumeration + |auth|::FilesystemMetadataQuery + |process|::StandardOutput + Win
+    blocks?
+    terminates?
+{
+    mutable joined: [u8; MAX_PATH_BYTES];
+    let size: u64 = item.name_len;
+    let base: u64 = directory.length;
+    transition {
+        !item.is_dir && !item.is_file -> true,
+        size > 0 && size <= item.name.length && base > 0 && base < MAX_PATH_BYTES && base + size + 1 <= joined.length -> {
+            let name: @[u8] = @item.name[0..size];
+            let separator: bool = directory[base - 1] != 47 && directory[base - 1] != 92;
+            let offset: u64 = match separator {
+                true -> base + 1,
+                false -> base
+            };
+            joined[base] = 47;
+            transition {
+                name == "." || name == ".." -> true,
+                !item.is_dir && !matches(name, extension) -> true,
+                offset <= MAX_PATH_BYTES && size <= 765 && offset + size <= joined.length && copy_bytes(@mutable joined[..], 0, directory, 0) && copy_bytes(@mutable joined[..], offset, name, 0) -> {
+                    let path: @[u8] = @joined[0..offset + size];
+                    transition {
+                        item.is_dir -> push(folders, path),
+                        |bytes|::no_nul(path) -> {
+                            let ok: bool = blocks? process_file(path);
+                            match ok {
+                                true -> {},
+                                false -> {
+                                    |console|::Console::write("Failed to convert ");
+                                    |console|::Console::write_line(path);
+                                }
+                            };
+                            transition {
+                                _ -> ok
+                            }
+                        },
+                        _ -> false
+                    }
+                },
+                _ -> false
+            }
+        },
+        _ -> false
+    }
+}
+machine entries(
+    folders: @mutable Folders,
+    dir: @mutable |fs|::ReadDir,
+    path: @[u8],
+    extension: @[u8]
+) -> bool
+    reaches |auth|::FilesystemContentRead + |auth|::FilesystemContentWrite + |auth|::FilesystemMetadataMutation + |auth|::FilesystemNamespaceMutation + |auth|::DirectoryEnumeration + |auth|::FilesystemMetadataQuery + |process|::StandardOutput + Win
+    blocks?
+    terminates?
+{
+    let next: |fs|::DirEntryResult = blocks? |fs|::Filesystem::read_dir_next(dir);
+    transition next {
+        |fs|::DirEntryResult::End -> true,
+        |fs|::DirEntryResult::Ok { entry } -> {
+            let ok: bool = blocks? visit(folders, path, @entry, extension);
+            transition {
+                ok -> blocks? entries(folders, dir, path, extension),
+                _ -> false
+            }
+        },
+        _ -> false
+    }
+}
+
+machine scan(
+    folders: @mutable Folders,
+    path: @[u8],
+    extension: @[u8]
+) -> bool
+    reaches |auth|::FilesystemContentRead + |auth|::FilesystemContentWrite + |auth|::FilesystemMetadataMutation + |auth|::FilesystemNamespaceMutation + |auth|::DirectoryEnumeration + |auth|::FilesystemMetadataQuery + |process|::StandardOutput + Win
+    blocks?
+    terminates?
+{
+    transition |bytes|::no_nul(path) {
+        true -> blocks? open_directory(folders, path, extension),
+        false -> false
+    }
+}
+machine open_directory(
+    folders: @mutable Folders,
+    path: @[u8],
+    extension: @[u8]
+) -> bool
+    requires |bytes|::no_nul(path)
+    reaches |auth|::FilesystemContentRead + |auth|::FilesystemContentWrite + |auth|::FilesystemMetadataMutation + |auth|::FilesystemNamespaceMutation + |auth|::DirectoryEnumeration + |auth|::FilesystemMetadataQuery + |process|::StandardOutput + Win
+    blocks?
+    terminates?
+{
+    match blocks? |fs|::Filesystem::open_dir(path as + |paths|::Path) {
+        |fs|::OpenDirResult::Ok { directory } -> {
+            mutable dir: |fs|::ReadDir = move directory;
+            let ok: bool = blocks? entries(folders, @mutable dir, path, extension);
+            match blocks? |fs|::Filesystem::close_dir(move dir) {
+                |fs|::UnitResult::Ok -> ok,
+                _ -> false
+            }
+        },
+        _ -> {
+            |console|::Console::write("Cannot open directory ");
+            |console|::Console::write_line(path);
+            false
+        }
+    }
+}
+machine walk(
+    folders: @mutable Folders,
+    extension: @[u8]
+) -> bool
+    reaches |auth|::FilesystemContentRead + |auth|::FilesystemContentWrite + |auth|::FilesystemMetadataMutation + |auth|::FilesystemNamespaceMutation + |auth|::DirectoryEnumeration + |auth|::FilesystemMetadataQuery + |process|::StandardOutput + Win
+    blocks?
+    terminates?
+{
+    mutable path: [u8; MAX_PATH_BYTES];
+    let count: u64 = folders.count;
+    let end: u64 = folders.used;
+    transition {
+        count == 0 -> true,
+        count > 0 && count <= folders.starts.length -> {
+            let start: u64 = folders.starts[count - 1];
+            folders.count = count - 1;
+            folders.used = start;
+            transition {
+                start < end && end <= folders.bytes.length && end - start <= path.length && copy_bytes(@mutable path[..], 0, @folders.bytes[start..end], 0) && (blocks? scan(folders, @path[0..end - start], extension)) ->
+                    blocks? walk(folders, extension),
+                _ -> false
+            }
+        },
+        _ -> false
+    }
+}
+public machine main()
+    reaches |auth|::FilesystemContentRead + |auth|::FilesystemContentWrite + |auth|::FilesystemMetadataMutation + |auth|::FilesystemNamespaceMutation + |auth|::DirectoryEnumeration + |auth|::FilesystemMetadataQuery + |process|::StandardOutput + Win + |native_exec|::NativeImageLoad + |trust|::ForeignCodeExecution + |process|::ProcessArguments + |exit|::ProcessExit
+    blocks?
+    terminates?
+{
+    mutable mode: [u8; 4];
+    mutable root: [u8; MAX_PATH_BYTES];
+    mutable extra: [u8; 1];
+    let valid: bool = match |args|::ProcessArgumentReader::read_argument(1, @mutable mode[..]) {
+        |args|::ArgumentRead::Ok { length } -> length == 4 && (@mode[..] == ".wav" || @mode[..] == ".mp3"),
+        _ -> false
+    };
+    let size: u64 = match |args|::ProcessArgumentReader::read_argument(2, @mutable root[..]) {
+        |args|::ArgumentRead::Ok { length } -> length,
+        _ -> 0
+    };
+    let end: bool = match |args|::ProcessArgumentReader::read_argument(3, @mutable extra[..]) {
+        |args|::ArgumentRead::End -> true,
+        _ -> false
+    };
+    transition valid && end && size > 0 && size <= root.length {
+        true -> {
+            mutable folders: Folders;
+            let ok: bool = push(@mutable folders, @root[0..size]) && (blocks? walk(@mutable folders, @mode[..]));
+            |exit|::ProcessExit::exit_process(
+                match ok {
+                    true -> 0,
+                    false -> 1
+                }
+            );
+        },
+        false -> {
+            |console|::Console::write_line("Usage  audio.exe .mp3|.wav DIRECTORY");
+            |exit|::ProcessExit::exit_process(2);
+        }
+    }
+}

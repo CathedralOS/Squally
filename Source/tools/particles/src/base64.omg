@@ -1,0 +1,136 @@
+use src/codec.omg;
+public const ENCODED_CAPACITY: u64 = (|codec|::CAPACITY + 2) / 3 * 4;
+
+// RFC 4648 base64 with XML whitespace permitted between digits.
+machine digit(
+    byte: u8
+) -> u32 {
+    match {
+        byte >= 65 && byte <= 90 -> (byte - 65) as u32,
+        byte >= 97 && byte <= 122 -> 26 + ((byte - 97) as u32),
+        byte >= 48 && byte <= 57 -> 52 + ((byte - 48) as u32),
+        byte == 43 -> 62,
+        byte == 47 -> 63,
+        _ -> 64
+    }
+}
+
+public machine whitespace(
+    byte: u8
+) -> bool {
+    byte == 32 || byte == 9 || byte == 13 || byte == 10
+}
+
+public machine decode(
+    source: @[u8],
+    output: @mutable [u8]
+) -> u64
+    terminates?
+{
+    transition {
+        _ -> consume(source, output, 0, 0, 0, 0, 0)
+    }
+}
+
+machine consume(
+    source: @[u8],
+    output: @mutable [u8],
+    index: u64,
+    written: u64,
+    bits: u32,
+    pending: u32,
+    padding: u32
+) -> u64
+    terminates?
+{
+    transition {
+        index == source.length ->
+            match bits == 0 && ((pending == 0 && padding == 0) || (pending == 2 && padding == 1) || (pending == 4 && padding == 2)) {
+                true -> written,
+                false -> 0
+            },
+        index < source.length && pending <= 6 -> {
+            let byte: u8 = source[index];
+            let part: u32 = digit(byte);
+            transition {
+                whitespace(byte) -> consume(source, output, index + 1, written, bits, pending, padding),
+                byte == 61 && padding < 2 -> consume(source, output, index + 1, written, bits, pending, padding + 1),
+                part >= 64 || padding != 0 -> 0,
+                pending == 0 -> consume(source, output, index + 1, written, part, 6, 0),
+                pending >= 2 && pending <= 6 && written < output.length && written < |codec|::CAPACITY -> {
+                    let combined: u32 = ((bits % 64) * 64) | part;
+                    let rest: u32 = pending - 2;
+                    output[written] = ((combined >> rest) & 255) as u8;
+                    transition {
+                        _ ->
+                            consume(
+                                source,
+                                output,
+                                index + 1,
+                                written + 1,
+                                combined & match rest {
+                                    4 -> 15,
+                                    2 -> 3,
+                                    _ -> 0
+                                },
+                                rest,
+                                0
+                            )
+                    }
+                },
+                _ -> 0
+            }
+        },
+        _ -> 0
+    }
+}
+
+public machine encode(
+    source: @[u8],
+    output: @mutable [u8]
+) -> u64
+    terminates?
+{
+    transition {
+        _ -> emit(source, output, 0, 0)
+    }
+}
+machine emit(
+    source: @[u8],
+    output: @mutable [u8],
+    index: u64,
+    written: u64
+) -> u64
+    terminates?
+{
+    let alphabet: @[u8] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    transition {
+        index >= source.length -> written,
+        index < source.length && index < |codec|::CAPACITY && written < ENCODED_CAPACITY && written + 3 < output.length && alphabet.length == 64 -> {
+            let first: u64 = source[index] as u64;
+            let second: u64 = match index + 1 < source.length {
+                true -> source[index + 1] as u64,
+                false -> 0
+            };
+            let third: u64 = match index + 2 < source.length {
+                true -> source[index + 2] as u64,
+                false -> 0
+            };
+            let group: u64 = (first << 16) | (second << 8) | third;
+            output[written] = alphabet[(group >> 18) % 64];
+            output[written + 1] = alphabet[(group >> 12) % 64];
+            output[written + 2] = match index + 1 < source.length {
+                true -> alphabet[(group >> 6) % 64],
+                false -> 61
+            };
+            output[written + 3] = match index + 2 < source.length {
+                true -> alphabet[group % 64],
+                false -> 61
+            };
+            transition {
+                _ -> emit(source, output, index + 3, written + 4)
+            }
+        },
+        _ -> 0
+    }
+}
