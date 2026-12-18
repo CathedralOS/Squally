@@ -1,4 +1,5 @@
 use src/Objects/Platformer/Projectiles/Enemy/OverworldShadowBolt.omg as shadow_bolt;
+use src/Scenes/Platformer/Components/Entities/Enemies/Combat/CastleValgrind/SpiritCombat.omg as spirits;
 use src/prison.omg;
 use src/Resources/MinesRoute.omg as mines;
 use src/Resources/SeaRoute.omg as sea;
@@ -15,6 +16,7 @@ const ATTACK_CAST: u64 = 2;
 const CAST_ONSET: f32 = 0.2;
 const CAST_SUSTAIN: f32 = 0.15;
 const CAST_COOLDOWN: f32 = 3.5;
+const DEAD: u64 = 5;
 const WALK: u64 = 4;
 const AGRO_RANGE_X: f32 = 720.0;
 const AGRO_RANGE_Y: f32 = 512.0;
@@ -55,6 +57,7 @@ public data Group {
     speed: f32;
     swing: f32;
     attacking: bool;
+    harvestable: bool;
     defeated: bool;
 }
 
@@ -62,6 +65,7 @@ public data Desert {
     group_a: Group;
     group_b: Group;
     group_c: Group;
+    haunting: u8;
     cavern: bool;
     fighting_earth_golems: bool;
     fighting_elementals: bool;
@@ -174,9 +178,10 @@ machine pose(
                 _ -> IDLE
             };
             let left: bool = group.left;
-            transition group.defeated {
-                true -> hide(scene, group.playback.span.first.index, group.playback.span.length),
-                false -> |animation|::play(@group.rig, scene, @mutable group.playback, clip, dt * 1000.0, left)
+            transition {
+                group.defeated && group.harvestable -> |animation|::play(@group.rig, scene, @mutable group.playback, DEAD, 0.0, left),
+                group.defeated -> hide(scene, group.playback.span.first.index, group.playback.span.length),
+                _ -> |animation|::play(@group.rig, scene, @mutable group.playback, clip, dt * 1000.0, left)
             }
         },
         false -> {}
@@ -211,6 +216,7 @@ public machine reset(
 {
     |shadow_bolt|::reset(@mutable desert.bolt, scene);
     desert.elapsed = 0.0;
+    desert.haunting = 0;
     desert.engage_krampus = false;
     desert.first_strike = false;
     desert.attacking_tigress = false;
@@ -385,36 +391,46 @@ machine cast(
 }
 
 machine ranged_encounter(
-    desert: @mutable Desert,
+    group: @mutable Group,
+    bolt: @mutable |shadow_bolt|::Bolt,
     scene: @mutable |nodes|::NodeArena,
     route: @|sea|::Passage,
     player: |interactions|::Player,
+    helper: |nodes|::NodeHandle,
+    helper_alive: bool,
+    elapsed: f32,
     dt: f32
-) -> bool
+) -> Strike
     terminates?
 {
     transition {
-        desert.group_a.defeated || !|nodes|::valid(scene, desert.group_a.root) || desert.group_a.layer != route.ruins.layer -> false,
+        group.defeated || !|nodes|::valid(scene, group.root) || group.layer != route.ruins.layer -> Strike { engaged: false, first: false },
         _ -> {
-            desert.elapsed = desert.elapsed + dt;
-            let flight_time: f32 = match desert.elapsed >= INITIAL_DELAY {
-                true -> cast(@mutable desert.group_a, @mutable desert.bolt, player, dt),
+            let flight_time: f32 = match elapsed >= INITIAL_DELAY {
+                true -> cast(group, bolt, player, dt),
                 false -> dt
             };
-            pose(@mutable desert.group_a, scene, dt);
-            let struck: bool = |shadow_bolt|::tick(@mutable desert.bolt, scene, player.x, player.y, desert.helper, desert.helper_alive, flight_time);
-            desert.first_strike = !struck && punched(@desert.group_a, player);
-            transition {
-                struck || desert.first_strike -> true,
-                desert.elapsed < CONTACT_DELAY -> false,
-                within(desert.group_a.x - player.x, 64.0 + desert.group_a.width * 0.5) && within(desert.group_a.y + desert.group_a.height * 0.5 - player.y, 64.0 + desert.group_a.height * 0.5) ->
-                    true,
-                desert.group_a.attacking && desert.group_a.swing >= CAST_ONSET && desert.group_a.swing < CAST_ONSET + CAST_SUSTAIN ->
-                    weapon_contact(@desert.group_a, scene, player, desert.group_a.playback.span.first.index, desert.group_a.playback.span.length),
+            pose(group, scene, dt);
+            let struck: bool = |shadow_bolt|::tick(bolt, scene, player.x, player.y, helper, helper_alive, flight_time);
+            let first: bool = !struck && punched(group, player);
+            let engaged: bool = match {
+                struck || first -> true,
+                elapsed < CONTACT_DELAY -> false,
+                within(group.x - player.x, 64.0 + group.width * 0.5) && within(group.y + group.height * 0.5 - player.y, 64.0 + group.height * 0.5) -> true,
+                group.attacking && group.swing >= CAST_ONSET && group.swing < CAST_ONSET + CAST_SUSTAIN ->
+                    weapon_contact(group, scene, player, group.playback.span.first.index, group.playback.span.length),
                 _ -> false
+            };
+            transition {
+                _ -> Strike { engaged: engaged, first: first }
             }
         }
     }
+}
+
+data Strike [copy] {
+    engaged: bool;
+    first: bool;
 }
 
 machine punched(
@@ -537,7 +553,60 @@ public machine tick(
                 _ -> requested
             }
         },
-        desert.group_a.casts_shadow_bolt -> ranged_encounter(desert, scene, route, player, dt),
+        route.zone == |sea|::CASTLE_DARK_TOWN -> {
+            desert.elapsed = desert.elapsed + dt;
+            let elapsed: f32 = desert.elapsed;
+            let baron: bool = advance(@mutable desert.group_a, scene, route, player, elapsed, dt);
+            let reaper: bool = advance(@mutable desert.group_c, scene, route, player, elapsed, dt);
+            let wraith: Strike = ranged_encounter(
+                @mutable desert.group_b,
+                @mutable desert.bolt,
+                scene,
+                route,
+                player,
+                desert.helper,
+                desert.helper_alive,
+                elapsed,
+                dt
+            );
+            desert.haunting = match {
+                baron -> |spirits|::SKELETAL_BARON,
+                reaper -> |spirits|::REAPER,
+                wraith.engaged -> |spirits|::WRAITH,
+                _ -> 0
+            };
+            desert.first_strike = match {
+                baron -> punched(@desert.group_a, player),
+                reaper -> punched(@desert.group_c, player),
+                _ -> wraith.first
+            };
+            transition {
+                _ -> desert.haunting != 0
+            }
+        },
+        desert.group_a.casts_shadow_bolt -> {
+            match !desert.group_a.defeated && |nodes|::valid(scene, desert.group_a.root) && desert.group_a.layer == route.ruins.layer {
+                true -> {
+                    desert.elapsed = desert.elapsed + dt;
+                },
+                false -> {}
+            };
+            let hit: Strike = ranged_encounter(
+                @mutable desert.group_a,
+                @mutable desert.bolt,
+                scene,
+                route,
+                player,
+                desert.helper,
+                desert.helper_alive,
+                desert.elapsed,
+                dt
+            );
+            desert.first_strike = hit.first;
+            transition {
+                _ -> hit.engaged
+            }
+        },
         desert.cavern -> {
             desert.elapsed = desert.elapsed + dt;
             let elapsed: f32 = desert.elapsed;
@@ -600,6 +669,12 @@ public machine select(
     formation: @mutable |combat|::Formation
 ) {
     transition {
+        desert.haunting == |spirits|::SKELETAL_BARON ->
+            |combat|::select_spirit(formation, desert.group_a.leader, desert.group_a.ally, desert.first_strike, desert.haunting),
+        desert.haunting == |spirits|::WRAITH ->
+            |combat|::select_spirit(formation, desert.group_b.leader, desert.group_b.ally, desert.first_strike, desert.haunting),
+        desert.haunting == |spirits|::REAPER ->
+            |combat|::select_spirit(formation, desert.group_c.leader, desert.group_c.ally, desert.first_strike, desert.haunting),
         desert.cavern && desert.fighting_earth_golems ->
             |combat|::select_golems(formation, desert.group_b.leader, desert.group_b.ally, desert.first_strike, true, false),
         desert.cavern && desert.fighting_elementals ->
@@ -637,13 +712,13 @@ public machine defeat(
     |shadow_bolt|::reset(@mutable desert.bolt, scene);
     desert.elapsed = 0.0;
     transition {
-        desert.fighting_elementals -> {
+        desert.fighting_elementals || desert.haunting == |spirits|::REAPER -> {
             desert.group_c.defeated = true;
             transition {
                 _ -> pose(@mutable desert.group_c, scene, 0.0)
             }
         },
-        desert.attacking_tigress || desert.fighting_earth_golems -> {
+        desert.attacking_tigress || desert.fighting_earth_golems || desert.haunting == |spirits|::WRAITH -> {
             desert.group_b.defeated = true;
             transition {
                 _ -> pose(@mutable desert.group_b, scene, 0.0)
