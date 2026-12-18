@@ -14,6 +14,7 @@ public data Point [copy] {
 public data Shape {
     p: [Point; 512];
     count: u64;
+    outer_edges: u64;
     left: f64;
     right: f64;
     bottom: f64;
@@ -211,6 +212,7 @@ public machine polygon(
     let node: |x|::Span = |x|::tag(@m.bytes[..], o.node.end, o.end, "<polygon ");
     let points: |x|::Span = |x|::attr(@m.bytes[..], node, " points=\"");
     s.count = 0;
+    s.outer_edges = 0;
     transition {
         node.start == o.end -> true,
         points.start < points.end -> pairs(s, @m.bytes[..], points.start, points.end, o.x, m.height - o.y, local),
@@ -783,7 +785,7 @@ machine basis(
     };
     let y: f64 = |r|::single(m.height - o.y);
     transition {
-        |sea|::town_interior(m.zone) || m.zone == |sea|::ZONE_3_0 || m.zone == |sea|::TOWN_ALCH || m.zone == |sea|::TOWN_INN || m.zone == |sea|::TOWN_SMITH ->
+        m.zone == |sea|::CRYPTS_1_0 || |sea|::town_interior(m.zone) || m.zone == |sea|::ZONE_3_0 || m.zone == |sea|::TOWN_ALCH || m.zone == |sea|::TOWN_INN || m.zone == |sea|::TOWN_SMITH ->
             (push(@mutable g.outline, 0.0, y) && push(@mutable g.outline, m.width, y)),
         m.zone == |sea|::HOME_CLEOPATRA -> cleopatra_steps(m, o, @mutable g.outline, @mutable g.scratch),
         m.zone == |sea|::ZONE_3_1 -> temple_steps(m, o, @mutable g.outline, @mutable g.scratch),
@@ -1386,6 +1388,9 @@ public machine textured(
         |t|::named(m, o, "ruins-gray-thick") -> |stone|::RUINS_GRAY_THICK,
         |t|::named(m, o, "caverns") && o.width == 0.0 -> 18,
         |t|::named(m, o, "caverns") -> |stone|::CAVERNS_RECTANGLE,
+        |t|::named(m, o, "cave") && |t|::typed(m, o, "texture") -> |stone|::CAVE_TEXTURE,
+        |t|::named(m, o, "cave") -> |stone|::CAVE,
+        |t|::named(m, o, "stone-dark") -> |stone|::STONE_DARK,
         |t|::named(m, o, "rails") -> |r|::RAILS,
         (m.zone == |sea|::CASTLE_STUDY || m.zone == |sea|::CASTLE_THRONE_ROOM) && |t|::named(m, o, "marble") && |t|::typed(m, o, "texture") ->
             |stone|::MARBLE_TEXTURE,
@@ -1429,8 +1434,9 @@ public machine textured(
                 false -> 1.0
             };
             // The full mine includes terrain wider than 11,000 units and over 6,000 units tall.
-            let scale: f64 = match (m.zone == |sea|::MINES_2_0 || |sea|::castle_tunnels(m.zone) || (|sea|::mine_branch(m.zone) || |sea|::castle_exterior(m.zone)))
-                    && (o.width > 4096.0 || o.height > 4096.0 || (p.count > 0 && (p.right - p.left > 4096.0 || p.top - p.bottom > 4096.0))) {
+            let scale: f64 = match (m.zone == |sea|::CRYPTS_1_0 || m.zone == |sea|::MINES_2_0 || |sea|::castle_tunnels(m.zone) || (|sea|::mine_branch(m.zone)
+                    || |sea|::castle_exterior(m.zone))) && (o.width > 4096.0 || o.height > 4096.0 || (p.count > 0 && (p.right - p.left > 4096.0
+                    || p.top - p.bottom > 4096.0))) {
                 true -> 3.0,
                 false -> normal_scale
             };
@@ -1469,8 +1475,8 @@ public machine textured(
     }
 }
 
-// Combat_Pyramid uses an untrimmed wall with four windows cut out by
-// matching terrain-hole objects. GdipFillPolygon uses even-odd filling.
+// Pyramid and crypt walls share holes by tag across multiple depth planes.
+// GdipFillPolygon uses even-odd filling.
 // Traverse each connector in both directions to leave just the window ring.
 machine openings(
     outline: @mutable Shape,
@@ -1481,11 +1487,12 @@ machine openings(
 {
     let tag: |x|::Span = |t|::prop(map, wall, "hole-tag");
     transition {
-        tag.start >= tag.end || (!|t|::named(map, wall, "temple-dark") && !|t|::named(map, wall, "temple")) -> true,
+        tag.start >= tag.end || (!|t|::named(map, wall, "temple-dark") && !|t|::named(map, wall, "temple") && !|t|::named(map, wall, "cave")) -> true,
         outline.count == 0 && !(wall.width > 0.0 && wall.height > 0.0 && push(outline, 0.0, 0.0) && push(outline, wall.width, 0.0) && push(outline, wall.width, wall.height) && push(outline, 0.0, wall.height)) ->
             false,
         tag.end <= map.bytes.length -> {
             let origin: Point = outline.p[0];
+            outline.outer_edges = outline.count;
             transition {
                 _ -> (push(outline, origin.x, origin.y) && windows(outline, map, wall, @map.bytes[tag.start..tag.end], origin, 1))
             }
@@ -1516,7 +1523,8 @@ machine windows(
                 !|t|::named(map, hole, "terrain-hole") || !|t|::has(map, hole, "hole-tag", tag) -> windows(outline, map, wall, tag, origin, index + 1),
                 hole.width == 0.0 && arch(outline, map, hole, left, top) && push(outline, origin.x, origin.y) ->
                     windows(outline, map, wall, tag, origin, index + 1),
-                hole.width > 0.0 && hole.height > 0.0 && push(outline, left, top) && push(outline, right, top) && push(outline, right, bottom) && push(outline, left, bottom) && push(outline, left, top) && push(outline, origin.x, origin.y) ->
+                // Wind the inner edge in reverse so trim faces into the hole.
+                hole.width > 0.0 && hole.height > 0.0 && push(outline, left, top) && push(outline, left, bottom) && push(outline, right, bottom) && push(outline, right, top) && push(outline, left, top) && push(outline, origin.x, origin.y) ->
                     windows(outline, map, wall, tag, origin, index + 1),
                 _ -> false
             }
@@ -1580,6 +1588,25 @@ machine house_ceiling(
 
 const CEILING: u64 = 15;
 
+// An edge joining a window to the outer contour closes the fill path
+// but has no visible border of its own.
+machine window_join(
+    shape: @Shape,
+    index: u64
+) -> bool {
+    transition shape.outer_edges > 0 && index >= shape.outer_edges && index < shape.p.length && index + 1 < shape.p.length && index + 1 < shape.count {
+        true -> {
+            let origin: Point = shape.p[0];
+            let start: Point = shape.p[index];
+            let end: Point = shape.p[index + 1];
+            transition {
+                _ -> ((start.x == origin.x && start.y == origin.y) || (end.x == origin.x && end.y == origin.y))
+            }
+        },
+        false -> false
+    }
+}
+
 machine local_vertices(
     p: @Shape,
     s: @mutable |r|::Stream,
@@ -1591,7 +1618,7 @@ machine local_vertices(
 {
     transition {
         i == p.count -> true,
-        i < 512 && |r|::vertex(s, p.p[i].x - left, p.p[i].y - top, false) -> local_vertices(p, s, left, top, i + 1),
+        i < 512 && |r|::vertex(s, p.p[i].x - left, p.p[i].y - top, window_join(p, i)) -> local_vertices(p, s, left, top, i + 1),
         _ -> false
     }
 }

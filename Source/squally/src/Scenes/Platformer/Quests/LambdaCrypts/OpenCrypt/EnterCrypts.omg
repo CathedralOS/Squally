@@ -1,0 +1,345 @@
+use src/Resources/tmx.omg;
+use src/Entities/Platformer/Enemies/VoidStar/Perceptron.omg as ghost;
+use src/Scenes/Platformer/Components/Entities/Movement/EntityPacingBehavior.omg as pacing;
+use src/Scenes/Platformer/Quests/EndianForest/PerceptronEncounter/PerceptronEncounter.omg as encounter;
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {squally_engine}/src/rendering/sprites.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+
+public const DANGER: u64 = 1;
+public const FOUND_YOU: u64 = 2;
+const RUN_ACCELERATION: f32 = 5600.0;
+const HORIZONTAL_DAMPING: f32 = 0.75;
+const PHYSICS_HZ: f32 = 60.0;
+const LIGHTNING_FRAMES: u64 = 23;
+const FRAME_SECONDS: f32 = 0.06;
+const STRIKE_HEIGHT: f32 = 392.0;
+
+public data State {
+    start: |encounter|::Bounds;
+    finish: |encounter|::Bounds;
+    strikes: [|encounter|::Bounds; 3];
+    contact: u64;
+    perceptron: u64;
+    home: f32;
+    exit_x: f32;
+    position: f32;
+    speed: f32;
+    frames: f32;
+    started: bool;
+    completed: bool;
+    despawned: bool;
+    running: bool;
+    page: u64;
+    danger: |sprites|::SpriteHandle;
+    found_you: |sprites|::SpriteHandle;
+    lightning: |nodes|::NodeHandle;
+    strike_x: f32;
+    strike_y: f32;
+    flashing: bool;
+    elapsed: f32;
+    frame: u64;
+    death_pending: bool;
+}
+
+machine bounds(
+    map: @|tmx|::Map,
+    object: |tmx|::Object
+) -> |encounter|::Bounds {
+    |encounter|::Bounds {
+        x: |floats|::F32::from_f64(|tmx|::center(object)),
+        y: |floats|::F32::from_f64(map.height - object.y - object.height * 0.5),
+        width: |floats|::F32::from_f64(object.width),
+        height: |floats|::F32::from_f64(object.height)
+    }
+}
+
+machine triggers(
+    quest: @mutable State,
+    map: @|tmx|::Map,
+    index: u64,
+    count: u64
+) -> bool
+    terminates?
+{
+    transition {
+        index > map.count -> quest.start.width > 0.0 && quest.finish.width > 0.0 && count == quest.strikes.length,
+        index >= map.objects.length -> false,
+        index < map.objects.length && |tmx|::named(map, map.objects[index], "trigger") -> {
+            let object: |tmx|::Object = map.objects[index];
+            transition {
+                object.width <= 0.0 || object.height <= 0.0 -> false,
+                |tmx|::has(map, object, "send-event", "gauntlet-start") && |tmx|::has(map, object, "quest-line", "open-crypt") && |tmx|::has(map, object, "quest", "enter-crypts") -> {
+                    quest.start = bounds(map, object);
+                    transition {
+                        _ -> triggers(quest, map, index + 1, count)
+                    }
+                },
+                |tmx|::has(map, object, "send-event", "gauntlet-complete") -> {
+                    quest.finish = bounds(map, object);
+                    transition {
+                        _ -> triggers(quest, map, index + 1, count)
+                    }
+                },
+                |tmx|::has(map, object, "tag", "strike-zone") -> {
+                    transition count < quest.strikes.length {
+                        true -> {
+                            quest.strikes[count] = bounds(map, object);
+                            transition {
+                                _ -> triggers(quest, map, index + 1, count + 1)
+                            }
+                        },
+                        false -> false
+                    }
+                },
+                _ -> triggers(quest, map, index + 1, count)
+            }
+        },
+        _ -> triggers(quest, map, index + 1, count)
+    }
+}
+
+public machine bind(
+    quest: @mutable State,
+    map: @|tmx|::Map
+) -> bool
+    terminates?
+{
+    let actor: u64 = |tmx|::find(map, |ghost|::name(), "");
+    let marker: u64 = |tmx|::find(map, "cinematic-marker", "exit");
+    quest.start.width = 0.0;
+    quest.finish.width = 0.0;
+    transition actor > 0 && actor < map.objects.length && marker > 0 && marker < map.objects.length {
+        true -> {
+            quest.home = |floats|::F32::from_f64(|tmx|::center(map.objects[actor]));
+            quest.exit_x = |floats|::F32::from_f64(|tmx|::center(map.objects[marker]));
+            transition {
+                _ -> quest.home < quest.exit_x && triggers(quest, map, 1, 0)
+            }
+        },
+        false -> false
+    }
+}
+
+public machine reset(
+    quest: @mutable State,
+    completed: bool
+) {
+    quest.contact = 0;
+    quest.position = quest.home;
+    quest.speed = 0.0;
+    quest.frames = 0.0;
+    quest.started = false;
+    quest.completed = completed;
+    quest.despawned = completed;
+    quest.running = false;
+    quest.page = 0;
+    quest.flashing = false;
+    quest.elapsed = 0.0;
+    quest.frame = 0;
+    quest.death_pending = false;
+}
+
+public machine busy(
+    quest: @State
+) -> bool {
+    quest.page != 0 || quest.flashing || quest.death_pending
+}
+
+public machine panel(
+    quest: @State
+) -> |sprites|::SpriteHandle {
+    match {
+        quest.page == DANGER -> quest.danger,
+        quest.page == FOUND_YOU -> quest.found_you,
+        _ -> |sprites|::SpriteHandle { index: 0 }
+    }
+}
+
+machine strike_zone(
+    quest: @State,
+    x: f32,
+    y: f32,
+    index: u64
+) -> u64
+    terminates?
+{
+    transition {
+        index >= quest.strikes.length -> 0,
+        index < quest.strikes.length && |encounter|::overlaps(quest.strikes[index], x, y) -> index + 1,
+        _ -> strike_zone(quest, x, y, index + 1)
+    }
+}
+
+// The strike zones only catch Squally ahead of Perceptron. Hiding
+// behind him through all three triggers permits a safe crossing.
+public machine enter(
+    quest: @mutable State,
+    x: f32,
+    y: f32
+) -> bool
+    terminates?
+{
+    // whenCollidesWith fires on contact, not while remaining in a trigger.
+    let previous: u64 = quest.contact;
+    quest.contact = strike_zone(quest, x, y, 0);
+    transition {
+        quest.completed || busy(quest) -> false,
+        !quest.started && |encounter|::overlaps(quest.start, x, y) -> {
+            quest.started = true;
+            quest.page = DANGER;
+            quest.running = true;
+            transition {
+                _ -> false
+            }
+        },
+        quest.contact > 0 && quest.contact != previous && x > quest.position -> {
+            quest.running = false;
+            quest.page = FOUND_YOU;
+            quest.strike_x = x;
+            quest.strike_y = y + STRIKE_HEIGHT;
+            transition {
+                _ -> false
+            }
+        },
+        |encounter|::overlaps(quest.finish, x, y) -> {
+            quest.completed = true;
+            transition {
+                _ -> true
+            }
+        },
+        _ -> false
+    }
+}
+
+public machine confirm(
+    quest: @mutable State
+) {
+    match quest.page == FOUND_YOU {
+        true -> {
+            quest.flashing = true;
+        },
+        false -> {}
+    };
+    quest.page = 0;
+}
+
+// CollisionObject damps horizontal velocity once per physics step.
+machine advance(
+    quest: @mutable State
+)
+    terminates?
+{
+    transition quest.frames >= 1.0 && quest.running {
+        true -> {
+            quest.frames = quest.frames - 1.0;
+            quest.speed = (quest.speed + RUN_ACCELERATION / PHYSICS_HZ) * HORIZONTAL_DAMPING;
+            quest.position = quest.position + quest.speed / PHYSICS_HZ;
+            transition quest.position >= quest.exit_x {
+                true -> {
+                    quest.position = quest.exit_x;
+                    quest.running = false;
+                },
+                false -> advance(quest)
+            }
+        },
+        false -> {}
+    }
+}
+
+machine flash(
+    quest: @mutable State
+)
+    terminates?
+{
+    transition {
+        quest.elapsed < FRAME_SECONDS -> {},
+        quest.frame < LIGHTNING_FRAMES - 1 -> {
+            quest.frame = quest.frame + 1;
+            quest.elapsed = quest.elapsed - FRAME_SECONDS;
+            transition {
+                _ -> flash(quest)
+            }
+        },
+        _ -> {
+            quest.flashing = false;
+            quest.death_pending = true;
+        }
+    }
+}
+
+public machine tick(
+    quest: @mutable State,
+    dt: f32
+)
+    terminates?
+{
+    transition {
+        dt <= 0.0 -> {},
+        quest.running -> {
+            quest.frames = quest.frames + dt * PHYSICS_HZ;
+            transition {
+                _ -> advance(quest)
+            }
+        },
+        quest.flashing -> {
+            quest.elapsed = quest.elapsed + dt;
+            transition {
+                _ -> flash(quest)
+            }
+        },
+        _ -> {}
+    }
+}
+
+public machine opacity(
+    quest: @State
+) -> u8 {
+    match quest.despawned {
+        true -> 0,
+        false -> 255
+    }
+}
+
+public machine pose(
+    quest: @State,
+    actor: @mutable |pacing|::Patrol,
+    scene: @mutable |nodes|::NodeArena
+) {
+    actor.walking = quest.running;
+    actor.left = false;
+    actor.x = quest.position;
+    let root: u64 = actor.root.index;
+    transition root < scene.nodes.length && |nodes|::valid(scene, actor.root) {
+        true -> {
+            scene.nodes[root].position.x = actor.x * 0.5;
+        },
+        false -> {}
+    }
+}
+
+public machine strike(
+    quest: @State,
+    scene: @mutable |nodes|::NodeArena,
+    frames: @[|sprites|::SpriteHandle; 23]
+) {
+    let bolt: u64 = quest.lightning.index;
+    let frame: u64 = quest.frame;
+    transition bolt < scene.nodes.length && |nodes|::valid(scene, quest.lightning) {
+        true -> {
+            transition quest.flashing && frame < frames.length {
+                true -> {
+                    scene.nodes[bolt].position.x = quest.strike_x * 0.5;
+                    scene.nodes[bolt].position.y = quest.strike_y * 0.5;
+                    scene.nodes[bolt].sprite = frames[frame];
+                    scene.nodes[bolt].sprite_scale = 0.5;
+                    scene.nodes[bolt].opacity = 255;
+                },
+                false -> {
+                    scene.nodes[bolt].opacity = 0;
+                }
+            }
+        },
+        false -> {}
+    }
+}
