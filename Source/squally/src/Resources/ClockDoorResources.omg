@@ -1,0 +1,185 @@
+use src/Resources/MineDoorResources.omg as repairs;
+use src/Resources/drawing.omg;
+use src/Resources/tmx.omg;
+use src/Resources/MapLoader.omg as loader;
+use src/Objects/Platformer/Interactables/Doors/ClockDoor/ClockDoor.omg as clock_door;
+use src/Objects/Platformer/Interactables/Doors/Portal.omg as portal;
+use src/Scenes/Platformer/Components/Objects/RepairableBehavior.omg as repairable;
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {squally_engine}/src/rendering/sprites.omg;
+use {omega}/language/core/authority/presentation_authority.omg as presentation;
+use {omega}/language/core/authority/filesystem_authority.omg as fs;
+
+machine owner(
+    portals: @|portal|::Arena,
+    id: u64,
+    index: u64
+) -> |portal|::Handle
+    terminates?
+{
+    transition {
+        index >= portals.count || index >= portals.portals.length -> |portal|::at(portals, portals.count),
+        index < portals.portals.length && portals.portals[index].id == id -> |portal|::at(portals, index),
+        _ -> owner(portals, id, index + 1)
+    }
+}
+
+machine part(
+    resources: @mutable |loader|::Workspace,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32],
+    path: @[u8],
+    width: u32,
+    height: u32
+) -> |sprites|::SpriteHandle
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let painted: bool = width < 8192 && height < 2048 && |drawing|::begin(@mutable resources.canvas, width, height, 0) && |drawing|::picture(
+        @mutable resources.canvas,
+        path,
+        0,
+        0,
+        width as i32,
+        height as i32
+    );
+    transition {
+        _ -> |loader|::finish_image(resources, arena, pool, painted)
+    }
+}
+
+machine place(
+    scene: @mutable |nodes|::NodeArena,
+    image: |sprites|::SpriteHandle,
+    x: f32,
+    y: f32,
+    z: f32
+) -> |nodes|::NodeHandle {
+    mutable node: |nodes|::Node;
+    node.sprite = image;
+    node.sprite_scale = 0.5;
+    node.position = |nodes|::Vec3 { x: x * 0.5, y: y * 0.5, z: z * 0.5 };
+    node.opacity = 255;
+    transition {
+        image.index == 0 -> |nodes|::none(),
+        _ -> |nodes|::insert(scene, node)
+    }
+}
+
+machine weight(
+    resources: @mutable |loader|::Workspace,
+    scene: @mutable |nodes|::NodeArena,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32],
+    target: @mutable |clock_door|::Weight,
+    path: @[u8],
+    height: u32,
+    x: f32,
+    z: f32
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    target.rope = place(scene, part(resources, arena, pool, "Objects/Doors/ClockDoor/WeightRope.png", 10, 256), x, 0.0, z);
+    target.bob = place(scene, part(resources, arena, pool, path, 22, height), x, 0.0, z);
+    target.spinner = place(scene, part(resources, arena, pool, "Objects/Doors/ClockDoor/WeightSpinner.png", 26, 25), x, 0.0, z);
+    transition {
+        _ -> target.rope.index > 0 && target.bob.index > 0 && target.spinner.index > 0
+    }
+}
+
+public machine load(
+    resources: @mutable |loader|::Workspace,
+    clock: @mutable |clock_door|::Clock,
+    repair: @mutable |repairable|::State,
+    scene: @mutable |nodes|::NodeArena,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32],
+    portals: @|portal|::Arena
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let index: u64 = |tmx|::find(@resources.scene, "clock-door", "");
+    transition index > 0 && index < resources.scene.objects.length && |nodes|::valid(scene, clock.bookshelf) && clock.bookshelf.index < scene.nodes.length
+            && |tmx|::has(@resources.scene, resources.scene.objects[index], "send-event", "clock-repaired") && |tmx|::has(
+            @resources.scene,
+            resources.scene.objects[index],
+            "locked-text-key",
+            "repairable"
+        ) && |repairs|::repair_target(resources, repair, scene, arena, pool, index) {
+        true -> {
+            clock.door = owner(portals, repair.object_id, 0);
+            clock.shelf_origin = scene.nodes[clock.bookshelf.index].position.x;
+            clock.x = repair.x;
+            clock.y = repair.y;
+            transition {
+                _ -> |portal|::valid(portals, clock.door) && artwork(resources, clock, scene, arena, pool, repair.z)
+            }
+        },
+        false -> false
+    }
+}
+
+machine artwork(
+    resources: @mutable |loader|::Workspace,
+    clock: @mutable |clock_door|::Clock,
+    scene: @mutable |nodes|::NodeArena,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32],
+    z: f32
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let x: f32 = clock.x;
+    let y: f32 = clock.y;
+    let painted: bool = |drawing|::begin(@mutable resources.canvas, 204, 352, 0xFF000000);
+    let background: |nodes|::NodeHandle = place(scene, |loader|::finish_image(resources, arena, pool, painted), x, y - 48.0, z);
+    clock.pendulum = place(scene, part(resources, arena, pool, "Objects/Doors/ClockDoor/MoonPendulum.png", 76, 249), x, y, z);
+    // Each weight has its own resource. ClockDoor.cpp accidentally loads Weight1
+    // for all three despite passing the distinct paths to createWeight.
+    transition background.index > 0 && clock.pendulum.index > 0 && weight(
+            resources,
+            scene,
+            arena,
+            pool,
+            @mutable clock.weights[0],
+            "Objects/Doors/ClockDoor/Weight1.png",
+            85,
+            x - 32.0,
+            z
+        ) && weight(resources, scene, arena, pool, @mutable clock.weights[1], "Objects/Doors/ClockDoor/Weight2.png", 82, x, z) && weight(
+            resources,
+            scene,
+            arena,
+            pool,
+            @mutable clock.weights[2],
+            "Objects/Doors/ClockDoor/Weight3.png",
+            85,
+            x + 32.0,
+            z
+        ) {
+        true -> {
+            let frame: |nodes|::NodeHandle = place(scene, part(resources, arena, pool, "Objects/Doors/ClockDoor/Clock.png", 257, 729), x, y, z);
+            clock.minutes = place(scene, part(resources, arena, pool, "Objects/Doors/ClockDoor/ClockHandMinute.png", 17, 59), x, y, z);
+            clock.hours = place(scene, part(resources, arena, pool, "Objects/Doors/ClockDoor/ClockHandHour.png", 33, 54), x, y, z);
+            let center: |nodes|::NodeHandle = place(scene, part(resources, arena, pool, "Objects/Doors/ClockDoor/ClockHandCenter.png", 13, 13), x, y + 152.0, z);
+            transition center.index >= background.index && center.index < scene.nodes.length && frame.index > 0 && clock.minutes.index > 0 && clock.hours.index > 0 {
+                true -> {
+                    let span: |nodes|::HandleSpan = |nodes|::HandleSpan {
+                        first: background,
+                        length: center.index - background.index + 1
+                    };
+                    |nodes|::move_span(scene, span, clock.bookshelf, true);
+                    |clock_door|::restore(clock, scene, false);
+                    transition {
+                        _ -> true
+                    }
+                },
+                false -> false
+            }
+        },
+        false -> false
+    }
+}

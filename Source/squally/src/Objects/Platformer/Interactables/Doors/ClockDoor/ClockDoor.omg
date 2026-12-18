@@ -1,0 +1,193 @@
+use src/Objects/Platformer/Interactables/Doors/Portal.omg as portal;
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/math/math.omg;
+use {omega}/language/core/numeric/numeric_policy.omg as numeric;
+
+const MINUTE: f32 = 2.5;
+// The hour hand turns eight times faster than a full sixty-minute cycle.
+const HOUR: f32 = 18.75;
+const SWING_TIME: f32 = 0.85;
+const SWING_ANGLE: f32 = 12.5;
+const BOOKSHELF_TRAVEL: f32 = 512.0;
+const BOOKSHELF_SECONDS: f32 = 1.0;
+
+public data Weight {
+    rope: |nodes|::NodeHandle;
+    bob: |nodes|::NodeHandle;
+    spinner: |nodes|::NodeHandle;
+    phase: f32;
+}
+
+public data Clock {
+    door: |portal|::Handle;
+    bookshelf: |nodes|::NodeHandle;
+    shelf_origin: f32;
+    shelf_time: f32;
+    x: f32;
+    y: f32;
+    pendulum: |nodes|::NodeHandle;
+    minutes: |nodes|::NodeHandle;
+    hours: |nodes|::NodeHandle;
+    weights: [Weight; 3];
+    swing: f32;
+    minute_time: f32;
+    hour_time: f32;
+}
+
+public machine unlock(
+    clock: @Clock,
+    portals: @mutable |portal|::Arena
+) {
+    |portal|::unlock(portals, clock.door);
+}
+
+machine period(
+    elapsed: f32,
+    length: f32
+) -> f32 {
+    let whole: u32 in |numeric|::Saturating = |floats|::U32::from_f32(elapsed / length);
+    let cycles: u32 = whole as - |numeric|::Saturating;
+    transition {
+        _ -> elapsed - |floats|::F32::from_u32(cycles) * length
+    }
+}
+
+machine ease(
+    progress: f32
+) -> f32 {
+    |floats|::F32::from_f64(0.5f64 - 0.5f64 * |math|::cos(|floats|::F64::from_f32(progress) * 3.141592653589793f64))
+}
+
+// The renderer rotates about the sprite center. The hands pivot at their
+// lower edge and the pendulum hangs from its upper edge.
+machine pivot(
+    scene: @mutable |nodes|::NodeArena,
+    handle: |nodes|::NodeHandle,
+    x: f32,
+    y: f32,
+    radius: f32,
+    angle: f32
+) {
+    match |nodes|::valid(scene, handle) && handle.index < scene.nodes.length {
+        true -> {
+            let radians: f64 = |floats|::F64::from_f32(angle) * 0.017453292519943295f64;
+            scene.nodes[handle.index].rotation_deg = 0.0 - angle;
+            scene.nodes[handle.index].position.x = (x + radius * |floats|::F32::from_f64(|math|::sin(radians))) * 0.5;
+            scene.nodes[handle.index].position.y = (y + radius * |floats|::F32::from_f64(|math|::cos(radians))) * 0.5;
+        },
+        false -> {}
+    };
+}
+
+machine weight_pose(
+    scene: @mutable |nodes|::NodeArena,
+    weight: @mutable Weight,
+    baseline: f32,
+    offset: f32,
+    dt: f32,
+    speed: f32,
+    delta: f32
+) {
+    weight.phase = period(weight.phase + dt, 4.0 * speed);
+    let step: f32 = weight.phase / speed;
+    let travel: f32 = match {
+        step < 0.0 -> 0.0,
+        step < 1.0 -> ease(step),
+        step < 2.0 -> 1.0,
+        step < 3.0 -> ease(3.0 - step),
+        _ -> 0.0
+    };
+    let turn: f32 = match {
+        step >= 0.0 && step < 1.0 -> step,
+        step >= 2.0 && step < 3.0 -> step - 2.0,
+        _ -> 0.0
+    };
+    let y: f32 = baseline + offset + delta * travel;
+    let rope: u64 = weight.rope.index;
+    let bob: u64 = weight.bob.index;
+    let spinner: u64 = weight.spinner.index;
+    match rope < scene.nodes.length && bob < scene.nodes.length && spinner < scene.nodes.length && |nodes|::valid(scene, weight.rope) && |nodes|::valid(
+            scene,
+            weight.bob
+        ) && |nodes|::valid(scene, weight.spinner) {
+        true -> {
+            scene.nodes[bob].position.y = y * 0.5;
+            scene.nodes[spinner].position.y = (y + 56.0) * 0.5;
+            scene.nodes[spinner].rotation_deg = -360.0 * turn;
+            scene.nodes[rope].position.y = (y + 128.0) * 0.5;
+            // Only the rope extends above the clock's 204 by 352 window.
+            scene.nodes[rope].crop_top = 256.0 + offset + delta * travel - 176.0;
+        },
+        false -> {}
+    };
+}
+
+public machine restore(
+    clock: @mutable Clock,
+    scene: @mutable |nodes|::NodeArena,
+    unhaunted: bool
+) {
+    clock.shelf_time = match unhaunted {
+        true -> BOOKSHELF_SECONDS,
+        false -> 0.0
+    };
+    clock.minute_time = 0.0;
+    clock.hour_time = 0.0;
+    clock.swing = 0.0;
+    clock.weights[0].phase = -1.14;
+    clock.weights[1].phase = -2.12;
+    clock.weights[2].phase = -0.37;
+    tick(clock, scene, 0.0, false, unhaunted);
+}
+
+machine shelf(
+    clock: @mutable Clock,
+    scene: @mutable |nodes|::NodeArena,
+    dt: f32,
+    unhaunted: bool
+) {
+    let index: u64 = clock.bookshelf.index;
+    match index < scene.nodes.length && |nodes|::valid(scene, clock.bookshelf) {
+        true -> {
+            let elapsed: f32 = clock.shelf_time + dt;
+            clock.shelf_time = match {
+                !unhaunted -> 0.0,
+                elapsed >= BOOKSHELF_SECONDS -> BOOKSHELF_SECONDS,
+                _ -> elapsed
+            };
+            scene.nodes[index].position.x = clock.shelf_origin + BOOKSHELF_TRAVEL * 0.5 * ease(clock.shelf_time / BOOKSHELF_SECONDS);
+        },
+        false -> {}
+    };
+}
+
+public machine tick(
+    clock: @mutable Clock,
+    scene: @mutable |nodes|::NodeArena,
+    dt: f32,
+    repaired: bool,
+    unhaunted: bool
+) {
+    shelf(clock, scene, dt, unhaunted);
+    transition |nodes|::valid(scene, clock.pendulum) {
+        true -> {
+            let seconds: f32 = match repaired {
+                true -> dt,
+                false -> 0.0
+            };
+            clock.minute_time = period(clock.minute_time + seconds, MINUTE);
+            clock.hour_time = period(clock.hour_time + seconds, HOUR);
+            clock.swing = period(clock.swing + seconds, 4.0 * SWING_TIME);
+            let angle: f32 = SWING_ANGLE * |floats|::F32::from_f64(|math|::sin(|floats|::F64::from_f32(clock.swing / SWING_TIME) * 1.5707963267948966f64));
+            pivot(scene, clock.pendulum, clock.x, clock.y + 96.0, -124.5, angle);
+            pivot(scene, clock.minutes, clock.x, clock.y + 152.0, 29.5, 360.0 * clock.minute_time / MINUTE);
+            pivot(scene, clock.hours, clock.x, clock.y + 152.0, 27.0, 360.0 * clock.hour_time / HOUR);
+            let baseline: f32 = clock.y - 48.0;
+            weight_pose(scene, @mutable clock.weights[0], baseline, 16.0, seconds, 1.91, 32.0);
+            weight_pose(scene, @mutable clock.weights[1], baseline, 32.0, seconds, 2.12, -16.0);
+            weight_pose(scene, @mutable clock.weights[2], baseline, 16.0, seconds, 2.37, 16.0);
+        },
+        false -> {}
+    }
+}
