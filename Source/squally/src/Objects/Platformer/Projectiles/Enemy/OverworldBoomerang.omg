@@ -1,0 +1,164 @@
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {squally_engine}/src/rendering/sprites.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/numeric/numeric_policy.omg as numeric;
+
+const SPEED: f32 = 1280.0;
+const TURN_TIME: f32 = 1.5;
+const LIFETIME: f32 = 3.0;
+const FADE: f32 = 0.15;
+const HALF_WIDTH: f32 = 153.0 * 0.75 * 0.5;
+const HALF_HEIGHT: f32 = 148.0 * 0.75 * 0.5;
+
+public data Boomerang {
+    root: |nodes|::NodeHandle;
+    origin: f32;
+    y: f32;
+    left: bool;
+    elapsed: f32;
+    active: bool;
+}
+
+public machine bind(
+    weapon: @mutable Boomerang,
+    scene: @mutable |nodes|::NodeArena,
+    sprite: |sprites|::SpriteHandle
+) -> bool {
+    mutable node: |nodes|::Node;
+    node.sprite = sprite;
+    node.sprite_scale = 0.3;
+    node.opacity = 0;
+    transition sprite.index > 0 {
+        true -> {
+            weapon.root = |nodes|::insert(scene, node);
+            transition {
+                _ -> weapon.root.index > 0
+            }
+        },
+        false -> false
+    }
+}
+
+public machine reset(
+    weapon: @mutable Boomerang,
+    scene: @mutable |nodes|::NodeArena
+) {
+    weapon.active = false;
+    weapon.elapsed = 0.0;
+    let index: u64 = weapon.root.index;
+    match index < scene.nodes.length && |nodes|::valid(scene, weapon.root) {
+        true -> {
+            scene.nodes[index].opacity = 0;
+        },
+        false -> {}
+    };
+}
+
+public machine launch(
+    weapon: @mutable Boomerang,
+    x: f32,
+    center_y: f32,
+    left: bool
+) {
+    weapon.origin = x;
+    weapon.y = center_y;
+    weapon.left = left;
+    weapon.elapsed = 0.0;
+    weapon.active = true;
+}
+
+machine distance(
+    elapsed: f32
+) -> f32 {
+    match elapsed <= TURN_TIME {
+        true -> elapsed * SPEED,
+        false -> (LIFETIME - elapsed) * SPEED
+    }
+}
+
+machine contact(
+    weapon: @Boomerang,
+    x: f32,
+    y: f32,
+    half_width: f32,
+    near: f32,
+    far: f32
+) -> bool {
+    let dx: f32 = match weapon.left {
+        true -> weapon.origin - x,
+        false -> x - weapon.origin
+    };
+    let dy: f32 = y - weapon.y;
+    let width: f32 = half_width + HALF_WIDTH;
+    let height: f32 = 64.0 + HALF_HEIGHT;
+    dx >= near - width && dx <= far + width && dy >= -height && dy <= height
+}
+
+machine opacity(
+    elapsed: f32
+) -> u8 {
+    let alpha: u16 in |numeric|::Saturating = |floats|::U16::from_f32((LIFETIME - elapsed) * (255.0 / FADE));
+    let value: u16 = alpha as - |numeric|::Saturating;
+    match value < 255 {
+        true -> value as u8,
+        false -> 255
+    }
+}
+
+public machine tick(
+    weapon: @mutable Boomerang,
+    scene: @mutable |nodes|::NodeArena,
+    player_x: f32,
+    player_y: f32,
+    helper: |nodes|::NodeHandle,
+    helper_alive: bool,
+    dt: f32
+) -> bool {
+    let index: u64 = weapon.root.index;
+    let actor: u64 = helper.index;
+    transition {
+        !weapon.active || dt < 0.0 -> false,
+        index < scene.nodes.length && |nodes|::valid(scene, weapon.root) -> {
+            let previous: f32 = weapon.elapsed;
+            let elapsed: f32 = match previous + dt < LIFETIME {
+                true -> previous + dt,
+                false -> LIFETIME
+            };
+            let start: f32 = distance(previous);
+            let finish: f32 = distance(elapsed);
+            // A step crossing the turn sweeps all the way to the apex and back.
+            let near: f32 = match start < finish {
+                true -> start,
+                false -> finish
+            };
+            let far: f32 = match {
+                previous < TURN_TIME && elapsed > TURN_TIME -> distance(TURN_TIME),
+                start > finish -> start,
+                _ -> finish
+            };
+            let hit: bool = contact(weapon, player_x, player_y, 64.0, near, far) || (helper_alive && actor < scene.nodes.length && |nodes|::valid(scene, helper)
+                && contact(weapon, scene.nodes[actor].position.x * 2.0, scene.nodes[actor].position.y * 2.0 + 64.0, 32.0, near, far));
+            weapon.elapsed = elapsed;
+            scene.nodes[index].position.x = match weapon.left {
+                true -> (weapon.origin - finish) * 0.5,
+                false -> (weapon.origin + finish) * 0.5
+            };
+            scene.nodes[index].position.y = weapon.y * 0.5;
+            scene.nodes[index].rotation_deg = 720.0 * elapsed;
+            scene.nodes[index].opacity = opacity(elapsed);
+            match elapsed >= LIFETIME {
+                true -> reset(weapon, scene),
+                false -> {}
+            };
+            transition {
+                _ -> hit
+            }
+        },
+        _ -> {
+            reset(weapon, scene);
+            transition {
+                _ -> false
+            }
+        }
+    }
+}
