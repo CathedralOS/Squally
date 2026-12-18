@@ -1,3 +1,5 @@
+use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/LambdaCrypts/Puzzles/LCPuzzleABehavior.omg as crypt_a;
+use src/Objects/Platformer/ItemPools/HexusPools/LambdaCrypts/HexusPoolLCGeneric.omg as crypt_prize;
 use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/CastleValgrind/Puzzles/CVPuzzleFBehavior.omg as castle_f;
 use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/CastleValgrind/Puzzles/CVPuzzleDBehavior.omg as castle_d;
 use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/CastleValgrind/Puzzles/CVPuzzleEBehavior.omg as castle_e;
@@ -46,6 +48,8 @@ const POP: u64 = 17;
 const LOGICAL_AND: u64 = 18;
 const ABSORB: u64 = 19;
 const CLEAR: u64 = 20;
+const RETURN_TO_HAND: u64 = 21;
+const GREED: u64 = 22;
 const THIRD_ACTION: u64 = 65;
 const FIRST_ACTION: u64 = 11;
 const SECOND_ACTION: u64 = 64;
@@ -79,7 +83,10 @@ public data Match {
     cards: [Card; 32];
     rows: [Row; 6];
     hand: [u64; HAND_SIZE];
-    images: [|sprites|::SpriteHandle; |castle_b|::IMAGE_COUNT];
+    images: [|sprites|::SpriteHandle; |crypt_a|::IMAGE_COUNT];
+    deck: [u64; 3];
+    next_draw: u64;
+    crypt_reward: u16;
     // The guild lessons and regional puzzles share the same table.
     tutorial: u64;
     // MOV stages the source handle before selecting a different destination.
@@ -386,7 +393,7 @@ machine first_hand_slot(
     tutorial: u64
 ) -> bool {
     tutorial == |puzzle_c|::PUZZLE_C || tutorial == |puzzle_d|::PUZZLE_D || tutorial == |puzzle_e|::PUZZLE_E || tutorial == |puzzle_f|::PUZZLE_F
-        || mines_puzzle(tutorial) || castle_puzzle(tutorial)
+        || mines_puzzle(tutorial) || castle_puzzle(tutorial) || tutorial == |crypt_a|::PUZZLE_A
 }
 
 machine castle_puzzle(
@@ -715,6 +722,80 @@ machine castle_puzzle_e_deal(
     opening_and(game, 3, 1, PLAYER_DECIMAL);
 }
 
+machine crypt_puzzle_a_deal(
+    game: @mutable Match
+) {
+    deal(game, 1, PLAYER_BINARY, 15, |crypt_a|::BINARY_15);
+    deal(game, 2, PLAYER_DECIMAL, 0, |crypt_a|::DECIMAL_0);
+    deal(game, 3, ENEMY_BINARY, 15, |crypt_a|::BINARY_15);
+    deal(game, 4, ENEMY_DECIMAL, 15, |crypt_a|::DECIMAL_15);
+    deal(game, 5, ENEMY_HEX, 15, |crypt_a|::HEX_15);
+    game.cards[6] = Card {
+        suit: RETURN_TO_HAND,
+        value: 0,
+        face: |crypt_a|::RETURN_TO_HAND
+    };
+    game.cards[7] = Card { suit: LOGICAL_OR, value: 0, face: |crypt_a|::OR };
+    game.hand[0] = 6;
+    game.hand[1] = 7;
+    game.staged_slot = 0;
+    // StateLoadInitialState inserts each card at the bottom, in draw order.
+    game.cards[8] = Card { suit: GREED, value: 0, face: |crypt_a|::GREED };
+    game.cards[9] = game.cards[6];
+    game.cards[10] = Card { suit: 2, value: 8, face: |crypt_a|::HEX_8 };
+    game.original[10] = 8;
+    game.deck[0] = 8;
+    game.deck[1] = 9;
+    game.deck[2] = 10;
+    game.next_draw = 0;
+}
+
+machine draw_card(
+    game: @mutable Match
+) {
+    transition game.next_draw < game.deck.length {
+        true -> {
+            let handle: u64 = game.deck[game.next_draw];
+            game.next_draw = game.next_draw + 1;
+            transition {
+                _ -> append_revived(game, handle, HAND_SIZE)
+            }
+        },
+        false -> {}
+    }
+}
+
+machine play_draw_card(
+    game: @mutable Match,
+    handle: u64
+) {
+    transition handle > 0 && handle < 32 {
+        true -> {
+            let card: Card = game.cards[handle];
+            transition {
+                card.suit == GREED -> {
+                    draw_card(game);
+                    draw_card(game);
+                    transition {
+                        _ -> consume(game)
+                    }
+                },
+                card.suit < 3 && place(game, handle, PLAYER_BINARY + card.suit) -> {
+                    match card.suit == 1 && game.original[handle] == 0 {
+                        true -> draw_card(game),
+                        false -> {}
+                    };
+                    transition {
+                        _ -> consume(game)
+                    }
+                },
+                _ -> {}
+            }
+        },
+        false -> {}
+    }
+}
+
 machine castle_puzzle_f_deal(
     game: @mutable Match
 ) {
@@ -831,6 +912,7 @@ machine individual_targets(
     tutorial: u64
 ) -> bool {
     tutorial == |puzzle_a|::PUZZLE_A || tutorial == |puzzle_e|::PUZZLE_E || tutorial == |puzzle_f|::PUZZLE_F || mines_puzzle(tutorial) || castle_puzzle(tutorial)
+        || tutorial == |crypt_a|::PUZZLE_A
 }
 
 machine pair_operation(
@@ -886,6 +968,22 @@ machine target_card(
                     let remaining: u64 = total - before;
                     transition {
                         // Binary 0 is immune. PUSH itself still goes on the discard pile.
+                        action.suit == RETURN_TO_HAND && id < 32 -> {
+                            game.rows[row].total = remaining;
+                            remove_card(@mutable game.rows[row], column);
+                            game.cards[id].value = game.original[id];
+                            // This deal has no STEAL, so every field card still belongs to its row's owner.
+                            match {
+                                row >= PLAYER_BINARY -> append_revived(game, id, HAND_SIZE),
+                                game.enemy_hand < 32 -> {
+                                    game.enemy_hand = game.enemy_hand + 1;
+                                },
+                                _ -> {}
+                            };
+                            transition {
+                                _ -> consume(game)
+                            }
+                        },
                         action.suit == PUSH && row % 3 == 0 && game.original[id] == 0 -> {
                             let played: u64 = game.hand[game.staged_slot % HAND_SIZE];
                             discard(game, played);
@@ -1204,6 +1302,7 @@ public machine begin(
         game.tutorial == |castle_c|::PUZZLE_C -> castle_puzzle_c_deal(game),
         game.tutorial == |castle_d|::PUZZLE_D -> castle_puzzle_d_deal(game),
         game.tutorial == |castle_e|::PUZZLE_E -> castle_puzzle_e_deal(game),
+        game.tutorial == |crypt_a|::PUZZLE_A -> crypt_puzzle_a_deal(game),
         game.tutorial == |castle_f|::PUZZLE_F -> castle_puzzle_f_deal(game),
         game.tutorial == |mines_a|::PUZZLE_A -> mines_puzzle_a_deal(game),
         game.tutorial == |mines_b|::PUZZLE_B -> mines_puzzle_b_deal(game),
@@ -1293,11 +1392,17 @@ machine finish_round(
             game.page = 12;
             game.first_win = game.tutorial >= |forest_puzzle|::PUZZLE_A && !game.won;
             game.reward = match {
-                !game.first_win -> game.reward,
+                !game.first_win || game.tutorial == |crypt_a|::PUZZLE_A -> game.reward,
                 castle_puzzle(game.tutorial) -> |castle_prize|::sample(game.seed),
                 mines_puzzle(game.tutorial) -> |mines_prize|::sample(game.seed),
                 ruins_puzzle(game.tutorial) -> |ruins_pool|::sample(game.seed),
                 _ -> |puzzle_pool|::sample(game.seed)
+            };
+            match game.first_win && game.tutorial == |crypt_a|::PUZZLE_A {
+                true -> {
+                    game.crypt_reward = |crypt_prize|::sample(game.seed);
+                },
+                false -> {}
             };
             game.pending = game.pending || !game.won;
             game.won = true;
@@ -1456,7 +1561,7 @@ machine consume(
     // PUSH and POP already arranged their discards. Other played cards
     // go on top, so a later POP can also restore a special card.
     let played: Card = staged_card(game);
-    match game.staged_slot < game.hand.length && played.suit != PUSH && played.suit != POP {
+    match game.staged_slot < game.hand.length && played.suit >= 3 && played.suit != PUSH && played.suit != POP {
         true -> {
             let handle: u64 = game.hand[game.staged_slot];
             discard(game, handle);
@@ -1624,6 +1729,7 @@ machine select_action(
 ) {
     transition slot < game.hand.length && game.hand[slot] != 0 {
         true -> {
+            let held: u64 = game.hand[slot];
             let cancel: bool = game.page != 7 && game.staged_slot == slot;
             game.source = 0;
             game.staged_slot = slot;
@@ -1631,7 +1737,8 @@ machine select_action(
                 cancel -> {
                     game.page = 7;
                 },
-                slot < HAND_SIZE && game.hand[slot] < 32 && game.cards[game.hand[slot]].suit == POP -> pop_card(game, slot),
+                game.tutorial == |crypt_a|::PUZZLE_A && held < 32 && (game.cards[held].suit < 3 || game.cards[held].suit == GREED) -> play_draw_card(game, held),
+                held < 32 && game.cards[held].suit == POP -> pop_card(game, slot),
                 _ -> {
                     game.page = TARGET;
                 }
@@ -1703,6 +1810,7 @@ machine compact_hand_left(
         |castle_d|::PUZZLE_D -> |castle_b|::HAND_LEFT,
         |castle_e|::PUZZLE_E -> |castle_b|::HAND_LEFT,
         |castle_f|::PUZZLE_F -> |castle_f|::HAND_LEFT,
+        |crypt_a|::PUZZLE_A -> |crypt_a|::HAND_LEFT,
         |mines_f|::PUZZLE_F -> |mines_f|::HAND_LEFT,
         _ -> 0
     }
@@ -1747,6 +1855,8 @@ machine preview_key(
         suit == STEAL -> |card_list|::STEAL,
         suit == PUSH -> |card_list|::PUSH,
         suit == POP -> |card_list|::POP,
+        suit == GREED -> |card_list|::GREED,
+        suit == RETURN_TO_HAND -> |card_list|::RETURN_TO_HAND,
         suit == CLEAR -> |card_list|::CLEAR,
         suit == ROTATE_LEFT -> |card_list|::ROL,
         suit == ROTATE_RIGHT -> |card_list|::ROR,
@@ -2051,7 +2161,7 @@ machine highlight(
     transition {
         choosing_row(game) -> {
             let shortcut: u64 = match {
-                ruins_puzzle(game.tutorial) || mines_puzzle(game.tutorial) || castle_puzzle(game.tutorial) -> 26 + i,
+                ruins_puzzle(game.tutorial) || mines_puzzle(game.tutorial) || castle_puzzle(game.tutorial) || game.tutorial == |crypt_a|::PUZZLE_A -> 26 + i,
                 i < 4 -> 57 + i,
                 _ -> 58 + i
             };
@@ -2085,7 +2195,7 @@ machine combine_marker(
         game.tutorial >= |forest_puzzle|::PUZZLE_E && x >= 40 && x <= 800 && y >= 4 && y <= 480 -> {
             puzzle_value(game, row, pixels, arena, pool, id, x, y);
             transition {
-                (game.tutorial == |puzzle_f|::PUZZLE_F || mines_puzzle(game.tutorial) || castle_puzzle(game.tutorial)) && game.source == id ->
+                (game.tutorial == |puzzle_f|::PUZZLE_F || mines_puzzle(game.tutorial) || castle_puzzle(game.tutorial) || game.tutorial == |crypt_a|::PUZZLE_A) && game.source == id ->
                     |ui|::draw(pixels, arena, pool, game.images[60], x - 2, y - 2),
                 game.tutorial == |forest_puzzle|::PUZZLE_E && !choosing_row(game) -> mov_marker(game, pixels, arena, pool, id, x, y),
                 _ -> {}
@@ -2255,6 +2365,7 @@ public machine prize(
     terminates?
 {
     transition {
+        game.tutorial == |crypt_a|::PUZZLE_A -> draw_crypt_prize(game, pixels, arena, pool),
         castle_puzzle(game.tutorial) -> draw_castle_prize(game, reward, pixels, arena, pool),
         mines_puzzle(game.tutorial) -> draw_mines_prize(game, reward, pixels, arena, pool),
         ruins_puzzle(game.tutorial) -> ruins_prize(game, reward, pixels, arena, pool),
@@ -2262,6 +2373,34 @@ public machine prize(
     }
 }
 
+machine draw_crypt_prize(
+    game: @Match,
+    pixels: @mutable [u32],
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32]
+)
+    terminates?
+{
+    let coins: u64 = |crypt_prize|::coins(game.crypt_reward) as u64;
+    let card: u64 = |crypt_prize|::card(game.crypt_reward) as u64;
+    match coins >= 18 && coins <= 24 {
+        true -> |ui|::draw(pixels, arena, pool, game.images[|crypt_a|::IOU_REWARDS + (coins - 18)], 329, 461),
+        false -> {}
+    };
+    transition {
+        card >= 1 && card <= 36 -> {
+            let suit: u64 = match {
+                card <= 12 -> 9,
+                card <= 24 -> 10,
+                _ -> 12
+            };
+            |ui|::draw(pixels, arena, pool, game.images[suit % 70], 487, 461);
+            number(game, pixels, arena, pool, (card - 1) % 12, 25, 615, 469);
+        },
+        card >= 37 && card <= 55 -> |ui|::draw(pixels, arena, pool, game.images[|crypt_a|::SPECIAL_REWARDS + (card - 37)], 487, 461),
+        _ -> {}
+    }
+}
 machine draw_castle_prize(
     game: @Match,
     reward: u8,

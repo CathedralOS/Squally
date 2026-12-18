@@ -1,3 +1,7 @@
+use src/Scenes/Platformer/Level/Combat/Attacks/Debuffs/CursedSwings/CursedSwings.omg as swings;
+use src/Scenes/Platformer/Level/Combat/Attacks/Debuffs/Hex/Hex.omg as hex;
+use src/Scenes/Platformer/Components/Entities/Enemies/Combat/LambdaCrypts/BoneFiendCombatBehavior.omg as bone_fiend;
+use src/Scenes/Platformer/Components/Entities/Enemies/Combat/LambdaCrypts/MysticCombatBehavior.omg as mystic;
 use src/Scenes/Platformer/Components/Entities/Enemies/Combat/LambdaCrypts/AssassinCombatBehavior.omg as assassin;
 use src/Scenes/Platformer/Level/Combat/Attacks/Buffs/Focus/Focus.omg as focus;
 use src/Objects/Platformer/Combat/Abilities/BatSwarm/BatSwarm.omg as bats;
@@ -112,6 +116,8 @@ const JACK: u64 = 3;
 public const CAST_BAT_SWARM: u64 = 12;
 public const CAST_BLOODLETTING: u64 = 14;
 public const EDIT_BAT_SWARM: u64 = AGNES;
+public const CAST_CURSED_SWINGS: u64 = 14;
+public const CAST_HEX: u64 = 14;
 public const CAST_FOCUS: u64 = 14;
 public const CAST_RABIES: u64 = 14;
 public const CAST_DISEASED: u64 = 14;
@@ -175,6 +181,10 @@ public data Timeline {
     agnes: bool;
     bats: |bats|::Swarm;
     bloodletting: [|blood|::Debuff; 2];
+    bone_fiends: bool;
+    mystics: bool;
+    cursed_swings: [|swings|::Debuff; 2];
+    hexes: [|hex|::Debuff; 2];
     assassins: bool;
     focus: [|focus|::Buff; 5];
     werewolves: bool;
@@ -388,6 +398,17 @@ public machine start_agnes(
     t.limits[JACK] = |stats|::jack();
 }
 
+public machine start_mystics(
+    t: @mutable Timeline,
+    rank: u16,
+    first_strike: bool
+) {
+    initialize(t, rank, first_strike);
+    t.desert = true;
+    t.mystics = true;
+    start_pair(t, first_strike, |mystic|::SPEED, |stats|::mystic());
+}
+
 public machine start_assassins(
     t: @mutable Timeline,
     rank: u16,
@@ -454,6 +475,23 @@ public machine start_krampus(
     t.limits[|crew|::PIRATE] = |stats|::skeletal_pirate();
     t.limits[|crew|::WARRIOR] = |stats|::skeletal_warrior();
     t.entries[|crew|::WARRIOR] = entry(0.2, |crew|::SPEED + 0.01);
+}
+
+public machine start_bone_fiends(
+    t: @mutable Timeline,
+    rank: u16,
+    first_strike: bool
+) {
+    initialize(t, rank, first_strike);
+    t.desert = true;
+    t.bone_fiends = true;
+    let enemy: |stats|::Vitals = |stats|::bone_fiend();
+    start_pair(t, first_strike, |bone_fiend|::SPEED, enemy);
+    t.limits[4] = enemy;
+    t.entries[4] = match first_strike {
+        true -> entry(0.075, |bone_fiend|::SPEED),
+        false -> entry(0.2, |bone_fiend|::SPEED + 0.01)
+    };
 }
 
 public machine start_necromancers(
@@ -640,6 +678,12 @@ machine initialize(
     mutable clear_bloodletting: [|blood|::Debuff; 2];
     t.bats = empty_swarm;
     t.bloodletting = clear_bloodletting;
+    t.bone_fiends = false;
+    t.mystics = false;
+    mutable clear_swings: [|swings|::Debuff; 2];
+    mutable clear_hexes: [|hex|::Debuff; 2];
+    t.cursed_swings = clear_swings;
+    t.hexes = clear_hexes;
     t.assassins = false;
     mutable empty_focus: [|focus|::Buff; 5];
     t.focus = empty_focus;
@@ -840,6 +884,38 @@ machine blade_target(
     }
 }
 
+machine reserved_debuff(
+    entry: Entry,
+    alive: bool,
+    label: u64,
+    target: u64
+) -> bool {
+    alive && entry.staged && entry.action.label == label && entry.action.target == target
+}
+
+machine crypt_target(
+    battle: @Timeline,
+    fighters: @[|stats|::Vitals; 5],
+    mana: u16,
+    target: u64
+) -> bool
+    requires target < 2
+{
+    let leader: bool = fighters[2].health > 0;
+    let ally: bool = fighters[3].health > 0;
+    let third: bool = fighters[4].health > 0;
+    let label: u64 = match battle.mystics {
+        true -> CAST_HEX,
+        false -> CAST_CURSED_SWINGS
+    };
+    let reserved: bool = reserved_debuff(battle.entries[2], leader, label, target) || reserved_debuff(battle.entries[3], ally, label, target)
+        || reserved_debuff(battle.entries[4], third, label, target);
+    transition {
+        battle.mystics -> |mystic|::can_cast(mana, fighters[target].health, battle.hexes[target], reserved),
+        _ -> |bone_fiend|::supported(leader, ally, third) && |bone_fiend|::can_cast(mana, fighters[target].health, battle.cursed_swings[target], reserved)
+    }
+}
+
 machine debuff_recipient(
     t: @Timeline,
     fighters: @[|stats|::Vitals; 5],
@@ -968,6 +1044,8 @@ machine desert_action(
     let recipient: u64 = match {
         t.agnes && fighter == JACK && |jack|::can_cast(mp, fighters[0].health, t.bloodletting[0]) -> 0,
         t.agnes && fighter == JACK && |jack|::can_cast(mp, fighters[1].health, t.bloodletting[1]) -> 1,
+        (t.bone_fiends || t.mystics) && crypt_target(t, fighters, mp, 0) -> 0,
+        (t.bone_fiends || t.mystics) && crypt_target(t, fighters, mp, 1) -> 1,
         t.reanimated_fighters || t.werewolves -> debuff_recipient(t, fighters, mp, fighter),
         _ -> NO_TARGET
     };
@@ -983,6 +1061,8 @@ machine desert_action(
         t.agnes && fighter == AGNES -> |agnes|::CAST_TIME,
         t.agnes -> |jack|::CAST_TIME,
         t.spirit != 0 -> |spirits|::CAST_TIME,
+        t.bone_fiends -> |bone_fiend|::CAST_TIME,
+        t.mystics -> |mystic|::CAST_TIME,
         t.assassins -> |assassin|::CAST_TIME,
         t.werewolves -> |werewolf|::CAST_TIME,
         t.reanimated_fighters -> |reanimated|::CAST_TIME,
@@ -1043,6 +1123,26 @@ machine desert_action(
                 true -> |agnes|::slash(roll_damage),
                 false -> |jack|::slash(roll_damage)
             };
+        },
+        t.bone_fiends && recipient < 2 -> {
+            attack.target = recipient;
+            attack.cost = |swings|::COST;
+            attack.label = CAST_CURSED_SWINGS;
+        },
+        t.bone_fiends -> {
+            attack.clip = 1;
+            attack.label = SLASH;
+            attack.damage = |bone_fiend|::slash(roll_damage);
+        },
+        t.mystics && recipient < 2 -> {
+            attack.target = recipient;
+            attack.cost = |hex|::COST;
+            attack.label = CAST_HEX;
+        },
+        t.mystics -> {
+            attack.clip = 1;
+            attack.label = SLASH;
+            attack.damage = |mystic|::slash(roll_damage);
         },
         t.werewolves && recipient < 2 -> {
             attack.target = recipient;
@@ -1385,6 +1485,10 @@ public machine desert_hack(
         t.spirit != 0 && fighters[1].health > 0 && |spirits|::active(t.spirit_effects[1]) -> 1,
         t.spirit != 0 && fighters[2].health > 0 && |spirits|::active(t.spirit_effects[2]) -> 2,
         t.spirit != 0 && fighters[3].health > 0 && |spirits|::active(t.spirit_effects[3]) -> 3,
+        t.bone_fiends && fighters[0].health > 0 && t.cursed_swings[0].remaining > 0.0 && !t.cursed_swings[0].bypassed -> 0,
+        t.bone_fiends && fighters[1].health > 0 && t.cursed_swings[1].remaining > 0.0 && !t.cursed_swings[1].bypassed -> 1,
+        t.mystics && fighters[0].health > 0 && t.hexes[0].remaining > 0.0 && !t.hexes[0].bypassed -> 0,
+        t.mystics && fighters[1].health > 0 && t.hexes[1].remaining > 0.0 && !t.hexes[1].bypassed -> 1,
         t.werewolves && fighters[0].health > 0 && t.rabies[0].remaining > 0.0 && !t.rabies[0].bypassed -> 0,
         t.werewolves && fighters[1].health > 0 && t.rabies[1].remaining > 0.0 && !t.rabies[1].bypassed -> 1,
         t.reanimated_fighters && fighters[0].health > 0 && t.diseased[0].remaining > 0.0 && !t.diseased[0].bypassed -> 0,
@@ -1477,6 +1581,14 @@ machine edit_desert(
             t.bloodletting[t.affected].bypassed = true;
             t.editing = false;
         },
+        t.bone_fiends && t.affected < 2 && key == 13 && t.typed == 3 -> {
+            t.cursed_swings[t.affected].bypassed = true;
+            t.editing = false;
+        },
+        t.mystics && t.affected < 2 && key == 13 && t.typed == 3 -> {
+            t.hexes[t.affected].bypassed = true;
+            t.editing = false;
+        },
         t.werewolves && t.affected < 2 && key == 13 && t.typed == 3 -> {
             t.rabies[t.affected].bypassed = true;
             t.editing = false;
@@ -1497,7 +1609,7 @@ machine edit_desert(
             t.heavy_blade[t.affected].bypassed = true;
             t.editing = false;
         },
-        t.assassins || t.agnes || t.spirit != 0 || t.thugs || t.barbarians || t.reanimated_fighters || t.werewolves -> {
+        t.bone_fiends || t.mystics || t.assassins || t.agnes || t.spirit != 0 || t.thugs || t.barbarians || t.reanimated_fighters || t.werewolves -> {
             t.typed = |hacking|::edit(t.typed, key, 78, 79, 80);
         },
         t.krampus && t.affected < 2 && key == 13 && t.typed <= 65535 -> {
@@ -1817,9 +1929,10 @@ machine move(
         true -> {
             let e: Entry = t.entries[i];
             let base_speed: f32 = |tongues|::speed(e.speed, e.curse, e.bypassed) + e.bonus;
-            let speed: f32 = match t.werewolves && i < 2 {
-                true -> |rabies|::speed(t.rabies[i], base_speed),
-                false -> base_speed
+            let speed: f32 = match {
+                t.mystics && i < 2 -> |hex|::speed(t.hexes[i], base_speed),
+                t.werewolves && i < 2 -> |rabies|::speed(t.rabies[i], base_speed),
+                _ -> base_speed
             };
             let bonus: f32 = match t.gorgon && i == GORGON {
                 true -> |haste|::bonus(t.haste, t.haste_bypassed),
@@ -1959,6 +2072,12 @@ machine apply(
         t.agnes && t.actor == JACK && j < 2 && a.label == CAST_BLOODLETTING -> {
             t.bloodletting[j] = |blood|::cast();
         },
+        t.bone_fiends && j < 2 && t.actor >= 2 && a.label == CAST_CURSED_SWINGS -> {
+            t.cursed_swings[j] = |swings|::cast();
+        },
+        t.mystics && j < 2 && t.actor >= 2 && a.label == CAST_HEX -> {
+            t.hexes[j] = |hex|::cast();
+        },
         t.werewolves && j < 2 && t.actor >= 2 && a.label == CAST_RABIES -> {
             t.rabies[j] = |rabies|::cast();
         },
@@ -2037,7 +2156,7 @@ machine apply(
         t.dark_tiger && t.actor >= 2 && a.label == CAST_FEAR && j < 2 -> {
             t.fear[j] = |fear|::cast();
         },
-        t.desert && !t.assassins && !t.agnes && !t.werewolves && !t.reanimated_fighters && !t.barbarians && !t.thugs && !t.krampus && !t.necromancers && !t.golems && !t.rhinoman && !t.tiki_golems && !t.shaman && !t.anubis && !t.osiris && !t.mummy && !t.minotaur && !t.mermaid && !t.dark_tiger && !t.tiger_man && !t.lion_man && t.actor >= 2 && a.label == ARROW_RAIN -> {
+        t.desert && !t.bone_fiends && !t.mystics && !t.assassins && !t.agnes && !t.werewolves && !t.reanimated_fighters && !t.barbarians && !t.thugs && !t.krampus && !t.necromancers && !t.golems && !t.rhinoman && !t.tiki_golems && !t.shaman && !t.anubis && !t.osiris && !t.mummy && !t.minotaur && !t.mermaid && !t.dark_tiger && !t.tiger_man && !t.lion_man && t.actor >= 2 && a.label == ARROW_RAIN -> {
             t.rain = |rain|::cast();
         },
         (t.osiris || t.tigress || t.anubis) && t.actor >= 2 && a.label == INVERSION && j < 5 -> {
@@ -2072,6 +2191,7 @@ machine apply(
             let damage: u16 = match {
                 t.spirit == |spirits|::SKELETAL_BARON && j >= 2 && j < 5 -> |parry|::damage(t.spirit_effects[j], base_damage),
                 t.spirit == |spirits|::WRAITH && t.actor < 2 -> |manifest|::damage(t.spirit_effects[t.actor], base_damage),
+                t.bone_fiends && t.actor < 2 -> |swings|::damage(t.cursed_swings[t.actor], base_damage),
                 t.reanimated_fighters && t.actor < 2 -> |diseased|::damage(t.diseased[t.actor], base_damage),
                 t.assassins && t.actor >= 2 && t.actor < 5 -> |focus|::damage(t.focus[t.actor], base_damage),
                 t.barbarians && j >= 2 && j < 5 -> |stance|::damage(t.defensive_stance[j], base_damage),
@@ -2334,6 +2454,10 @@ machine advance_desert(
     };
     |rabies|::advance(@mutable t.rabies[0], dt);
     |rabies|::advance(@mutable t.rabies[1], dt);
+    |swings|::advance(@mutable t.cursed_swings[0], dt);
+    |swings|::advance(@mutable t.cursed_swings[1], dt);
+    |hex|::advance(@mutable t.hexes[0], dt);
+    |hex|::advance(@mutable t.hexes[1], dt);
     |diseased|::advance(@mutable t.diseased[0], dt);
     |diseased|::advance(@mutable t.diseased[1], dt);
     |spirits|::advance(@mutable t.spirit_effects[0], dt);

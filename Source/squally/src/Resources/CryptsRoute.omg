@@ -1,0 +1,122 @@
+use src/Resources/contours.omg;
+use src/Resources/tmx.omg;
+use src/Resources/RuinsRoute.omg as routes;
+use src/Objects/Platformer/Interactables/Doors/Portcullus/Portcullus.omg as gate;
+use {omega}/language/core/float/float_operations.omg as floats;
+
+public const FRONT: u8 = 0;
+public const REAR: u8 = 1;
+
+public machine resolve(
+    path: @mutable |routes|::Path,
+    map: @|tmx|::Map
+) -> bool
+    terminates?
+{
+    let front: u64 = |routes|::warp(map, "bridge-front-A", "bridge-back-A", 1);
+    let rear: u64 = |routes|::warp(map, "bridge-back-A", "bridge-front-A", 1);
+    let door: u64 = |tmx|::find(map, "portcullus", "");
+    transition {
+        front > 0 && front < map.objects.length && rear > 0 && rear < map.objects.length && door > 0 && door < map.objects.length ->
+            |tmx|::has(map, map.objects[front], "save-key", |gate|::save_key()) && |tmx|::has(map, map.objects[door], "save-key", |gate|::save_key())
+                && front_floor(@mutable path.layers[FRONT as u64], map) && rear_floor(@mutable path.layers[REAR as u64], map, map.objects[rear].z, 1)
+                && |routes|::pair(path, map, 0, FRONT, REAR, "bridge-front-A", "bridge-back-A"),
+        _ -> false
+    }
+}
+
+// The two identical front polygons share a walkable edge. Follow it once,
+// from the low west entrance up the ramp to the east doorway.
+machine front_floor(
+    layer: @mutable |routes|::Layer,
+    map: @|tmx|::Map
+) -> bool
+    terminates?
+{
+    mutable polygon: |contours|::Shape;
+    mutable outline: |contours|::Shape;
+    let index: u64 = map.ground;
+    transition index > 0 && index < map.objects.length && |contours|::polygon(@mutable polygon, map, map.objects[index], false) && |contours|::chain(
+            @polygon,
+            @mutable outline,
+            0,
+            map.width
+        ) {
+        true -> {
+            layer.west = 0.0;
+            layer.east = |floats|::F32::from_f64(map.width);
+            layer.depth = |floats|::F32::from_f64(map.objects[index].z);
+            layer.count = 0;
+            transition {
+                _ -> copy_edge(layer, @outline, 0)
+            }
+        },
+        false -> false
+    }
+}
+
+machine copy_edge(
+    layer: @mutable |routes|::Layer,
+    outline: @|contours|::Shape,
+    index: u64
+) -> bool
+    terminates?
+{
+    transition {
+        index == outline.count -> index >= 2,
+        index < layer.points.length && index < outline.p.length -> {
+            layer.points[index] = outline.p[index];
+            layer.count = index + 1;
+            transition {
+                _ -> copy_edge(layer, outline, index + 1)
+            }
+        },
+        _ -> false
+    }
+}
+
+// The back gallery has a level slab and a second polygon that closes off
+// its west end. Its inner corner meets the lower edge of the walkable strip.
+machine rear_floor(
+    layer: @mutable |routes|::Layer,
+    map: @|tmx|::Map,
+    depth: f64,
+    index: u64
+) -> bool
+    terminates?
+{
+    transition {
+        index > map.count -> layer.count == 2 && layer.west > 0.0 && layer.west < layer.east,
+        index < map.objects.length -> {
+            let object: |tmx|::Object = map.objects[index];
+            transition {
+                object.z != depth || !|tmx|::typed(map, object, "terrain") || !|tmx|::named(map, object, "cave") || |tmx|::has(map, object, "collision", "none") ->
+                    rear_floor(layer, map, depth, index + 1),
+                object.x <= 0.0 && object.x + object.width >= map.width -> {
+                    let top: f64 = map.height - object.y;
+                    layer.points[0] = |contours|::Point { x: object.x, y: top };
+                    layer.points[1] = |contours|::Point { x: object.x + object.width, y: top };
+                    layer.count = 2;
+                    layer.depth = |floats|::F32::from_f64(depth);
+                    layer.east = |floats|::F32::from_f64(map.width);
+                    transition {
+                        _ -> rear_floor(layer, map, depth, index + 1)
+                    }
+                },
+                _ -> {
+                    mutable wall: |contours|::Shape;
+                    transition |contours|::polygon(@mutable wall, map, object, false) && wall.count >= 3 && wall.p[2].x >= map.width {
+                        true -> {
+                            layer.west = |floats|::F32::from_f64(wall.p[1].x);
+                            transition {
+                                _ -> rear_floor(layer, map, depth, index + 1)
+                            }
+                        },
+                        false -> false
+                    }
+                }
+            }
+        },
+        _ -> false
+    }
+}
