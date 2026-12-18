@@ -4,6 +4,7 @@ use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/DataMines/Tier4DMHe
 use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/EndianForest/Tier4EFHexusBehavior.omg as robin_duel;
 
 use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/CastleValgrind/Tier1CVHexusBehavior.omg as zana_duel;
+use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/CastleValgrind/Tier6CVHexusBehavior.omg as tyracius_duel;
 
 public const CARD_SLOTS: u64 = 107;
 const STARTER_SLOTS: u64 = 28;
@@ -14,6 +15,7 @@ public const PEEK: u64 = 18;
 public const PUSH: u64 = |zana_duel|::PUSH;
 public const POP: u64 = 20;
 public const SUB: u64 = 21;
+public const STEAL: u64 = |tyracius_duel|::STEAL;
 
 // Full Hexus matches. A handle is an index in cards, zero means absent.
 // The shuffled draw piles and the display lists refer to the same slots.
@@ -74,8 +76,8 @@ data Choice [copy] {
 // Three copies of each number in each base. The C++ search may accept
 // one additional number when the next candidate completes the target.
 const COPIES_PER_NUMBER: u64 = 9;
-const CANDIDATES: u64 = COPIES_PER_NUMBER * |zana_duel|::MAX_ATTACK;
-const REMAINDERS: u64 = |zana_duel|::ATTACK + 1;
+const CANDIDATES: u64 = COPIES_PER_NUMBER * |tyracius_duel|::MAX_ATTACK;
+const REMAINDERS: u64 = |tyracius_duel|::ATTACK + 1;
 const SEARCH_SIZE: u64 = CANDIDATES * REMAINDERS;
 const NUMBER_SLOTS: u64 = |zana_duel|::NUMBER_COUNT + 1;
 
@@ -199,6 +201,7 @@ machine player_suit(
         |cards|::OR -> |burch_duel|::OR_CARD,
         |cards|::GREED -> |burch_duel|::GREED,
         |cards|::PUSH -> PUSH,
+        |cards|::STEAL -> STEAL,
         |cards|::POP -> POP,
         |cards|::PEEK -> PEEK,
         _ -> |cards|::suit(key)
@@ -286,6 +289,7 @@ machine opponent(
                 3 -> 36,
                 |burch_duel|::BURCH -> 29 + |burch_duel|::GUARANTEED_COUNT,
                 |raka_duel|::RAKA -> 29 + |raka_duel|::GUARANTEED_COUNT,
+                |tyracius_duel|::TYRACIUS -> 29 + |tyracius_duel|::GUARANTEED_COUNT,
                 |zana_duel|::ZANA -> 29 + |zana_duel|::GUARANTEED_COUNT,
                 _ -> 29
             };
@@ -528,6 +532,7 @@ machine regional_deck(
 {
     let tier: u8 = game.forest_tier;
     let count: u64 = match tier {
+        |tyracius_duel|::TYRACIUS -> |tyracius_duel|::GUARANTEED_COUNT,
         |zana_duel|::ZANA -> |zana_duel|::GUARANTEED_COUNT,
         |raka_duel|::RAKA -> |raka_duel|::GUARANTEED_COUNT,
         _ -> |burch_duel|::GUARANTEED_COUNT
@@ -535,6 +540,7 @@ machine regional_deck(
     transition index < count && index < OPPONENT_SLOTS {
         true -> {
             let suit: u64 = match tier {
+                |tyracius_duel|::TYRACIUS -> |tyracius_duel|::guaranteed(index),
                 |zana_duel|::ZANA -> |zana_duel|::guaranteed(index),
                 |raka_duel|::RAKA -> |raka_duel|::guaranteed(index),
                 _ -> |burch_duel|::guaranteed(index)
@@ -548,14 +554,17 @@ machine regional_deck(
         false -> {
             mutable work: Search;
             work.max_attack = match tier {
+                |tyracius_duel|::TYRACIUS -> |tyracius_duel|::MAX_ATTACK,
                 |zana_duel|::ZANA -> |zana_duel|::MAX_ATTACK,
                 _ -> 7
             };
             work.length = match tier {
+                |tyracius_duel|::TYRACIUS -> |tyracius_duel|::NUMBER_COUNT,
                 |zana_duel|::ZANA -> |zana_duel|::NUMBER_COUNT,
                 _ -> 25
             };
             let attack: u64 = match tier {
+                |tyracius_duel|::TYRACIUS -> |tyracius_duel|::ATTACK,
                 |zana_duel|::ZANA -> |zana_duel|::ATTACK,
                 |raka_duel|::RAKA -> |raka_duel|::ATTACK,
                 _ -> |burch_duel|::ATTACK
@@ -716,6 +725,7 @@ machine build_deck(
         5 -> robin_or_matu_deck(game, 0),
         |burch_duel|::BURCH -> regional_deck(game, 0),
         |raka_duel|::RAKA -> regional_deck(game, 0),
+        |tyracius_duel|::TYRACIUS -> regional_deck(game, 0),
         |zana_duel|::ZANA -> regional_deck(game, 0),
         _ -> {
             mutable work: Search;
@@ -910,6 +920,13 @@ machine reset_field(
         game.cards[id].zone != 3 -> reset_field(game, id + 1),
         game.cards[id].suit == 0 && game.cards[id].base == 0 -> reset_field(game, id + 1),
         _ -> {
+            // Steal changes the row, not the deck owner. The original deck
+            // determines which hand receives Decimal 1 and which graveyard
+            // receives the remaining cards at the end of the round.
+            game.cards[id].side = match id > STARTER_SLOTS && id <= STARTER_SLOTS + OPPONENT_SLOTS {
+                true -> 1,
+                false -> 0
+            };
             match game.cards[id].suit == 1 && game.cards[id].base == 1 {
                 true -> {
                     game.cards[id].zone = 2;
@@ -1194,6 +1211,21 @@ public machine play(
                 _ -> played(game)
             }
         },
+        game.cards[id].suit == STEAL && target > 0 && target < CARD_SLOTS && game.cards[target].zone == 3 && game.cards[target].side != side -> {
+            let row: u64 = lane(game.cards[target]);
+            discard(game, id);
+            // Transfer the same card with its current attack and radix.
+            // played rebuilds both rows from the updated handle.
+            match !absorbed(game, row, 0) {
+                true -> {
+                    game.cards[target].side = side;
+                },
+                false -> {}
+            };
+            transition {
+                _ -> played(game)
+            }
+        },
         game.cards[id].suit == PUSH && target > 0 && target < CARD_SLOTS && game.cards[target].zone == 3 -> {
             let row: u64 = lane(game.cards[target]);
             discard(game, id);
@@ -1356,7 +1388,7 @@ machine best_row(
 
 // HexusAIHelper::getStrongestPlayerCard visits decimal, hex, then binary.
 // Hex 0 wins ties because it gains attack at the end of each turn.
-machine push_target(
+machine strongest_player_card(
     game: @Game,
     move: @mutable Move,
     lane_index: u64,
@@ -1367,7 +1399,7 @@ machine push_target(
     let row: u64 = (lane_index % 3 + 1) % 3;
     transition {
         lane_index >= 3 -> {},
-        column >= game.rows[row].count || column >= |cards|::MAX_CARDS -> push_target(game, move, lane_index + 1, 0),
+        column >= game.rows[row].count || column >= |cards|::MAX_CARDS -> strongest_player_card(game, move, lane_index + 1, 0),
         _ -> {
             let id: u64 = game.rows[row].ids[column];
             match id > 0 && id < CARD_SLOTS {
@@ -1385,7 +1417,7 @@ machine push_target(
                 false -> {}
             };
             transition {
-                _ -> push_target(game, move, lane_index, column + 1)
+                _ -> strongest_player_card(game, move, lane_index, column + 1)
             }
         }
     }
@@ -1399,7 +1431,7 @@ machine evaluate(
     terminates?
 {
     transition {
-        suit == PUSH -> push_target(game, move, 0, 0),
+        suit == PUSH || suit == STEAL -> strongest_player_card(game, move, 0, 0),
         row_operation(suit) -> best_row(game, move, suit, 0, 0, 0),
         rotation(suit) -> targets(game, move, suit, 0, 1),
         pair_operation(suit) -> sources(game, move, suit, 1),
@@ -1476,7 +1508,7 @@ machine choose(
                 _ -> {
                     mutable move: Move;
                     evaluate(game, @mutable move, card.suit);
-                    transition move.gain > 0 || (card.suit == PUSH && move.target != 0) {
+                    transition move.gain > 0 || ((card.suit == PUSH || card.suit == STEAL) && move.target != 0) {
                         true -> play(game, id, move.source, move.target),
                         false -> choose(game, ids, i + 1, preferred)
                     }

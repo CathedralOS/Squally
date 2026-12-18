@@ -1,0 +1,209 @@
+use src/Resources/tmx.omg;
+use src/Scenes/Platformer/Components/Entities/Collision/EntityHoverCollisionBehavior.omg as collision;
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {squally_engine}/src/rendering/sprites.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/math/math.omg;
+use {omega}/language/core/numeric/numeric_policy.omg as numeric;
+
+const HEIGHT: f32 = 331.0;
+const WIDTH: f32 = 169.0;
+const SLIDE_SECONDS: f32 = 1.5;
+const SLIDE_HEIGHT: f32 = 192.0;
+const FLOAT_SECONDS: f32 = 1.5;
+const SPIN_SECONDS: f32 = 5.0;
+const PI: f64 = 3.141592653589793f64;
+
+public data Artwork [copy] {
+    case_sprite: |sprites|::SpriteHandle;
+    front: |sprites|::SpriteHandle;
+    glow: |sprites|::SpriteHandle;
+    shine: |sprites|::SpriteHandle;
+    book: |sprites|::SpriteHandle;
+}
+
+public data Display {
+    base: |nodes|::NodeHandle;
+    front: |nodes|::NodeHandle;
+    glow: |nodes|::NodeHandle;
+    shine: |nodes|::NodeHandle;
+    book: |nodes|::NodeHandle;
+    x: f32;
+    y: f32;
+    depth: f32;
+    opened: bool;
+    acquired: bool;
+    slide: f32;
+    elapsed: f32;
+    raised: bool;
+    notice: f32;
+    hint: |sprites|::SpriteHandle;
+    reward: |sprites|::SpriteHandle;
+}
+
+public machine bind(
+    display: @mutable Display,
+    scene: @mutable |nodes|::NodeArena,
+    map: @|tmx|::Map,
+    art: Artwork
+) -> bool
+    terminates?
+{
+    let index: u64 = |tmx|::find(map, "glass-display-spellbook-shadow", "");
+    transition index > 0 && index < map.objects.length && scene.count < scene.nodes.length - 5 && art.case_sprite.index > 0 && art.front.index > 0
+            && art.glow.index > 0 && art.shine.index > 0 && art.book.index > 0 {
+        true -> {
+            let object: |tmx|::Object = map.objects[index];
+            display.x = |floats|::F32::from_f64(|tmx|::center(object));
+            display.y = |floats|::F32::from_f64(|tmx|::anchor(map, object));
+            display.depth = |floats|::F32::from_f64(object.z);
+            mutable node: |nodes|::Node;
+            node.position.x = display.x * 0.5;
+            node.position.y = display.y * 0.5;
+            node.position.z = display.depth * 0.5;
+            // GlassDisplayBase draws the contents behind the case and sliding glass.
+            node.sprite = art.shine;
+            display.shine = |nodes|::insert(scene, node);
+            node.opacity = 255;
+            node.sprite = art.glow;
+            display.glow = |nodes|::insert(scene, node);
+            node.sprite = art.book;
+            display.book = |nodes|::insert(scene, node);
+            node.sprite = art.case_sprite;
+            display.base = |nodes|::insert(scene, node);
+            node.sprite = art.front;
+            display.front = |nodes|::insert(scene, node);
+            transition {
+                _ -> |nodes|::valid(scene, display.front)
+            }
+        },
+        false -> false
+    }
+}
+
+machine apply(
+    display: @Display,
+    scene: @mutable |nodes|::NodeArena
+) {
+    let front: u64 = display.front.index;
+    let book: u64 = display.book.index;
+    let glow: u64 = display.glow.index;
+    let shine: u64 = display.shine.index;
+    match |nodes|::valid(scene, display.front) && front < scene.nodes.length && book < scene.nodes.length && glow < scene.nodes.length && shine < scene.nodes.length {
+        true -> {
+            scene.nodes[front].position.y = (display.y + SLIDE_HEIGHT * display.slide / SLIDE_SECONDS) * 0.5;
+            scene.nodes[glow].opacity = match !display.opened && !display.acquired {
+                true -> 255,
+                false -> 0
+            };
+            scene.nodes[shine].opacity = match display.opened && !display.acquired {
+                true -> 255,
+                false -> 0
+            };
+            scene.nodes[book].opacity = match display.acquired {
+                true -> 0,
+                false -> 255
+            };
+        },
+        false -> {}
+    };
+}
+
+public machine reset(
+    display: @mutable Display,
+    scene: @mutable |nodes|::NodeArena,
+    agnes_defeated: bool,
+    acquired: bool
+) {
+    display.acquired = acquired;
+    display.opened = agnes_defeated || acquired;
+    display.slide = match display.opened {
+        true -> SLIDE_SECONDS,
+        false -> 0.0
+    };
+    display.elapsed = 0.0;
+    display.raised = false;
+    display.notice = 0.0;
+    apply(display, scene);
+}
+
+public machine near(
+    display: @Display,
+    x: f32,
+    y: f32,
+    depth: f32
+) -> bool {
+    let player: |collision|::Body = |collision|::movement(x, y, depth);
+    display.base.index != 0 && display.opened && !display.acquired && depth == display.depth && x + player.half_width >= display.x - WIDTH * 0.5
+        && x - player.half_width <= display.x + WIDTH * 0.5 && y + player.half_height >= display.y - HEIGHT * 0.5 && y - player.half_height <= display.y + HEIGHT * 0.5
+}
+
+// The lid becomes interactable immediately on Agnes's death. The animation
+// continues on the empty display if the book is collected while it slides.
+public machine try_open(
+    display: @mutable Display,
+    scene: @mutable |nodes|::NodeArena,
+    x: f32,
+    y: f32,
+    depth: f32
+) -> bool {
+    transition near(display, x, y, depth) && |nodes|::valid(scene, display.base) {
+        true -> {
+            display.acquired = true;
+            display.notice = 3.0;
+            apply(display, scene);
+            transition {
+                _ -> true
+            }
+        },
+        false -> false
+    }
+}
+
+public machine tick(
+    display: @mutable Display,
+    scene: @mutable |nodes|::NodeArena,
+    agnes_defeated: bool,
+    dt: f32
+)
+    terminates?
+{
+    let book: u64 = display.book.index;
+    let glow: u64 = display.glow.index;
+    let shine: u64 = display.shine.index;
+    transition dt >= 0.0 && |nodes|::valid(scene, display.base) && book < scene.nodes.length && glow < scene.nodes.length && shine < scene.nodes.length {
+        true -> {
+            display.notice = match display.notice > dt {
+                true -> display.notice - dt,
+                false -> 0.0
+            };
+            display.opened = display.opened || agnes_defeated;
+            display.slide = match {
+                !display.opened -> 0.0,
+                display.slide + dt >= SLIDE_SECONDS -> SLIDE_SECONDS,
+                _ -> display.slide + dt
+            };
+            apply(display, scene);
+            // The first upward move starts at zero. Subsequent cycles run
+            // between 16 and 48 world pixels, independent of the glow spin.
+            let elapsed: f32 = display.elapsed + dt;
+            display.raised = display.raised || elapsed >= FLOAT_SECONDS;
+            // The 3s bob and 5s rotation return to their starts together.
+            let period: f32 = 15.0;
+            let cycles: u32 in |numeric|::Saturating = |floats|::U32::from_f32(elapsed / period);
+            display.elapsed = elapsed - |floats|::F32::from_u32(cycles as - |numeric|::Saturating) * period;
+            let phase: f64 = PI * |floats|::F64::from_f32(display.elapsed / FLOAT_SECONDS);
+            let cosine: f32 = |floats|::F32::from_f64(|math|::cos(phase));
+            let height: f32 = match display.raised {
+                true -> 32.0 - 16.0 * cosine,
+                false -> 24.0 - 24.0 * cosine
+            };
+            let y: f32 = (display.y + height) * 0.5;
+            scene.nodes[book].position.y = y;
+            scene.nodes[glow].position.y = y;
+            scene.nodes[shine].position.y = y;
+            scene.nodes[shine].rotation_deg = 360.0 * display.elapsed / SPIN_SECONDS;
+        },
+        false -> {}
+    }
+}
