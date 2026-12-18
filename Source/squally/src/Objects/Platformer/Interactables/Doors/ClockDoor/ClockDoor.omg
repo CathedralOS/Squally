@@ -1,5 +1,6 @@
 use src/Objects/Platformer/Interactables/Doors/Portal.omg as portal;
 use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {omega}/language/core/float/float.omg;
 use {omega}/language/core/float/float_operations.omg as floats;
 use {omega}/language/core/math/math.omg;
 use {omega}/language/core/numeric/numeric_policy.omg as numeric;
@@ -12,6 +13,16 @@ const SWING_ANGLE: f32 = 12.5;
 const BOOKSHELF_TRAVEL: f32 = 512.0;
 const BOOKSHELF_SECONDS: f32 = 1.0;
 
+// Profile-wide state shared by the two ClockDoor instances. Minutes is
+// the hand angle historically stored under SAVE_KEY_CLOCK_SECONDS.
+public data Memory [copy] {
+    minutes: f32;
+    hours: f32;
+    times: [u8; 6];
+    count: u8;
+    given: bool;
+}
+
 public data Weight {
     rope: |nodes|::NodeHandle;
     bob: |nodes|::NodeHandle;
@@ -20,6 +31,8 @@ public data Weight {
 }
 
 public data Clock {
+    haunted: bool;
+    deferred: u8;
     door: |portal|::Handle;
     bookshelf: |nodes|::NodeHandle;
     shelf_origin: f32;
@@ -33,6 +46,121 @@ public data Clock {
     swing: f32;
     minute_time: f32;
     hour_time: f32;
+}
+
+public machine record(
+    memory: @mutable Memory,
+    clock: @Clock
+) {
+    match !clock.haunted {
+        true -> {
+            memory.minutes = period(360.0 * clock.minute_time / MINUTE, 360.0);
+            memory.hours = period(360.0 * clock.hour_time / HOUR, 360.0);
+            let raw: u32 in |numeric|::Saturating = |floats|::U32::from_f32(memory.hours / 30.0 + 0.5);
+            let hour: u8 = ((raw as - |numeric|::Saturating) % 12) as u8;
+            let index: u64 = memory.count as u64;
+            match index < 6 {
+                true -> {
+                    memory.times[index] = hour;
+                    memory.count = (index + 1) as u8;
+                },
+                false -> {
+                    memory.times[0] = memory.times[1];
+                    memory.times[1] = memory.times[2];
+                    memory.times[2] = memory.times[3];
+                    memory.times[3] = memory.times[4];
+                    memory.times[4] = memory.times[5];
+                    memory.times[5] = hour;
+                }
+            };
+        },
+        false -> {}
+    };
+}
+
+public machine secret(
+    memory: Memory
+) -> bool {
+    combination(@memory)
+}
+
+machine combination(
+    memory: @Memory
+) -> bool {
+    memory.count == 6 && memory.times[0] == 0 && memory.times[1] == 6 && memory.times[2] == 9 && memory.times[3] == 4 && memory.times[4] == 2
+        && memory.times[5] == 0
+}
+
+public machine check_secret(
+    clock: @mutable Clock,
+    memory: @mutable Memory
+) -> bool {
+    transition {
+        !clock.haunted || memory.given || clock.deferred == 0 -> false,
+        clock.deferred > 1 -> {
+            clock.deferred = clock.deferred - 1;
+            transition {
+                _ -> false
+            }
+        },
+        _ -> {
+            clock.deferred = 0;
+            let granted: bool = combination(memory);
+            memory.given = granted;
+            transition {
+                _ -> memory.given
+            }
+        }
+    }
+}
+
+public machine apply(
+    clock: @mutable Clock,
+    scene: @mutable |nodes|::NodeArena,
+    memory: Memory
+) {
+    clock.minute_time = memory.minutes * MINUTE / 360.0;
+    clock.hour_time = memory.hours * HOUR / 360.0;
+    clock.deferred = match clock.haunted {
+        true -> 5,
+        false -> 0
+    };
+    hands(clock, scene);
+}
+
+public machine clip_y(
+    clock: @Clock
+) -> f32 {
+    match clock.haunted {
+        true -> clock.y - 112.0,
+        false -> clock.y - 48.0
+    }
+}
+
+public machine face_y(
+    clock: @Clock
+) -> f32 {
+    match clock.haunted {
+        true -> clock.y + 136.0,
+        false -> clock.y + 152.0
+    }
+}
+
+machine hands(
+    clock: @Clock,
+    scene: @mutable |nodes|::NodeArena
+) {
+    let center: f32 = face_y(clock);
+    let minute_radius: f32 = match clock.haunted {
+        true -> 38.0,
+        false -> 29.5
+    };
+    let hour_radius: f32 = match clock.haunted {
+        true -> 34.5,
+        false -> 27.0
+    };
+    pivot(scene, clock.minutes, clock.x, center, minute_radius, 360.0 * clock.minute_time / MINUTE);
+    pivot(scene, clock.hours, clock.x, center, hour_radius, 360.0 * clock.hour_time / HOUR);
 }
 
 public machine unlock(
@@ -132,6 +260,7 @@ public machine restore(
         true -> BOOKSHELF_SECONDS,
         false -> 0.0
     };
+    clock.deferred = 0;
     clock.minute_time = 0.0;
     clock.hour_time = 0.0;
     clock.swing = 0.0;
@@ -172,7 +301,7 @@ public machine tick(
     shelf(clock, scene, dt, unhaunted);
     transition |nodes|::valid(scene, clock.pendulum) {
         true -> {
-            let seconds: f32 = match repaired {
+            let seconds: f32 = match repaired && !clock.haunted {
                 true -> dt,
                 false -> 0.0
             };
@@ -180,14 +309,136 @@ public machine tick(
             clock.hour_time = period(clock.hour_time + seconds, HOUR);
             clock.swing = period(clock.swing + seconds, 4.0 * SWING_TIME);
             let angle: f32 = SWING_ANGLE * |floats|::F32::from_f64(|math|::sin(|floats|::F64::from_f32(clock.swing / SWING_TIME) * 1.5707963267948966f64));
-            pivot(scene, clock.pendulum, clock.x, clock.y + 96.0, -124.5, angle);
-            pivot(scene, clock.minutes, clock.x, clock.y + 152.0, 29.5, 360.0 * clock.minute_time / MINUTE);
-            pivot(scene, clock.hours, clock.x, clock.y + 152.0, 27.0, 360.0 * clock.hour_time / HOUR);
-            let baseline: f32 = clock.y - 48.0;
-            weight_pose(scene, @mutable clock.weights[0], baseline, 16.0, seconds, 1.91, 32.0);
-            weight_pose(scene, @mutable clock.weights[1], baseline, 32.0, seconds, 2.12, -16.0);
-            weight_pose(scene, @mutable clock.weights[2], baseline, 16.0, seconds, 2.37, 16.0);
+            let baseline: f32 = clip_y(clock);
+            let outside: f32 = match clock.haunted {
+                true -> 8.0,
+                false -> 16.0
+            };
+            match clock.haunted {
+                true -> pivot(scene, clock.pendulum, clock.x, baseline + 128.0, -133.0, 0.0),
+                false -> pivot(scene, clock.pendulum, clock.x, baseline + 144.0, -124.5, angle)
+            };
+            hands(clock, scene);
+            weight_pose(scene, @mutable clock.weights[0], baseline, outside, seconds, 1.91, 32.0);
+            weight_pose(scene, @mutable clock.weights[1], baseline, outside + 16.0, seconds, 2.12, -16.0);
+            weight_pose(scene, @mutable clock.weights[2], baseline, outside, seconds, 2.37, 16.0);
         },
         false -> {}
+    }
+}
+
+// The first sixteen bytes hold both f32 rotations, six ordered hours,
+// their count and the one-time grant flag. The second half mirrors them
+// with the same one's complement used by the rest of the profile.
+public const MEMORY_SIZE: u64 = 32;
+
+machine pair(
+    bytes: @mutable [u8],
+    offset: u64,
+    value: u8
+) {
+    match bytes.length >= MEMORY_SIZE && offset < 16 {
+        true -> {
+            bytes[offset] = value;
+            bytes[offset + 16] = 255 - value;
+        },
+        false -> {}
+    };
+}
+
+machine write_angle(
+    bytes: @mutable [u8],
+    offset: u64,
+    value: f32
+) {
+    let bits: u32 = |float|::to_bits(value);
+    match offset <= 4 {
+        true -> {
+            pair(bytes, offset, (bits % 256) as u8);
+            pair(bytes, offset + 1, ((bits / 256) % 256) as u8);
+            pair(bytes, offset + 2, ((bits / 65536) % 256) as u8);
+            pair(bytes, offset + 3, (bits / 16777216) as u8);
+        },
+        false -> {}
+    };
+}
+
+public machine write(
+    memory: Memory,
+    bytes: @mutable [u8]
+) {
+    write_angle(bytes, 0, memory.minutes);
+    write_angle(bytes, 4, memory.hours);
+    pair(bytes, 8, memory.times[0]);
+    pair(bytes, 9, memory.times[1]);
+    pair(bytes, 10, memory.times[2]);
+    pair(bytes, 11, memory.times[3]);
+    pair(bytes, 12, memory.times[4]);
+    pair(bytes, 13, memory.times[5]);
+    pair(bytes, 14, memory.count);
+    pair(
+        bytes,
+        15,
+        match memory.given {
+            true -> 1,
+            false -> 0
+        }
+    );
+}
+
+machine angle(
+    bytes: @[u8],
+    offset: u64
+) -> f32 {
+    transition offset <= 4 && bytes.length >= 8 {
+        true -> {
+            let bits: u32 = (bytes[offset] as u32) + (bytes[offset + 1] as u32) * 256 + (bytes[offset + 2] as u32) * 65536 + (bytes[offset + 3] as u32) * 16777216;
+            transition {
+                _ -> |float|::from_bits(bits)
+            }
+        },
+        false -> 0.0
+    }
+}
+
+machine valid_block(
+    bytes: @[u8],
+    offset: u64
+) -> bool {
+    bytes.length >= MEMORY_SIZE && offset <= 12 && bytes[offset + 16] == 255 - bytes[offset] && bytes[offset + 17] == 255 - bytes[offset + 1]
+        && bytes[offset + 18] == 255 - bytes[offset + 2] && bytes[offset + 19] == 255 - bytes[offset + 3]
+}
+
+public machine valid_memory(
+    bytes: @[u8]
+) -> bool {
+    let minutes: f32 = angle(bytes, 0);
+    let hours: f32 = angle(bytes, 4);
+    bytes.length >= MEMORY_SIZE && valid_block(bytes, 0) && valid_block(bytes, 4) && valid_block(bytes, 8) && valid_block(bytes, 12) && minutes >= 0.0
+        && minutes < 360.0 && hours >= 0.0 && hours < 360.0 && bytes[8] < 12 && bytes[9] < 12 && bytes[10] < 12 && bytes[11] < 12 && bytes[12] < 12
+        && bytes[13] < 12 && bytes[14] <= 6 && bytes[15] <= 1
+}
+
+public machine read(
+    bytes: @[u8]
+) -> Memory {
+    mutable memory: Memory;
+    match bytes.length >= MEMORY_SIZE && valid_memory(bytes) {
+        true -> {
+            memory.minutes = angle(bytes, 0);
+            memory.hours = angle(bytes, 4);
+            memory.times[0] = bytes[8];
+            memory.times[1] = bytes[9];
+            memory.times[2] = bytes[10];
+            memory.times[3] = bytes[11];
+            memory.times[4] = bytes[12];
+            memory.times[5] = bytes[13];
+            memory.count = bytes[14];
+            memory.given = bytes[15] == 1;
+        },
+        false -> {}
+    };
+    transition {
+        _ -> memory
     }
 }
