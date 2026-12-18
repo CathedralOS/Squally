@@ -1,5 +1,7 @@
 use src/Scenes/Platformer/Inventory/Items/Misc/Keys/EndianForest/TownKey.omg as town_key;
 use src/Objects/Platformer/Interactables/Doors/Portal.omg as portal;
+use src/Engine/Terrain/TerrainObject.omg as terrain;
+use {omega}/language/core/numeric/numeric_policy.omg as numeric;
 use src/Objects/Platformer/Interactables/Spawns/PortalSpawn.omg as spawns;
 use src/Scenes/Platformer/Components/Objects/LockedPortal.omg as locked;
 use src/Scenes/Platformer/Inventory/Items/Misc/Keys/EndianForest/MagesGuildPrisonKey.omg as prison_key;
@@ -100,6 +102,7 @@ public const CASTLE_DARK_TOWN: u64 = |zones|::CASTLE_DARK_TOWN;
 public const CASTLE_DARK_ALCH: u64 = |zones|::CASTLE_DARK_ALCH;
 public const CASTLE_DARK_SMITH: u64 = |zones|::CASTLE_DARK_SMITH;
 public const CASTLE_DARK_INN: u64 = |zones|::CASTLE_DARK_INN;
+public const CASTLE_2_0: u64 = |zones|::CASTLE_2_0;
 public const CASTLE_TOWN: u64 = |zones|::CASTLE_TOWN;
 public const CASTLE_1_3: u64 = |zones|::CASTLE_1_3;
 public const CASTLE_1_2: u64 = |zones|::CASTLE_1_2;
@@ -145,6 +148,8 @@ public data Passage {
     tomb_gate: |portal|::Handle;
     osiris_gate: |portal|::Handle;
     mine: |mines|::State;
+    tunnel: |terrain|::Terrain;
+    saved_floor: u16;
     drammol: |drammol|::Town;
     scream: |screaming|::State;
     crusher: |crusher|::State;
@@ -252,6 +257,15 @@ machine camera_control(
     }
 }
 
+public machine tunnel_surface(
+    route: @Passage,
+    x: f32,
+    feet: f32,
+    depth: f32
+) -> f32 {
+    |terrain|::support(@route.tunnel, x, feet, depth)
+}
+
 public machine warp_floor(
     route: @Passage,
     x: f32
@@ -259,6 +273,7 @@ public machine warp_floor(
     terminates?
 {
     transition {
+        route.zone == CASTLE_2_0 -> tunnel_surface(route, x, route.ruins.arrival_y, depth(route)),
         route.zone == MINES_2_0 -> |cavern|::landing(@route.mine.cave, x, route.ruins.layer),
         route.zone == MINES_3_1 && |mines|::track_upper(@route.mine, x, route.ruins.layer) > 0.0 -> |mines|::track_upper(@route.mine, x, route.ruins.layer),
         _ -> ground_at(route, x)
@@ -614,6 +629,19 @@ machine cavern_west(
     }
 }
 
+// Stacked treads can have the same X and depth. Test support at the
+// rounded X stored by the profile, then save the height of that tread.
+public machine saved_tunnel_floor(
+    route: @Passage,
+    x: f32,
+    y: f32
+) -> u16 {
+    let rounded: u16 in |numeric|::Saturating = |floats|::U16::from_f32(x + 0.5);
+    let surface: f32 = tunnel_surface(route, |floats|::F32::from_u16(rounded as - |numeric|::Saturating), y - 176.0, depth(route));
+    let saved: u16 in |numeric|::Saturating = |floats|::U16::from_f32(surface + 0.5);
+    saved as - |numeric|::Saturating
+}
+
 // Legacy saves kept the rounded horizontal coordinate but no altitude.
 // Only shaft arrivals used an explicit spawn height instead of the floor.
 public machine saved_spawn_y(
@@ -623,6 +651,7 @@ public machine saved_spawn_y(
     terminates?
 {
     transition {
+        route.zone == CASTLE_2_0 && saved_x > 0 -> |floats|::F32::from_u16(route.saved_floor),
         saved_x == 0 || (route.zone != FLOODED_CAVERN && route.zone != GROTTO && route.zone != |zones|::SHAFT) -> 0.0,
         _ -> shaft_height(@route.navigation.spawns, saved_x, 0)
     }
@@ -712,6 +741,7 @@ public machine resolve(
         },
         map.zone == HOME_HERA -> hera_home(route, map),
         map.zone == ZONE_3_0 -> bridge_approach(route, map),
+        map.zone == CASTLE_2_0 -> |valgrind|::tunnel(@mutable route.ruins, @mutable route.tunnel, map) && select_ruins(route, |valgrind|::FRONT),
         map.zone == CASTLE_DARK_STUDY || |zones|::dark_interior(map.zone) ->
             |valgrind|::floor(@mutable route.ruins.layers[0], map, "marble-dark") && select_ruins(route, 0),
         map.zone == CASTLE_STUDY -> |valgrind|::floor(@mutable route.ruins.layers[0], map, "marble") && select_ruins(route, 0),
@@ -813,8 +843,9 @@ public machine ruins_path(
     zone: u64
 ) -> bool {
     zone == ZONE_1_0 || zone == ZONE_1_2 || zone == ZONE_1_3 || zone == ATHENS || zone == ZONE_2_2 || zone == ZONE_3_2 || zone == ZONE_3_5 || zone == ZONE_3_3
-        || zone == ZONE_3_7 || zone == ZONE_3_8 || zone == CASTLE_DARK_STUDY || |zones|::dark_interior(zone) || zone == CASTLE_STUDY || |zones|::castle_town(zone)
-        || |zones|::castle_exterior(zone) || zone == MINES_2_0 || |zones|::mine_branch(zone) || |zones|::mine(zone) || |zones|::torch_room(zone)
+        || zone == ZONE_3_7 || zone == ZONE_3_8 || zone == CASTLE_2_0 || zone == CASTLE_DARK_STUDY || |zones|::dark_interior(zone) || zone == CASTLE_STUDY
+        || |zones|::castle_town(zone) || |zones|::castle_exterior(zone) || zone == MINES_2_0 || |zones|::mine_branch(zone) || |zones|::mine(zone)
+        || |zones|::torch_room(zone)
 }
 
 public machine layered(
@@ -964,6 +995,7 @@ public machine cross_bridge(
         ruins_path(route.zone) && index < route.ruins.bridges.length -> {
             let layer: u8 = route.ruins.bridges[index].destination;
             route.ruins.arrival = route.ruins.bridges[index].arrival;
+            route.ruins.arrival_y = route.ruins.bridges[index].arrival_y;
             transition {
                 _ -> select_ruins(route, layer)
             }
@@ -1156,6 +1188,10 @@ public machine spawn_on_layer(
         route.zone == SHORELINE || route.zone == RUINS -> {
             let rear: bool = spawn.z == |floats|::F32::from_f64(route.shore.beach.depth);
             restore(route, rear);
+        },
+        route.zone == CASTLE_2_0 -> {
+            route.saved_floor = 0;
+            spawn_layer(route, spawn.z, 0);
         },
         // Both town stair landings are on the front plane.
         |zones|::castle_town(route.zone) && spawn.z == 0.0 -> {
