@@ -1,4 +1,9 @@
 use src/Scenes/Platformer/Components/Entities/Enemies/Combat/CastleValgrind/SpiritCombat.omg as spirits;
+use src/Scenes/Platformer/Components/Entities/Enemies/Combat/CastleValgrind/VampiressCombatBehavior.omg as vampiress;
+use src/Scenes/Platformer/Level/Combat/Attacks/Buffs/ManaLife/ManaLife.omg as mana_life;
+use src/Scenes/Platformer/Level/Combat/Attacks/Debuffs/Leech/Leech.omg as leech;
+use src/Scenes/Platformer/Level/Combat/Attacks/Debuffs/Radiation/Radiation.omg as radiation;
+use src/Scenes/Platformer/Level/Combat/Attacks/Debuffs/Vampirism/Vampirism.omg as vampirism;
 use src/Scenes/Platformer/Level/Combat/Attacks/Buffs/Parry/Parry.omg as parry;
 use src/Scenes/Platformer/Level/Combat/Attacks/Debuffs/Manifest/Manifest.omg as manifest;
 use src/Scenes/Platformer/Level/Combat/Attacks/Buffs/Immortality/Immortality.omg as immortality;
@@ -147,6 +152,10 @@ public data Timeline {
     shaman: bool;
     spirit: u8;
     spirit_effects: [|spirits|::Effect; 5];
+    vampirism_multiplier: [u16; 2];
+    vampirism_edit: u16;
+    leeches: [|leech|::Debuff; 2];
+    radiation: [|radiation|::Debuff; 2];
     immortality_spent: [bool; 5];
     reanimated_fighters: bool;
     diseased: [|diseased|::Debuff; 2];
@@ -562,6 +571,12 @@ machine initialize(
     t.spirit = 0;
     mutable cleared_spirits: [|spirits|::Effect; 5];
     t.spirit_effects = cleared_spirits;
+    t.vampirism_multiplier = [0, 0];
+    t.vampirism_edit = 0;
+    mutable cleared_leeches: [|leech|::Debuff; 2];
+    t.leeches = cleared_leeches;
+    mutable cleared_radiation: [|radiation|::Debuff; 2];
+    t.radiation = cleared_radiation;
     mutable unused: [bool; 5];
     t.immortality_spent = unused;
     t.reanimated_fighters = false;
@@ -807,6 +822,47 @@ machine fear_target(
     }
 }
 
+machine spirit_cost(
+    spirit: u8
+) -> u16 {
+    match spirit {
+        |spirits|::WRAITH -> |manifest|::COST,
+        |spirits|::VAMPIRE_LORD -> |vampirism|::COST,
+        |spirits|::VAMPIRESS -> |leech|::COST,
+        |spirits|::ABOMINATION -> |radiation|::COST,
+        _ -> 0
+    }
+}
+
+machine spirit_target(
+    battle: @Timeline,
+    fighters: @[|stats|::Vitals; 5],
+    fighter: u64,
+    mana: u16
+) -> u64 {
+    let partner: u64 = match fighter == 2 {
+        true -> 3,
+        false -> 2
+    };
+    let pending: u64 = match partner < 5 && fighters[partner].health > 0 && battle.entries[partner].staged && battle.entries[partner].action.label == CAST_SPIRIT_ABILITY {
+        true -> battle.entries[partner].action.target,
+        false -> NO_TARGET
+    };
+    transition {
+        battle.spirit == |spirits|::VAMPIRESS -> |vampiress|::target (mana, fighters, @battle.leeches, pending),
+        battle.spirit == |spirits|::ABOMINATION ->
+            match {
+                |radiation|::can_target(mana, fighters[0].health, battle.radiation[0], pending == 0) -> 0,
+                |radiation|::can_target(mana, fighters[1].health, battle.radiation[1], pending == 1) -> 1,
+                _ -> NO_TARGET
+            },
+        (battle.spirit != |spirits|::WRAITH && battle.spirit != |spirits|::VAMPIRE_LORD) || mana < spirit_cost(battle.spirit) -> NO_TARGET,
+        pending != 0 && fighters[0].health > 0 && battle.spirit_effects[0].remaining <= 0.0 -> 0,
+        pending != 1 && fighters[1].health > 0 && battle.spirit_effects[1].remaining <= 0.0 -> 1,
+        _ -> NO_TARGET
+    }
+}
+
 machine desert_action(
     t: @Timeline,
     fighters: @[|stats|::Vitals; 5],
@@ -834,18 +890,7 @@ machine desert_action(
         true -> |mermaid|::target (mp, fighters, @t.limits, @t.drains),
         false -> NO_TARGET
     };
-    let partner: u64 = match fighter == 2 {
-        true -> 3,
-        false -> 2
-    };
-    let manifest_target: u64 = match {
-        t.spirit != |spirits|::WRAITH || mp < |manifest|::COST -> NO_TARGET,
-        fighters[0].health > 0 && t.spirit_effects[0].remaining <= 0.0 && !(partner < 5 && t.entries[partner].staged && t.entries[partner].action.label == CAST_SPIRIT_ABILITY && t.entries[partner].action.target == 0) ->
-            0,
-        fighters[1].health > 0 && t.spirit_effects[1].remaining <= 0.0 && !(partner < 5 && t.entries[partner].staged && t.entries[partner].action.label == CAST_SPIRIT_ABILITY && t.entries[partner].action.target == 1) ->
-            1,
-        _ -> NO_TARGET
-    };
+    let debuff_target: u64 = spirit_target(t, fighters, fighter, mp);
     let disease_recipient: u64 = match t.reanimated_fighters {
         true -> disease_target(t, fighters, mp, fighter),
         false -> NO_TARGET
@@ -889,15 +934,18 @@ machine desert_action(
             attack.cost = |parry|::COST;
             attack.label = CAST_SPIRIT_ABILITY;
         },
-        manifest_target < 2 -> {
-            attack.target = manifest_target;
-            attack.cost = |manifest|::COST;
+        debuff_target < 2 -> {
+            attack.target = debuff_target;
+            attack.cost = spirit_cost(t.spirit);
             attack.label = CAST_SPIRIT_ABILITY;
         },
         t.spirit != 0 -> {
             attack.clip = 1;
             attack.label = SLASH;
-            attack.damage = |spirits|::slash(roll_damage);
+            attack.damage = match t.spirit == |spirits|::VAMPIRESS {
+                true -> |vampiress|::slash(roll_damage),
+                false -> |spirits|::slash(roll_damage)
+            };
         },
         t.reanimated_fighters && disease_recipient < 2 -> {
             attack.target = disease_recipient;
@@ -1209,6 +1257,10 @@ public machine desert_hack(
 ) -> u64 {
     match {
         !t.desert || t.won || t.lost -> NO_EDIT,
+        t.spirit == |spirits|::VAMPIRESS && fighters[0].health > 0 && t.leeches[0].remaining > 0 && !t.leeches[0].bypassed -> 0,
+        t.spirit == |spirits|::VAMPIRESS && fighters[1].health > 0 && t.leeches[1].remaining > 0 && !t.leeches[1].bypassed -> 1,
+        t.spirit == |spirits|::ABOMINATION && fighters[0].health > 0 && t.radiation[0].remaining > 0 && !t.radiation[0].bypassed -> 0,
+        t.spirit == |spirits|::ABOMINATION && fighters[1].health > 0 && t.radiation[1].remaining > 0 && !t.radiation[1].bypassed -> 1,
         t.spirit != 0 && fighters[0].health > 0 && |spirits|::active(t.spirit_effects[0]) -> 0,
         t.spirit != 0 && fighters[1].health > 0 && |spirits|::active(t.spirit_effects[1]) -> 1,
         t.spirit != 0 && fighters[2].health > 0 && |spirits|::active(t.spirit_effects[2]) -> 2,
@@ -1263,6 +1315,30 @@ machine edit_desert(
 ) {
     transition {
         key == 27 || key == 9 -> {
+            t.editing = false;
+        },
+        t.spirit == |spirits|::VAMPIRE_LORD && key >= 49 && key <= 54 -> {
+            t.vampirism_edit = (key - 48) as u16;
+            t.typed = 0;
+        },
+        t.spirit == |spirits|::VAMPIRE_LORD && t.affected < 2 && t.vampirism_edit != 0 && key == 13 -> {
+            t.vampirism_multiplier[t.affected] = t.vampirism_edit;
+            t.spirit_effects[t.affected].bypassed = true;
+            t.editing = false;
+        },
+        t.spirit == |spirits|::VAMPIRE_LORD && t.vampirism_edit != 0 && (key == 8 || key == 78) -> {
+            t.vampirism_edit = 0;
+            t.typed = match key == 78 {
+                true -> 1,
+                false -> 0
+            };
+        },
+        t.spirit == |spirits|::VAMPIRESS && t.affected < 2 && key == 13 && t.typed == 3 -> {
+            t.leeches[t.affected].bypassed = true;
+            t.editing = false;
+        },
+        t.spirit == |spirits|::ABOMINATION && t.affected < 2 && key == 13 && t.typed == 3 -> {
+            t.radiation[t.affected].bypassed = true;
             t.editing = false;
         },
         t.spirit != 0 && t.affected < 5 && key == 13 && t.typed == 3 -> {
@@ -1522,6 +1598,7 @@ public machine input(
         t.gorgon && t.editing -> edit_gorgon(t, key),
         key == 9 && effect < NO_EDIT -> {
             t.affected = effect;
+            t.vampirism_edit = 0;
             t.reflect_edit = |mummy|::original();
             t.typed = match t.necromancers {
                 true -> t.pact_damage as u64,
@@ -1669,6 +1746,10 @@ machine ready(
                 true -> mp - cost,
                 false -> 0
             };
+            match t.spirit == |spirits|::VAMPIRESS && i >= 2 {
+                true -> |mana_life|::apply(@mutable v[i]),
+                false -> {}
+            };
             t.actor = i;
             t.casting = true;
             // TimelineEntry focuses the caster for one second before executing.
@@ -1717,6 +1798,16 @@ machine apply(
         },
         t.spirit == |spirits|::WRAITH && j < 2 && t.actor >= 2 && a.label == CAST_SPIRIT_ABILITY -> {
             t.spirit_effects[j] = |manifest|::cast();
+        },
+        t.spirit == |spirits|::VAMPIRE_LORD && j < 2 && t.actor >= 2 && a.label == CAST_SPIRIT_ABILITY -> {
+            t.spirit_effects[j] = |vampirism|::cast();
+            t.vampirism_multiplier[j] = 0;
+        },
+        t.spirit == |spirits|::VAMPIRESS && j < 2 && t.actor >= 2 && t.actor < 5 && a.label == CAST_SPIRIT_ABILITY -> {
+            t.leeches[j] = |leech|::cast(t.actor);
+        },
+        t.spirit == |spirits|::ABOMINATION && j < 2 && t.actor >= 2 && a.label == CAST_SPIRIT_ABILITY -> {
+            t.radiation[j] = |radiation|::cast();
         },
         t.reanimated_fighters && j < 2 && t.actor >= 2 && a.label == CAST_DISEASED -> {
             t.diseased[j] = |diseased|::cast();
@@ -1843,6 +1934,12 @@ machine apply(
                 _ -> base_damage
             };
             match {
+                t.spirit == |spirits|::VAMPIRE_LORD && t.actor < 2 && j >= 2 && j < 4 -> {
+                    let result: |vampirism|::Result = |vampirism|::edited_damage(t.spirit_effects[t.actor], damage, t.vampirism_multiplier[t.actor]);
+                    let health: |vampirism|::Health = |vampirism|::apply(result, v[t.actor].health, hp, t.limits[j].health);
+                    v[t.actor].health = health.attacker;
+                    v[j].health = health.target;
+                },
                 t.spirit == |spirits|::REAPER && j >= 2 && j < 4 -> {
                     let spent: bool = t.immortality_spent[j];
                     |immortality|::take_hit(@mutable v[j], @mutable t.spirit_effects[j], spent, damage);
@@ -1858,7 +1955,10 @@ machine apply(
                     };
                 }
             };
-            interrupt(t, j, v[j].health);
+            match t.spirit != |spirits|::VAMPIRE_LORD || v[j].health < hp {
+                true -> interrupt(t, j, v[j].health),
+                false -> {}
+            };
         }
     }
 }
@@ -1981,6 +2081,58 @@ machine passive_hit(
     }
 }
 
+machine drain_leeches(
+    battle: @mutable Timeline,
+    fighters: @mutable [|stats|::Vitals; 5]
+)
+    terminates?
+{
+    let target: u64 = |leech|::due(@battle.leeches);
+    transition target < 2 && battle.leeches[target].caster >= 2 && battle.leeches[target].caster < 5 {
+        true -> {
+            let chance: u64 = roll(battle);
+            |leech|::tick(@mutable battle.leeches[target], fighters, @battle.limits, target, chance);
+            transition {
+                _ -> drain_leeches(battle, fighters)
+            }
+        },
+        false -> {}
+    }
+}
+
+machine radiation_hits(
+    battle: @mutable Timeline,
+    fighters: @mutable [|stats|::Vitals; 5],
+    target: u64,
+    ticks: u8
+)
+    terminates?
+{
+    transition target < 2 && ticks > 0 {
+        true -> {
+            let chance: u64 = roll(battle);
+            // Radiation dispatches Shadow damage. Each hit applies armor and can
+            // interrupt a staged action, while an unsuccessful roll cannot.
+            let rolled: u16 = |radiation|::damage(battle.radiation[target], chance);
+            let damage: u16 = match target == 0 {
+                true -> |equipment|::mitigate(battle.equipment, rolled),
+                false -> rolled
+            };
+            match damage > 0 {
+                true -> {
+                    fighters[target].health = passive_hit(fighters[target].health, damage);
+                    interrupt(battle, target, fighters[target].health);
+                },
+                false -> {}
+            };
+            transition {
+                _ -> radiation_hits(battle, fighters, target, ticks - 1)
+            }
+        },
+        false -> {}
+    }
+}
+
 machine advance_desert(
     t: @mutable Timeline,
     fighters: @mutable [|stats|::Vitals; 5],
@@ -2004,6 +2156,22 @@ machine advance_desert(
     let helper_mana: u16 = fighters[1].mana;
     fighters[0].mana = |mana_drain|::advance(@mutable t.drains[0], player_mana, dt);
     fighters[1].mana = |mana_drain|::advance(@mutable t.drains[1], helper_mana, dt);
+    match t.spirit {
+        |spirits|::VAMPIRESS -> {
+            |mana_life|::apply(@mutable fighters[2]);
+            |mana_life|::apply(@mutable fighters[3]);
+            |leech|::elapse(@mutable t.leeches[0], dt);
+            |leech|::elapse(@mutable t.leeches[1], dt);
+            drain_leeches(t, fighters);
+        },
+        |spirits|::ABOMINATION -> {
+            let player_ticks: u8 = |radiation|::advance(@mutable t.radiation[0], dt);
+            let helper_ticks: u8 = |radiation|::advance(@mutable t.radiation[1], dt);
+            radiation_hits(t, fighters, 0, player_ticks);
+            radiation_hits(t, fighters, 1, helper_ticks);
+        },
+        _ -> {}
+    };
     |diseased|::advance(@mutable t.diseased[0], dt);
     |diseased|::advance(@mutable t.diseased[1], dt);
     |spirits|::advance(@mutable t.spirit_effects[0], dt);

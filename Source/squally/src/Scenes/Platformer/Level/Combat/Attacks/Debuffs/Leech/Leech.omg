@@ -1,0 +1,112 @@
+use src/Entities/Platformer/StatsTables/StatsTables.omg as stats;
+
+public const COST: u16 = 5;
+const TICK_COUNT: u8 = 5;
+const START_DELAY: f32 = 0.25;
+const TICK_INTERVAL: f32 = 0.5;
+const DRAIN_AMOUNT: u16 = 5;
+const HEAL_MP_DURATION: f32 = 1.15;
+
+public data Debuff [copy] {
+    caster: u64;
+    remaining: u8;
+    delay: f32;
+    bypassed: bool;
+    effect: f32;
+}
+
+public machine cast(
+    caster: u64
+) -> Debuff {
+    Debuff {
+        caster: caster,
+        remaining: TICK_COUNT,
+        delay: START_DELAY,
+        bypassed: false,
+        effect: 0.0
+    }
+}
+
+// A late frame can cross multiple timeline events. Keep their relative times
+// so each roll goes to the correct target even when both are affected.
+public machine elapse(
+    debuff: @mutable Debuff,
+    dt: f32
+) {
+    match dt > 0.0 {
+        true -> {
+            // Preserve the end time relative to any ticks still due this frame.
+            debuff.effect = match debuff.effect > dt || (debuff.remaining > 0 && debuff.delay <= dt) {
+                true -> debuff.effect - dt,
+                false -> 0.0
+            };
+            match debuff.remaining > 0 {
+                true -> {
+                    debuff.delay = debuff.delay - dt;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+}
+
+public machine due(
+    debuffs: @[Debuff; 2]
+) -> u64 {
+    let player_due: bool = debuffs[0].remaining > 0 && debuffs[0].delay <= 0.0;
+    let helper_due: bool = debuffs[1].remaining > 0 && debuffs[1].delay <= 0.0;
+    match {
+        player_due && (!helper_due || debuffs[0].delay <= debuffs[1].delay) -> 0,
+        helper_due -> 1,
+        _ -> debuffs.length
+    }
+}
+
+// The documented cmp/jz checks the random bit in ZSI. The original setup
+// mistakenly loaded ZDI, the output register, instead.
+public machine tick(
+    debuff: @mutable Debuff,
+    fighters: @mutable [|stats|::Vitals; 5],
+    limits: @[|stats|::Vitals; 5],
+    target: u64,
+    roll: u64
+) {
+    let caster: u64 = debuff.caster;
+    match debuff.remaining > 0 && debuff.delay <= 0.0 && target < 2 && caster >= 2 && caster < 5 {
+        true -> {
+            let current: u16 = fighters[caster].mana;
+            let maximum: u16 = limits[caster].mana;
+            let available: u16 = fighters[target].mana;
+            match !debuff.bypassed && roll % 2 != 0 {
+                true -> {
+                    // ManaDrain and ManaRestore each clamp independently.
+                    fighters[target].mana = match available > DRAIN_AMOUNT {
+                        true -> available - DRAIN_AMOUNT,
+                        false -> 0
+                    };
+                    fighters[caster].mana = match current <= 65535 - DRAIN_AMOUNT && current + DRAIN_AMOUNT < maximum {
+                        true -> current + DRAIN_AMOUNT,
+                        false -> maximum
+                    };
+                },
+                false -> {}
+            };
+            match debuff.effect <= debuff.delay {
+                true -> {
+                    debuff.effect = HEAL_MP_DURATION + debuff.delay;
+                },
+                false -> {}
+            };
+            debuff.remaining = debuff.remaining - 1;
+            debuff.delay = debuff.delay + TICK_INTERVAL;
+            match (debuff.remaining == 0 || debuff.delay > 0.0) && debuff.effect < 0.0 {
+                true -> {
+                    debuff.effect = 0.0;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+}

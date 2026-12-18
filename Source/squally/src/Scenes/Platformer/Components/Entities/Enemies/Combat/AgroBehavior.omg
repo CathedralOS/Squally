@@ -1,4 +1,6 @@
 use src/Objects/Platformer/Projectiles/Enemy/OverworldShadowBolt.omg as shadow_bolt;
+use src/Objects/Platformer/Projectiles/Enemy/OverworldBoomerang.omg as boomerang;
+use src/Scenes/Platformer/Components/Entities/Enemies/Overworld/CastleValgrind/AbominationOutOfCombatAttackBehavior.omg as throw_attack;
 use src/Scenes/Platformer/Components/Entities/Enemies/Combat/CastleValgrind/SpiritCombat.omg as spirits;
 use src/prison.omg;
 use src/Resources/MinesRoute.omg as mines;
@@ -17,6 +19,7 @@ const CAST_ONSET: f32 = 0.2;
 const CAST_SUSTAIN: f32 = 0.15;
 const CAST_COOLDOWN: f32 = 3.5;
 const DEAD: u64 = 5;
+const ATTACK_OVERWORLD: u64 = 6;
 const WALK: u64 = 4;
 const AGRO_RANGE_X: f32 = 720.0;
 const AGRO_RANGE_Y: f32 = 512.0;
@@ -43,6 +46,7 @@ public data Group {
     width: f32;
     height: f32;
     casts_shadow_bolt: bool;
+    throwing: |throw_attack|::Attack;
     melee: bool;
     weapon_width: f32;
     weapon_height: f32;
@@ -66,6 +70,7 @@ public data Desert {
     group_b: Group;
     group_c: Group;
     haunting: u8;
+    interior_spirit: u8;
     cavern: bool;
     fighting_earth_golems: bool;
     fighting_elementals: bool;
@@ -85,6 +90,7 @@ public data Desert {
     helper: |nodes|::NodeHandle;
     helper_alive: bool;
     bolt: |shadow_bolt|::Bolt;
+    boomerang: |boomerang|::Boomerang;
     shaman: bool;
     osiris: bool;
     osiris_opacity: u8;
@@ -172,6 +178,7 @@ machine pose(
                 false -> 0
             };
             let clip: u64 = match {
+                group.throwing.attacking && group.throwing.elapsed * 1000.0 < group.rig.clips[ATTACK_OVERWORLD].length -> ATTACK_OVERWORLD,
                 group.casts_shadow_bolt && group.attacking && group.swing * 1000.0 < group.rig.clips[ATTACK_CAST].length -> ATTACK_CAST,
                 !group.casts_shadow_bolt && group.attacking && group.swing * 1000.0 < group.rig.clips[ATTACK].length -> ATTACK,
                 group.speed > 0.0 -> WALK,
@@ -199,6 +206,8 @@ machine return_home(
     group.speed = 0.0;
     group.swing = 0.0;
     group.attacking = false;
+    mutable ready: |throw_attack|::Attack;
+    group.throwing = ready;
     group.chasing = false;
     group.left = group.facing_left_at_home;
     group.warning = 0.0;
@@ -215,6 +224,7 @@ public machine reset(
     terminates?
 {
     |shadow_bolt|::reset(@mutable desert.bolt, scene);
+    |boomerang|::reset(@mutable desert.boomerang, scene);
     desert.elapsed = 0.0;
     desert.haunting = 0;
     desert.engage_krampus = false;
@@ -334,27 +344,18 @@ machine pursue(
     }
 }
 
-// GoblinShamanOutOfCombatAttackBehavior disables chasing. The warning
-// and attack begin together, with facing locked through AttackCast.
-machine cast(
+// Ranged enemies warn and attack without pursuing the player.
+machine face_target(
     group: @mutable Group,
-    bolt: @mutable |shadow_bolt|::Bolt,
     player: |interactions|::Player,
+    locked: bool,
     dt: f32
-) -> f32 {
+) {
     let dx: f32 = player.x - group.x;
     let dy: f32 = player.y - group.y - group.height * 0.5;
     let nearby: bool = within(dx, AGRO_RANGE_X) && within(dy, AGRO_RANGE_Y);
-    let previous: f32 = group.swing;
-    match group.attacking {
-        true -> {
-            group.swing = group.swing + dt;
-            group.attacking = group.swing < CAST_ONSET + CAST_SUSTAIN + CAST_COOLDOWN;
-        },
-        false -> {}
-    };
     match {
-        group.attacking && group.swing * 1000.0 < group.rig.clips[ATTACK_CAST].length -> {},
+        locked -> {},
         group.warning > 0.0 -> {
             group.warning = group.warning - dt;
         },
@@ -372,6 +373,24 @@ machine cast(
             group.left = dx < 0.0;
         }
     };
+}
+
+machine cast(
+    group: @mutable Group,
+    bolt: @mutable |shadow_bolt|::Bolt,
+    player: |interactions|::Player,
+    dt: f32
+) -> f32 {
+    let previous: f32 = group.swing;
+    match group.attacking {
+        true -> {
+            group.swing = group.swing + dt;
+            group.attacking = group.swing < CAST_ONSET + CAST_SUSTAIN + CAST_COOLDOWN;
+        },
+        false -> {}
+    };
+    let locked: bool = group.attacking && group.swing * 1000.0 < group.rig.clips[ATTACK_CAST].length;
+    face_target(group, player, locked, dt);
     transition {
         previous < CAST_ONSET && group.swing >= CAST_ONSET -> {
             |shadow_bolt|::launch(bolt, group.x, group.y + group.height * 0.5, group.left);
@@ -412,17 +431,9 @@ machine ranged_encounter(
             };
             pose(group, scene, dt);
             let struck: bool = |shadow_bolt|::tick(bolt, scene, player.x, player.y, helper, helper_alive, flight_time);
-            let first: bool = !struck && punched(group, player);
-            let engaged: bool = match {
-                struck || first -> true,
-                elapsed < CONTACT_DELAY -> false,
-                within(group.x - player.x, 64.0 + group.width * 0.5) && within(group.y + group.height * 0.5 - player.y, 64.0 + group.height * 0.5) -> true,
-                group.attacking && group.swing >= CAST_ONSET && group.swing < CAST_ONSET + CAST_SUSTAIN ->
-                    weapon_contact(group, scene, player, group.playback.span.first.index, group.playback.span.length),
-                _ -> false
-            };
+            let swinging: bool = group.attacking && group.swing >= CAST_ONSET && group.swing < CAST_ONSET + CAST_SUSTAIN;
             transition {
-                _ -> Strike { engaged: engaged, first: first }
+                _ -> ranged_contact(group, scene, player, elapsed, struck, swinging)
             }
         }
     }
@@ -431,6 +442,73 @@ machine ranged_encounter(
 data Strike [copy] {
     engaged: bool;
     first: bool;
+}
+
+machine ranged_contact(
+    group: @Group,
+    scene: @|nodes|::NodeArena,
+    player: |interactions|::Player,
+    elapsed: f32,
+    struck: bool,
+    swinging: bool
+) -> Strike
+    terminates?
+{
+    let first: bool = !struck && punched(group, player);
+    let engaged: bool = match {
+        struck || first -> true,
+        elapsed < CONTACT_DELAY -> false,
+        within(group.x - player.x, 64.0 + group.width * 0.5) && within(group.y + group.height * 0.5 - player.y, 64.0 + group.height * 0.5) -> true,
+        swinging -> weapon_contact(group, scene, player, group.playback.span.first.index, group.playback.span.length),
+        _ -> false
+    };
+    Strike { engaged: engaged, first: first }
+}
+
+machine throw_boomerang(
+    group: @mutable Group,
+    weapon: @mutable |boomerang|::Boomerang,
+    player: |interactions|::Player,
+    dt: f32
+) -> f32 {
+    let locked: bool = group.throwing.attacking && group.throwing.elapsed * 1000.0 < group.rig.clips[ATTACK_OVERWORLD].length;
+    face_target(group, player, locked, dt);
+    let center: f32 = group.y + group.height * 0.5;
+    let left: bool = group.left;
+    let agro: bool = group.chasing;
+    let x: f32 = group.x;
+    transition {
+        _ -> |throw_attack|::update(@mutable group.throwing, weapon, agro, x, center, left, dt)
+    }
+}
+
+machine abomination_encounter(
+    desert: @mutable Desert,
+    scene: @mutable |nodes|::NodeArena,
+    route: @|sea|::Passage,
+    player: |interactions|::Player,
+    dt: f32
+) -> Strike
+    terminates?
+{
+    transition {
+        desert.group_a.defeated || !|nodes|::valid(scene, desert.group_a.root) || desert.group_a.layer != route.ruins.layer ->
+            Strike { engaged: false, first: false },
+        _ -> {
+            let flight_time: f32 = match desert.elapsed >= INITIAL_DELAY {
+                true -> throw_boomerang(@mutable desert.group_a, @mutable desert.boomerang, player, dt),
+                false -> dt
+            };
+            pose(@mutable desert.group_a, scene, dt);
+            let helper: |nodes|::NodeHandle = desert.helper;
+            let alive: bool = desert.helper_alive;
+            let struck: bool = |boomerang|::tick(@mutable desert.boomerang, scene, player.x, player.y, helper, alive, flight_time);
+            let swinging: bool = |throw_attack|::weapon_active(@desert.group_a.throwing);
+            transition {
+                _ -> ranged_contact(@desert.group_a, scene, player, desert.elapsed, struck, swinging)
+            }
+        }
+    }
 }
 
 machine punched(
@@ -553,6 +631,31 @@ public machine tick(
                 _ -> requested
             }
         },
+        desert.interior_spirit == |spirits|::ABOMINATION -> {
+            desert.elapsed = desert.elapsed + dt;
+            let strike: Strike = abomination_encounter(desert, scene, route, player, dt);
+            desert.first_strike = strike.first;
+            desert.haunting = match strike.engaged {
+                true -> desert.interior_spirit,
+                false -> 0
+            };
+            transition {
+                _ -> strike.engaged
+            }
+        },
+        desert.interior_spirit == |spirits|::VAMPIRESS || desert.interior_spirit == |spirits|::VAMPIRE_LORD -> {
+            desert.elapsed = desert.elapsed + dt;
+            let elapsed: f32 = desert.elapsed;
+            let engaged: bool = advance(@mutable desert.group_a, scene, route, player, elapsed, dt);
+            desert.first_strike = engaged && punched(@desert.group_a, player);
+            desert.haunting = match engaged {
+                true -> desert.interior_spirit,
+                false -> 0
+            };
+            transition {
+                _ -> engaged
+            }
+        },
         route.zone == |sea|::CASTLE_DARK_TOWN -> {
             desert.elapsed = desert.elapsed + dt;
             let elapsed: f32 = desert.elapsed;
@@ -669,7 +772,7 @@ public machine select(
     formation: @mutable |combat|::Formation
 ) {
     transition {
-        desert.haunting == |spirits|::SKELETAL_BARON ->
+        desert.haunting == |spirits|::SKELETAL_BARON || desert.interior_spirit != 0 ->
             |combat|::select_spirit(formation, desert.group_a.leader, desert.group_a.ally, desert.first_strike, desert.haunting),
         desert.haunting == |spirits|::WRAITH ->
             |combat|::select_spirit(formation, desert.group_b.leader, desert.group_b.ally, desert.first_strike, desert.haunting),
@@ -710,6 +813,7 @@ public machine defeat(
     terminates?
 {
     |shadow_bolt|::reset(@mutable desert.bolt, scene);
+    |boomerang|::reset(@mutable desert.boomerang, scene);
     desert.elapsed = 0.0;
     transition {
         desert.fighting_elementals || desert.haunting == |spirits|::REAPER -> {
