@@ -1,0 +1,137 @@
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {squally_engine}/src/rendering/sprites.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/numeric/numeric_policy.omg as numeric;
+
+public const DISCOVER_CLIP: u64 = 8;
+const FADE_SECONDS: f32 = 0.25;
+const POSE_SECONDS: f32 = 1.5;
+const ROTATION_SECONDS: f32 = 2.0;
+const ENTITY_HEIGHT: f32 = 128.0;
+const ICON_OFFSET: f32 = 96.0;
+
+public data State {
+    glow: |nodes|::NodeHandle;
+    icon: |nodes|::NodeHandle;
+    elapsed: f32;
+    active: bool;
+    cinematic: bool;
+}
+
+public machine bind(
+    state: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    player: |nodes|::NodeHandle,
+    shine: |sprites|::SpriteHandle
+) -> bool {
+    transition |nodes|::valid(scene, player) && shine.index != 0 && !|nodes|::valid(scene, state.icon) && scene.count < scene.nodes.length - 2 {
+        true -> {
+            mutable node: |nodes|::Node;
+            node.parent = player;
+            // The software scene uses half-size world coordinates.
+            node.position.y = (ENTITY_HEIGHT * 0.5 + ICON_OFFSET) * 0.5;
+            node.sprite = shine;
+            state.glow = |nodes|::insert(scene, node);
+            node.sprite.index = 0;
+            state.icon = |nodes|::insert(scene, node);
+            state.active = false;
+            transition {
+                _ -> state.glow.index != 0 && state.icon.index != 0
+            }
+        },
+        false -> false
+    }
+}
+
+public machine posing(
+    state: @State
+) -> bool {
+    state.active && state.elapsed < POSE_SECONDS
+}
+
+public machine hijacked(
+    state: @State
+) -> bool {
+    state.cinematic && posing(state)
+}
+
+machine opacity(
+    elapsed: f32
+) -> u8 {
+    let remaining: f32 = POSE_SECONDS + FADE_SECONDS - elapsed;
+    let fade: f32 = match {
+        remaining <= 0.0 -> 0.0,
+        elapsed < FADE_SECONDS -> elapsed,
+        remaining < FADE_SECONDS -> remaining,
+        _ -> FADE_SECONDS
+    };
+    let alpha: u16 in |numeric|::Saturating = |floats|::U16::from_f32(fade * (255.0 / FADE_SECONDS));
+    let value: u16 = alpha as - |numeric|::Saturating;
+    match value < 255 {
+        true -> value as u8,
+        false -> 255
+    }
+}
+
+public machine reset(
+    state: @mutable State,
+    scene: @mutable |nodes|::NodeArena
+) {
+    state.elapsed = 0.0;
+    state.active = false;
+    state.cinematic = false;
+    let glow: u64 = state.glow.index;
+    let icon: u64 = state.icon.index;
+    match |nodes|::valid(scene, state.glow) && glow < scene.nodes.length && |nodes|::valid(scene, state.icon) && icon < scene.nodes.length {
+        true -> {
+            scene.nodes[glow].opacity = 0;
+            scene.nodes[glow].rotation_deg = 0.0;
+            scene.nodes[icon].opacity = 0;
+        },
+        false -> {}
+    };
+}
+
+public machine discover_item(
+    state: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    sprite: |sprites|::SpriteHandle,
+    cinematic: bool
+) {
+    let icon: u64 = state.icon.index;
+    match sprite.index > 0 && |nodes|::valid(scene, state.glow) && |nodes|::valid(scene, state.icon) && icon < scene.nodes.length {
+        true -> {
+            reset(state, scene);
+            scene.nodes[icon].sprite = sprite;
+            state.active = true;
+            state.cinematic = cinematic;
+        },
+        false -> {}
+    };
+}
+
+public machine tick(
+    state: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    dt: f32
+) {
+    let glow: u64 = state.glow.index;
+    let icon: u64 = state.icon.index;
+    transition {
+        !state.active || dt <= 0.0 -> {},
+        |nodes|::valid(scene, state.glow) && glow < scene.nodes.length && |nodes|::valid(scene, state.icon) && icon < scene.nodes.length -> {
+            let elapsed: f32 = state.elapsed + dt;
+            state.elapsed = match elapsed < ROTATION_SECONDS {
+                true -> elapsed,
+                false -> ROTATION_SECONDS
+            };
+            state.active = state.elapsed < ROTATION_SECONDS;
+            let alpha: u8 = opacity(state.elapsed);
+            scene.nodes[glow].opacity = alpha;
+            scene.nodes[icon].opacity = alpha;
+            // RotateBy is clockwise in Cocos, positive angles here are counterclockwise.
+            scene.nodes[glow].rotation_deg = -360.0 * state.elapsed / ROTATION_SECONDS;
+        },
+        _ -> reset(state, scene)
+    }
+}
