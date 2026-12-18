@@ -9,15 +9,16 @@ use {omega}/language/core/numeric/numeric_policy.omg as numeric;
 
 const FADE_SECONDS: f32 = 0.25;
 
-// The wall, tower and portal share one persistent dispel event in Zone_1_2.
+// A wall reveals either a portal with its tower or a hidden resident.
 public data Illusion {
+    mabel: bool;
     tower: |nodes|::NodeHandle;
     door: |portal|::Handle;
     dispelled: bool;
     elapsed: f32;
 }
 
-machine opacity(
+machine tower_opacity(
     scene: @mutable |nodes|::NodeArena,
     tower: |nodes|::NodeHandle,
     alpha: u8
@@ -28,6 +29,47 @@ machine opacity(
         },
         false -> {}
     };
+}
+
+public machine bind_mabel(
+    state: @mutable Illusion,
+    map: @|tmx|::Map
+) -> bool
+    terminates?
+{
+    let wall: u64 = |tmx|::find(map, "magic-wall", "");
+    let actor: u64 = |tmx|::find(map, "mabel", "");
+    transition wall > 0 && wall < map.objects.length && actor > 0 && actor < map.objects.length && |tmx|::contains (
+            map,
+            map.objects[wall],
+            "components",
+            "dispel-illusion"
+        ) && |tmx|::has(map, map.objects[wall], "send-event", "mabel-revealed") && |tmx|::has(map, map.objects[wall], "quest", "reveal-mabel") {
+        true -> {
+            let group: |xml|::Span = |tmx|::prop(map, map.objects[wall], "illusion-group");
+            state.mabel = group.start < group.end && group.end <= map.bytes.length && |illusion|::member(
+                map,
+                map.objects[actor],
+                @map.bytes[group.start..group.end]
+            );
+            transition {
+                _ -> state.mabel
+            }
+        },
+        false -> false
+    }
+}
+
+public machine opacity(
+    state: @Illusion
+) -> u8 {
+    let value: u16 in |numeric|::Saturating = |floats|::U16::from_f32(state.elapsed * 255.0 / FADE_SECONDS);
+    let alpha: u16 = value as - |numeric|::Saturating;
+    match {
+        !state.dispelled -> 0,
+        alpha < 255 -> alpha as u8,
+        _ -> 255
+    }
 }
 
 public machine bind(
@@ -57,7 +99,7 @@ public machine bind(
                     state.door = |illusion|::portal_owner(portals, map, @map.bytes[group.start..group.end], 0);
                     state.dispelled = false;
                     state.elapsed = 0.0;
-                    opacity(scene, state.tower, 0);
+                    tower_opacity(scene, state.tower, 0);
                     transition {
                         _ -> |portal|::valid(portals, state.door)
                     }
@@ -76,7 +118,7 @@ public machine restore(
     wall: @mutable |magic|::Wall,
     dispelled: bool
 ) {
-    match |portal|::valid(portals, state.door) && |nodes|::valid(scene, state.tower) {
+    match state.mabel || (|portal|::valid(portals, state.door) && |nodes|::valid(scene, state.tower)) {
         true -> {
             state.dispelled = dispelled;
             state.elapsed = match dispelled {
@@ -84,7 +126,7 @@ public machine restore(
                 false -> 0.0
             };
             |portal|::set_disabled(portals, state.door, !dispelled);
-            opacity(
+            tower_opacity(
                 scene,
                 state.tower,
                 match dispelled {
@@ -107,8 +149,8 @@ public machine near(
     x: f32,
     y: f32
 ) -> bool {
-    !state.dispelled && state.door.generation != 0 && wall.count > 0 && x >= wall.x * 2.0 && x <= (wall.x + wall.width) * 2.0 && y >= wall.y * 2.0
-        && y <= (wall.y + wall.height) * 2.0
+    !state.dispelled && (state.mabel || state.door.generation != 0) && wall.count > 0 && x >= wall.x * 2.0 && x <= (wall.x + wall.width) * 2.0
+        && y >= wall.y * 2.0 && y <= (wall.y + wall.height) * 2.0
 }
 
 public machine activate(
@@ -116,7 +158,7 @@ public machine activate(
     portals: @mutable |portal|::Arena,
     arcane: bool
 ) -> bool {
-    transition arcane && !state.dispelled && |portal|::valid(portals, state.door) {
+    transition arcane && !state.dispelled && (state.mabel || |portal|::valid(portals, state.door)) {
         true -> {
             state.dispelled = true;
             state.elapsed = 0.0;
@@ -135,21 +177,12 @@ public machine tick(
     wall: @mutable |magic|::Wall,
     dt: f32
 ) {
-    match state.dispelled && state.elapsed < FADE_SECONDS && dt > 0.0 && |nodes|::valid(scene, state.tower) {
+    match state.dispelled && state.elapsed < FADE_SECONDS && dt > 0.0 && (state.mabel || |nodes|::valid(scene, state.tower)) {
         true -> {
             state.elapsed = state.elapsed + dt;
-            let value: u16 in |numeric|::Saturating = |floats|::U16::from_f32(state.elapsed * 255.0 / FADE_SECONDS);
-            let alpha: u16 = value as - |numeric|::Saturating;
-            match alpha >= 255 {
-                true -> {
-                    opacity(scene, state.tower, 255);
-                    wall.opacity = 0;
-                },
-                false -> {
-                    opacity(scene, state.tower, alpha as u8);
-                    wall.opacity = (255 - alpha) as u8;
-                }
-            };
+            let alpha: u8 = opacity(state);
+            tower_opacity(scene, state.tower, alpha);
+            wall.opacity = 255 - alpha;
         },
         false -> {}
     };

@@ -18,6 +18,7 @@ use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/DataMines/Puzzles/D
 use src/duel.omg;
 use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/CastleValgrind/Puzzles/CVPuzzleABehavior.omg as castle_a;
 use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/CastleValgrind/Puzzles/CVPuzzleBBehavior.omg as castle_b;
+use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/CastleValgrind/Puzzles/CVPuzzleCBehavior.omg as castle_c;
 use src/Objects/Platformer/ItemPools/HexusPools/CastleValgrind/HexusPoolCVGeneric.omg as castle_prize;
 use src/Scenes/Hexus/CardData/CardList.omg as card_list;
 use {squally_engine}/src/rendering/sprites.omg;
@@ -82,7 +83,7 @@ public data Match {
     player_lives: u64;
     enemy_lives: u64;
     enemy_hand: u64;
-    // Castle A has one POP and no draws. Only the top discard can return.
+    // Castle A and C each give one POP and no draws. Only the top discard can return.
     graveyard_top: u64;
     loaded: u64;
     opponent: u64;
@@ -383,7 +384,7 @@ machine first_hand_slot(
 machine castle_puzzle(
     tutorial: u64
 ) -> bool {
-    tutorial == |castle_a|::PUZZLE_A || tutorial == |castle_b|::PUZZLE_B
+    tutorial == |castle_a|::PUZZLE_A || tutorial == |castle_b|::PUZZLE_B || tutorial == |castle_c|::PUZZLE_C
 }
 
 machine mines_puzzle(
@@ -599,6 +600,57 @@ machine castle_puzzle_b_deal(
     game.staged_slot = 0;
 }
 
+// Each opening AND has one card in the source and destination rows.
+// Resolve the opponent's turn before handing control to Squally.
+machine opening_and(
+    game: @mutable Match,
+    source_row: u64,
+    target_row: u64
+)
+    requires source_row < 3 && target_row >= 3 && target_row < 6
+{
+    let source: u64 = game.rows[source_row].cards[0];
+    let target: u64 = game.rows[target_row].cards[0];
+    transition source > 0 && source < 32 && target > 0 && target < 32 {
+        true -> {
+            let result: u64 = game.cards[target].value & game.cards[source].value;
+            game.cards[target].value = result;
+            game.rows[target_row].total = result;
+            game.rows[target_row].shifted = true;
+        },
+        false -> {}
+    }
+}
+
+machine castle_puzzle_c_deal(
+    game: @mutable Match
+) {
+    deal(game, 1, PLAYER_DECIMAL, 12, |castle_c|::DECIMAL_12);
+    deal(game, 2, PLAYER_HEX, 15, |castle_c|::HEX_15);
+    deal(game, 3, ENEMY_BINARY, 12, |castle_c|::BINARY_12);
+    deal(game, 4, ENEMY_DECIMAL, 0, |castle_c|::DECIMAL_0);
+    deal(game, 5, ENEMY_HEX, 14, |castle_c|::HEX_14);
+    game.cards[6] = Card {
+        suit: PLAYER_BINARY % 3,
+        value: 5,
+        face: |castle_c|::BINARY_5
+    };
+    game.original[6] = 5;
+    game.graveyard_top = 6;
+    game.cards[7] = Card { suit: LOGICAL_OR, value: 0, face: FIRST_ACTION };
+    game.cards[8] = Card { suit: PUSH, value: 0, face: SECOND_ACTION };
+    game.cards[9] = Card { suit: POP, value: 0, face: THIRD_ACTION };
+    game.hand[0] = 7;
+    game.hand[1] = 8;
+    game.hand[2] = 9;
+    game.staged_slot = 0;
+
+    // HexusAIHelper maximizes the score difference on each play. Decimal
+    // zero removes all 15 attack from the hex row, then all 12 from decimal.
+    opening_and(game, ENEMY_DECIMAL, PLAYER_HEX);
+    opening_and(game, ENEMY_DECIMAL, PLAYER_DECIMAL);
+}
+
 machine castle_puzzle_a_deal(
     game: @mutable Match
 ) {
@@ -615,10 +667,7 @@ machine castle_puzzle_a_deal(
 
     // The Thug opens with AND. Binary 0 and Decimal 15 are the only
     // source and target. Both decks and the opponent's hand are now empty.
-    let result: u64 = game.cards[1].value & game.cards[2].value;
-    game.cards[1].value = result;
-    game.rows[PLAYER_DECIMAL].total = result;
-    game.rows[PLAYER_DECIMAL].shifted = true;
+    opening_and(game, ENEMY_BINARY, PLAYER_DECIMAL);
 }
 
 machine mines_puzzle_a_deal(
@@ -1016,6 +1065,7 @@ public machine begin(
         game.tutorial == |puzzle_f|::PUZZLE_F -> ruins_puzzle_f_deal(game),
         game.tutorial == |castle_a|::PUZZLE_A -> castle_puzzle_a_deal(game),
         game.tutorial == |castle_b|::PUZZLE_B -> castle_puzzle_b_deal(game),
+        game.tutorial == |castle_c|::PUZZLE_C -> castle_puzzle_c_deal(game),
         game.tutorial == |mines_a|::PUZZLE_A -> mines_puzzle_a_deal(game),
         game.tutorial == |mines_b|::PUZZLE_B -> mines_puzzle_b_deal(game),
         game.tutorial == |mines_c|::PUZZLE_C -> mines_puzzle_c_deal(game),
@@ -1264,6 +1314,15 @@ machine compact_hand(
 machine consume(
     game: @mutable Match
 ) {
+    // PUSH and POP already arranged their discards. Other played cards
+    // go on top, so a later POP can also restore a special card.
+    let played: Card = staged_card(game);
+    match game.staged_slot < game.hand.length && played.suit != PUSH && played.suit != POP {
+        true -> {
+            game.graveyard_top = game.hand[game.staged_slot];
+        },
+        false -> {}
+    };
     game.source = 0;
     let remaining: u64 = match game.staged_slot < 6 {
         true -> 6 - game.staged_slot,
@@ -2026,11 +2085,11 @@ machine draw_castle_prize(
 {
     let coins: u64 = |castle_prize|::coins(reward) as u64;
     let card: u64 = |castle_prize|::card(reward) as u64;
-    let currency: u64 = match game.tutorial == |castle_b|::PUZZLE_B {
+    let currency: u64 = match game.tutorial != |castle_a|::PUZZLE_A {
         true -> |castle_b|::IOU_REWARDS,
         false -> |castle_a|::IOU_REWARDS
     };
-    let specials: u64 = match game.tutorial == |castle_b|::PUZZLE_B {
+    let specials: u64 = match game.tutorial != |castle_a|::PUZZLE_A {
         true -> |castle_b|::SPECIAL_REWARDS,
         false -> |castle_a|::SPECIAL_REWARDS
     };

@@ -1,0 +1,211 @@
+use src/Resources/tmx.omg;
+use src/Scenes/Platformer/Components/Entities/Movement/EntityPacingBehavior.omg as pacing;
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {squally_engine}/src/rendering/sprites.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/numeric/numeric_policy.omg as numeric;
+
+public const ACK: u64 = 1;
+public const SAW_THAT: u64 = 2;
+public const THROUGH_CLOCK: u64 = 3;
+public const GECKY: u64 = 4;
+public const GUANO: u64 = 5;
+public const CLOCK_SPECIAL: u64 = 6;
+public const BROKEN_CLOCK: u64 = 7;
+const GHOST_ALPHA: u8 = 127;
+const FADE_SECONDS: f32 = 0.5;
+const SPRINT_ACCELERATION: f32 = 8000.0;
+const DAMPING: f32 = 0.75;
+const IDLE: u64 = 0;
+const WALK: u64 = 1;
+const COWER: u64 = 2;
+
+public data State {
+    resident: u64;
+    perceptron: u64;
+    wall_x: f32;
+    camera_stop_x: f32;
+    exit_x: f32;
+    revealed: bool;
+    completed: bool;
+    gecky: bool;
+    page: u64;
+    speed: f32;
+    fade: f32;
+    cards: [|sprites|::SpriteHandle; 7];
+    objective: |sprites|::SpriteHandle;
+    enter_clock: |sprites|::SpriteHandle;
+}
+
+public machine bind(
+    quest: @mutable State,
+    map: @|tmx|::Map
+) -> bool
+    terminates?
+{
+    let wall: u64 = |tmx|::find(map, "solid", "quest-solid-wall");
+    let stop: u64 = |tmx|::find(map, "camera-stop", "quest-camera-stop");
+    let marker: u64 = |tmx|::find(map, "cinematic-marker", "exit");
+    transition wall > 0 && wall < map.objects.length && stop > 0 && stop < map.objects.length && marker > 0 && marker < map.objects.length {
+        true -> {
+            quest.wall_x = |floats|::F32::from_f64(map.objects[wall].x);
+            quest.camera_stop_x = |floats|::F32::from_f64(map.objects[stop].x);
+            quest.exit_x = |floats|::F32::from_f64(|tmx|::center(map.objects[marker]));
+            transition {
+                _ -> quest.exit_x < quest.wall_x
+            }
+        },
+        false -> false
+    }
+}
+
+public machine reset(
+    quest: @mutable State,
+    dispelled: bool,
+    completed: bool,
+    gecky: bool
+) {
+    quest.completed = completed;
+    quest.revealed = dispelled || completed;
+    quest.gecky = gecky;
+    quest.speed = 0.0;
+    quest.fade = 0.0;
+    quest.page = match dispelled && !completed {
+        true -> ACK,
+        false -> 0
+    };
+}
+
+public machine reveal(
+    quest: @mutable State,
+    gecky: bool
+) {
+    transition !quest.revealed && !quest.completed {
+        true -> reset(quest, true, false, gecky),
+        false -> {}
+    }
+}
+
+public machine busy(
+    quest: @State
+) -> bool {
+    quest.revealed && !quest.completed
+}
+
+public machine blocked(
+    quest: @State
+) -> bool {
+    !quest.completed && (!quest.revealed || quest.page == ACK)
+}
+
+public machine panel(
+    quest: @State
+) -> |sprites|::SpriteHandle {
+    transition {
+        quest.page > 0 && quest.page <= quest.cards.length -> quest.cards[quest.page - 1],
+        _ -> |sprites|::SpriteHandle { index: 0 }
+    }
+}
+
+// The first confirmation releases the barriers and starts the escape.
+// Only Guano suggests fetching Gecky after Scrappy points out the clock.
+public machine confirm(
+    quest: @mutable State
+) -> bool {
+    transition {
+        !busy(quest) || quest.page == 0 -> false,
+        quest.page == BROKEN_CLOCK || (quest.page == CLOCK_SPECIAL && quest.gecky) -> {
+            quest.page = 0;
+            quest.completed = true;
+            transition {
+                _ -> true
+            }
+        },
+        _ -> {
+            quest.page = match {
+                quest.page == ACK && quest.perceptron == 0 -> SAW_THAT,
+                quest.page == ACK -> 0,
+                quest.page == SAW_THAT -> THROUGH_CLOCK,
+                quest.page == THROUGH_CLOCK && quest.gecky -> GECKY,
+                quest.page == THROUGH_CLOCK -> GUANO,
+                quest.page == GUANO || quest.page == GECKY -> CLOCK_SPECIAL,
+                _ -> BROKEN_CLOCK
+            };
+            transition {
+                _ -> false
+            }
+        }
+    }
+}
+
+public machine clip(
+    quest: @State,
+    walking: bool
+) -> u64 {
+    match {
+        !quest.completed && quest.page <= ACK -> COWER,
+        quest.completed && walking -> WALK,
+        _ -> IDLE
+    }
+}
+
+public machine patrol(
+    quest: @State,
+    actor: @mutable |pacing|::Patrol,
+    scene: @mutable |nodes|::NodeArena,
+    dt: f32
+)
+    terminates?
+{
+    transition quest.completed {
+        true -> |pacing|::pace(actor, scene, dt),
+        false -> {
+            actor.walking = false;
+            actor.left = quest.page >= SAW_THAT;
+        }
+    }
+}
+
+public machine opacity(
+    quest: @State
+) -> u8 {
+    let alpha: u8 in |numeric|::Saturating = |floats|::U8::from_f32(127.0 * (1.0 - quest.fade / FADE_SECONDS));
+    transition {
+        quest.completed || quest.page >= SAW_THAT -> 0,
+        quest.fade <= 0.0 -> GHOST_ALPHA,
+        _ -> alpha as - |numeric|::Saturating
+    }
+}
+
+public machine tick(
+    quest: @mutable State,
+    actor: @mutable |pacing|::Patrol,
+    scene: @mutable |nodes|::NodeArena,
+    dt: f32
+) {
+    let root: u64 = actor.root.index;
+    transition {
+        !busy(quest) || quest.page != 0 || dt <= 0.0 -> {},
+        actor.x > quest.exit_x && root < scene.nodes.length && |nodes|::valid(scene, actor.root) -> {
+            actor.left = true;
+            quest.speed = (quest.speed + SPRINT_ACCELERATION * dt) * DAMPING;
+            let next: f32 = actor.x - quest.speed * dt;
+            actor.x = match next > quest.exit_x {
+                true -> next,
+                false -> quest.exit_x
+            };
+            actor.walking = actor.x > quest.exit_x;
+            scene.nodes[root].position.x = actor.x * 0.5;
+        },
+        actor.x <= quest.exit_x -> {
+            quest.fade = quest.fade + dt;
+            match quest.fade >= FADE_SECONDS {
+                true -> {
+                    quest.page = SAW_THAT;
+                },
+                false -> {}
+            };
+        },
+        _ -> {}
+    }
+}
