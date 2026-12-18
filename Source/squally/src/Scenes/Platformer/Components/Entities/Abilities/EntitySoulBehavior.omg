@@ -1,0 +1,214 @@
+use src/Resources/tmx.omg;
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {squally_engine}/src/rendering/camera.omg;
+use {squally_engine}/src/rendering/sprites.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/numeric/numeric_policy.omg as numeric;
+
+const DEPTH_TOLERANCE: f32 = 16.0;
+const PARTICLES: u64 = 32;
+
+public data State {
+    mask: u8;
+    root: |nodes|::NodeHandle;
+    width: f32;
+    height: f32;
+    icon: |nodes|::NodeHandle;
+    particles: |nodes|::NodeHandle;
+    age: f32;
+}
+
+public machine bind(
+    target: @mutable State,
+    map: @|tmx|::Map,
+    object: |tmx|::Object,
+    root: |nodes|::NodeHandle,
+    width: f32,
+    height: f32
+) -> bool
+    terminates?
+{
+    let mask: u8 = match {
+        |tmx|::has(map, object, "haunted-key", "skeletal-baron") -> 1,
+        |tmx|::has(map, object, "haunted-key", "wraith") -> 2,
+        |tmx|::has(map, object, "haunted-key", "reaper") -> 4,
+        _ -> 0
+    };
+    transition mask > 0 && root.index > 0 && width > 0.0 && height > 0.0 && |tmx|::contains (map, object, "components", "soul") && |tmx|::contains (
+            map,
+            object,
+            "components",
+            "haunted"
+        ) {
+        true -> {
+            target.mask = mask;
+            target.root = root;
+            target.width = width;
+            target.height = height;
+            transition {
+                _ -> true
+            }
+        },
+        false -> false
+    }
+}
+
+public machine visible(
+    target: @State,
+    defeated: u8,
+    harvested: u8,
+    active: bool
+) -> bool {
+    active && (defeated & target.mask) != 0 && (harvested & target.mask) == 0
+}
+
+// The helper must be on the same plane for selection, even when the
+// corpse and its icon remain visible from a different walkway.
+public machine hit(
+    target: @State,
+    scene: @|nodes|::NodeArena,
+    view: |camera|::View,
+    x: u64,
+    y: u64,
+    depth: f32
+) -> bool
+    terminates?
+{
+    transition |nodes|::valid(scene, target.root) && x < 960 && y < 540 {
+        true -> {
+            let feet: |nodes|::Vec3 = |nodes|::world_position(scene, target.root);
+            let dz: f32 = depth - feet.z * 2.0;
+            let screen: |camera|::Projection = |camera|::project(view, feet, false);
+            let dx: f32 = |floats|::F32::from_u64(x) - screen.x;
+            let dy: f32 = 540.0 - |floats|::F32::from_u64(y) - screen.y_up;
+            let half: f32 = target.width * 0.25 * screen.scale;
+            transition {
+                _ -> dz >= -DEPTH_TOLERANCE && dz <= DEPTH_TOLERANCE && dx >= -half && dx <= half && dy >= 0.0 && dy <= target.height * 0.5 * screen.scale
+            }
+        },
+        false -> false
+    }
+}
+
+machine emitters(
+    scene: @mutable |nodes|::NodeArena,
+    root: |nodes|::NodeHandle,
+    index: u64
+) -> bool
+    terminates?
+{
+    transition index < PARTICLES {
+        true -> {
+            mutable spark: |nodes|::Node;
+            spark.parent = root;
+            spark.additive = true;
+            let handle: |nodes|::NodeHandle = |nodes|::insert(scene, spark);
+            transition {
+                handle.index > 0 -> emitters(scene, root, index + 1),
+                _ -> false
+            }
+        },
+        false -> true
+    }
+}
+
+public machine attach(
+    target: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    icon: |sprites|::SpriteHandle
+) -> bool
+    terminates?
+{
+    mutable marker: |nodes|::Node;
+    marker.parent = target.root;
+    marker.position.y = target.height * 0.25 - 16.0;
+    marker.sprite = icon;
+    marker.sprite_scale = 0.375;
+    let first: u64 = scene.count;
+    transition |nodes|::valid(scene, target.root) && first < scene.nodes.length && emitters(scene, target.root, 0) {
+        true -> {
+            target.particles = |nodes|::at(scene, first + 1);
+            target.icon = |nodes|::insert(scene, marker);
+            transition {
+                _ -> target.icon.index > 0
+            }
+        },
+        false -> false
+    }
+}
+
+machine variance(
+    seed: u64
+) -> f32 {
+    let random: u64 = ((seed % 65536) * 2654435761) % 65536;
+    |floats|::F32::from_u16(random as u16) / 32768.0 - 1.0
+}
+
+machine sparks(
+    target: @State,
+    scene: @mutable |nodes|::NodeArena,
+    sprite: |sprites|::SpriteHandle,
+    index: u64
+)
+    terminates?
+{
+    let first: u64 = target.particles.index;
+    transition first > 0 && first <= 4064 && index < PARTICLES {
+        true -> {
+            let node: u64 = first + index;
+            let elapsed: f32 = target.age - |floats|::F32::from_u64(index) / 32.0;
+            scene.nodes[node].opacity = 0;
+            match elapsed > 0.0 {
+                true -> {
+                    let seconds: u16 in |numeric|::Saturating = |floats|::U16::from_f32(elapsed);
+                    let cycle: u16 = seconds as - |numeric|::Saturating;
+                    let age: f32 = elapsed - |floats|::F32::from_u16(cycle);
+                    let seed: u64 = index + (cycle as u64) * 32 + 1;
+                    let start: f32 = 30.0 + 20.0 * variance(seed * 3);
+                    let finish: f32 = 40.0 + 25.0 * variance(seed * 5);
+                    let opacity: u8 in |numeric|::Saturating = |floats|::U8::from_f32(255.0 * (1.0 - age));
+                    scene.nodes[node].sprite = sprite;
+                    scene.nodes[node].opacity = opacity as - |numeric|::Saturating;
+                    scene.nodes[node].position.x = 64.0 * variance(seed);
+                    scene.nodes[node].position.y = target.height * 0.25 + 8.0 * variance(seed * 2) + 128.0 * age;
+                    scene.nodes[node].sprite_scale = (start + (finish - start) * age) / 128.0;
+                },
+                false -> {}
+            };
+            transition {
+                _ -> sparks(target, scene, sprite, index + 1)
+            }
+        },
+        false -> {}
+    }
+}
+
+public machine update(
+    target: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    sprite: |sprites|::SpriteHandle,
+    show: bool,
+    dt: f32
+)
+    terminates?
+{
+    let icon: u64 = target.icon.index;
+    transition icon > 0 && icon < scene.nodes.length && |nodes|::valid(scene, target.icon) && |nodes|::valid(scene, target.particles) && (show
+            || target.age > 0.0 || scene.nodes[icon].opacity > 0) {
+        true -> {
+            scene.nodes[icon].opacity = match show {
+                true -> 255,
+                false -> 0
+            };
+            target.age = match {
+                !show -> 0.0,
+                target.age >= 32.0 -> 1.0 + dt,
+                _ -> target.age + dt
+            };
+            transition {
+                _ -> sparks(target, scene, sprite, 0)
+            }
+        },
+        false -> {}
+    }
+}

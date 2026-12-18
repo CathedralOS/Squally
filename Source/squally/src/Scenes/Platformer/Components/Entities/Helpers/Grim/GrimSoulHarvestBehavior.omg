@@ -1,0 +1,325 @@
+use src/Scenes/Platformer/Components/Entities/Abilities/EntitySoulBehavior.omg as soul;
+use src/Scenes/Platformer/Components/Entities/Helpers/HelperPatrol.omg as patrol;
+use src/Scenes/Platformer/Inventory/EquipmentInventory.omg as equipment;
+use src/Entities/Platformer/StatsTables/StatsTables.omg as stats;
+use src/life_stones.omg as life;
+use src/guano.omg as follower;
+use src/Resources/tmx.omg;
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {squally_engine}/src/rendering/camera.omg;
+use {squally_engine}/src/rendering/sprites.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/numeric/numeric_policy.omg as numeric;
+
+const TIMEOUT_MS: f32 = 5000.0;
+const FRAME_SECONDS: f32 = 0.05;
+public const TOTAL: u8 = 6;
+
+public data State {
+    targets: [|soul|::State; 3];
+    harvested: u8;
+    target: u64;
+    remaining: f32;
+    pending: bool;
+    page: |sprites|::SpriteHandle;
+    cards: [|sprites|::SpriteHandle; 6];
+    return_to_mabel: |sprites|::SpriteHandle;
+    particle: |sprites|::SpriteHandle;
+    curse: [|sprites|::SpriteHandle; 12];
+    restore_frames: [|sprites|::SpriteHandle; 13];
+    curse_node: |nodes|::NodeHandle;
+    heal_node: |nodes|::NodeHandle;
+    effect_target: |nodes|::NodeHandle;
+    elapsed: f32;
+}
+
+public machine bind(
+    state: @mutable State,
+    map: @|tmx|::Map,
+    object: |tmx|::Object,
+    slot: u64,
+    root: |nodes|::NodeHandle,
+    width: f32,
+    height: f32
+) -> bool
+    terminates?
+{
+    transition {
+        slot < state.targets.length -> |soul|::bind(@mutable state.targets[slot], map, object, root, width, height),
+        _ -> false
+    }
+}
+
+public machine cancel(
+    state: @mutable State
+) {
+    state.target = 0;
+    state.remaining = 0.0;
+}
+
+public machine confirm(
+    state: @mutable State
+) {
+    state.page.index = 0;
+}
+
+public machine restore(
+    state: @mutable State,
+    harvested: u8
+) {
+    cancel(state);
+    confirm(state);
+    state.harvested = harvested;
+    state.pending = false;
+    state.effect_target = |nodes|::none();
+    state.elapsed = 0.0;
+}
+
+public machine busy(
+    state: @State
+) -> bool {
+    state.page.index > 0
+}
+
+public machine panel(
+    state: @State
+) -> |sprites|::SpriteHandle {
+    state.page
+}
+
+public machine count(
+    harvested: u8
+) -> u8 {
+    (harvested & 1) + ((harvested / 2) & 1) + ((harvested / 4) & 1) + ((harvested / 8) & 1) + ((harvested / 16) & 1) + ((harvested / 32) & 1)
+}
+
+machine select_target(
+    state: @mutable State,
+    scene: @|nodes|::NodeArena,
+    view: |camera|::View,
+    x: u64,
+    y: u64,
+    depth: f32,
+    defeated: u8,
+    index: u64
+) -> bool
+    terminates?
+{
+    transition {
+        index >= state.targets.length -> false,
+        index < state.targets.length && |soul|::visible(@state.targets[index], defeated, state.harvested, true) && |soul|::hit(@state.targets[index], scene, view, x, y, depth) -> {
+            state.target = index + 1;
+            state.remaining = TIMEOUT_MS;
+            transition {
+                _ -> true
+            }
+        },
+        _ -> select_target(state, scene, view, x, y, depth, defeated, index + 1)
+    }
+}
+
+public machine click(
+    state: @mutable State,
+    scene: @|nodes|::NodeArena,
+    eye: |nodes|::NodeHandle,
+    camera_distance: f32,
+    x: u64,
+    y: u64,
+    shift: bool,
+    active: bool,
+    depth: f32,
+    defeated: u8
+) -> bool
+    terminates?
+{
+    transition shift && active && state.target == 0 && !busy(state) && |nodes|::valid(scene, eye) {
+        true -> {
+            mutable lens: |camera|::Camera = |camera|::perspective(eye);
+            lens.zoom = match camera_distance > 0.0 {
+                true -> 1.0 / camera_distance,
+                false -> 1.0
+            };
+            let view: |camera|::View = |camera|::resolve(scene, lens, 960, 540);
+            transition {
+                _ -> select_target(state, scene, view, x, y, depth, defeated, 0)
+            }
+        },
+        false -> false
+    }
+}
+
+machine add(
+    current: u16,
+    amount: u16,
+    maximum: u16
+) -> u16 {
+    transition {
+        current >= maximum || amount >= maximum - current -> maximum,
+        _ -> current + amount
+    }
+}
+
+machine restore_vitals(
+    party: @mutable |life|::State
+) {
+    // Grim and Guano share their EQ table. Both healing amounts use
+    // Grim's base stats, even when the recipient is Squally.
+    let grim: |stats|::Vitals = |stats|::guano(party.rank);
+    let squally: |stats|::Vitals = |equipment|::limits(party.equipment, party.rank);
+    // EntityHealthBehavior ignores healing for dead actors. Mana still recovers.
+    match party.helper_health > 0 {
+        true -> {
+            party.helper_health = add(party.helper_health, grim.health / 12, grim.health);
+        },
+        false -> {}
+    };
+    party.helper_mana = add(party.helper_mana, grim.mana / 4, grim.mana);
+    match party.health > 0 {
+        true -> {
+            party.health = add(party.health, grim.health / 2, squally.health);
+        },
+        false -> {}
+    };
+    party.mana = add(party.mana, grim.mana / 2, squally.mana);
+}
+
+// Death frees the haunted resident. Only Grim reaching the body records
+// the separate WAS_SOUL_HARVESTED flag and advances the six-soul quest.
+public machine tick(
+    state: @mutable State,
+    helper: @mutable |follower|::Follower,
+    party: @mutable |life|::State,
+    scene: @|nodes|::NodeArena,
+    ms: f32
+) -> bool
+    terminates?
+{
+    transition state.target > 0 && state.target <= state.targets.length && ms >= 0.0 {
+        true -> {
+            let index: u64 = state.target -1;
+            let root: |nodes|::NodeHandle = state.targets[index].root;
+            let mask: u8 = state.targets[index].mask;
+            transition |nodes|::valid(scene, root) && mask > 0 && (state.harvested & mask) == 0 {
+                true -> {
+                    let elapsed: f32 = match ms <
+                    state.remaining {
+                        true -> ms, false -> state.remaining
+                    }
+                    ;
+                    let target: |nodes|::Vec3 = |nodes|::world_position(scene, root);
+                    let arrived: bool = |patrol|::advance(helper, target.x * 2.0, elapsed);
+                    state.remaining = state.remaining - elapsed;
+                    match {
+                        arrived -> {
+                            cancel(state);
+                            restore_vitals(party);
+                            state.harvested = state.harvested | mask;
+                            state.pending = true;
+                            state.effect_target = root;
+                            state.elapsed = 0.0;
+                            let collected: u64 = count(state.harvested) as u64;
+                            match collected > 0 && collected <= state.cards.length {
+                                true -> {
+                                    state.page = state.cards[collected - 1];
+                                },
+                                false -> {}
+                            };
+                        },
+                        state.remaining <= 0.0 -> {
+                            cancel(state);
+                            helper.moving = false;
+                        },
+                        _ -> {}
+                    };
+                    transition {
+                        _ -> true
+                    }
+                },
+                false -> {
+                    cancel(state);
+                    transition {
+                        _ -> false
+                    }
+                }
+            }
+        },
+        false -> false
+    }
+}
+
+machine visibility(
+    state: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    defeated: u8,
+    active: bool,
+    dt: f32,
+    index: u64
+)
+    terminates?
+{
+    transition index < state.targets.length {
+        true -> {
+            let show: bool = |soul|::visible(@state.targets[index], defeated, state.harvested, active);
+            let sprite: |sprites|::SpriteHandle = state.particle;
+            |soul|::update(@mutable state.targets[index], scene, sprite, show, dt);
+            transition {
+                _ -> visibility(state, scene, defeated, active, dt, index + 1)
+            }
+        },
+        false -> {}
+    }
+}
+
+public machine update(
+    state: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    defeated: u8,
+    active: bool,
+    x: f32,
+    y: f32,
+    depth: f32,
+    dt: f32
+)
+    terminates?
+{
+    match !active {
+        true -> cancel(state),
+        false -> {}
+    };
+    visibility(state, scene, defeated, active, dt, 0);
+    let curse: u64 = state.curse_node.index;
+    let heal: u64 = state.heal_node.index;
+    transition curse < scene.nodes.length && heal < scene.nodes.length && |nodes|::valid(scene, state.curse_node) && |nodes|::valid(scene, state.heal_node) {
+        true -> {
+            scene.nodes[curse].opacity = 0;
+            scene.nodes[heal].opacity = 0;
+            match |nodes|::valid(scene, state.effect_target) {
+                true -> {
+                    let raw: u16 in |numeric|::Saturating = |floats|::U16::from_f32(state.elapsed / FRAME_SECONDS);
+                    let frame: u64 = (raw as - |numeric|::Saturating) as u64;
+                    match frame < state.curse.length {
+                        true -> {
+                            scene.nodes[curse].parent = state.effect_target;
+                            scene.nodes[curse].sprite = state.curse[frame];
+                            scene.nodes[curse].opacity = 255;
+                        },
+                        false -> {}
+                    };
+                    match frame < state.restore_frames.length {
+                        true -> {
+                            scene.nodes[heal].position = |nodes|::Vec3 { x: x * 0.5, y: y * 0.5, z: depth * 0.5 };
+                            scene.nodes[heal].sprite = state.restore_frames[frame];
+                            scene.nodes[heal].opacity = 255;
+                            state.elapsed = state.elapsed + dt;
+                        },
+                        false -> {
+                            state.effect_target = |nodes|::none();
+                        }
+                    };
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    }
+}
