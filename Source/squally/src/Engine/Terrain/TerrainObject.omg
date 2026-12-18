@@ -9,11 +9,13 @@ public data Rectangle [copy] {
     right: f32;
     bottom: f32;
     top: f32;
+    depth: f32;
     top_only: bool;
 }
 
 public data Terrain {
     rectangles: [Rectangle; 32];
+    layered: bool;
     count: u64;
     height: f32;
 }
@@ -24,6 +26,17 @@ public machine load(
 ) -> bool
     terminates?
 {
+    load_rectangles(terrain, map, false)
+}
+
+public machine load_rectangles(
+    terrain: @mutable Terrain,
+    map: @|tmx|::Map,
+    layered: bool
+) -> bool
+    terminates?
+{
+    terrain.layered = layered;
     terrain.count = 0;
     terrain.height = |floats|::F32::from_f64(map.height);
     transition {
@@ -46,7 +59,7 @@ machine collect(
             let slot: u64 = terrain.count;
             transition {
                 // The main floor already belongs to the continuous walking contour.
-                index == map.ground || object.z != 0.0 || !|tmx|::typed(map, object, "terrain") || |tmx|::has(map, object, "collision", "none") ->
+                !terrain.layered && (index == map.ground || object.z != 0.0) || !|tmx|::typed(map, object, "terrain") || |tmx|::has(map, object, "collision", "none") ->
                     collect(terrain, map, index + 1),
                 slot < terrain.rectangles.length && object.width > 0.0 && object.height > 0.0 -> {
                     terrain.rectangles[slot] = Rectangle {
@@ -54,6 +67,7 @@ machine collect(
                         right: |floats|::F32::from_f64(object.x + object.width),
                         bottom: |floats|::F32::from_f64(map.height - object.y - object.height),
                         top: |floats|::F32::from_f64(map.height - object.y),
+                        depth: |floats|::F32::from_f64(object.z),
                         top_only: |tmx|::has(map, object, "top-only", "true") || |tmx|::has(map, object, "top-only", "1")
                     };
                     terrain.count = slot + 1;
@@ -102,6 +116,74 @@ machine top_at(
     }
 }
 
+// Overlapping stairs and floors can occupy the same horizontal span.
+// A landing is supported by the highest exposed top below the feet.
+public machine support(
+    terrain: @Terrain,
+    x: f32,
+    feet: f32,
+    depth: f32
+) -> f32 {
+    highest_support(terrain, x, feet, depth, terrain.count, 0.0)
+}
+machine highest_support(
+    terrain: @Terrain,
+    x: f32,
+    feet: f32,
+    depth: f32,
+    remaining: u64,
+    highest: f32
+) -> f32
+    terminates by remaining
+{
+    transition remaining > 0 && remaining <= terrain.rectangles.length {
+        true -> {
+            let block: Rectangle = terrain.rectangles[remaining - 1];
+            // Save coordinates are rounded to the nearest world unit.
+            let next: f32 = match block.depth == depth && x >= block.left - 0.5 && x <= block.right + 0.5 && block.top > highest && block.top <= feet + 0.5 {
+                true -> block.top,
+                false -> highest
+            };
+            transition {
+                _ -> highest_support(terrain, x, feet, depth, remaining - 1, next)
+            }
+        },
+        false -> highest
+    }
+}
+
+public machine hovering(
+    terrain: @Terrain,
+    player: |collision|::Body,
+    crouch: f32,
+    feet: f32
+) -> bool
+    terminates?
+{
+    let hover: |collision|::Body = |collision|::hover(player, crouch);
+    let top: f32 = support(terrain, player.x, player.y - player.half_height, player.z);
+    top > feet + 0.5 && top >= hover.y - hover.half_height
+}
+
+// EntityCollisionBehaviorBase uses createCapsulePolygon(size, 8). Its
+// vertical sides stop short of the tip, with a straight slope to center.
+const MOVEMENT_RADIUS: f32 = 8.0;
+
+machine cap_inset(
+    player: |collision|::Body,
+    block: Rectangle
+) -> f32 {
+    let overhang: f32 = match {
+        player.x < block.left -> block.left - player.x,
+        player.x > block.right -> player.x - block.right,
+        _ -> 0.0
+    };
+    match player.half_width > 0.0 && overhang < player.half_width {
+        true -> MOVEMENT_RADIUS * overhang / player.half_width,
+        false -> 0.0
+    }
+}
+
 public machine side(
     terrain: @Terrain,
     player: |collision|::Body,
@@ -115,8 +197,12 @@ public machine side(
             let block: Rectangle = terrain.rectangles[index];
             let west: f32 = block.left - player.half_width;
             let east: f32 = block.right + player.half_width;
+            let side_height: f32 = match terrain.layered {
+                true -> player.half_height - MOVEMENT_RADIUS,
+                false -> player.half_height
+            };
             let next: f32 = match {
-                block.top_only || player.y + player.half_height <= block.bottom || player.y - player.half_height >= block.top -> target,
+                block.depth != player.z || block.top_only || player.y + side_height <= block.bottom || player.y - side_height >= block.top -> target,
                 player.x <= west && target > west -> west,
                 player.x >= east && target < east -> east,
                 _ -> target
@@ -140,9 +226,12 @@ public machine roof(
     transition index < terrain.count && index < terrain.rectangles.length {
         true -> {
             let block: Rectangle = terrain.rectangles[index];
-            let ceiling: f32 = block.bottom - player.half_height;
+            let ceiling: f32 = block.bottom - player.half_height + match terrain.layered {
+                true -> cap_inset(player, block),
+                false -> 0.0
+            };
             transition {
-                !block.top_only && player.x > block.left - player.half_width && player.x < block.right + player.half_width && player.y <= block.bottom && ceiling < limit ->
+                block.depth == player.z && !block.top_only && player.x > block.left - player.half_width && player.x < block.right + player.half_width && player.y <= block.bottom && ceiling < limit ->
                     roof(terrain, player, ceiling, index + 1),
                 _ -> roof(terrain, player, limit, index + 1)
             }

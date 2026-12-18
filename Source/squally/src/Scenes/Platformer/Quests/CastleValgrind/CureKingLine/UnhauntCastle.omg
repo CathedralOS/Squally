@@ -1,0 +1,206 @@
+use src/Entities/Platformer/Npcs/Mages/Mabel.omg as mabel;
+use src/Objects/Platformer/Interactables/Doors/ClockDoor/ClockDoor.omg as clock_door;
+use src/Objects/Platformer/Interactables/Doors/Portal.omg as portal;
+use src/Resources/tmx.omg;
+use src/Scenes/Platformer/Components/Entities/Helpers/Grim/GrimSoulHarvestBehavior.omg as harvest;
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {squally_engine}/src/rendering/sprites.omg;
+
+public const THANK_YOU: u64 = 1;
+public const ELLIPSES: u64 = 2;
+public const THRONE_ROOM_BLOCKED: u64 = 3;
+public const SECRET_TUNNELS: u64 = 4;
+public const PERHAPS: u64 = 5;
+public const REMAINING: u64 = 6;
+
+public data State {
+    hint: |sprites|::SpriteHandle;
+    resident: u64;
+    secret_door: |portal|::Handle;
+    other_world: bool;
+    active: bool;
+    completed: bool;
+    harvested: u8;
+    page: u64;
+    cards: [|sprites|::SpriteHandle; 5];
+    remaining_cards: [|sprites|::SpriteHandle; 5];
+    explore_secret_tunnel: |sprites|::SpriteHandle;
+}
+
+public machine line_path(
+    page: u64
+) -> @[u8] {
+    match {
+        page == THANK_YOU -> "Quests/CastleValgrind/CureKing/Mabel/V_ThankYou.json",
+        page == ELLIPSES -> "Ellipses.json",
+        page == THRONE_ROOM_BLOCKED -> "Quests/CastleValgrind/CureKing/Mabel/W_ThroneRoomBlocked.json",
+        page == SECRET_TUNNELS -> "Quests/CastleValgrind/CureKing/Mabel/X_SecretTunnels.json",
+        page == PERHAPS -> "Quests/CastleValgrind/CureKing/Mabel/Y_Perhaps.json",
+        page == REMAINING -> "Quests/CastleValgrind/CureKing/Mabel/Q_Remaining.json",
+        _ -> ""
+    }
+}
+
+machine has_bookshelf(
+    map: @|tmx|::Map,
+    index: u64
+) -> bool
+    terminates?
+{
+    transition {
+        index > map.count || index >= map.objects.length -> false,
+        index < map.objects.length && |tmx|::typed(map, map.objects[index], "decor") && |tmx|::tagged(map, map.objects[index], "secret-bookshelf") -> true,
+        _ -> has_bookshelf(map, index + 1)
+    }
+}
+
+public machine bind(
+    quest: @mutable State,
+    map: @|tmx|::Map,
+    portals: @|portal|::Arena
+) -> bool
+    terminates?
+{
+    let owner: u64 = |tmx|::find(map, |mabel|::name(), "");
+    transition owner > 0 && owner < map.objects.length && has_bookshelf(map, 1) {
+        true -> {
+            let actor: |tmx|::Object = map.objects[owner];
+            quest.other_world = |tmx|::has(map, actor, "other-world", "true");
+            quest.secret_door = |portal|::tagged(portals, "secret-door", 0);
+            transition {
+                _ ->
+                    |tmx|::has(map, actor, "quest-line", "cure-king") && |tmx|::contains (map, actor, "quest", "unhaunt-castle") && (!quest.other_world
+                        || |portal|::valid(portals, quest.secret_door))
+            }
+        },
+        false -> false
+    }
+}
+
+// Only the living Mabel accepts the turn-in. The portal in the other study
+// unlocks as soon as the quest is active, before its bookshelf moves.
+public machine update(
+    quest: @mutable State,
+    active: bool,
+    harvested: u8,
+    completed: bool,
+    portals: @mutable |portal|::Arena
+) {
+    quest.active = active && !completed;
+    quest.harvested = harvested;
+    quest.completed = completed;
+    |portal|::restore_lock(portals, quest.secret_door, !active && !completed);
+    match !quest.active || quest.other_world {
+        true -> {
+            quest.page = 0;
+        },
+        false -> {}
+    };
+}
+
+// ClockDoorResources already binds the tagged decor node and records its
+// initial X. A completed save restores the end pose without replaying MoveTo.
+public machine reset(
+    quest: @mutable State,
+    active: bool,
+    harvested: u8,
+    completed: bool,
+    portals: @mutable |portal|::Arena,
+    clock: @mutable |clock_door|::Clock,
+    scene: @mutable |nodes|::NodeArena
+) {
+    quest.page = 0;
+    update(quest, active, harvested, completed, portals);
+    |clock_door|::restore(clock, scene, completed);
+}
+
+public machine tick(
+    quest: @State,
+    clock: @mutable |clock_door|::Clock,
+    scene: @mutable |nodes|::NodeArena,
+    dt: f32,
+    repaired: bool
+) {
+    |clock_door|::tick(clock, scene, dt, repaired, quest.completed);
+}
+
+public machine remaining(
+    quest: @State
+) -> u64 {
+    let collected: u8 = |harvest|::count(quest.harvested);
+    match collected < |harvest|::TOTAL {
+        true -> (|harvest|::TOTAL - collected) as u64,
+        false -> 0
+    }
+}
+
+public machine incomplete(
+    quest: @State
+) -> bool {
+    let left: u64 = remaining(quest);
+    quest.active && !quest.other_world && left > 0 && left < (|harvest|::TOTAL as u64)
+}
+
+public machine turn_in(
+    quest: @State
+) -> bool {
+    quest.active && !quest.other_world && remaining(quest) == 0
+}
+
+public machine busy(
+    quest: @State
+) -> bool {
+    quest.page != 0
+}
+
+public machine begin(
+    quest: @mutable State
+) -> bool {
+    transition {
+        busy(quest) -> false,
+        turn_in(quest) -> {
+            quest.page = THANK_YOU;
+            transition {
+                _ -> true
+            }
+        },
+        incomplete(quest) -> {
+            quest.page = REMAINING;
+            transition {
+                _ -> true
+            }
+        },
+        _ -> false
+    }
+}
+
+public machine panel(
+    quest: @State
+) -> |sprites|::SpriteHandle {
+    let left: u64 = remaining(quest);
+    transition {
+        quest.page == REMAINING && left > 0 && left <= quest.remaining_cards.length -> quest.remaining_cards[left - 1],
+        quest.page > 0 && quest.page <= quest.cards.length -> quest.cards[quest.page - 1],
+        _ -> |sprites|::SpriteHandle { index: 0 }
+    }
+}
+
+// Q_Remaining is offered again on the next interaction. Only closing
+// Y_Perhaps emits completion and switches the objective to the tunnel.
+public machine confirm(
+    quest: @mutable State
+) -> bool {
+    let complete: bool = quest.page == PERHAPS && turn_in(quest);
+    quest.page = match {
+        quest.page == THANK_YOU -> ELLIPSES,
+        quest.page == ELLIPSES -> THRONE_ROOM_BLOCKED,
+        quest.page == THRONE_ROOM_BLOCKED -> SECRET_TUNNELS,
+        quest.page == SECRET_TUNNELS -> PERHAPS,
+        _ -> 0
+    };
+    quest.completed = quest.completed || complete;
+    quest.active = quest.active && !complete;
+    transition {
+        _ -> complete
+    }
+}

@@ -1,0 +1,222 @@
+use src/Resources/tmx.omg;
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {squally_engine}/src/rendering/sprites.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+
+public const DURATION: f32 = 20.0;
+const SPEED: f32 = 2.0 * 480.0;
+const DEPTH_TOLERANCE: f32 = 12.0;
+const SPIKE_HALF_WIDTH: f32 = 212.0 * 0.5;
+const SPIKE_HALF_HEIGHT: f32 = 32.0 * 0.5;
+// The spike box sits 32 pixels above the bottom of the 114-pixel sprite.
+const DAMAGE_OFFSET: f32 = 32.0 - 114.0 * 0.5;
+const PLAYER_HALF_SIZE: f32 = 128.0 * 0.92 * 0.9 * 0.5;
+const CAPSULE_TIP: f32 = 8.0;
+
+public machine sprite_path(
+) -> @[u8] {
+    "Objects/Traps/HeavenHug/HEAVEN HUG.png"
+}
+
+public data State {
+    head: |nodes|::NodeHandle;
+    x: f32;
+    top: f32;
+    depth: f32;
+    travel_distance: f32;
+    offset: f32;
+    descending: bool;
+    remaining: f32;
+    replacement: f32;
+    editing: bool;
+    draft_zero: bool;
+}
+
+public machine reset(
+    state: @mutable State,
+    scene: @mutable |nodes|::NodeArena
+) {
+    state.offset = 0.0;
+    state.descending = false;
+    state.remaining = 0.0;
+    state.replacement = 0.0;
+    state.editing = false;
+    state.draft_zero = false;
+    let index: u64 = state.head.index;
+    match index < scene.nodes.length && |nodes|::valid(scene, state.head) {
+        true -> {
+            scene.nodes[index].position.y = state.top * 0.5;
+        },
+        false -> {}
+    };
+}
+
+// The TMX object spans the travel range. The moving sprite starts at its top.
+public machine bind(
+    state: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    map: @|tmx|::Map,
+    sprite: |sprites|::SpriteHandle
+) -> bool
+    terminates?
+{
+    let index: u64 = |tmx|::find(map, "heaven-hug", "");
+    transition index > 0 && index < map.objects.length && map.objects[index].height > 0.0 && sprite.index != 0 && !|nodes|::valid(scene, state.head) {
+        true -> {
+            let object: |tmx|::Object = map.objects[index];
+            state.x = |floats|::F32::from_f64(|tmx|::center(object));
+            state.top = |floats|::F32::from_f64(map.height - object.y);
+            state.depth = |floats|::F32::from_f64(object.z);
+            state.travel_distance = |floats|::F32::from_f64(object.height);
+            mutable node: |nodes|::Node;
+            node.position = |nodes|::Vec3 { x: state.x * 0.5, y: state.top * 0.5, z: state.depth * 0.5 };
+            node.sprite = sprite;
+            node.sprite_scale = 1.0;
+            node.opacity = 255;
+            state.head = |nodes|::insert(scene, node);
+            reset(state, scene);
+            transition {
+                _ -> state.head.index != 0
+            }
+        },
+        false -> false
+    }
+}
+
+public machine button_y(
+    state: @State
+) -> f32 {
+    state.top - state.travel_distance * 0.5 + state.offset + 196.0
+}
+
+public machine available(
+    state: @State,
+    camera_x: f32,
+    camera_y: f32,
+    depth: f32
+) -> bool {
+    let y: f32 = button_y(state);
+    state.head.index != 0 && state.depth <= depth + DEPTH_TOLERANCE && camera_x >= state.x - 960.0 && camera_x <= state.x + 960.0 && camera_y >= y - 540.0
+        && camera_y <= y + 540.0
+}
+
+// Both FPU operands point at the same float. NOP leaves it unchanged.
+// The original hint replaces the store with a direct write of 0.0.
+public machine travel_height(
+    state: @State
+) -> f32 {
+    match state.remaining > 0.0 {
+        true -> state.replacement,
+        false -> state.travel_distance
+    }
+}
+
+public machine set_height(
+    state: @mutable State,
+    height: f32
+) {
+    state.replacement = height;
+    state.remaining = DURATION;
+    state.editing = false;
+}
+
+public machine input(
+    state: @mutable State,
+    key: u64
+) {
+    transition {
+        !state.editing && key == 9 && state.head.index != 0 -> {
+            state.draft_zero = state.remaining > 0.0 && state.replacement == 0.0;
+            state.editing = true;
+        },
+        !state.editing -> {},
+        key == 9 || key == 27 -> {
+            state.editing = false;
+        },
+        key == 48 || key == 96 -> {
+            state.draft_zero = true;
+        },
+        key == 82 -> {
+            state.draft_zero = false;
+        },
+        key == 13 && state.draft_zero -> set_height(state, 0.0),
+        key == 13 -> {
+            state.remaining = 0.0;
+            state.editing = false;
+        },
+        _ -> {}
+    }
+}
+
+// EntityCollisionBehaviorBase uses a 90% capsule with triangular tips.
+// Sweep the spike box between frames to catch contact during a fast stroke.
+machine contact(
+    state: @State,
+    previous: f32,
+    x: f32,
+    y: f32,
+    depth: f32
+) -> bool {
+    let dx: f32 = match x <
+    state.x {
+        true -> state.x - x, false -> x - state.x
+    }
+    ;
+    let tip: f32 = match dx > SPIKE_HALF_WIDTH {
+        true -> CAPSULE_TIP * (1.0 - (dx - SPIKE_HALF_WIDTH) / PLAYER_HALF_SIZE),
+        false -> CAPSULE_TIP
+    };
+    let reach: f32 = SPIKE_HALF_HEIGHT + PLAYER_HALF_SIZE + tip;
+    let low: f32 = match previous <
+    state.offset {
+        true -> previous, false -> state.offset
+    }
+    ;
+    let high: f32 = match previous >
+    state.offset {
+        true -> previous, false -> state.offset
+    }
+    ;
+    let center: f32 = state.top + DAMAGE_OFFSET;
+    depth >= state.depth - DEPTH_TOLERANCE && depth <= state.depth + DEPTH_TOLERANCE && dx <= SPIKE_HALF_WIDTH + PLAYER_HALF_SIZE && y >= center + low - reach
+        && y <= center + high + reach
+}
+
+public machine tick(
+    state: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    x: f32,
+    y: f32,
+    depth: f32,
+    dt: f32
+) -> bool {
+    let index: u64 = state.head.index;
+    transition !state.editing && dt > 0.0 && index < scene.nodes.length && |nodes|::valid(scene, state.head) {
+        true -> {
+            let previous: f32 = state.offset;
+            let height: f32 = travel_height(state);
+            // HeavenHug.cpp reverses after crossing each limit, retaining the
+            // overshoot. A height edit changes the next reversal, not the pose.
+            match state.descending {
+                true -> {
+                    state.offset = previous - SPEED * dt;
+                    state.descending = state.offset >= -height;
+                },
+                false -> {
+                    state.offset = previous + SPEED * dt;
+                    state.descending = state.offset > 0.0;
+                }
+            };
+            state.remaining = match
+            state.remaining > dt {
+                true -> state.remaining - dt, false -> 0.0
+            }
+            ;
+            scene.nodes[index].position.y = (state.top + state.offset) * 0.5;
+            transition {
+                _ -> contact(state, previous, x, y, depth)
+            }
+        },
+        false -> false
+    }
+}
