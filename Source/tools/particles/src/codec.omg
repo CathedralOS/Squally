@@ -1,0 +1,134 @@
+public const CAPACITY: u64 = 4194304;
+
+// GDI+ reads lazily. Keep the source stream alive until the image is disposed.
+public boundary trait Native {
+    machine GdiplusStartup(
+        token: @mutable u64,
+        config: @[u64; 3],
+        output: u64
+    ) -> i32
+        reaches Native;
+    machine GdiplusShutdown(
+        token: u64
+    )
+        reaches Native;
+    machine GdipLoadImageFromStream(
+        stream: u64,
+        image: @mutable u64
+    ) -> i32
+        reaches Native;
+    machine GdipDisposeImage(
+        image: u64
+    ) -> i32
+        reaches Native;
+    machine GdipSaveImageToStream(
+        image: u64,
+        stream: u64,
+        encoder: @[u32; 4],
+        parameters: u64
+    ) -> i32
+        reaches Native;
+    machine SHCreateMemStream(
+        source: @[u8; CAPACITY],
+        length: u32
+    ) -> u64
+        reaches Native;
+    machine IStream_Size(
+        stream: u64,
+        length: @mutable u64
+    ) -> i32
+        reaches Native;
+    machine IStream_Reset(
+        stream: u64
+    ) -> i32
+        reaches Native;
+    machine IStream_Read(
+        stream: u64,
+        destination: @mutable [u8; CAPACITY],
+        length: u32
+    ) -> i32
+        reaches Native;
+    machine IUnknown_AtomicRelease(
+        stream: @mutable u64
+    )
+        reaches Native;
+}
+
+// Windows image encoder CLSIDs as four little-endian words.
+const PNG_ENCODER: u32 = 0x557CF406;
+const TIFF_ENCODER: u32 = 0x557CF405;
+const MAX_STREAM_BYTES: u64 = 0xFFFFFFFF;
+
+machine save_image(
+    image: u64,
+    destination: u64,
+    output: @mutable [u8; CAPACITY],
+    to_png: bool
+) -> u64
+    reaches Native
+{
+    let format: u32 = match to_png {
+        true -> PNG_ENCODER,
+        false -> TIFF_ENCODER
+    };
+    let encoder: [u32; 4] = [format, 0x11D31A04, 0x0000739A, 0x2EF31EF8];
+    mutable length: u64;
+    transition {
+        Native::GdipSaveImageToStream(image, destination, @encoder, 0) == 0 && Native::IStream_Size(destination, @mutable length) == 0 && length > 0 && length <= output.length && length <= MAX_STREAM_BYTES && Native::IStream_Reset(destination) == 0 && Native::IStream_Read(destination, output, length as u32) == 0 ->
+            length,
+        _ -> 0
+    }
+}
+
+machine transcode(
+    input: @[u8; CAPACITY],
+    length: u64,
+    output: @mutable [u8; CAPACITY],
+    to_png: bool
+) -> u64
+    reaches Native
+{
+    transition length > 0 && length <= input.length {
+        true -> {
+            mutable source: u64 = Native::SHCreateMemStream(input, length as u32);
+            mutable destination: u64 = Native::SHCreateMemStream(input, 0);
+            mutable image: u64;
+            let produced: u64 = match source != 0 && destination != 0 && Native::GdipLoadImageFromStream(source, @mutable image) == 0 {
+                true -> save_image(image, destination, output, to_png),
+                false -> 0
+            };
+            let disposed: bool = image == 0 || Native::GdipDisposeImage(image) == 0;
+            Native::IUnknown_AtomicRelease(@mutable destination);
+            Native::IUnknown_AtomicRelease(@mutable source);
+            transition {
+                disposed -> produced,
+                _ -> 0
+            }
+        },
+        false -> 0
+    }
+}
+
+// The caller chooses the target after inspecting the embedded image signature.
+// Zero means the source could not be converted or the result did not fit.
+public machine convert(
+    input: @[u8; CAPACITY],
+    length: u64,
+    output: @mutable [u8; CAPACITY],
+    to_png: bool
+) -> u64
+    reaches Native
+{
+    let config: [u64; 3] = [1, 0, 0];
+    mutable token: u64;
+    transition output.length > 0 && Native::GdiplusStartup(@mutable token, @config, 0) == 0 {
+        true -> {
+            let produced: u64 = transcode(input, length, output, to_png);
+            Native::GdiplusShutdown(token);
+            transition {
+                _ -> produced
+            }
+        },
+        false -> 0
+    }
+}
