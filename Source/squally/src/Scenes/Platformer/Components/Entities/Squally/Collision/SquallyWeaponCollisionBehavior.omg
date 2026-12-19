@@ -1,0 +1,120 @@
+use src/Scenes/Platformer/Components/Entities/Squally/Abilities/SquallyOutOfCombatAttackBehavior.omg as overworld_attack;
+use {squally_engine}/src/animation.omg;
+use {squally_engine}/src/physics/CollisionObject.omg as collision;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/math/math.omg;
+use src/Objects/Platformer/ItemPools/RecipePools/EndianForest/SmithingPoolEF.omg as smith;
+use src/Scenes/Platformer/Inventory/EquipmentInventory.omg as equipment;
+
+const SQUALLY_SCALE: f32 = 0.92;
+const FEET_OFFSET: f32 = -64.0;
+const WARRIOR_WIDTH: f32 = 256.0 * 0.9;
+const WARRIOR_HEIGHT: f32 = 228.0 * 0.9;
+
+data Weapon [copy] {
+    width: f32;
+    height: f32;
+    offset_x: f32;
+    offset_y: f32;
+}
+
+// Weapon supplies a 32 x 160 capsule. Both axes replace it.
+machine shape(
+    mainhand: u8
+) -> Weapon {
+    match mainhand {
+        |smith|::WOODEN_AXE -> Weapon { width: 140.0, height: 92.0, offset_x: 0.0, offset_y: 78.0 },
+        |smith|::COPPER_AXE -> Weapon { width: 112.0, height: 96.0, offset_x: 2.0, offset_y: 96.0 },
+        |smith|::WOODEN_SWORD -> held(0.0, 98.0),
+        |smith|::COPPER_SWORD -> held(0.0, 86.0),
+        |smith|::WOODEN_CLUB -> held(-2.0, 54.0),
+        |smith|::COPPER_MALLET -> held(0.0, 42.0),
+        |smith|::WOODEN_WAND -> held(0.0, 26.0),
+        |smith|::QUARTZ_WAND -> held(0.0, 40.0),
+        |smith|::WOODEN_BOW -> held(-6.0, 0.0),
+        |smith|::HUNTERS_BOW -> held(-4.0, 0.0),
+        _ -> Weapon { width: 64.0, height: 64.0, offset_x: 24.0, offset_y: 0.0 }
+    }
+}
+
+machine held(
+    x: f32,
+    y: f32
+) -> Weapon {
+    Weapon { width: 32.0, height: 160.0, offset_x: x, offset_y: y }
+}
+
+// AnimationPart tracks the pivot and rotation. Its tracking container has
+// unit scale even when a replacement sprite stretches or changes anchors.
+machine contact(
+    pose: |animation|::Pose,
+    weapon: Weapon,
+    left: bool,
+    dx: f32,
+    dy: f32,
+    dz: f32
+) -> bool {
+    let sign: f32 = match left {
+        true -> -1.0,
+        false -> 1.0
+    };
+    let angle: f32 = sign * pose.angle;
+    let radians: f64 = |floats|::F64::from_f32(angle) * 0.017453292519943295f64;
+    let cosine: f32 = |floats|::F32::from_f64(|math|::cos(radians));
+    let sine: f32 = |floats|::F32::from_f64(|math|::sin(radians));
+    let x: f32 = SQUALLY_SCALE * (sign * pose.x + cosine * sign * weapon.offset_x - sine * weapon.offset_y);
+    let y: f32 = FEET_OFFSET + SQUALLY_SCALE * (pose.y + sine * sign * weapon.offset_x + cosine * weapon.offset_y);
+    |collision|::overlaps(dx - x, dy - y, dz, angle, weapon.width, weapon.height, WARRIOR_WIDTH, WARRIOR_HEIGHT)
+}
+
+// Follow the same key interval and wraparound as animation::play, before
+// attachment rendering centers the sprite on its image.
+machine sample(
+    rig: @|animation|::Rig,
+    clip: u64,
+    part: u64,
+    time: f32,
+    key: u64
+) -> |animation|::Pose
+    terminates?
+    requires clip < |animation|::CLIP_CAPACITY && part < |animation|::PART_CAPACITY && key < 128 && rig.clips[clip].first < 128
+{
+    let start: f32 = rig.keys[key].time;
+    transition {
+        key < 127 && key + 1 < rig.clips[clip].end -> {
+            let next: f32 = rig.keys[key + 1].time;
+            transition {
+                time >= next -> sample(rig, clip, part, time, key + 1),
+                next > start -> |animation|::interpolate(rig.keys[key].parts[part], rig.keys[key + 1].parts[part], (time - start) / (next - start)),
+                _ -> rig.keys[key].parts[part]
+            }
+        },
+        rig.clips[clip].length > start ->
+            |animation|::interpolate(rig.keys[key].parts[part], rig.keys[rig.clips[clip].first].parts[part], (time - start) / (rig.clips[clip].length - start)),
+        _ -> rig.keys[key].parts[part]
+    }
+}
+
+public machine hits(
+    rig: @|animation|::Rig,
+    seconds: f32,
+    left: bool,
+    mainhand: u8,
+    dx: f32,
+    dy: f32,
+    dz: f32
+) -> bool
+    terminates?
+{
+    let item: u8 = |equipment|::canonical(mainhand);
+    let active: bool = |overworld_attack|::active(item, seconds);
+    let clip: u64 = |overworld_attack|::clip(item) % |animation|::CLIP_CAPACITY;
+    let socket: u64 = rig.hand_socket.part;
+    let first: u64 = rig.clips[clip].first;
+    let end: u64 = rig.clips[clip].end;
+    transition {
+        active && clip < |animation|::CLIP_CAPACITY && first < 128 && rig.clips[clip].first < 128 && socket > 0 && socket <= rig.count && socket <= |animation|::PART_CAPACITY && rig.clip_count > clip && first < end && end <= 128 && end <= rig.used && rig.clips[clip].length > seconds * 1000.0 ->
+            contact(sample(rig, clip, socket - 1, seconds * 1000.0, first), shape(item), left, dx, dy, dz),
+        _ -> false
+    }
+}
