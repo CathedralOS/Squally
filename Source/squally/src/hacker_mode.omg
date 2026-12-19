@@ -1,4 +1,5 @@
 use src/swing.omg;
+use src/Objects/Platformer/Projectiles/Dart/Dart.omg as dart;
 use src/Objects/Platformer/Traps/SpikedLog/SpikedLog.omg as logs;
 use {squally_engine}/src/nodes/node_arena.omg as nodes;
 use {squally_engine}/src/rendering/sprites.omg;
@@ -32,7 +33,6 @@ public data Corridor {
     open: bool;
     typed: u64;
     paused: f32;
-    immune: f32;
 }
 
 public machine complete(
@@ -123,7 +123,6 @@ public machine reset(
     state.speech = 0.0;
     |swing|::reset(@mutable state.swings);
     |logs|::reset(@mutable state.logs, scene, 0);
-    state.immune = 0.0;
     state.paused = 0.0;
     transition {
         _ -> clear(state, scene, 0)
@@ -148,12 +147,10 @@ public machine reset(
                             _ -> clear(state, scene, i + 1)
                         }
                     },
-                    false -> {
-                    }
+                    false -> {}
                 }
             },
-            false -> {
-            }
+            false -> {}
         }
     }
 }
@@ -175,8 +172,7 @@ public machine input(
             state.typed = 0;
             state.speech = 0.0;
         },
-        !state.open -> {
-        },
+        !state.open -> {},
         state.swings.count > 0 -> {
             let applied: bool = |swing|::edit(@mutable state.swings, key);
             state.open = !applied;
@@ -220,58 +216,39 @@ machine decrease(
     }
 }
 
-machine damage(
-    state: @mutable Corridor,
-    hp: u16,
-    hit: bool
-) -> u16 {
-    transition hit && state.immune == 0.0 {
-        true -> {
-            state.immune = 0.75;
-            transition {
-                hp >= 4 -> (hp - 4),
-                _ -> 0
-            }
-        },
-        false -> hp
-    }
-}
-
 public machine tick(
     state: @mutable Corridor,
     scene: @mutable |nodes|::NodeArena,
     x: f32,
     y: f32,
     dt: f32,
-    joined: bool,
-    hp: u16
-) -> u16
+    joined: bool
+) -> bool
     terminates?
 {
     state.paused = decrease(state.paused, dt);
-    state.immune = decrease(state.immune, dt);
     state.speech = decrease(state.speech, dt);
     transition {
         state.logs.count > 0 -> {
             let hit: bool = |logs|::tick(@mutable state.logs, scene, x, y, dt);
             transition {
-                _ -> damage(state, hp, hit)
+                _ -> hit
             }
         },
         state.swings.count > 0 -> {
             let hit: bool = |swing|::tick(@mutable state.swings, scene, x, y, dt);
             transition {
-                _ -> damage(state, hp, hit)
+                _ -> hit
             }
         },
         joined && !state.warned && x >= state.left && x <= state.right && y >= state.bottom && y <= state.top -> {
             state.speech = 4.0;
             state.warned = true;
             transition {
-                _ -> visit(state, scene, x, y, dt, hp, 0)
+                _ -> visit(state, scene, x, y, dt, false, 0)
             }
         },
-        _ -> visit(state, scene, x, y, dt, hp, 0)
+        _ -> visit(state, scene, x, y, dt, false, 0)
     }
 
     machine visit(
@@ -280,21 +257,20 @@ public machine tick(
         x: f32,
         y: f32,
         dt: f32,
-        hp: u16,
+        touched: bool,
         i: u64
-    ) -> u16
+    ) -> bool
         terminates?
     {
         transition i < state.count && i < 32 {
             true -> {
                 let paused: bool = state.paused > 0.0;
                 let hit: bool = step(@mutable state.traps[i], scene, x, y, dt, paused);
-                let remaining: u16 = damage(state, hp, hit);
                 transition {
-                    _ -> visit(state, scene, x, y, dt, remaining, i + 1)
+                    _ -> visit(state, scene, x, y, dt, touched || hit, i + 1)
                 }
             },
-            false -> hp
+            false -> touched
         }
     }
 }
@@ -327,7 +303,7 @@ machine step(
             };
             let py: f32 = item.y + item.velocity * item.travel;
             let visible: bool = active && py > item.y - 680.0 && py < item.y + 680.0;
-            let hit: bool = visible && x > item.x - 66.0 && x < item.x + 66.0 && y > py - 118.0 && y < py + 118.0;
+            let hit: bool = visible && |dart|::touches_squally(item.x - x, py - y);
             scene.nodes[id].position.y = py * 0.5;
             scene.nodes[id].opacity = match visible && !hit {
                 true -> 255,
@@ -345,19 +321,15 @@ public machine overlay(
     state: @Corridor,
     pixels: @mutable [u32],
     arena: @|sprites|::SpriteArena,
-    pool: @[u32],
-    hp: u16
+    pool: @[u32]
 )
     terminates?
 {
     transition {
-        state.logs.loaded == 45 -> shaft(@state.logs, pixels, arena, pool, hp, state.open),
-        state.swings.loaded == 26 -> ridge(@state.swings, pixels, arena, pool, hp, state.open),
+        state.logs.loaded == 45 -> shaft(@state.logs, pixels, arena, pool, state.open),
+        state.swings.loaded == 26 -> ridge(@state.swings, pixels, arena, pool, state.open),
         state.loaded == 14 -> {
-            draw(pixels, arena, pool, state.textures[10], 18, 16);
-            bar(pixels, arena, pool, state.textures[12], hp, 0, 40);
             transition {
-                hp == 0 -> draw(pixels, arena, pool, state.textures[9], 88, 414),
                 state.open && state.typed < 5 -> draw(pixels, arena, pool, state.textures[4 + state.typed], 220, 161),
                 state.paused > 0.0 -> {
                     let raw: u16 in |numeric|::Saturating = |floats|::U16::from_f32(state.paused * 1.333333 + 0.999);
@@ -365,12 +337,10 @@ public machine overlay(
                     bar(pixels, arena, pool, state.textures[13], raw as - |numeric|::Saturating, 0, 90);
                 },
                 state.speech > 0.0 -> draw(pixels, arena, pool, state.textures[3], 88, 414),
-                _ -> {
-                }
+                _ -> {}
             }
         },
-        _ -> {
-        }
+        _ -> {}
     }
 }
 
@@ -379,17 +349,13 @@ machine ridge(
     pixels: @mutable [u32],
     arena: @|sprites|::SpriteArena,
     pool: @[u32],
-    hp: u16,
     open: bool
 )
     terminates?
 {
-    draw(pixels, arena, pool, field.images[21], 18, 16);
-    bar(pixels, arena, pool, field.images[24], hp, 0, 40);
     timer(field, pixels, arena, pool, field.images[22], field.ceiling_time, 66);
     timer(field, pixels, arena, pool, field.images[23], field.floor_time, 116);
     transition {
-        hp == 0 -> draw(pixels, arena, pool, field.images[20], 88, 414),
         open -> {
             let panel: u64 = match field.floor {
                 true -> 7,
@@ -399,13 +365,11 @@ machine ridge(
             transition {
                 field.invalid -> draw(pixels, arena, pool, field.images[18], 290, 250),
                 field.digits > 0 && field.digits <= 3 -> digits(field, pixels, arena, pool, field.value, field.digits),
-                _ -> {
-                }
+                _ -> {}
             }
         },
         field.nearby && (field.ceiling_time == 0.0 || field.floor_time == 0.0) -> draw(pixels, arena, pool, field.images[19], 354, 482),
-        _ -> {
-        }
+        _ -> {}
     }
 }
 
@@ -426,8 +390,7 @@ machine digits(
                 _ -> digits(field, pixels, arena, pool, value / 10, n - 1)
             }
         },
-        false -> {
-        }
+        false -> {}
     }
 }
 
@@ -448,8 +411,7 @@ machine timer(
             draw(pixels, arena, pool, label, 18, y);
             bar(pixels, arena, pool, field.images[25], raw as - |numeric|::Saturating, 0, y + 24);
         },
-        false -> {
-        }
+        false -> {}
     }
 }
 
@@ -471,11 +433,11 @@ machine bar(
                 _ -> bar(pixels, arena, pool, sprite, count, i + 1, y)
             }
         },
-        false -> {
-        }
+        false -> {}
     }
 }
 
+use src/Menus/Dialogue/PlatformerDialogueBox.omg as dialogue_box;
 public machine draw(
     pixels: @mutable [u32],
     arena: @|sprites|::SpriteArena,
@@ -488,8 +450,18 @@ public machine draw(
 {
     mutable item: |renderer|::Draw;
     item.sprite = sprite;
-    item.x = x;
-    item.y = y;
+    let index: u64 = sprite.index;
+    let dialogue: bool = index > 0 && index <= arena.count && index < arena.sprites.length && arena.sprites[index].width == |dialogue_box|::WIDTH
+        && arena.sprites[index].height == |dialogue_box|::HEIGHT;
+    item.x = match dialogue {
+        true -> |dialogue_box|::X,
+        false -> x
+    };
+    item.y = match {
+        !dialogue -> y,
+        y < 270 -> |dialogue_box|::TOP,
+        _ -> |dialogue_box|::BOTTOM
+    };
     item.opacity = 255;
     |renderer|::blit(pixels, |renderer|::Size { width: 960, height: 540 }, arena, pool, item);
 }
@@ -499,17 +471,13 @@ machine shaft(
     pixels: @mutable [u32],
     arena: @|sprites|::SpriteArena,
     pool: @[u32],
-    hp: u16,
     open: bool
 )
     terminates?
 {
     let i: u64 = field.selected % 6;
     let time: f32 = field.items[i].remaining;
-    draw(pixels, arena, pool, field.images[11], 18, 16);
-    bar(pixels, arena, pool, field.images[13], hp, 0, 40);
     transition {
-        hp == 0 -> draw(pixels, arena, pool, field.images[10], 88, 414),
         open -> {
             draw(pixels, arena, pool, field.images[15], 220, 155);
             draw(pixels, arena, pool, field.images[16 + i], 378, 171);
@@ -521,12 +489,10 @@ machine shaft(
                     draw(pixels, arena, pool, field.images[12], 18, 66);
                     bar(pixels, arena, pool, field.images[13], raw as - |numeric|::Saturating, 0, 90);
                 },
-                false -> {
-                }
+                false -> {}
             }
         },
         field.nearby -> draw(pixels, arena, pool, field.images[14], 354, 482),
-        _ -> {
-        }
+        _ -> {}
     }
 }
