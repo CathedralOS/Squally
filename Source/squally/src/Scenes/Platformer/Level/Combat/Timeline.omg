@@ -1,6 +1,7 @@
 use src/Scenes/Platformer/Components/Entities/Enemies/Combat/LambdaCrypts/ReanimatedPigCombatBehavior.omg as reanimated_pig;
 use src/Scenes/Platformer/Components/Entities/Enemies/Combat/LambdaCrypts/ZombieElricCombatBehavior.omg as zombie_elric;
 use src/Scenes/Platformer/Level/Combat/Attacks/Buffs/ThickHide/ThickHide.omg as thick_hide;
+use src/Scenes/Platformer/Level/Combat/Attacks/Abilities/TrainingHeal/TrainingHeal.omg as training_heal;
 use src/Scenes/Platformer/Components/Entities/Enemies/Combat/LambdaCrypts/ZombieCombatBehavior.omg as zombie;
 use src/Scenes/Platformer/Level/Combat/Attacks/Debuffs/ZombieGrasp/ZombieGrasp.omg as zombie_grasp;
 use src/Scenes/Platformer/Components/Entities/Enemies/Combat/LambdaCrypts/UndeadCombatBehavior.omg as undead;
@@ -68,6 +69,7 @@ public const EDIT_REFLECT: u64 = 0;
 use src/Objects/Platformer/Combat/Abilities/FogOfWar/FogOfWar.omg as fog;
 const ANUBIS_WARRIOR: u64 = 2;
 const ANUBIS_PUP: u64 = 3;
+const CAST_TRAINING_HEAL: u64 = 12;
 const CAST_FOG: u64 = 12;
 public const EDIT_FOG: u64 = 0;
 const MERMAID_ALLY: u64 = 3;
@@ -178,6 +180,9 @@ public data Entry [copy] {
 
 public data Timeline {
     player_first: bool;
+    training_dummy: bool;
+    training_heal: |training_heal|::Buff;
+    heal_applied: bool;
     equipment: |equipment|::Loadout;
     potion_spent: bool;
     mana_potion: bool;
@@ -298,6 +303,20 @@ public machine start(
     t.limits[2] = |stats|::king_grogg();
     t.limits[3] = |stats|::goblin_shaman();
     t.limits[4] = |stats|::goblin_shaman();
+}
+
+public machine start_training_dummy(
+    t: @mutable Timeline,
+    rank: u16,
+    first_strike: bool
+) {
+    initialize(t, rank, first_strike);
+    t.training_dummy = true;
+    t.limits[2] = |stats|::training_dummy();
+    t.entries[2] = match first_strike {
+        true -> entry(0.575, 1.25 + 0.025),
+        false -> entry(0.725, 1.25 + 0.05)
+    };
 }
 
 public machine start_gorgon(
@@ -730,6 +749,10 @@ machine initialize(
     mutable empty_rain: |rain|::Rain;
     mutable empty_buffs: [|inversion|::Buff; 5];
     t.player_first = first_strike;
+    t.training_dummy = false;
+    t.heal_applied = false;
+    mutable empty_heal: |training_heal|::Buff;
+    t.training_heal = empty_heal;
     t.potion_spent = false;
     t.mana_potion = false;
     t.desert = false;
@@ -1473,6 +1496,18 @@ machine enemy(
     let choice: |tongues|::Choice = |tongues|::choose(mp, t.entries[target].curse);
     let n: u16 = (roll(t) % 2) as u16;
     transition {
+        t.training_dummy ->
+            Cast {
+                target: i,
+                clip: 2,
+                label: CAST_TRAINING_HEAL,
+                cost: |training_heal|::COST,
+                damage: 0,
+                curse: false,
+                launch: 0.0,
+                impact: 0.7,
+                recover: 1.7
+            },
         t.desert -> desert_action(t, v, i, target, mp, n),
         t.gorgon && target < 2 -> gorgon_action(t, v, i, target, pick),
         i == 2 && mp >= 12 && pick % 83 < 75 ->
@@ -2237,6 +2272,10 @@ machine apply(
     t.hit = true;
     transition {
         j >= 5 -> {},
+        t.training_dummy && t.actor == 2 && a.label == CAST_TRAINING_HEAL -> {
+            t.training_heal = |training_heal|::start();
+            t.heal_applied = true;
+        },
         t.spirit == |spirits|::SKELETAL_BARON && j >= 2 && j < 5 && t.actor == j && a.label == CAST_SPIRIT_ABILITY -> {
             t.spirit_effects[j] = |parry|::cast();
         },
@@ -2757,6 +2796,29 @@ machine advance_desert(
     t.lost = fighters[0].health == 0 && fighters[1].health == 0;
 }
 
+machine advance_training_heal(
+    t: @mutable Timeline,
+    fighters: @mutable [|stats|::Vitals; 5],
+    dt: f32
+)
+    terminates?
+{
+    let pulses: u8 = |training_heal|::tick(@mutable t.training_heal, t.entries[2].progress, dt);
+    transition pulses > 0 && fighters[2].health > 0 {
+        true -> {
+            let health: i64 = (fighters[2].health as i64) + (pulses as i64) * (|training_heal|::amount(t.training_heal) as i64);
+            let cap: u16 = t.limits[2].health;
+            fighters[2].health = match {
+                health <= 0 -> 0,
+                health >= (cap as i64) -> cap,
+                _ -> health as u16
+            };
+            t.won = fighters[2].health == 0;
+        },
+        false -> {}
+    }
+}
+
 public machine tick(
     t: @mutable Timeline,
     v: @mutable [|stats|::Vitals; 5],
@@ -2771,6 +2833,7 @@ public machine tick(
         _ -> {
             move (t, v, dt, 0);
             match {
+                t.training_dummy -> advance_training_heal(t, v, dt),
                 t.desert -> advance_desert(t, v, dt),
                 t.gorgon -> advance_effects(t, v, dt),
                 _ -> {}
