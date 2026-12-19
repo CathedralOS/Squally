@@ -5,6 +5,7 @@ use src/Scenes/Platformer/Level/Combat/Attacks/Abilities/TrainingHeal/TrainingHe
 use src/Scenes/Platformer/Components/Entities/Enemies/Combat/EndianForest/OrcGruntCombatBehavior.omg as grunt;
 use src/Scenes/Platformer/Level/Combat/Attacks/Buffs/Fortitude/Fortitude.omg as fortitude;
 use src/Scenes/Platformer/Components/Entities/Enemies/Combat/EndianForest/OgreCombatBehavior.omg as ogre;
+use src/Scenes/Platformer/Components/Entities/Enemies/Combat/EndianForest/OrcWarriorCombatBehavior.omg as orc_warrior;
 use src/Scenes/Platformer/Level/Combat/Attacks/Buffs/Strength/Strength.omg as strength;
 use src/Scenes/Platformer/Components/Entities/Helpers/Combat/Guano/GuanoAttackBehavior.omg as guano_attack;
 use src/Scenes/Platformer/Level/Combat/Buffs/Distract/CastDistract.omg as distract;
@@ -107,6 +108,7 @@ public const DEFEND: u64 = 20;
 public const CAST_FORTITUDE: u64 = 21;
 public const CAST_STRENGTH: u64 = 22;
 public const DISTRACT: u64 = 23;
+public const THROW_WEAPON: u64 = 24;
 public const POUND_COST: u16 = 5;
 public const POUND_PERCENT: u16 = 150;
 public const POUND: u64 = 10;
@@ -200,6 +202,7 @@ public data Timeline {
     orc_grunt: bool;
     troll: bool;
     ogre_party: bool;
+    warrior_party: bool;
     has_guano: bool;
     distract: bool;
     helper_guard: |defend|::Guard;
@@ -355,14 +358,43 @@ public machine start_ogre_party(
     t.has_guano = has_guano;
     t.limits[2] = |stats|::ogre();
     t.limits[3] = |stats|::orc_grunt();
+    forest_entries(t, first_strike, |ogre|::SPEED, |grunt|::SPEED);
+}
+
+public machine start_warrior_party(
+    t: @mutable Timeline,
+    rank: u16,
+    first_strike: bool,
+    has_guano: bool
+) {
+    initialize(t, rank, first_strike);
+    t.warrior_party = true;
+    t.has_guano = has_guano;
+    t.limits[2] = |stats|::orc_warrior();
+    t.limits[3] = |stats|::troll();
+    forest_entries(t, first_strike, |orc_warrior|::SPEED, |troll|::SPEED);
+}
+
+public machine forest_party(
+    t: @Timeline
+) -> bool {
+    t.ogre_party || t.warrior_party
+}
+
+machine forest_entries(
+    t: @mutable Timeline,
+    first_strike: bool,
+    leader_speed: f32,
+    ally_speed: f32
+) {
     match first_strike {
         true -> {
-            t.entries[2] = entry(0.575, |ogre|::SPEED + 0.025);
-            t.entries[3] = entry(0.45, |grunt|::SPEED + 0.01);
+            t.entries[2] = entry(0.575, leader_speed + 0.025);
+            t.entries[3] = entry(0.45, ally_speed + 0.01);
         },
         false -> {
-            t.entries[2] = entry(0.725, |ogre|::SPEED + 0.05);
-            t.entries[3] = entry(0.325, |grunt|::SPEED + 0.025);
+            t.entries[2] = entry(0.725, leader_speed + 0.05);
+            t.entries[3] = entry(0.325, ally_speed + 0.025);
         }
     };
 }
@@ -843,6 +875,7 @@ machine initialize(
     t.orc_grunt = false;
     t.troll = false;
     t.ogre_party = false;
+    t.warrior_party = false;
     t.has_guano = false;
     t.distract = false;
     t.helper_guard.resets_left = 0;
@@ -1577,6 +1610,23 @@ machine desert_action(
     }
 }
 
+machine forest_flask(
+    recipient: u64,
+    clip: u64
+) -> Cast {
+    Cast {
+        target: recipient,
+        clip: clip,
+        label: THROW_FLASK,
+        cost: 0,
+        damage: 0,
+        curse: false,
+        launch: 0.0,
+        impact: |potion|::RELEASE + |potion|::FLIGHT,
+        recover: |potion|::RELEASE + |potion|::RECOVERY
+    }
+}
+
 machine enemy(
     t: @mutable Timeline,
     v: @[|stats|::Vitals; 5],
@@ -1588,7 +1638,7 @@ machine enemy(
     let target: u64 = match {
         v[0].health == 0 -> 1,
         v[1].health == 0 -> 0,
-        t.ogre_party ->
+        forest_party(t) ->
             match |distract|::target (v, @t.limits, t.rank, t.distract, pick) == 1 {
                 true -> 1,
                 false -> 0
@@ -1603,6 +1653,34 @@ machine enemy(
     let choice: |tongues|::Choice = |tongues|::choose(mp, t.entries[target].curse);
     let n: u16 = (roll(t) % 2) as u16;
     transition {
+        t.warrior_party && i == 2 -> {
+            let recipient: u64 = |orc_warrior|::flask_target(v, @t.limits, t.spent_flask[i], pick);
+            let action: |orc_warrior|::Choice = |orc_warrior|::choose(mp, pick, n as u64);
+            transition {
+                recipient < 5 -> forest_flask(recipient, 4),
+                _ ->
+                    Cast {
+                        target: target,
+                        clip: match action.weapon {
+                            true -> 1,
+                            false -> 2
+                        },
+                        label: match action.weapon {
+                            true -> THROW_WEAPON,
+                            false -> SLASH
+                        },
+                        cost: action.cost,
+                        damage: action.damage,
+                        curse: false,
+                        launch: match action.weapon {
+                            true -> action.impact,
+                            false -> 0.0
+                        },
+                        impact: action.impact,
+                        recover: action.recover
+                    }
+            }
+        },
         t.ogre_party && i == 2 -> {
             let action: |ogre|::Choice = |ogre|::choose(mp, t.strength, pick);
             transition {
@@ -1633,18 +1711,7 @@ machine enemy(
             let recipient: u64 = |grunt|::flask_target(v, @t.limits, t.spent_flask[i], pick);
             let action: |grunt|::Choice = |grunt|::choose(v[i].health, t.limits[i].health, true, pick);
             transition {
-                recipient < 5 ->
-                    Cast {
-                        target: recipient,
-                        clip: 1,
-                        label: THROW_FLASK,
-                        cost: 0,
-                        damage: 0,
-                        curse: false,
-                        launch: 0.0,
-                        impact: |potion|::RELEASE + |potion|::FLIGHT,
-                        recover: |potion|::RELEASE + |potion|::RECOVERY
-                    },
+                recipient < 5 -> forest_flask(recipient, 1),
                 _ ->
                     Cast {
                         target: target,
@@ -1659,9 +1726,14 @@ machine enemy(
                     }
             }
         },
-        t.troll -> {
+        t.troll || (t.warrior_party && i == 3) -> {
+            let recipient: u64 = match t.warrior_party {
+                true -> |orc_warrior|::flask_target(v, @t.limits, t.spent_flask[i], pick),
+                false -> NO_TARGET
+            };
             let action: |troll|::Choice = |troll|::choose(v[i].health, t.limits[i].health, mp, t.spent_flask[i], t.fortitude, pick);
             transition {
+                recipient < 5 -> forest_flask(recipient, 1),
                 _ ->
                     Cast {
                         target: match action.flask || action.fortitude {
@@ -2414,7 +2486,7 @@ public machine stage_attack(
                 cost: cost,
                 damage: match {
                     i == 0 -> |equipment|::damage(t.equipment, seed, pound, t.rank),
-                    t.ogre_party -> |guano_attack|::damage(seed, t.helper_rank),
+                    forest_party(t) -> |guano_attack|::damage(seed, t.helper_rank),
                     _ -> |stats|::unarmed(seed, pound, t.helper_rank)
                 },
                 curse: false,
@@ -2515,7 +2587,7 @@ machine ready(
             t.entries[i].action.target = match {
                 target < 5 && v[target].health > 0 -> target,
                 i < 2 && throwing(t.entries[i].action) -> i,
-                (t.ogre_party || t.minotaur) && i >= 2 && t.entries[i].action.label == THROW_FLASK -> i,
+                (forest_party(t) || t.minotaur) && i >= 2 && t.entries[i].action.label == THROW_FLASK -> i,
                 i >= 2 && v[0].health > 0 -> 0,
                 i >= 2 -> 1,
                 v[2].health > 0 -> 2,
@@ -2591,7 +2663,7 @@ machine reevaluate(
 )
     requires enemy_index >= 2 && enemy_index < 4
 {
-    transition t.entries[enemy_index].staged && t.entries[enemy_index].action.label == SLASH {
+    transition t.entries[enemy_index].staged && (t.entries[enemy_index].action.label == SLASH || t.entries[enemy_index].action.label == THROW_WEAPON) {
         true -> {
             let seed: u64 = roll(t);
             t.entries[enemy_index].action.target = |distract|::target (fighters, @t.limits, t.rank, true, seed);
@@ -2600,7 +2672,7 @@ machine reevaluate(
     }
 }
 
-machine forest_slash(
+machine forest_damage(
     t: @mutable Timeline,
     fighters: @mutable [|stats|::Vitals; 5],
     recipient: u64,
@@ -2612,7 +2684,7 @@ machine forest_slash(
         true -> |equipment|::mitigate(t.equipment, incoming),
         false -> incoming
     };
-    let modified: i32 = match t.actor == 2 {
+    let modified: i32 = match t.ogre_party && t.actor == 2 {
         true -> |strength|::damage(t.strength, base),
         false -> base as i32
     };
@@ -2650,7 +2722,7 @@ machine apply(
     v: @mutable [|stats|::Vitals; 5],
     a: Cast
 ) {
-    let j: u64 = match t.actor == 2 && a.launch > 0.0 && t.fire.returned {
+    let j: u64 = match t.actor == 2 && a.launch > 0.0 && a.label != THROW_WEAPON && t.fire.returned {
         true -> 2,
         false -> a.target
     };
@@ -2660,7 +2732,7 @@ machine apply(
         t.actor == 0 && a.label == DEFEND -> {
             t.guard = |defend|::cast();
         },
-        t.ogre_party && t.actor == 1 && (a.label == DEFEND || a.label == DISTRACT) -> {
+        forest_party(t) && t.actor == 1 && (a.label == DEFEND || a.label == DISTRACT) -> {
             t.helper_guard = |defend|::cast();
             t.distract = a.label == DISTRACT;
             match t.distract {
@@ -2674,15 +2746,16 @@ machine apply(
         t.ogre_party && t.actor == 2 && a.label == CAST_STRENGTH -> {
             t.strength = |strength|::cast();
         },
-        t.ogre_party && t.actor == 3 && a.label == THROW_FLASK && (j == 2 || j == 3) -> {
-            t.spent_flask[3] = true;
+        forest_party(t) && (t.actor == 2 || t.actor == 3) && a.label == THROW_FLASK && (j == 2 || j == 3) -> {
+            let caster: u64 = t.actor;
+            t.spent_flask[caster] = true;
             t.healing[j] = |increment|::start();
         },
-        t.ogre_party && t.actor >= 2 && a.label == SLASH && j < 2 -> forest_slash(t, v, j, a.damage),
-        t.troll && t.actor == 2 && a.label == CAST_FORTITUDE -> {
+        forest_party(t) && t.actor >= 2 && (a.label == SLASH || a.label == THROW_WEAPON) && j < 2 -> forest_damage(t, v, j, a.damage),
+        ((t.troll && t.actor == 2) || (t.warrior_party && t.actor == 3)) && a.label == CAST_FORTITUDE -> {
             t.fortitude = |fortitude|::cast();
         },
-        t.troll && j == 2 && t.actor < 2 -> {
+        ((t.troll && j == 2) || (t.warrior_party && j == 3)) && t.actor < 2 -> {
             let health: u16 = v[j].health;
             v[j].health = |fortitude|::apply(t.fortitude, health, t.limits[j].health, a.damage);
             match v[j].health < health {
@@ -2934,7 +3007,7 @@ machine resolve(
     requires i < 5
 {
     let a: Cast = t.entries[i].action;
-    let dragon: bool = i == 2 && a.launch > 0.0;
+    let dragon: bool = i == 2 && a.launch > 0.0 && a.label != THROW_WEAPON;
     let next: f32 = t.elapsed + dt;
     let flight_dt: f32 = match {
         !dragon || next < a.launch -> -1.0,
@@ -2989,7 +3062,7 @@ machine resolve(
             t.casting = false;
             match {
                 i < 2 && (a.label == DEFEND || a.label == DISTRACT) -> {},
-                i == 1 && t.ogre_party -> reset_helper(t),
+                i == 1 && forest_party(t) -> reset_helper(t),
                 i == 0 -> reset_player(t),
                 _ -> {
                     t.entries[i].progress = 0.0;
@@ -3262,8 +3335,11 @@ public machine tick(
         _ -> {
             move (t, v, dt, 0);
             match {
-                t.ogre_party -> {
-                    |strength|::advance(@mutable t.strength, dt);
+                forest_party(t) -> {
+                    match t.warrior_party {
+                        true -> |fortitude|::advance(@mutable t.fortitude, dt),
+                        false -> |strength|::advance(@mutable t.strength, dt)
+                    };
                     let leader_ticks: u8 = |increment|::tick(@mutable t.healing[2], t.entries[2].progress, dt);
                     let ally_ticks: u8 = |increment|::tick(@mutable t.healing[3], t.entries[3].progress, dt);
                     v[2].health = |increment|::apply(t.healing[2], v[2].health, t.limits[2].health, leader_ticks);

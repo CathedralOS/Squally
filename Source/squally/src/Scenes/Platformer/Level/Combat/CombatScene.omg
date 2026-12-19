@@ -31,6 +31,7 @@ use src/Scenes/Platformer/Level/Combat/Attacks/Debuffs/Fear/Fear.omg as fear;
 use src/Scenes/Platformer/Level/Combat/Attacks/Buffs/Inversion/Inversion.omg as inversion;
 use src/Scenes/Platformer/Level/Combat/Attacks/Buffs/SharpenedBlade/SharpenedBlade.omg as sharpened;
 use src/Scenes/Platformer/Inventory/Items/Consumables/ThrowPotion.omg as potion;
+use src/Scenes/Platformer/Level/Combat/Attacks/Abilities/ThrowWeapon/ThrowWeapon.omg as thrown_weapon;
 // Each Minotaur has 32 Speed particles, followed by one Heal overlay per fighter.
 use src/Objects/Platformer/Combat/Abilities/ShadowBomb/ShadowBomb.omg as shadow_bomb;
 use src/Scenes/Platformer/Level/Combat/Attacks/Buffs/CallOfTheAncients/CallOfTheAncients.omg as ancients;
@@ -67,6 +68,8 @@ public data Scene {
     orb: |nodes|::NodeHandle;
     mouth: |nodes|::NodeHandle;
     throw_origin: |nodes|::Vec3;
+    release_angle: f32;
+    weapon_return: f32;
     thrown: bool;
     lens: |camera|::Camera;
     lights: |torch|::Lights;
@@ -1467,7 +1470,7 @@ public machine potion_flight(
     transition handle > 0 && handle < 4096 {
         true -> {
             scene.arena.nodes[handle].opacity = 0;
-            let enemy_flask: bool = formation.minotaur || formation.ogre_party;
+            let enemy_flask: bool = formation.minotaur || |combat|::forest_party(formation);
             transition actor < 5 && (actor < 2 || enemy_flask) && formation.timeline.casting && !formation.timeline.hit {
                 true -> {
                     let action: |timeline|::Cast = formation.timeline.entries[actor].action;
@@ -1684,7 +1687,7 @@ machine track(
     }
 }
 
-// ThrowFlamingWeapon replaces the caster's main hand with a spinning
+// ThrowWeapon and ThrowFlamingWeapon replace the caster's main hand with a spinning
 // projectile. Find its node after posing, since each clip owns its draw order.
 machine held_weapon(
     arena: @|nodes|::NodeArena,
@@ -1698,6 +1701,76 @@ machine held_weapon(
         remaining == 0 || index == 0 || index >= arena.nodes.length -> 0,
         arena.nodes[index].sprite.index == weapon.index -> index,
         _ -> held_weapon(arena, weapon, index + 1, remaining - 1)
+    }
+}
+
+// AnimationPart::replaceWithObject hides the main hand for two seconds
+// and restores it over half a second, independently of the time to impact.
+const WEAPON_HIDDEN: f32 = 2.0;
+const WEAPON_FADE: f32 = 0.5;
+
+public machine throw_weapon(
+    scene: @mutable Scene,
+    formation: @|combat|::Formation,
+    weapon: |sprites|::SpriteHandle,
+    span: |nodes|::HandleSpan,
+    ms: f32
+)
+    terminates?
+{
+    let blade: u64 = scene.orb.index;
+    let turns: @|timeline|::Timeline = @formation.timeline;
+    let action: |timeline|::Cast = turns.entries[2].action;
+    transition blade > 0 && blade < scene.arena.nodes.length {
+        true -> {
+            scene.arena.nodes[blade].opacity = 0;
+            let flying: bool = weapon.index > 0 && turns.casting && turns.actor == 2 && action.label == |timeline|::THROW_WEAPON && !turns.hit
+                && turns.elapsed >= action.launch && turns.elapsed < action.impact;
+            let hand: u64 = held_weapon(@scene.arena, weapon, span.first.index, span.length);
+            match flying && !scene.thrown {
+                true -> {
+                    scene.release_angle = match hand > 0 && hand < scene.arena.nodes.length {
+                        true -> scene.arena.nodes[hand].rotation_deg,
+                        false -> 0.0
+                    };
+                },
+                false -> {}
+            };
+            scene.thrown = flying;
+            scene.weapon_return = match {
+                flying -> WEAPON_HIDDEN + WEAPON_FADE - (turns.elapsed - action.launch),
+                scene.weapon_return > 0.0 -> scene.weapon_return - ms * 0.001,
+                _ -> 0.0
+            };
+            match scene.weapon_return > 0.0 && hand > 0 && hand < scene.arena.nodes.length {
+                true -> {
+                    scene.arena.nodes[hand].opacity = fade_in((WEAPON_FADE - scene.weapon_return) * 0.5);
+                },
+                false -> {}
+            };
+            transition flying && action.target < 2 {
+                true -> {
+                    // A frame can cross the release instant. Use the authored
+                    // AttackThrow pose at release for both travel time and origin.
+                    let source: |combat|::Spawn = formation.points[2];
+                    scene.throw_origin = |nodes|::Vec3 {
+                        x: (source.x + |thrown_weapon|::RELEASE_X) * 0.5,
+                        y: (source.floor + |thrown_weapon|::RELEASE_Y) * 0.5,
+                        z: source.depth * 0.5
+                    };
+                    let height: f32 = match action.target == 0 {
+                        true -> |thrown_weapon|::SQUALLY_TARGET_Y,
+                        false -> |thrown_weapon|::GUANO_TARGET_Y
+                    };
+                    scene.arena.nodes[blade].sprite = weapon;
+                    scene.arena.nodes[blade].sprite_scale = 0.5;
+                    throw_arc(scene, formation.points[action.target], height, turns.elapsed - action.launch, action.impact - action.launch, blade, 0);
+                    scene.arena.nodes[blade].rotation_deg = scene.arena.nodes[blade].rotation_deg + scene.release_angle;
+                },
+                false -> {}
+            }
+        },
+        false -> {}
     }
 }
 
@@ -1732,7 +1805,15 @@ machine flaming_weapon(
                             scene.thrown = true;
                             scene.arena.nodes[hand].opacity = 0;
                             scene.arena.nodes[blade].sprite = weapon;
-                            throw_arc(scene, formation.points[target], formation.timeline.elapsed - action.launch, action.impact - action.launch, blade, flame);
+                            throw_arc(
+                                scene,
+                                formation.points[target],
+                                64.0,
+                                formation.timeline.elapsed - action.launch,
+                                action.impact - action.launch,
+                                blade,
+                                flame
+                            );
                         },
                         false -> {
                             scene.thrown = false;
@@ -1751,6 +1832,7 @@ machine flaming_weapon(
 machine throw_arc(
     scene: @mutable Scene,
     target: |combat|::Spawn,
+    target_height: f32,
     age: f32,
     duration: f32,
     blade: u64,
@@ -1765,25 +1847,29 @@ machine throw_arc(
     };
     // Projectile::launchTowardsTarget3D uses gravity -768 and two revolutions
     // per second. Positions and vertical acceleration are in half-scale units.
-    let gravity: f32 = 768.0 * 0.5;
-    let angle: f32 = 720.0 * age;
-    let radians: f64 = |floats|::F64::from_f32(angle) * 0.017453292519943295f64;
+    let angle: f32 = |thrown_weapon|::SPIN * age;
     let position: |nodes|::Vec3 = |nodes|::Vec3 {
         x: origin.x + (target.x * 0.5 - origin.x) * progress,
-        y: origin.y + ((target.floor + 64.0) * 0.5 - origin.y) * progress + 0.5 * gravity * age * (duration - age),
+        y: origin.y + ((target.floor + target_height) * 0.5 - origin.y) * progress + 0.5 * |thrown_weapon|::height(age, duration),
         z: origin.z + (target.depth * 0.5 - origin.z) * progress
     };
     scene.arena.nodes[blade].position = position;
     scene.arena.nodes[blade].rotation_deg = angle;
     scene.arena.nodes[blade].opacity = 255;
-    let flame_offset: f32 = 56.0 * 0.5;
-    scene.arena.nodes[flame].position = |nodes|::Vec3 {
-        x: position.x - flame_offset * |floats|::F32::from_f64(|math|::sin(radians)),
-        y: position.y + flame_offset * |floats|::F32::from_f64(|math|::cos(radians)),
-        z: position.z
-    };
-    scene.arena.nodes[flame].sprite = scene.lights.frames[frame(age) % 12];
-    scene.arena.nodes[flame].sprite_scale = 1.0;
-    scene.arena.nodes[flame].rotation_deg = angle;
-    scene.arena.nodes[flame].opacity = 255;
+    transition flame > 0 {
+        true -> {
+            let radians: f64 = |floats|::F64::from_f32(angle) * 0.017453292519943295f64;
+            let flame_offset: f32 = 56.0 * 0.5;
+            scene.arena.nodes[flame].position = |nodes|::Vec3 {
+                x: position.x - flame_offset * |floats|::F32::from_f64(|math|::sin(radians)),
+                y: position.y + flame_offset * |floats|::F32::from_f64(|math|::cos(radians)),
+                z: position.z
+            };
+            scene.arena.nodes[flame].sprite = scene.lights.frames[frame(age) % 12];
+            scene.arena.nodes[flame].sprite_scale = 1.0;
+            scene.arena.nodes[flame].rotation_deg = angle;
+            scene.arena.nodes[flame].opacity = 255;
+        },
+        false -> {}
+    }
 }
