@@ -1416,7 +1416,13 @@ public machine ground(
     terminates?
 {
     transition {
-        |zones|::castle_tunnels(level.passage.zone) -> |sea|::tunnel_surface(@level.passage, x, level.position.y - 176.0, |sea|::depth(@level.passage)),
+        |zones|::castle_tunnels(level.passage.zone) ->
+            |sea|::tunnel_surface(
+                @level.passage,
+                x,
+                |collision|::feet(level.position.y, level.passage.navigation.portals.crouch_progress),
+                |sea|::depth(@level.passage)
+            ),
         level.passage.zone == |sea|::MINES_3_2 -> 0.0,
         (level.passage.zone == |sea|::MINES_3_1 || level.passage.zone == |sea|::MINES_3_3) && !level.passage.rear && x < level.passage.mine.shaft.floor_left ->
             0.0,
@@ -2422,6 +2428,7 @@ machine place_party(
         },
         false -> {}
     };
+    level.passage.navigation.portals.crouch_progress = 0.0;
     level.on_summit = upper && level.on_summit;
     level.on_gallery = upper && !level.on_summit && level.on_gallery;
     let deck: f32 = match {
@@ -2877,7 +2884,9 @@ machine ride(
         true -> level.upper_cart.y,
         false -> level.mine_cart.y
     };
-    level.position.y = rail_y + |mine_cart|::RIDER_OFFSET + 176.0;
+    // The cart fixes the rider's position, but mounting still retracts the hover collider.
+    level.passage.navigation.portals.crouch_progress = |collision|::update(level.passage.navigation.portals.crouch_progress, level.life.health > 0, dt);
+    level.position.y = rail_y + |mine_cart|::RIDER_OFFSET + |collision|::center_height(0.0);
     level.jump = false;
     level.velocity_y = 0.0;
     level.grounded = false;
@@ -3055,13 +3064,13 @@ machine stroke(
 ) -> f32 {
     // A held upward stroke at the surface carries Squally over the bank.
     transition {
-        level.air_swim && level.rise != level.dive ->
+        level.air_swim && (level.rise || level.dive) ->
             match level.rise {
                 true -> 720.0,
                 false -> -720.0
             },
-        level.rise && !level.dive && level.position.y + 420.0 * dt >= level.waterline + 112.0 -> 720.0,
-        level.rise != level.dive -> {
+        level.rise && level.position.y + 420.0 * dt >= level.waterline + 112.0 -> 720.0,
+        level.rise || level.dive -> {
             let thrust: f32 = match level.rise {
                 true -> 420.0,
                 false -> -420.0
@@ -3140,7 +3149,22 @@ machine move_player(
         _ -> 64.0
     };
     let target: f32 = clamp(level.position.x + (dx + level.wind.drift) * dt, west, limit - 64.0);
-    let gate: f32 = |logic|::side(@level.puzzle, level.position.x, target, level.position.y - 176.0, 0);
+    // Only the hover gap changes. Use the old ground detector to choose
+    // a tread, then apply this frame's height to the resulting floor.
+    let swimming: bool = immersed(level);
+    let progress: f32 = level.passage.navigation.portals.crouch_progress;
+    let crouching: bool = level.life.health > 0 && level.dive && !level.rise && !level.jump;
+    let posture: f32 = |collision|::update(progress, crouching, dt);
+    let standing_height: f32 = |collision|::center_height(0.0);
+    let feet: f32 = match swimming {
+        true -> level.position.y - standing_height,
+        false -> |collision|::feet(level.position.y, progress)
+    };
+    let standing_y: f32 = match swimming || progress == 0.0 {
+        true -> level.position.y,
+        false -> feet + standing_height
+    };
+    let gate: f32 = |logic|::side(@level.puzzle, level.position.x, target, feet, 0);
     let depth: f32 = |sea|::depth(@level.passage);
     |rails|::tick(@mutable level.rails, @mutable level.scene, dx, dt);
     let shaft_side: f32 = match level.passage.zone == |sea|::ZONE_2_2 {
@@ -3167,22 +3191,22 @@ machine move_player(
     // A walker can step up 48 units. A rising jump must clear the lip
     // before a one-way tread can become its floor and cancel its velocity.
     let clearance: f32 = match level.velocity_y > 0.0 {
-        true -> 176.0,
-        false -> 128.0
+        true -> standing_height,
+        false -> standing_height - 48.0
     };
     let top: f32 = summit(level, next);
-    let highest: bool = top > 0.0 && level.position.y >= top + clearance;
+    let highest: bool = top > 0.0 && standing_y >= top + clearance;
     let high: f32 = gallery(level, next, 0);
-    let above: bool = high > 0.0 && level.position.y >= high + clearance;
+    let above: bool = high > 0.0 && standing_y >= high + clearance;
     let deck: f32 = match {
         highest -> top,
         above -> high,
         _ -> platform (level, next, 0)
     };
-    let upper: bool = deck > 0.0 && level.position.y >= deck + clearance;
+    let upper: bool = deck > 0.0 && standing_y >= deck + clearance;
     let surface: f32 = match upper {
-        true -> deck + 176.0,
-        false -> ground(level, next) + 176.0
+        true -> deck + standing_height,
+        false -> ground(level, next) + standing_height
     };
     // Allow small changes along the tunnel roof but never snap through its side.
     let headroom: f32 = match level.passage.zone == |sea|::ZONE_2_1 {
@@ -3202,7 +3226,7 @@ machine move_player(
         true -> 48.0,
         false -> 0.0
     };
-    let blocked: bool = dt > 0.0 && (wall || riser || surface > level.position.y + step_up || lintel);
+    let blocked: bool = dt > 0.0 && (wall || riser || surface > standing_y + step_up || lintel);
     let x: f32 = match blocked {
         true -> level.position.x,
         false -> next
@@ -3213,15 +3237,15 @@ machine move_player(
     };
     let base_floor: f32 = match {
         !on_top && level.switch_link.plate.index > 0 && x >= level.switch_link.x - 112.0 && x <= level.switch_link.x + 112.0 ->
-            level.switch_link.y + 72.0 - level.switch_link.depth + 176.0,
+            level.switch_link.y + 72.0 - level.switch_link.depth + standing_height,
         !blocked -> surface,
-        level.on_summit -> summit(level, x) + 176.0,
-        level.on_gallery -> gallery(level, x, 0) + 176.0,
-        on_top -> platform (level, x, 0) + 176.0,
-        _ -> ground(level, x) + 176.0
+        level.on_summit -> summit(level, x) + standing_height,
+        level.on_gallery -> gallery(level, x, 0) + standing_height,
+        on_top -> platform (level, x, 0) + standing_height,
+        _ -> ground(level, x) + standing_height
     };
-    let tread: f32 = |logic|::floor(@level.puzzle, x, level.position.y - 176.0, base_floor - 176.0, 0);
-    let ledge: f32 = |temple|::floor(@level.temple_frames, x, level.position.y - 176.0, tread, 0);
+    let tread: f32 = |logic|::floor(@level.puzzle, x, feet, base_floor - standing_height, 0);
+    let ledge: f32 = |temple|::floor(@level.temple_frames, x, feet, tread, 0);
     // The forge lift continues above the map. Keep animating its rail in the
     // background, but only carry the party on the same plane.
     // RestorePower keeps the tagged town lift parked at its lower stop.
@@ -3229,26 +3253,31 @@ machine move_player(
         true -> 0.0,
         false -> dt
     };
-    let lower_floor: f32 = |lifts|::advance(@mutable level.cart, @mutable level.scene, lift_dt, x, level.position.y - 176.0, ledge);
-    let lift_floor: f32 = |lifts|::advance(@mutable level.upper_lift, @mutable level.scene, lift_dt, x, level.position.y - 176.0, lower_floor);
+    let lower_floor: f32 = |lifts|::advance(@mutable level.cart, @mutable level.scene, lift_dt, x, feet, ledge);
+    let lift_floor: f32 = |lifts|::advance(@mutable level.upper_lift, @mutable level.scene, lift_dt, x, feet, lower_floor);
     let support: f32 = match {
         level.passage.zone == |sea|::MINES_TOWN && level.passage.ruins.layer != |drammol|::MARKET -> ledge,
-        level.passage.zone == |sea|::MINES_3_4 -> |elevators|::advance(@mutable level.elevators, @mutable level.scene, dt, x, level.position.y - 176.0, ledge),
+        level.passage.zone == |sea|::MINES_3_4 -> |elevators|::advance(@mutable level.elevators, @mutable level.scene, dt, x, feet, ledge),
         level.passage.zone == |sea|::MINES_3_1 && !level.passage.rear -> ledge,
         level.passage.zone != |sea|::MINES_2_5 -> lift_floor,
         !level.passage.rear -> ledge,
         lift_floor > level.height - 288.0 -> level.height - 288.0,
         _ -> lift_floor
     };
-    let fixed_floor: f32 = |logs|::vertical(@level.corridor.logs, x, level.position.y, support + 176.0, false, 0);
-    let rail_floor: f32 = |rails|::vertical(@level.rails, x, level.position.y, fixed_floor, false, depth);
-    let floor: f32 = |stair|::floor(@level.steps, x, level.position.y, level.velocity_y, rail_floor);
+    let fixed_floor: f32 = |logs|::vertical(@level.corridor.logs, x, standing_y, support + standing_height, false, 0);
+    let rail_floor: f32 = |rails|::vertical(@level.rails, x, standing_y, fixed_floor, false, depth);
+    let standing_floor: f32 = |stair|::floor(@level.steps, x, standing_y, level.velocity_y, rail_floor);
+    // Swimming disables the hover force. Down controls the swimming stroke instead.
+    let floor: f32 = match swimming {
+        true -> standing_floor,
+        false -> standing_floor - (standing_height - |collision|::center_height(posture))
+    };
     let launch: bool = level.jump && level.grounded && !level.encounter.active;
     let gust: f32 = |wind|::acceleration(@level.wind, x, level.position.y, 0);
     let vy: f32 = match {
-        immersed(level) -> stroke(level, dt),
+        swimming -> stroke(level, dt),
         launch -> 720.0,
-        |zones|::castle_tunnels(level.passage.zone) && |terrain_object|::hovering(@level.passage.tunnel, |collision|::movement(x, level.position.y, depth), level.passage.navigation.portals.crouch_progress, level.position.y - 176.0) ->
+        |zones|::castle_tunnels(level.passage.zone) && |terrain_object|::hovering(@level.passage.tunnel, |collision|::movement(x, level.position.y, depth), level.passage.navigation.portals.crouch_progress, feet) ->
             clamp(|collision|::lift(level.velocity_y, dt), 0.0, 720.0),
         _ -> clamp(level.velocity_y + (gust - level.gravity) * dt, -840.0, 720.0)
     };
@@ -3291,7 +3320,7 @@ machine move_player(
         level.terrain.count > 0 -> |terrain_object|::roof(@level.terrain, |collision|::movement(x, level.position.y, depth), stair_roof, 0),
         _ -> stair_roof
     };
-    let landed: bool = y <= floor || (level.grounded && !launch && vy <= 0.0 && level.position.y <= floor + 48.0);
+    let landed: bool = y <= floor || (level.grounded && !launch && vy <= 0.0 && standing_y <= standing_floor + 48.0);
     let wet: bool = level.position.y <= level.waterline + 112.0;
     level.on_summit = match blocked {
         true -> level.on_summit,
@@ -3318,15 +3347,17 @@ machine move_player(
     briefing(level);
     sync(level, dx);
     sync_gates(level);
-    level.passage.navigation.portals.crouch_progress = |collision|::update(
-        level.passage.navigation.portals.crouch_progress,
-        level.dive && level.life.health > 0,
-        dt
-    );
+    level.passage.navigation.portals.crouch_progress = posture;
     |platformer_map|::update(@mutable level.passage.navigation, level.position.x, level.position.y, depth, dt);
     |platformer_map|::sync(@level.passage.navigation, @mutable level.scene);
     interact(level, dt);
-    level.life.health = |hacking|::tick(@mutable level.corridor, @mutable level.scene, x, level.position.y, dt, level.encounter.joined, level.life.health);
+    // SquallyCollisionBehavior kills Squally on contact with a Damage collider.
+    match |hacking|::tick(@mutable level.corridor, @mutable level.scene, x, level.position.y, dt, level.encounter.joined) {
+        true -> {
+            level.life.health = 0;
+        },
+        false -> {}
+    };
     |button|::tick(@mutable level.switch_link, @mutable level.scene, x, level.position.y, dt);
     |life_stones|::tick_layer(
         @mutable level.life,
@@ -3349,8 +3380,8 @@ machine move_player(
     // attaches the rider. Test the pit only after a movement step.
     match (dt > 0.0 && (level.passage.zone == |sea|::MINES_3_1 || level.passage.zone == |sea|::MINES_3_2 || level.passage.zone == |sea|::MINES_3_3
             || level.passage.zone == |sea|::MINES_3_6) && !level.passage.rear && x >= level.passage.mine.shaft.kill_left && x <= level.passage.mine.shaft.kill_right
-            && level.position.y - 176.0 <= level.passage.mine.shaft.kill_top) || (dt > 0.0 && level.passage.zone == |sea|::MINES_3_0 && x >= level.passage.mine.shaft.kill_left
-            && level.position.y - 176.0 <= level.passage.mine.shaft.kill_top) || |crusher|::tick(
+            && |collision|::feet(level.position.y, posture) <= level.passage.mine.shaft.kill_top) || (dt > 0.0 && level.passage.zone == |sea|::MINES_3_0
+            && x >= level.passage.mine.shaft.kill_left && |collision|::feet(level.position.y, posture) <= level.passage.mine.shaft.kill_top) || |crusher|::tick(
             @mutable level.passage.crusher,
             @mutable level.scene,
             x,
@@ -4150,13 +4181,14 @@ public machine use_action(
         (!bridge_cooldown(level.passage.zone) || level.warp_cooldown <= 0.0) && |sea|::cross_bridge(@mutable level.passage, level.position.x, level.position.y) -> {
             let previous_y: f32 = level.position.y;
             level.position.x = |sea|::bridge_x(@level.passage);
-            level.position.y = |sea|::warp_floor(@level.passage, level.position.x) + 176.0;
+            let hover_height: f32 = |collision|::center_height(level.passage.navigation.portals.crouch_progress);
+            level.position.y = |sea|::warp_floor(@level.passage, level.position.x) + hover_height;
             match level.passage.zone == |sea|::MINES_2_0 || level.passage.zone == |sea|::MINES_2_5 || level.passage.zone == |sea|::MINES_TOWN
                     || level.passage.zone == |sea|::MINES_3_1 || (|zones|::mine_docks(level.passage.zone) || |zones|::train_station(level.passage.zone)) {
                 true -> {
                     level.on_gallery = false;
                     let ledge: f32 = platform (level, level.position.x, 0);
-                    level.on_platform = ledge > 0.0 && level.position.y >= ledge + 176.0;
+                    level.on_platform = ledge > 0.0 && level.position.y >= ledge + hover_height;
                     level.waterline = |ruins|::waterline(@level.passage.ruins);
                 },
                 false -> {}
@@ -4518,6 +4550,36 @@ machine sync(
     }
 }
 
+use src/Menus/Dialogue/PlatformerDialogueBox.omg as dialogue_box;
+use src/Engine/Dialogue/SpeechBubble.omg as speech_bubble;
+use src/Scenes/Platformer/Level/Huds/NotificationHud.omg as notification_hud;
+machine screen_coordinate(
+    value: f32
+) -> u16 {
+    let converted: u16 in |numeric|::Saturating = |floats|::U16::from_f32(value);
+    let result: u16 = converted as - |numeric|::Saturating;
+    result
+}
+
+machine opening_opacity(
+    page: u64,
+    elapsed: f32,
+    notice: f32
+) -> u8 {
+    let opacity: f32 = match {
+        page == 1 -> (elapsed - 2.0) / 0.5,
+        page == 2 -> (elapsed - 4.0) / 0.25,
+        page == 6 && notice < |notification_hud|::FADE_OUT -> notice / |notification_hud|::FADE_OUT,
+        page == 6 -> (|notification_hud|::DURATION - notice) / |notification_hud|::FADE_IN,
+        _ -> 1.0
+    };
+    let byte: u16 = screen_coordinate(opacity * 255.0);
+    match byte <= 255 {
+        true -> byte as u8,
+        false -> 255
+    }
+}
+
 public machine render(
     level: @Level,
     pixels: @mutable [u32],
@@ -4552,7 +4614,7 @@ public machine render(
         true -> segments as u16,
         false -> 16
     };
-    |hacking|::overlay(@level.corridor, pixels, arena, pool, hp);
+    |hacking|::overlay(@level.corridor, pixels, arena, pool);
     |training|::overlay(@level.battle, hp, level.life.mana, pixels, arena, pool);
     match {
         level.mirror.notice > 0.0 && level.mirror.page != 0 -> |hacking|::draw(pixels, arena, pool, level.mirror.reward, 602, 192),
@@ -4852,9 +4914,24 @@ public machine render(
         page > 0 && page <= 6 -> {
             mutable panel: |renderer|::Draw;
             panel.sprite = level.encounter.pages[page - 1];
-            panel.x = 88;
-            panel.y = 414;
-            panel.opacity = 255;
+            let camera: u64 = level.eye.index;
+            match {
+                page == 1 && camera > 0 && camera < level.scene.nodes.length -> {
+                    let eye: |nodes|::Vec3 = level.scene.nodes[camera].position;
+                    // EntityDialogueBehavior anchors the bubble above Scrappy's head.
+                    panel.x = (screen_coordinate(480.0 + (level.encounter.x * 0.5 - eye.x) * lens.zoom) as i32) - |speech_bubble|::STEM_X;
+                    panel.y = (screen_coordinate(270.0 - (level.encounter.y * 0.5 + 80.0 - eye.y) * lens.zoom) as i32) - |speech_bubble|::HEIGHT;
+                },
+                page == 6 -> {
+                    panel.x = |notification_hud|::X;
+                    panel.y = |notification_hud|::Y;
+                },
+                _ -> {
+                    panel.x = |dialogue_box|::X;
+                    panel.y = |dialogue_box|::BOTTOM;
+                }
+            };
+            panel.opacity = opening_opacity(page, level.encounter.elapsed, level.encounter.notice);
             |renderer|::blit(pixels, size, arena, pool, panel);
         },
         _ -> {}
@@ -5190,7 +5267,8 @@ machine debris_step(
     // when the player walks into a piece that has already landed.
     let p: Point = level.position;
     let reach: f32 = 64.0 + w;
-    let overlap: bool = p.y - 176.0 < y + h && p.y + 112.0 > y - h && drift > p.x - reach && drift < p.x + reach;
+    let overlap: bool = |collision|::feet(p.y, level.passage.navigation.portals.crouch_progress) < y + h && p.y + 112.0 > y - h && drift > p.x - reach
+        && drift < p.x + reach;
     let shove: f32 = match {
         !overlap -> drift,
         drift < p.x -> p.x - reach,
