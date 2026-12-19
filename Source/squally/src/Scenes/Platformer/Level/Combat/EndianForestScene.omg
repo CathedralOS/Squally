@@ -1,3 +1,4 @@
+use src/Scenes/Platformer/Level/Combat/Attacks/Buffs/Fortitude/Fortitude.omg as fortitude;
 use src/Scenes/Platformer/Level/Combat/Buffs/Defend/Defend.omg as defend;
 use src/Scenes/Platformer/Level/Combat/Timeline.omg as timeline;
 use {omega}/language/core/float/float_operations.omg as floats;
@@ -17,6 +18,7 @@ use {squally_engine}/src/nodes/node_arena.omg as nodes;
 // The battle owns turn state. Playback, effect handles and positions belong
 // to this arena, including during the transition back to the platformer map.
 public data Stage {
+    defend: |nodes|::NodeHandle;
     guard_age: f32;
     scene: |battlefield|::Scene;
     presentation: |training|::Battle;
@@ -114,7 +116,7 @@ public machine build(
             @mutable stage.presentation,
             @mutable stage.scene.arena,
             @actors[second]
-        )) && (!battle.orc || bind_grunt(stage, formation)) {
+        )) && (!(battle.orc || battle.troll) || bind_solo(stage, formation)) && (!battle.troll || bind_fortitude(stage, formation)) {
         true -> {
             place(@mutable stage.scene.arena, stage.presentation.root, formation.points[2]);
             place(@mutable stage.scene.arena, stage.presentation.ally.root, formation.points[3]);
@@ -324,8 +326,8 @@ public machine animate(
         true -> {
             sync(@mutable stage.presentation, battle, formation);
             |torch|::tick(@mutable stage.scene.lights, @mutable stage.scene.arena, elapsed * 0.001);
-            match battle.orc && formation.timeline.orc_grunt {
-                true -> grunt_encounter(stage, formation, actors, frames, elapsed),
+            match (battle.orc && formation.timeline.orc_grunt) || (battle.troll && formation.timeline.troll) {
+                true -> solo_encounter(stage, formation, actors, frames, elapsed, first),
                 false -> {
                     heroes(@mutable stage.scene, formation, battle, actors, guano, elapsed);
                     |training|::animate(@mutable stage.presentation, @mutable stage.scene.arena, @actors[first], frames, elapsed);
@@ -345,8 +347,8 @@ public machine animate(
 }
 
 // The two solo actors have no ally rig. Keep projectiles and guard effects
-// independent of the grunt's healing animation.
-machine bind_grunt(
+// independent of the enemy's healing animation.
+machine bind_solo(
     stage: @mutable Stage,
     formation: @|combat|::Formation
 ) -> bool {
@@ -358,11 +360,11 @@ machine bind_grunt(
         y: point.floor * 0.5 + 29.44,
         z: point.depth * 0.5
     };
-    stage.presentation.shield = |nodes|::insert(@mutable stage.scene.arena, aura);
+    stage.defend = |nodes|::insert(@mutable stage.scene.arena, aura);
     mutable bottle: |nodes|::Node;
     stage.scene.bottle = |nodes|::insert(@mutable stage.scene.arena, bottle);
     transition {
-        _ -> stage.presentation.shield.index > 0 && stage.scene.bottle.index > 0
+        _ -> stage.defend.index > 0 && stage.scene.bottle.index > 0
     }
 }
 
@@ -372,7 +374,7 @@ machine guard(
     active: bool,
     ms: f32
 ) {
-    let index: u64 = stage.presentation.shield.index;
+    let index: u64 = stage.defend.index;
     let age: f32 = stage.guard_age + ms * 0.001;
     stage.guard_age = match {
         !active -> 0.0,
@@ -499,27 +501,130 @@ machine pose(
     }
 }
 
-machine grunt_encounter(
+machine solo_encounter(
     stage: @mutable Stage,
     formation: @|combat|::Formation,
     actors: @[|animation|::Rig; |rigs|::COUNT],
     frames: @[|sprites|::SpriteHandle; 23],
-    ms: f32
+    ms: f32,
+    enemy: u64
 )
     terminates?
+    requires enemy < actors.length
 {
     pose(@actors[|rigs|::SQUALLY], @mutable stage.scene.arena, @mutable stage.scene.actors[0], @formation.timeline, 0, false, ms);
-    pose(
-        @actors[|rigs|::ORC_GRUNT],
-        @mutable stage.scene.arena,
-        @mutable stage.presentation.actor,
-        @formation.timeline,
-        2,
-        formation.fighters[2].health == 0,
-        ms
-    );
+    pose(@actors[enemy], @mutable stage.scene.arena, @mutable stage.presentation.actor, @formation.timeline, 2, formation.fighters[2].health == 0, ms);
     |prison|::fade(@mutable stage.scene.arena, stage.scene.actors[1].span.first.index, stage.scene.actors[1].span.length, 0);
     guard(stage, formation.timeline.guard.resets_left > 0, ms);
     self_throw(stage, formation);
     healing(stage, formation, frames);
+    match formation.timeline.troll {
+        true -> fortitude_effects(stage, formation),
+        false -> {}
+    };
+}
+
+// The troll's Fortitude owns an independent DefendAura, a one-second
+// yellow ChantAura2 flash and a Speed.plist emitter at the entity's feet.
+const TROLL_CENTER: f32 = 248.0 * 0.25;
+
+machine bind_fortitude(
+    stage: @mutable Stage,
+    formation: @|combat|::Formation
+) -> bool
+    terminates?
+{
+    let point: |combat|::Spawn = formation.points[2];
+    let bubble: u64 = stage.presentation.shield.index;
+    transition bubble > 0 && bubble < stage.scene.arena.nodes.length {
+        true -> {
+            mutable aura: |nodes|::Node;
+            aura.position = |nodes|::Vec3 {
+                x: point.x * 0.5,
+                y: point.floor * 0.5 + TROLL_CENTER,
+                z: point.depth * 0.5
+            };
+            aura.sprite_scale = 0.5;
+            stage.scene.arena.nodes[bubble].sprite = formation.defend_aura;
+            stage.scene.arena.nodes[bubble].position = aura.position;
+            stage.scene.arena.nodes[bubble].sprite_scale = aura.sprite_scale;
+            aura.sprite = formation.chant_aura;
+            stage.presentation.ring = |nodes|::insert(@mutable stage.scene.arena, aura);
+            transition {
+                stage.presentation.ring.index > 0 -> bind_speed(@mutable stage.scene, formation, 0),
+                _ -> false
+            }
+        },
+        false -> false
+    }
+}
+
+machine bind_speed(
+    scene: @mutable |battlefield|::Scene,
+    formation: @|combat|::Formation,
+    index: u64
+) -> bool
+    terminates?
+{
+    transition {
+        index == |battlefield|::PARTICLES_PER_ACTOR -> true,
+        index < |battlefield|::PARTICLES_PER_ACTOR && index < scene.effects.length -> {
+            mutable particle: |nodes|::Node;
+            particle.sprite = formation.fear_particles[0];
+            particle.additive = true;
+            particle.position.z = formation.points[2].depth * 0.5;
+            scene.effects[index] = |nodes|::insert(@mutable scene.arena, particle);
+            transition {
+                scene.effects[index].index > 0 -> bind_speed(scene, formation, index + 1),
+                _ -> false
+            }
+        },
+        _ -> false
+    }
+}
+
+machine fortitude_effects(
+    stage: @mutable Stage,
+    formation: @|combat|::Formation
+)
+    terminates?
+{
+    let remaining: f32 = formation.timeline.fortitude.remaining;
+    let elapsed: f32 = |fortitude|::DURATION - remaining;
+    let active: bool = remaining > 0.0 && formation.fighters[2].health > 0;
+    let bubble: u64 = stage.presentation.shield.index;
+    let chant: u64 = stage.presentation.ring.index;
+    match bubble > 0 && bubble < stage.scene.arena.nodes.length && chant > 0 && chant < stage.scene.arena.nodes.length {
+        true -> {
+            let opacity: u8 = match active {
+                true -> |battlefield|::fade_in(elapsed),
+                false -> 0
+            };
+            stage.scene.arena.nodes[bubble].opacity = opacity;
+            stage.scene.arena.nodes[chant].opacity = match active && elapsed > 0.75 {
+                true -> |battlefield|::fade_in(1.0 - elapsed),
+                false -> opacity
+            };
+        },
+        false -> {}
+    };
+    speed_effects(@mutable stage.scene, formation, 0);
+}
+
+machine speed_effects(
+    scene: @mutable |battlefield|::Scene,
+    formation: @|combat|::Formation,
+    index: u64
+)
+    terminates?
+{
+    transition index < |battlefield|::PARTICLES_PER_ACTOR && index < scene.effects.length {
+        true -> {
+            |battlefield|::speed_particle(scene, formation, index, 2, |fortitude|::DURATION, formation.timeline.fortitude.remaining);
+            transition {
+                _ -> speed_effects(scene, formation, index + 1)
+            }
+        },
+        false -> {}
+    }
 }
