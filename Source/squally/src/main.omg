@@ -69,6 +69,8 @@ use src/Resources/CrackResources.omg as crack_resources;
 use src/Scenes/Platformer/Quests/EndianForest/MagesWarpLock/MagesWarpLock.omg as warp_lock;
 use src/Objects/Platformer/Interactables/Doors/Portal.omg as portal;
 use src/Resources/WarpGateURResources.omg as ur_gate_resources;
+use src/Scenes/Platformer/Level/Combat/Menus/RewardsMenu.omg as rewards_menu;
+use src/Scenes/Platformer/Components/Entities/Stats/EntityEqBehavior.omg as entity_eq;
 use src/Resources/SeaZones.omg as zones;
 use src/Resources/MagePortalResources.omg as mage_resources;
 use src/Scenes/Platformer/Quests/UnderflowRuins/ColosseumGauntlet/WinGauntlet.omg as win_gauntlet;
@@ -330,6 +332,7 @@ data Screen {
 }
 
 data Game {
+    experience: |rewards_menu|::Progress;
     crafting_art: |crafting_art|::Art;
     crafting: |crafting_menu|::State;
     shop_art: |shop_resources|::Art;
@@ -1231,6 +1234,9 @@ machine launch(
                             tiger: false,
                             dog: false,
                             deck: |card_list|::starter(),
+                            experience_saved: false,
+                            squally_xp: 0,
+                            guano_xp: 0,
                             helper_health_missing: 0,
                             helper_mana_missing: 0,
                             equipment: |equipment|::empty(),
@@ -1804,7 +1810,7 @@ machine launch(
         progress.chiron = game.zones[21].pocket.loot;
         progress.pocket = game.zones[3].pocket.loot;
         progress.guano = game.zones[10].cell.joined;
-        let companion: |stats|::Vitals = |stats|::guano(game.zones[current].life.rank);
+        let companion: |stats|::Vitals = |stats|::guano(game.zones[current].life.helper_rank);
         progress.helper_health_missing = match progress.guano && !dead && game.zones[current].life.helper_health < companion.health {
             true -> companion.health - game.zones[current].life.helper_health,
             false -> 0
@@ -2005,6 +2011,9 @@ machine launch(
             retry -> game.zones[33].spawn.x,
             _ -> position
         };
+        progress.squally_xp = game.experience.squally_xp;
+        progress.guano_xp = game.experience.guano_xp;
+        progress.experience_saved = game.experience.saved && (progress.guano || progress.squally_xp != |profiles|::legacy_xp(progress));
         progress.x = |profiles|::encode(saved_x, progress, @mutable bytes[..]);
         let length: u64 = |profiles|::save_size(@bytes[..]);
         let file: u64 = match length > 0 && length <= bytes.length && progress.x > 0 {
@@ -4190,7 +4199,23 @@ machine launch(
         let zone: u64 = zone_index(game.zone);
         let checkpoint: u64 = game.zones[zone].life.checkpoint;
         let won: bool = game.zones[zone].battle.won;
-        game.zones[zone].life.rank = party_rank(game);
+        game.experience.squally_xp = match slot.experience_saved {
+            true -> slot.squally_xp,
+            false -> |profiles|::legacy_xp(slot)
+        };
+        // Before separate XP records, a recruited helper inherited the player's rank.
+        // At the prison exit Guano has not fought yet. Keep established progress on later saves.
+        game.experience.guano_xp = match {
+            slot.experience_saved -> slot.guano_xp,
+            !slot.guano -> 0,
+            slot.trail_cleared || slot.bank_loot != 0 || slot.waterfall_loot != 0 || slot.riders != 0 || game.experience.squally_xp > 57 ->
+                game.experience.squally_xp,
+            _ -> 0
+        };
+        game.experience.saved = slot.experience_saved;
+        |rewards_menu|::remember(@mutable game.experience, @game.zones, |zones|::ZONE_COUNT);
+        game.zones[zone].life.rank = |entity_eq|::rank(game.experience.squally_xp);
+        game.zones[zone].life.helper_rank = |entity_eq|::rank(game.experience.guano_xp);
         game.zones[|sea|::MINES_3_0].on_gallery = slot.mines_ridge;
         game.zones[|sea|::MINES_2_0].on_gallery = slot.mines_ridge;
         |forest|::load_profile(
@@ -4224,15 +4249,15 @@ machine launch(
         game.potion = potion;
         mutable swim: |water_spell|::State;
         game.swim = swim;
-        game.zones[zone].life.health = match slot.quick || slot.troll {
+        game.zones[zone].life.health = match slot.experience_saved || slot.quick || slot.troll {
             true -> slot.hp,
             false -> game.zones[zone].life.health
         };
-        game.zones[zone].life.mana = match slot.quick || slot.troll {
+        game.zones[zone].life.mana = match slot.experience_saved || slot.quick || slot.troll {
             true -> slot.mp,
             false -> game.zones[zone].life.mana
         };
-        let companion: |stats|::Vitals = |stats|::guano(game.zones[zone].life.rank);
+        let companion: |stats|::Vitals = |stats|::guano(game.zones[zone].life.helper_rank);
         game.zones[zone].life.helper_health = match slot.helper_health_missing <= companion.health {
             true -> companion.health - slot.helper_health_missing,
             false -> companion.health
@@ -6331,134 +6356,18 @@ machine apply_level(
     game: @mutable Game,
     before: u64
 ) {
-    let eq: u16 = party_rank(game);
-    transition before < |zones|::ZONE_COUNT && (game.zones[before].battle.won || game.zones[before].formation.pending || game.zones[before].formation.loot != 0)
-            && game.zones[before].life.rank < eq {
+    let zone: u64 = match |zones|::dark_interior(before) {
+        true -> |zones|::CASTLE_DARK_TOWN,
+        false -> before
+    };
+    transition zone < |zones|::ZONE_COUNT && before < |zones|::ZONE_COUNT {
         true -> {
-            game.zones[before].life.rank = eq;
-            let limits: |stats|::Vitals = |equipment|::limits(game.zones[before].life.equipment, eq);
-            game.zones[before].life.health = limits.health;
-            game.zones[before].life.mana = limits.mana;
-            match game.zones[before].encounter.joined {
-                true -> {
-                    let helper: |stats|::Vitals = |stats|::guano(eq);
-                    game.zones[before].life.helper_health = helper.health;
-                    game.zones[before].life.helper_mana = helper.mana;
-                },
-                false -> {}
-            };
+            let guano: bool = game.zones[before].party.guano_found && (game.zones[before].party.current in |recruitable|::Helper::Guano);
+            let freed: u8 = game.zones[|zones|::CASTLE_DARK_TOWN].haunted.freed;
+            |rewards_menu|::give_exp(@mutable game.experience, @mutable game.zones[before], zone, guano, freed);
         },
         false -> {}
     }
-}
-
-machine party_rank(
-    game: @Game
-) -> u16 {
-    |stats|::rank(|stats|::with_zombie_elric(
-        |stats|::with_graveyard(
-            |stats|::with_crypts(
-                |stats|::with_assassins(
-                    |stats|::with_agnes(
-                        |stats|::with_werewolves(
-                            |stats|::with_spirits(
-                                |stats|::with_reanimated_fighters(
-                                    |stats|::with_gorgon(
-                                        |stats|::with_island_guards(
-                                            |stats|::with_patrol(
-                                                |stats|::with_grogg(
-                                                    |stats|::with_sentries(
-                                                        |stats|::with_shamans(
-                                                            |stats|::with_riders(
-                                                                |stats|::experience(
-                                                                    game.zones[1].battle.won,
-                                                                    game.zones[2].battle.won,
-                                                                    game.zones[10].battle.won,
-                                                                    game.zones[20].battle.won,
-                                                                    game.zones[18].battle.won,
-                                                                    game.zones[23].battle.won
-                                                                ),
-                                                                game.zones[22].battle.won
-                                                            ),
-                                                            game.zones[27].battle.won
-                                                        ),
-                                                        game.zones[28].battle.won
-                                                    ),
-                                                    game.zones[30].formation.loot != 0
-                                                ),
-                                                game.zones[33].battle.won
-                                            ),
-                                            game.zones[36].battle.won
-                                        ),
-                                        game.zones[38].formation.loot != 0
-                                    ),
-                                    game.zones[|sea|::ZONE_1_0].lioness_loot != 0,
-                                    game.zones[|sea|::ZONE_1_0].tigress_loot != 0,
-                                    game.zones[|sea|::ZONE_1_0].tigress_first,
-                                    game.zones[|sea|::ZONE_1_1].tiger_man_loot != 0,
-                                    game.zones[|sea|::ZONE_1_1].tiger_prior_clears,
-                                    game.zones[|sea|::ZONE_1_2].lion_man_loot != 0,
-                                    game.zones[|sea|::ZONE_1_2].lion_prior_clears,
-                                    game.zones[|sea|::ZONE_1_3].dark_tiger_loot != 0,
-                                    game.zones[|sea|::ZONE_1_3].dark_tiger_prior_clears,
-                                    game.zones[|sea|::ZONE_2_1].mermaid_loot != 0,
-                                    game.zones[|sea|::ZONE_2_1].mermaid_prior_clears,
-                                    game.zones[|sea|::ZONE_2_2].minotaur_loot != 0,
-                                    game.zones[|sea|::ZONE_2_2].minotaur_prior_clears,
-                                    game.zones[|sea|::ZONE_2_4].mermaid_loot != 0,
-                                    game.zones[|sea|::ZONE_2_4].mermaid_prior_clears,
-                                    game.zones[|sea|::ZONE_2_5].medusa_loot != 0,
-                                    game.zones[|sea|::ZONE_2_5].medusa_prior_clears,
-                                    game.zones[|sea|::ZONE_3_3].mummy_loot != 0,
-                                    game.zones[|sea|::ZONE_3_3].mummy_prior_clears,
-                                    game.zones[|sea|::ZONE_3_4].anubis_loot != 0,
-                                    game.zones[|sea|::ZONE_3_4].anubis_prior_clears,
-                                    game.zones[|sea|::ZONE_3_6].east_mummy_loot != 0,
-                                    game.zones[|sea|::ZONE_3_6].east_mummy_prior_clears,
-                                    game.zones[|sea|::ZONE_3_8].osiris_loot != 0,
-                                    game.zones[|sea|::ZONE_3_8].osiris_prior_clears,
-                                    game.zones[|sea|::MINES_1_0].rhinoman_loot != 0,
-                                    game.zones[|sea|::MINES_1_0].rhinoman_prior_clears,
-                                    game.zones[|sea|::MINES_1_1].tiki_loot != 0,
-                                    game.zones[|sea|::MINES_1_1].tiki_prior_clears,
-                                    game.zones[|sea|::MINES_1_2].mines_shaman_loot != 0,
-                                    game.zones[|sea|::MINES_1_2].mines_shaman_prior_clears,
-                                    game.zones[|sea|::MINES_2_0].forest_golem_loot != 0,
-                                    game.zones[|sea|::MINES_2_0].forest_golem_prior_clears,
-                                    game.zones[|sea|::MINES_2_0].earth_golem_loot != 0,
-                                    game.zones[|sea|::MINES_2_0].earth_golem_prior_clears,
-                                    game.zones[|sea|::MINES_2_0].earth_elemental_loot != 0,
-                                    game.zones[|sea|::MINES_2_0].earth_elemental_prior_clears,
-                                    game.zones[|sea|::MINES_3_4].necromancer_loot != 0,
-                                    game.zones[|sea|::MINES_3_4].necromancer_prior_clears,
-                                    game.zones[|sea|::MINES_3_5].necromancer_loot != 0,
-                                    game.zones[|sea|::MINES_3_5].necromancer_prior_clears,
-                                    game.zones[|sea|::CHARTER_CAPTAIN].krampus_loot != 0,
-                                    game.zones[|sea|::CHARTER_CAPTAIN].krampus_prior_clears,
-                                    game.zones[|sea|::CASTLE_1_0].thug_loot != 0,
-                                    game.zones[|sea|::CASTLE_1_0].thug_prior_clears,
-                                    game.zones[|sea|::CASTLE_1_1].barbarian_loot != 0,
-                                    game.zones[|sea|::CASTLE_1_1].barbarian_prior_clears,
-                                    game.zones[|sea|::CASTLE_1_3].fighter_loot != 0,
-                                    game.zones[|sea|::CASTLE_1_3].fighter_prior_clears
-                                ),
-                                game.zones[|sea|::CASTLE_DARK_TOWN].haunted.freed
-                            ),
-                            game.zones[|sea|::CASTLE_2_0].werewolf_loot != 0
-                        ),
-                        game.zones[|sea|::CASTLE_THRONE_ROOM].agnes_loot != 0
-                    ),
-                    game.zones[|sea|::CRYPTS_1_0].assassin_loot != 0
-                ),
-                game.zones[|sea|::CRYPTS_1_1].bone_fiend_loot != 0,
-                game.zones[|sea|::CRYPTS_1_1].mystic_loot != 0
-            ),
-            game.zones[|sea|::CRYPTS_2_0].graveyard_loot.pigs != 0,
-            game.zones[|sea|::CRYPTS_2_0].graveyard_loot.zombies != 0,
-            game.zones[|sea|::CRYPTS_2_0].graveyard_loot.undead != 0
-        ),
-        game.zones[|sea|::CRYPTS_2_0].elric_loot != 0
-    ))
 }
 
 machine hovered(
@@ -7994,7 +7903,8 @@ machine travel(
                 },
                 false -> {}
             };
-            game.zones[dest].life.rank = party_rank(game);
+            game.zones[dest].life.rank = |entity_eq|::rank(game.experience.squally_xp);
+            game.zones[dest].life.helper_rank = |entity_eq|::rank(game.experience.guano_xp);
             apply_equipment(game, dest);
             match dest == |sea|::MINES_2_1 || dest == |sea|::MINES_2_2 {
                 true -> {
@@ -8445,7 +8355,7 @@ machine animate_forest_battle(
         @game.zones[zone].battle,
         @game.rigs,
         @game.zones[2].life.frames,
-        game.zones[zone].encounter.joined && game.zones[zone].life.helper_health > 0,
+        game.zones[zone].formation.timeline.has_guano && game.zones[zone].life.helper_health > 0,
         elapsed_ms
     );
 }
@@ -9082,7 +8992,8 @@ machine return_to_stone(
         false -> {}
     };
     game.zone = destination;
-    game.zones[destination].life.rank = party_rank(game);
+    game.zones[destination].life.rank = |entity_eq|::rank(game.experience.squally_xp);
+    game.zones[destination].life.helper_rank = |entity_eq|::rank(game.experience.guano_xp);
     apply_equipment(game, destination);
     |forest|::load_respawn(@mutable game.zones[destination], destination, profile, joined, warned, mana);
     let rescued: bool = game.zones[30].rescue.completed;
@@ -9343,7 +9254,10 @@ machine stock(
         ruins_back_chest: game.zones[|sea|::ZONE_1_0].ruins_chests.back.loot,
         grogg: game.zones[30].formation.loot,
         gorgon: game.zones[38].formation.loot,
-        rank: game.zones[zone].life.rank,
+        rank: match helper {
+            true -> game.zones[zone].life.helper_rank,
+            false -> game.zones[zone].life.rank
+        },
         rear: game.zones[19].chest.loot,
         island: game.zones[18].chest.loot,
         temple: game.zones[22].chest.loot,
@@ -9407,7 +9321,7 @@ machine open_party(
     game.inventory_menu.use_item = 0;
     let zone: u64 = zone_index(game.zone);
     let rank: u16 = game.zones[zone].life.rank;
-    let helper_limit: |stats|::Vitals = |stats|::guano(rank);
+    let helper_limit: |stats|::Vitals = |stats|::guano(game.zones[zone].life.helper_rank);
     let player_limit: |stats|::Vitals = |equipment|::limits(game.zones[zone].life.equipment, rank);
     let player: |stats|::Vitals = |stats|::Vitals {
         health: game.zones[zone].life.health,
