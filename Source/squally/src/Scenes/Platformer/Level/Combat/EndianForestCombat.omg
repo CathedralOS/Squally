@@ -6,6 +6,7 @@ use src/Scenes/Platformer/Level/Combat/Menus/ChoicesMenu/ChoicesMenu.omg as choi
 use src/Scenes/Platformer/Components/Combat/Tutorials/TrainingHealTutorialBehavior.omg as tutorial;
 use src/Entities/Platformer/StatsTables/StatsTables.omg as stats;
 use src/forest.omg;
+use src/Scenes/Platformer/Level/Combat/Attacks/Buffs/Fortitude/Fortitude.omg as fortitude;
 use src/Scenes/Platformer/Inventory/Items/Consumables/Health/IncrementHealthFlask/IncrementHealth.omg as increment;
 use src/hacker_mode.omg as hacking;
 use src/Resources/SeaRoute.omg as sea;
@@ -30,14 +31,23 @@ public machine begin(
     state.menu = |choices|::CLOSED;
     state.selected = |choices|::ATTACK_INDEX;
     level.formation.timeline.equipment = level.life.equipment;
-    match level.formation.increment_health_tutorial {
-        true -> |timeline|::start_orc_grunt(@mutable level.formation.timeline, level.life.rank, level.formation.first_strike),
-        false -> |timeline|::start_training_dummy(@mutable level.formation.timeline, level.life.rank, level.formation.first_strike)
+    match {
+        level.formation.prison_troll -> |timeline|::start_troll(@mutable level.formation.timeline, level.life.rank, level.formation.first_strike),
+        level.formation.increment_health_tutorial ->
+            |timeline|::start_orc_grunt(@mutable level.formation.timeline, level.life.rank, level.formation.first_strike),
+        _ -> |timeline|::start_training_dummy(@mutable level.formation.timeline, level.life.rank, level.formation.first_strike)
     };
     level.formation.timeline.seed = level.seed;
     level.formation.fighters[0] = |stats|::Vitals { health: level.life.health, mana: level.life.mana };
     level.formation.fighters[2] = level.formation.timeline.limits[2];
     level.battle.leader_mp = level.formation.fighters[2].mana;
+    level.battle.buff_time = 0.0;
+}
+
+public machine editing_fortitude(
+    level: @|forest|::Level
+) -> bool {
+    level.formation.timeline.troll && level.formation.timeline.fortitude.remaining > 0.0 && level.formation.timeline.healing[2].ticks == 0
 }
 
 machine edit(
@@ -49,13 +59,17 @@ machine edit(
             level.battle.open = false;
         },
         key == 13 && level.battle.typed == 3 -> {
-            match level.formation.timeline.orc_grunt {
-                true -> |increment|::edit(@mutable level.formation.timeline.healing[2]),
-                false -> |heal|::edit(@mutable level.formation.timeline.training_heal)
+            match {
+                editing_fortitude(level) -> |fortitude|::edit(@mutable level.formation.timeline.fortitude),
+                level.formation.timeline.orc_grunt || level.formation.timeline.troll -> |increment|::edit(@mutable level.formation.timeline.healing[2]),
+                _ -> |heal|::edit(@mutable level.formation.timeline.training_heal)
             };
             level.battle.open = false;
         },
-        level.formation.timeline.orc_grunt -> {
+        editing_fortitude(level) -> {
+            level.battle.typed = |hacking|::edit(level.battle.typed, key, 65, 68, 68);
+        },
+        level.formation.timeline.orc_grunt || level.formation.timeline.troll -> {
             level.battle.typed = |hacking|::edit(level.battle.typed, key, 68, 69, 67);
         },
         _ -> {
@@ -84,7 +98,7 @@ public machine input(
     transition {
         speaking && (state.tutorial.open || key != 9) -> {},
         level.battle.open -> edit(level, key),
-        key == 9 && ((state.tutorial.allowed && level.formation.timeline.training_heal.remaining > 0) || (level.formation.timeline.orc_grunt && level.formation.timeline.healing[2].ticks > 0)) -> {
+        key == 9 && ((state.tutorial.allowed && level.formation.timeline.training_heal.remaining > 0) || editing_fortitude(level) || ((level.formation.timeline.orc_grunt || level.formation.timeline.troll) && level.formation.timeline.healing[2].ticks > 0)) -> {
             level.battle.open = true;
             level.battle.typed = 0;
         },
@@ -233,14 +247,15 @@ public machine tick(
                 },
                 false -> {}
             };
-            let grunt: bool = level.formation.timeline.orc_grunt;
-            let remaining: u8 = match grunt {
+            let uses_flask: bool = level.formation.timeline.orc_grunt || level.formation.timeline.troll;
+            let remaining: u8 = match uses_flask {
                 true -> level.formation.timeline.healing[2].ticks,
                 false -> level.formation.timeline.training_heal.remaining
             };
             let casting: bool = level.formation.timeline.casting;
             let actor: u64 = level.formation.timeline.actor;
             let elapsed: f32 = level.formation.timeline.elapsed;
+            level.battle.buff_time = level.formation.timeline.fortitude.remaining;
             level.battle.hp = level.formation.fighters[2].health;
             level.battle.leader_mp = level.formation.fighters[2].mana;
             level.life.health = level.formation.fighters[0].health;
@@ -250,14 +265,14 @@ public machine tick(
                 true -> 0.45 - elapsed * 1.125,
                 false -> 0.0
             };
-            level.battle.reversed = remaining > 0 && match grunt {
+            level.battle.reversed = remaining > 0 && match uses_flask {
                 true -> level.formation.timeline.healing[2].hack_time > 0.0,
                 false -> level.formation.timeline.training_heal.edited > 0.0
             };
             level.battle.cast = remaining > 0 || (casting && actor == 2 && elapsed >= 0.0);
             level.battle.pulses = match {
-                grunt && level.formation.timeline.spent_flask[2] && remaining <= |increment|::TICKS -> (|increment|::TICKS - remaining) as u16,
-                !grunt && remaining <= |heal|::TICKS -> (|heal|::TICKS - remaining) as u16,
+                uses_flask && level.formation.timeline.spent_flask[2] && remaining <= |increment|::TICKS -> (|increment|::TICKS - remaining) as u16,
+                !uses_flask && remaining <= |heal|::TICKS -> (|heal|::TICKS - remaining) as u16,
                 _ -> 0
             };
             match {
@@ -267,6 +282,7 @@ public machine tick(
                 level.formation.timeline.won -> {
                     level.battle.active = false;
                     level.battle.won = true;
+                    level.battle.pending = level.formation.prison_troll;
                     level.battle.notice = 3.0;
                     |sea|::sync_training(@mutable level.passage, true);
                 },
