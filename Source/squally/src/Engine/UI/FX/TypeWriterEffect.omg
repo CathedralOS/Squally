@@ -1,0 +1,186 @@
+use {squally_engine}/src/rendering/sprites.omg;
+use {squally_engine}/src/rendering/renderer.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/numeric/numeric_policy.omg as numeric;
+
+public const DELAY_PER_LETTER: f32 = 0.025;
+public const LETTER_FADE: f32 = 0.1;
+public const PROMPT_FADE: f32 = 0.25;
+public data Bounds [copy] {
+    left: u16;
+    top: u16;
+    right: u16;
+    bottom: u16;
+}
+public data Layout {
+    collect: bool;
+    letters: [Bounds; 128];
+    count: u64;
+    image: |sprites|::SpriteHandle;
+    space: bool;
+}
+
+public machine pixel(
+    value: f32
+) -> u16 {
+    let rounded: u16 in |numeric|::Saturating = |floats|::U16::from_f32(value + 0.5);
+    rounded as - |numeric|::Saturating
+}
+
+// CCLabel::getLetter counts the current character in the sprite tag.
+public machine delay(
+    tag: u64
+) -> f32 {
+    |floats|::F32::from_u64(tag) * DELAY_PER_LETTER
+}
+public machine complete(
+    layout: @Layout,
+    seconds: f32
+) -> bool {
+    seconds >= delay(layout.count)
+}
+machine fade(
+    age: f32,
+    duration: f32
+) -> u8 {
+    let amount: u16 = match {
+        age <= 0.0 -> 0,
+        age >= duration -> 255,
+        _ -> pixel(age * 255.0 / duration)
+    };
+    match amount <= 255 {
+        true -> amount as u8,
+        false -> 255
+    }
+}
+public machine opacity(
+    tag: u64,
+    seconds: f32
+) -> u8 {
+    fade(seconds - delay(tag), LETTER_FADE)
+}
+public machine prompt(
+    layout: @Layout,
+    seconds: f32
+) -> u8 {
+    fade(seconds - delay(layout.count), PROMPT_FADE)
+}
+
+public machine draw(
+    layout: @Layout,
+    seconds: f32,
+    panel: |renderer|::Draw,
+    pixels: @mutable [u32],
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32]
+)
+    terminates?
+{
+    let id: u64 = layout.image.index;
+    transition id > 0 && id <= arena.count && id < arena.sprites.length && panel.opacity > 0 {
+        true -> {
+            let image: |sprites|::Sprite = arena.sprites[id];
+            let duration: f32 = match layout.space {
+                true -> PROMPT_FADE,
+                false -> LETTER_FADE
+            };
+            transition {
+                seconds >= delay(layout.count) + duration -> {
+                    mutable text: |renderer|::Draw = panel;
+                    text.sprite = layout.image;
+                    |renderer|::blit(pixels, |renderer|::Size { width: 960, height: 540 }, arena, pool, text);
+                },
+                image.columns == 0 -> {
+                    letters(layout, seconds, panel, image, pixels, pool, 0);
+                    transition layout.space && complete(layout, seconds) {
+                        true -> {
+                            let footer: Bounds = Bounds { left: 164, top: 128, right: 764, bottom: 160 };
+                            let alpha: u8 = |sprites|::scale(panel.opacity, prompt(layout, seconds));
+                            paint(footer, panel, image, pixels, pool, alpha, 0);
+                        },
+                        false -> {}
+                    }
+                },
+                _ -> {}
+            }
+        },
+        false -> {}
+    }
+}
+
+machine letters(
+    layout: @Layout,
+    seconds: f32,
+    panel: |renderer|::Draw,
+    image: |sprites|::Sprite,
+    pixels: @mutable [u32],
+    pool: @[u32],
+    index: u64
+)
+    terminates?
+{
+    transition index < layout.count && index < layout.letters.length && seconds >= delay(index + 1) {
+        true -> {
+            let alpha: u8 = |sprites|::scale(panel.opacity, opacity(index + 1, seconds));
+            paint(layout.letters[index], panel, image, pixels, pool, alpha, 0);
+            transition {
+                _ -> letters(layout, seconds, panel, image, pixels, pool, index + 1)
+            }
+        },
+        false -> {}
+    }
+}
+
+// Source and destination use top-left coordinates. Clip at the framebuffer,
+// including world bubbles near a viewport edge.
+machine paint(
+    bounds: Bounds,
+    panel: |renderer|::Draw,
+    image: |sprites|::Sprite,
+    pixels: @mutable [u32],
+    pool: @[u32],
+    alpha: u8,
+    index: u64
+)
+    terminates?
+{
+    let width: u64 = match bounds.right > bounds.left {
+        true -> (bounds.right - bounds.left) as u64,
+        false -> 0
+    };
+    let height: u64 = match bounds.bottom > bounds.top {
+        true -> (bounds.bottom - bounds.top) as u64,
+        false -> 0
+    };
+    transition width > 0 && width <= 960 && height <= 540 && index < width * height && index < 518400 && alpha > 0 && bounds.right <= image.width
+            && bounds.bottom <= image.height && panel.x >= -960 && panel.x < 960 && panel.y >= -540 && panel.y < 540 {
+        true -> {
+            let x: u64 = (bounds.left as u64) + index % width;
+            let y: u64 = (bounds.top as u64) + index / width;
+            transition x < 960 && y < 540 {
+                true -> {
+                    let dx: i32 = panel.x + (x as i32);
+                    let dy: i32 = panel.y + (y as i32);
+                    let source: u64 = (image.offset as u64) + y * (image.width as u64) + x;
+                    match dx >= 0 && dx < 960 && dy >= 0 && dy < 540 && source < pool.length {
+                        true -> {
+                            let dest: u64 = (dy as u64) * 960 + (dx as u64);
+                            match dest < pixels.length {
+                                true -> {
+                                    pixels[dest] = |renderer|::blend(pool[source], pixels[dest], alpha);
+                                },
+                                false -> {}
+                            };
+                        },
+                        false -> {}
+                    };
+                    transition {
+                        _ -> paint(bounds, panel, image, pixels, pool, alpha, index + 1)
+                    }
+                },
+                false -> {}
+            }
+        },
+        false -> {}
+    }
+}
