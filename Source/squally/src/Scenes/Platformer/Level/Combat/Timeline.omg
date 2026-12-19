@@ -2,6 +2,8 @@ use src/Scenes/Platformer/Components/Entities/Enemies/Combat/LambdaCrypts/Reanim
 use src/Scenes/Platformer/Components/Entities/Enemies/Combat/LambdaCrypts/ZombieElricCombatBehavior.omg as zombie_elric;
 use src/Scenes/Platformer/Level/Combat/Attacks/Buffs/ThickHide/ThickHide.omg as thick_hide;
 use src/Scenes/Platformer/Level/Combat/Attacks/Abilities/TrainingHeal/TrainingHeal.omg as training_heal;
+use src/Scenes/Platformer/Components/Entities/Enemies/Combat/EndianForest/OrcGruntCombatBehavior.omg as grunt;
+use src/Scenes/Platformer/Level/Combat/Buffs/Defend/Defend.omg as defend;
 use src/Scenes/Platformer/Components/Entities/Enemies/Combat/LambdaCrypts/ZombieCombatBehavior.omg as zombie;
 use src/Scenes/Platformer/Level/Combat/Attacks/Debuffs/ZombieGrasp/ZombieGrasp.omg as zombie_grasp;
 use src/Scenes/Platformer/Components/Entities/Enemies/Combat/LambdaCrypts/UndeadCombatBehavior.omg as undead;
@@ -81,8 +83,8 @@ const BROKEN_BLADE: u64 = 12;
 use src/Scenes/Platformer/Inventory/Items/Consumables/ThrowPotion.omg as potion;
 public const AXE_SWING: u64 = 18;
 public const AXE_CLEAVE: u64 = 19;
-const THROW_HEALTH: u64 = 16;
-const THROW_MANA: u64 = 17;
+public const THROW_HEALTH: u64 = 16;
+public const THROW_MANA: u64 = 17;
 const NO_TARGET: u64 = 5;
 const SHARPENED_BLADE: u64 = 14;
 const FIRST_LION: u64 = 2;
@@ -94,7 +96,8 @@ const GORGON: u64 = 2;
 const FIRST_BOMBER: u64 = 3;
 const SECOND_BOMBER: u64 = 4;
 const CAST_STONE_SKIN_HASTE: u64 = 12;
-const SLASH: u64 = 13;
+public const SLASH: u64 = 13;
+public const DEFEND: u64 = 20;
 const DROP_TIME_BOMB: u64 = 14;
 const THROW_FLAMING_WEAPON: u64 = 15;
 const WEAVE_DELAY: f32 = 0.25;
@@ -181,6 +184,8 @@ public data Entry [copy] {
 public data Timeline {
     player_first: bool;
     training_dummy: bool;
+    orc_grunt: bool;
+    guard: |defend|::Guard;
     training_heal: |training_heal|::Buff;
     heal_applied: bool;
     equipment: |equipment|::Loadout;
@@ -303,6 +308,20 @@ public machine start(
     t.limits[2] = |stats|::king_grogg();
     t.limits[3] = |stats|::goblin_shaman();
     t.limits[4] = |stats|::goblin_shaman();
+}
+
+public machine start_orc_grunt(
+    t: @mutable Timeline,
+    rank: u16,
+    first_strike: bool
+) {
+    initialize(t, rank, first_strike);
+    t.orc_grunt = true;
+    t.limits[2] = |stats|::orc_grunt();
+    t.entries[2] = match first_strike {
+        true -> entry(0.575, |grunt|::SPEED + 0.025),
+        false -> entry(0.725, |grunt|::SPEED + 0.05)
+    };
 }
 
 public machine start_training_dummy(
@@ -750,6 +769,8 @@ machine initialize(
     mutable empty_buffs: [|inversion|::Buff; 5];
     t.player_first = first_strike;
     t.training_dummy = false;
+    t.orc_grunt = false;
+    t.guard.resets_left = 0;
     t.heal_applied = false;
     mutable empty_heal: |training_heal|::Buff;
     t.training_heal = empty_heal;
@@ -1496,6 +1517,32 @@ machine enemy(
     let choice: |tongues|::Choice = |tongues|::choose(mp, t.entries[target].curse);
     let n: u16 = (roll(t) % 2) as u16;
     transition {
+        t.orc_grunt -> {
+            let action: |grunt|::Choice = |grunt|::choose(v[i].health, t.limits[i].health, t.spent_flask[i], pick);
+            transition {
+                _ ->
+                    Cast {
+                        target: match action.flask {
+                            true -> i,
+                            false -> target
+                        },
+                        clip: match action.flask {
+                            true -> 1,
+                            false -> 2
+                        },
+                        label: match action.flask {
+                            true -> THROW_FLASK,
+                            false -> SLASH
+                        },
+                        cost: 0,
+                        damage: action.damage,
+                        curse: false,
+                        launch: action.launch,
+                        impact: action.impact,
+                        recover: action.recover
+                    }
+            }
+        },
         t.training_dummy ->
             Cast {
                 target: i,
@@ -2026,6 +2073,28 @@ public machine throw_potion(
     }
 }
 
+// TimelineEntry::stageCast performs a defensive cast immediately at the choice marker.
+public machine defend_self(
+    t: @mutable Timeline
+) {
+    transition t.choosing && t.actor == 0 && !t.casting {
+        true -> {
+            mutable action: Cast;
+            action.label = DEFEND;
+            action.clip = |defend|::CAST_CLIP;
+            action.impact = 0.4;
+            action.recover = 1.4;
+            t.entries[0].action = action;
+            t.entries[0].staged = true;
+            t.choosing = false;
+            t.casting = true;
+            t.hit = false;
+            t.elapsed = -1.0;
+        },
+        false -> {}
+    }
+}
+
 public machine input(
     t: @mutable Timeline,
     v: @[|stats|::Vitals; 5],
@@ -2207,6 +2276,12 @@ machine ready(
                 _ -> ready(t, v, i + 1)
             }
         },
+        i == 0 && t.entries[0].progress >= 1.0 && t.entries[0].action.label == DEFEND -> {
+            reset_player(t);
+            transition {
+                _ -> ready(t, v, i + 1)
+            }
+        },
         i < 5 && t.entries[i].progress >= 1.0 -> {
             let target: u64 = t.entries[i].action.target;
             t.entries[i].action.target = match {
@@ -2240,6 +2315,15 @@ machine ready(
     }
 }
 
+machine reset_player(
+    t: @mutable Timeline
+) {
+    t.entries[0].progress = 0.0;
+    t.entries[0].staged = false;
+    t.entries[0].bonus = 0.0;
+    |defend|::reset(@mutable t.guard);
+}
+
 machine interrupt(
     t: @mutable Timeline,
     j: u64,
@@ -2250,6 +2334,7 @@ machine interrupt(
     let e: Entry = t.entries[j];
     t.entries[j].progress = match {
         health == 0 -> 0.0,
+        j == 0 && e.staged && e.action.label == DEFEND -> e.progress * 0.25,
         e.staged -> e.progress * 0.5,
         _ -> e.progress
     };
@@ -2272,6 +2357,13 @@ machine apply(
     t.hit = true;
     transition {
         j >= 5 -> {},
+        t.actor == 0 && a.label == DEFEND -> {
+            t.guard = |defend|::cast();
+        },
+        t.orc_grunt && t.actor == 2 && a.label == THROW_FLASK -> {
+            t.spent_flask[2] = true;
+            t.healing[2] = |increment|::start();
+        },
         t.training_dummy && t.actor == 2 && a.label == CAST_TRAINING_HEAL -> {
             t.training_heal = |training_heal|::start();
             t.heal_applied = true;
@@ -2420,7 +2512,7 @@ machine apply(
             // TimelineEntry applies stat modifiers before combat buffs.
             // Armor belongs to the recipient, never the attacker.
             let base_damage: u16 = match j == 0 {
-                true -> |equipment|::mitigate(t.equipment, a.damage),
+                true -> |defend|::block(@mutable t.guard, |equipment|::mitigate(t.equipment, a.damage)),
                 false -> a.damage
             };
             let damage: u16 = match {
@@ -2565,9 +2657,15 @@ machine resolve(
                 false -> {}
             };
             t.casting = false;
-            t.entries[i].progress = 0.0;
-            t.entries[i].staged = false;
-            t.entries[i].bonus = 0.0;
+            match {
+                i == 0 && a.label == DEFEND -> {},
+                i == 0 -> reset_player(t),
+                _ -> {
+                    t.entries[i].progress = 0.0;
+                    t.entries[i].staged = false;
+                    t.entries[i].bonus = 0.0;
+                }
+            };
             t.won = v[2].health == 0 && v[3].health == 0 && v[4].health == 0;
             t.lost = v[0].health == 0 && v[1].health == 0;
         },
@@ -2833,6 +2931,11 @@ public machine tick(
         _ -> {
             move (t, v, dt, 0);
             match {
+                t.orc_grunt -> {
+                    let pulses: u8 = |increment|::tick(@mutable t.healing[2], t.entries[2].progress, dt);
+                    v[2].health = |increment|::apply(t.healing[2], v[2].health, t.limits[2].health, pulses);
+                    t.won = v[2].health == 0;
+                },
                 t.training_dummy -> advance_training_heal(t, v, dt),
                 t.desert -> advance_desert(t, v, dt),
                 t.gorgon -> advance_effects(t, v, dt),

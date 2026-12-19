@@ -165,7 +165,6 @@ use src/Scenes/Platformer/Quests/LambdaCrypts/ElricsDemise/ElricsPlea.omg as ple
 use src/Scenes/Platformer/Quests/LambdaCrypts/ElricsDemise/DefeatElric.omg as defeat_elric;
 use src/Resources/TyraciusResources.omg as tyracius_resources;
 use src/Resources/OutsideThroneRoomResources.omg as throne_resources;
-use src/Scenes/Platformer/Components/Entities/Squally/Visual/SquallyItemDiscoveryBehavior.omg as discovery;
 use src/Resources/EnterCryptsResources.omg as crypt_resources;
 use src/Resources/ItemDiscoveryResources.omg as discovery_art;
 use src/Resources/ZanaResources.omg as zana_resources;
@@ -236,7 +235,7 @@ use src/Scenes/Platformer/Level/Huds/Components/QuickPotion.omg as quick;
 use src/training.omg;
 use src/Scenes/Platformer/Level/Huds/CombatHud.omg as combat_hud;
 use src/Scenes/Platformer/Level/Combat/TimelineBar.omg as timeline_bar;
-use src/Scenes/Platformer/Components/Entities/Enemies/Combat/EndianForest/TrainingDummyCombatBehavior.omg as dummy;
+use src/Scenes/Platformer/Level/Combat/EndianForestCombat.omg as forest_combat;
 use src/Scenes/Platformer/Components/Combat/Tutorials/TrainingHealTutorialBehavior.omg as heal_tutorial;
 use src/Scenes/Platformer/Level/Combat/Menus/ChoicesMenu/ChoicesMenu.omg as choices;
 use src/welcome.omg;
@@ -360,7 +359,7 @@ data Game {
     choices_art: |choices|::Art;
     battle_stats: |combat_hud|::Art;
     bar: |timeline_bar|::Art;
-    training_dummy: |dummy|::State;
+    opening_combat: |forest_combat|::State;
     forest_fields: |map_loader|::ForestFields;
     zombie_elric_battle: |battlefield|::Scene;
     reanimated_pigs_battle: |battlefield|::Scene;
@@ -907,7 +906,7 @@ machine launch(
                     !|combat_hud|::load(@mutable game.resources.canvas, @mutable game.battle_stats, @mutable game.sprites, @mutable game.pool[..]) -> 802,
                     !|timeline_bar|::load(@mutable game.bar, @mutable game.resources.canvas, @mutable game.sprites, @mutable game.pool[..]) -> 803,
                     !|choices|::load(@mutable game.resources, @mutable game.choices_art, @mutable game.sprites, @mutable game.pool[..]) -> 800,
-                    !|heal_tutorial|::load(@mutable game.training_dummy.tutorial, @mutable game.resources.canvas, @mutable game.sprites, @mutable game.pool[..], @game.scrappy_rig, @game.rigs[|actor_rigs|::SQUALLY]) ->
+                    !|heal_tutorial|::load(@mutable game.opening_combat.tutorial, @mutable game.resources.canvas, @mutable game.sprites, @mutable game.pool[..], @game.scrappy_rig, @game.rigs[|actor_rigs|::SQUALLY]) ->
                         801,
                     _ -> 0
                 }
@@ -2127,34 +2126,36 @@ machine launch(
                 blocks? finish(game, 0),
             event && |gui|::windows_message_window(@game.message) != game.window -> blocks? pump(game),
             event && kind == 256 && key == 27 && (game.message.words[3] & 1073741824) != 0 -> blocks? pump(game),
-            event && game.playing && game.zones[zone_index(game.zone)].formation.training_heal_tutorial && game.zones[zone_index(game.zone)].battle.active && kind >= 512 && kind <= 514 -> {
+            event && game.playing && !game.potion.open && |combat|::opening_encounter(@game.zones[zone_index(game.zone)].formation) && game.zones[zone_index(game.zone)].battle.active && kind >= 512 && kind <= 514 -> {
                 let current: u64 = zone_index(game.zone);
                 let x: u64 = game.message.words[3] & 65535;
                 let y: u64 = (game.message.words[3] / 65536) & 65535;
                 match x < 960 && y < 540 && |combat|::visible(@game.zones[current].formation) {
                     true -> {
                         let hit: u8 = |choices|::hit(
-                            game.training_dummy.menu,
-                            game.training_dummy.selected,
+                            game.opening_combat.menu,
+                            game.opening_combat.selected,
                             @game.zones[current].formation,
                             @game.forest_stage.scene,
                             x as i32,
                             y as i32
                         );
-                        |dummy|::pointer(@mutable game.training_dummy, @mutable game.zones[current], hit, kind == 513, kind == 514);
+                        |forest_combat|::pointer(@mutable game.opening_combat, @mutable game.zones[current], hit, kind == 513, kind == 514);
                     },
-                    false -> |dummy|::pointer(@mutable game.training_dummy, @mutable game.zones[current], |choices|::NO_HIT, kind == 513, kind == 514)
+                    false -> |forest_combat|::pointer(@mutable game.opening_combat, @mutable game.zones[current], |choices|::NO_HIT, kind == 513, kind == 514)
                 };
+                open_combat_items(game);
                 transition {
                     _ -> blocks? pump(game)
                 }
             },
-            event && game.playing && game.zones[zone_index(game.zone)].formation.training_heal_tutorial && game.zones[zone_index(game.zone)].battle.active && (kind == 256 || kind == 257) -> {
+            event && game.playing && !game.potion.open && |combat|::opening_encounter(@game.zones[zone_index(game.zone)].formation) && game.zones[zone_index(game.zone)].battle.active && (kind == 256 || kind == 257) -> {
                 let current: u64 = zone_index(game.zone);
                 match kind == 256 && (game.message.words[3] & 1073741824) == 0 && |combat|::visible(@game.zones[current].formation) {
-                    true -> |dummy|::input(@mutable game.training_dummy, @mutable game.zones[current], key),
+                    true -> |forest_combat|::input(@mutable game.opening_combat, @mutable game.zones[current], key),
                     false -> {}
                 };
+                open_combat_items(game);
                 transition {
                     _ -> blocks? pump(game)
                 }
@@ -4367,6 +4368,12 @@ machine launch(
         let current: u64 = zone_index(game.zone);
         transition {
             game.playing && game.zones[current].battle.active && !game.zones[current].formation.engaged -> {
+                match game.zones[current].formation.increment_health_tutorial {
+                    true -> {
+                        game.zones[current].formation.defend_aura = game.zones[|sea|::ZONE_3_4].formation.defend_aura;
+                    },
+                    false -> {}
+                };
                 transition |forest_scene|::build(
                         @mutable game.forest_stage,
                         @game.zones[current].formation,
@@ -4376,8 +4383,11 @@ machine launch(
                     ) && |combat|::enter_forest(@mutable game.zones[current].formation) {
                     true -> {
                         |forest|::pause_for_dialogue(@mutable game.zones[current]);
-                        match game.zones[current].formation.training_heal_tutorial {
-                            true -> |dummy|::begin(@mutable game.training_dummy, @mutable game.zones[current]),
+                        match |combat|::opening_encounter(@game.zones[current].formation) {
+                            true -> {
+                                |forest_combat|::begin(@mutable game.opening_combat, @mutable game.zones[current]);
+                                refresh_combat_items(game, current);
+                            },
                             false -> {}
                         };
                         game.last_ms = Clock::milliseconds();
@@ -5281,11 +5291,11 @@ machine render_screen(
         game.playing && game.zones[zone_index(game.zone)].battle.active && |combat|::visible(@game.zones[zone_index(game.zone)].formation) -> {
             |renderer|::render(@mutable game.pixels[..], size, @game.forest_stage.scene.arena, @game.sprites, @game.pool[..], game.forest_stage.scene.lens);
             let current: u64 = zone_index(game.zone);
-            match game.zones[current].formation.training_heal_tutorial {
+            match |combat|::opening_encounter(@game.zones[current].formation) {
                 true -> {
                     let selected: u64 = match {
-                        game.training_dummy.menu == |choices|::TARGET -> 2,
-                        game.training_dummy.menu == |choices|::CLOSED -> 5,
+                        game.opening_combat.menu == |choices|::TARGET -> 2,
+                        game.opening_combat.menu == |choices|::CLOSED -> 5,
                         _ -> 0
                     };
                     |combat_hud|::draw(
@@ -5294,6 +5304,7 @@ machine render_screen(
                         @game.zones[current].formation.timeline.limits,
                         game.zones[current].formation.timeline.rank,
                         selected,
+                        game.zones[current].formation.timeline.orc_grunt,
                         @mutable game.pixels[..],
                         @game.sprites,
                         @game.pool[..]
@@ -5308,16 +5319,20 @@ machine render_screen(
                     );
                     |choices|::draw_hover(
                         @game.choices_art,
-                        game.training_dummy.menu,
-                        game.training_dummy.selected,
-                        game.training_dummy.hover,
+                        game.opening_combat.menu,
+                        game.opening_combat.selected,
+                        game.opening_combat.hover,
                         @game.zones[current].formation,
                         @game.forest_stage.scene,
                         @mutable game.pixels[..],
                         @game.sprites,
                         @game.pool[..]
                     );
-                    |heal_tutorial|::draw(@mutable game.training_dummy.tutorial, @mutable game.pixels[..], @game.sprites, @game.pool[..]);
+                    match game.potion.open {
+                        true -> potion_hud(game),
+                        false -> {}
+                    };
+                    |heal_tutorial|::draw(@mutable game.opening_combat.tutorial, @mutable game.pixels[..], @game.sprites, @game.pool[..]);
                     let typed: u64 = game.zones[current].battle.typed;
                     match game.zones[current].battle.open && typed < 5 {
                         true -> {
@@ -7438,11 +7453,11 @@ machine bind_actors(
         && game.zones[26].switch_link.plate.index > 0 && game.zones[26].corridor.logs.count == 6 && game.zones[26].gallery_count == 11 && game.zones[26].wind.count == 12
         && game.zones[26].torches.count == 17 && game.zones[25].resident_count == 3 && game.zones[22].coins.present == 1 && game.zones[21].life.stones[1].spawn_x > 0.0
         && game.zones[21].greeting.loaded == 2 && game.zones[21].waterline > 0.0 && game.zones[18].coins.present == 3 && game.zones[18].corridor.swings.count == 16
-        && game.zones[18].waterline > 0.0 && game.rigs[|actor_rigs|::SQUALLY].clip_count == |discovery|::DISCOVER_CLIP + 2 && game.zones[20].objects.count == 1
-        && |bridges|::ready(@game.zones[18].bridge) && |bridges|::ready(@game.zones[20].bridge) && game.zones[20].bridge.lever > 0 && game.zones[21].chest.metal
-        && game.zones[21].chest.loaded == 3 && game.zones[19].chest.loaded == 14 && game.zones[18].chest.loaded == 14 && game.zones[18].life.stones[1].spawn_x > 0.0
-        && game.zones[18].life.stones[2].spawn_x > 0.0 && game.zones[18].platform_count == 18 && game.zones[21].platform_count == 2 && game.zones[26].coins.present == 7
-        && game.zones[18].resident_count == 1 && game.zones[18].residents[0].rig.clip_count == 2 && game.zones[18].residents[0].patrol.radius > 0.0
+        && game.zones[18].waterline > 0.0 && game.rigs[|actor_rigs|::SQUALLY].clip_count == |motion|::clip_count(|motion|::AnimationProfile::Squally)
+        && game.zones[20].objects.count == 1 && |bridges|::ready(@game.zones[18].bridge) && |bridges|::ready(@game.zones[20].bridge) && game.zones[20].bridge.lever > 0
+        && game.zones[21].chest.metal && game.zones[21].chest.loaded == 3 && game.zones[19].chest.loaded == 14 && game.zones[18].chest.loaded == 14
+        && game.zones[18].life.stones[1].spawn_x > 0.0 && game.zones[18].life.stones[2].spawn_x > 0.0 && game.zones[18].platform_count == 18 && game.zones[21].platform_count == 2
+        && game.zones[26].coins.present == 7 && game.zones[18].resident_count == 1 && game.zones[18].residents[0].rig.clip_count == 2 && game.zones[18].residents[0].patrol.radius > 0.0
         && game.zones[13].greeting.loaded == 6 && game.zones[16].greeting.loaded == 4 && game.zones[38].after_fight.count == 5 && game.zones[11].wind.panels.loaded == 11
         && game.zones[13].wind.count == 4 && game.zones[13].resident_count == 1 && |arrival|::ready(@game.zones[11].arrival) && game.zones[12].greeting.loaded == 2
         && game.zones[32].shrine_gate.loaded == 4 && game.zones[32].greeting.loaded == 2 && game.zones[5].reward_panels[0].index != 0 && game.zones[5].reward_panels[1].index != 0
@@ -8376,14 +8391,21 @@ machine forest_battle_frame(
             match game.zones[zone].formation.training_heal_tutorial {
                 true ->
                     |heal_tutorial|::tick(
-                        @mutable game.training_dummy.tutorial,
+                        @mutable game.opening_combat.tutorial,
                         @game.scrappy_rig,
                         @game.rigs[|actor_rigs|::SQUALLY],
                         |floats|::F32::from_u64(budget)
                     ),
                 false -> {}
             };
-            advance_forest_battle(@mutable game.zones[zone], @mutable game.training_dummy, budget);
+            advance_forest_battle(@mutable game.zones[zone], @mutable game.opening_combat, budget);
+            match game.zones[zone].formation.increment_health_tutorial && game.zones[zone].formation.timeline.potion_spent {
+                true -> {
+                    settle_potion(game, zone);
+                    refresh_combat_items(game, zone);
+                },
+                false -> {}
+            };
             transition game.zones[zone].battle.active {
                 true -> animate_forest_battle(game, zone, |floats|::F32::from_u64(budget)),
                 false -> {
@@ -8417,7 +8439,7 @@ machine animate_forest_battle(
 
 machine advance_forest_battle(
     level: @mutable |forest|::Level,
-    dummy_state: @mutable |dummy|::State,
+    opening_state: @mutable |forest_combat|::State,
     remaining: u64
 )
     terminates?
@@ -8427,12 +8449,12 @@ machine advance_forest_battle(
         false -> remaining
     };
     let seconds: f32 = |floats|::F32::from_u64(dt) * 0.001;
-    match level.formation.training_heal_tutorial {
-        true -> |dummy|::tick(dummy_state, level, seconds),
+    match |combat|::opening_encounter(@level.formation) {
+        true -> |forest_combat|::tick(opening_state, level, seconds),
         false -> |forest|::tick_combat(level, seconds)
     };
     transition {
-        remaining > 16 && level.battle.active -> advance_forest_battle(level, dummy_state, remaining - 16),
+        remaining > 16 && level.battle.active -> advance_forest_battle(level, opening_state, remaining - 16),
         _ -> {}
     }
 }
@@ -9262,7 +9284,8 @@ machine potion_available(
 ) -> bool {
     let zone: u64 = zone_index(game.zone);
     choosing_item(@game.zones[zone]) || !game.zones[zone_index(game.zone)].table.active && ((game.potion.unlocked && free(@game.zones[zone]))
-        || (|combat|::visible(@game.zones[zone].formation) && !game.zones[zone].formation.no_items && game.zones[zone].life.health > 0 && |training|::can_throw(@game.zones[zone].battle)))
+        || (|combat|::visible(@game.zones[zone].formation) && !|combat|::opening_encounter(@game.zones[zone].formation) && game.zones[zone].life.health > 0
+        && |training|::can_throw(@game.zones[zone].battle)))
 }
 
 machine free(
@@ -9472,6 +9495,28 @@ machine set_stock(
     game.zones[|sea|::ZONE_1_0].ruins_chests.back.loot = after.ruins_back_chest;
 }
 
+machine refresh_combat_items(
+    game: @mutable Game,
+    zone: u64
+)
+    requires zone < |zones|::ZONE_COUNT
+{
+    let bag: |quick|::Stock = stock(game);
+    game.zones[zone].formation.items_available = |quick|::count(bag, false) > 0 || |quick|::count(bag, true) > 0;
+}
+
+machine open_combat_items(
+    game: @mutable Game
+) {
+    transition game.opening_combat.request_items {
+        true -> {
+            game.opening_combat.request_items = false;
+            potion_event(game, 256, 80, 0);
+        },
+        false -> {}
+    }
+}
+
 machine settle_potion(
     game: @mutable Game,
     zone: u64
@@ -9547,6 +9592,12 @@ machine potion_event(
                         |quick|::count(before, mana)
                     );
                     game.potion.open = !staged;
+                    match staged && game.zones[zone].formation.increment_health_tutorial {
+                        true -> {
+                            game.opening_combat.menu = |choices|::CLOSED;
+                        },
+                        false -> {}
+                    };
                 },
                 false -> {
                     |forest_scene|::begin_potion(@mutable game.forest_stage, @mutable game.zones[zone].battle, mana, bottle);
