@@ -1,0 +1,199 @@
+use src/Resources/tmx.omg;
+use src/Resources/xml.omg;
+use src/Scenes/Platformer/Level/Combat/CombatMap.omg as combat;
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {omega}/language/core/float/float_operations.omg as floats;
+
+public const INTRO: u64 = 0;
+public const BLUE_GRASS: u64 = 1;
+public const TEMPLE: u64 = 2;
+public const DARK_GRASS: u64 = 3;
+public const PRISON: u64 = 4;
+public const COUNT: u64 = 5;
+
+// CombatSpawn.cpp gives actors draw priority over terrain at the same depth.
+const Z_SORT_OFFSET: f32 = 1.0;
+
+public data Party {
+    field: u64;
+    leader: u16;
+    ally: u16;
+}
+
+// Only scenery and the authored layout are shared. The party, combat state
+// and sprite playback belong to the encounter that entered the arena.
+public data Layout {
+    focus: |nodes|::Vec3;
+    zoom: f32;
+    cameras: [|nodes|::Vec3; 5];
+    camera_count: u64;
+    layers: [|combat|::Scenery; 64];
+    loaded: u64;
+    points: [|combat|::Spawn; 5];
+}
+
+public machine path(
+    field: u64
+) -> @[u8] {
+    match {
+        field == INTRO -> "../../Public/Platformer/Maps/EndianForest/Combat_Intro.tmx",
+        field == BLUE_GRASS -> "../../Public/Platformer/Maps/EndianForest/Combat_BlueGrass.tmx",
+        field == TEMPLE -> "../../Public/Platformer/Maps/EndianForest/Combat_Temple.tmx",
+        field == DARK_GRASS -> "../../Public/Platformer/Maps/EndianForest/Combat_DarkGrass.tmx",
+        field == PRISON -> "../../Public/Platformer/Maps/EndianForest/Combat_Prison.tmx",
+        _ -> ""
+    }
+}
+
+machine field_for(
+    map: @|tmx|::Map,
+    enemy: |tmx|::Object
+) -> u64
+    terminates?
+{
+    match {
+        |tmx|::has(map, enemy, "battle-map", "EndianForest/Combat_Intro") -> INTRO,
+        |tmx|::has(map, enemy, "battle-map", "EndianForest/Combat_BlueGrass") -> BLUE_GRASS,
+        |tmx|::has(map, enemy, "battle-map", "EndianForest/Combat_Temple") -> TEMPLE,
+        |tmx|::has(map, enemy, "battle-map", "EndianForest/Combat_DarkGrass") -> DARK_GRASS,
+        |tmx|::has(map, enemy, "battle-map", "EndianForest/Combat_Prison") -> PRISON,
+        _ -> COUNT
+    }
+}
+
+public machine party(
+    map: @|tmx|::Map,
+    group: @[u8],
+    out: @mutable Party,
+    index: u64
+) -> bool
+    terminates?
+{
+    transition {
+        index > map.count -> out.leader > 0 && (group.length == 0 || out.ally > 0),
+        index < map.objects.length -> {
+            let object: |tmx|::Object = map.objects[index];
+            transition |tmx|::typed(map, object, "entity") && (group.length == 0 || |tmx|::has(map, object, "battle-tag", group)) && object.id > 0
+                    && object.id <= 65535 {
+                true -> {
+                    let field: u64 = field_for(map, object);
+                    transition {
+                        field < COUNT && out.leader == 0 -> {
+                            out.field = field;
+                            out.leader = object.id as u16;
+                            transition {
+                                _ -> party(map, group, out, index + 1)
+                            }
+                        },
+                        group.length > 0 && out.ally == 0 && |tmx|::contains (map, object, "components", "ally") -> {
+                            out.ally = object.id as u16;
+                            transition {
+                                _ -> party(map, group, out, index + 1)
+                            }
+                        },
+                        _ -> party(map, group, out, index + 1)
+                    }
+                },
+                false -> party(map, group, out, index + 1)
+            }
+        },
+        _ -> false
+    }
+}
+
+public machine spawns(
+    map: @|tmx|::Map,
+    layout: @mutable Layout,
+    index: u64
+) -> bool
+    terminates?
+{
+    transition {
+        index > map.count -> layout.points[0].bound && layout.points[1].bound && layout.points[2].bound,
+        index < map.objects.length && !|tmx|::named(map, map.objects[index], "combat-spawn") -> spawns(map, layout, index + 1),
+        index < map.objects.length -> {
+            let marker: |tmx|::Object = map.objects[index];
+            let enemy: bool = |tmx|::has(map, marker, "spawn-type", "enemy");
+            let slot: u64 = match {
+                !enemy && !|tmx|::has(map, marker, "spawn-type", "player") -> 5,
+                |tmx|::has(map, marker, "spawn-order", "0") ->
+                    match enemy {
+                        true -> 2,
+                        false -> 0
+                    },
+                |tmx|::has(map, marker, "spawn-order", "1") ->
+                    match enemy {
+                        true -> 3,
+                        false -> 1
+                    },
+                enemy && |tmx|::has(map, marker, "spawn-order", "2") -> 4,
+                _ -> 5
+            };
+            let x: f64 = |tmx|::center(marker);
+            let y: f64 = map.height - marker.y - marker.height;
+            let depth: f64 = marker.z + |xml|::value(@map.bytes[..], |tmx|::prop(map, marker, "depth"), 0.0);
+            transition slot < 5 && !layout.points[slot].bound && x >= 0.0 && x <= map.width && y >= 0.0 && y <= map.height {
+                true -> {
+                    layout.points[slot] = |combat|::Spawn {
+                        bound: true,
+                        source: 0,
+                        x: |floats|::F32::from_f64(x),
+                        floor: |floats|::F32::from_f64(y),
+                        depth: |floats|::F32::from_f64(depth)
+                    };
+                    transition {
+                        _ -> spawns(map, layout, index + 1)
+                    }
+                },
+                false -> false
+            }
+        },
+        _ -> false
+    }
+}
+
+machine bind(
+    formation: @mutable |combat|::Formation,
+    slot: u64,
+    point: |combat|::Spawn,
+    source: u16
+) -> bool {
+    point.bound && |combat|::bind(formation, slot, source, point.x, point.floor, point.depth + Z_SORT_OFFSET)
+}
+
+public machine place(
+    formation: @mutable |combat|::Formation,
+    layout: @Layout,
+    team: @Party
+) -> bool {
+    formation.endian_forest = true;
+    transition {
+        _ ->
+            bind(formation, 0, layout.points[0], 0) && bind(formation, 1, layout.points[1], 0) && bind(formation, 2, layout.points[2], team.leader)
+                && (team.ally == 0 || bind(formation, 3, layout.points[3], team.ally))
+    }
+}
+
+public machine capture(
+    layout: @mutable Layout,
+    formation: @|combat|::Formation
+) {
+    layout.focus = formation.focus;
+    layout.zoom = formation.zoom;
+    layout.cameras = formation.cameras;
+    layout.camera_count = formation.camera_count;
+    layout.layers = formation.layers;
+    layout.loaded = formation.loaded;
+}
+
+public machine restore(
+    formation: @mutable |combat|::Formation,
+    layout: @Layout
+) {
+    formation.focus = layout.focus;
+    formation.zoom = layout.zoom;
+    formation.cameras = layout.cameras;
+    formation.camera_count = layout.camera_count;
+    formation.layers = layout.layers;
+    formation.loaded = layout.loaded;
+}

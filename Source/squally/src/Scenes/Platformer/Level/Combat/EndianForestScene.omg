@@ -1,0 +1,334 @@
+use src/Scenes/Platformer/Level/Combat/CombatMap.omg as combat;
+use src/Scenes/Platformer/Level/Combat/CombatScene.omg as battlefield;
+use src/Scenes/Platformer/Inventory/Items/Consumables/ThrowPotion.omg as potion;
+use src/Objects/Platformer/Combat/Projectiles/ShadowBolt/ShadowBolt.omg as shadow_bolt;
+use src/Objects/Platformer/Interactables/Lights/Torch.omg as torch;
+use src/Resources/ActorRigs.omg as rigs;
+use src/training.omg;
+use src/prison.omg;
+use {squally_engine}/src/animation.omg;
+use {squally_engine}/src/rendering/sprites.omg;
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+
+// The battle owns turn state. Playback, effect handles and positions belong
+// to this arena, including during the transition back to the platformer map.
+public data Stage {
+    scene: |battlefield|::Scene;
+    presentation: |training|::Battle;
+}
+
+machine leader(
+    battle: @|training|::Battle
+) -> u64 {
+    match {
+        battle.bombers -> |rigs|::ORC_BOMBER,
+        battle.swordsmen -> |rigs|::ORC_SWORDSMAN,
+        battle.sentries -> |rigs|::GOBLIN_GRUNT_BOAR,
+        battle.shamans -> |rigs|::GOBLIN_SHAMAN,
+        battle.goblins -> |rigs|::GOBLIN_WARRIOR_PIG,
+        battle.warrior -> |rigs|::ORC_WARRIOR,
+        battle.party -> |rigs|::OGRE,
+        battle.troll -> |rigs|::TROLL,
+        battle.orc -> |rigs|::ORC_GRUNT,
+        _ -> |rigs|::TRAINING_DUMMY
+    }
+}
+
+machine ally(
+    battle: @|training|::Battle
+) -> u64 {
+    match {
+        battle.sentries -> |rigs|::ORC_WARRIOR,
+        battle.warrior || battle.waterfall -> |rigs|::TROLL,
+        battle.bombers || battle.swordsmen || battle.shamans || battle.goblins -> leader(battle),
+        _ -> |rigs|::ORC_GRUNT
+    }
+}
+
+machine place(
+    arena: @mutable |nodes|::NodeArena,
+    handle: |nodes|::NodeHandle,
+    point: |combat|::Spawn
+) {
+    let index: u64 = handle.index;
+    transition index > 0 && index < arena.nodes.length && |nodes|::valid(arena, handle) {
+        true -> {
+            arena.nodes[index].position = |nodes|::Vec3 { x: point.x * 0.5, y: point.floor * 0.5, z: point.depth * 0.5 };
+        },
+        false -> {}
+    }
+}
+
+public machine build(
+    stage: @mutable Stage,
+    formation: @|combat|::Formation,
+    battle: @|training|::Battle,
+    lights: @|torch|::Lights,
+    actors: @[|animation|::Rig; |rigs|::COUNT]
+) -> bool
+    terminates?
+{
+    let first: u64 = leader(battle);
+    let second: u64 = ally(battle);
+    let expected: u64 = match battle.party {
+        true -> 4,
+        false -> 3
+    };
+    mutable fresh: |training|::Battle;
+    mutable flames: |torch|::Lights;
+    mutable squally: |animation|::Playback;
+    mutable guano: |animation|::Playback;
+    stage.presentation = fresh;
+    stage.scene.lights = flames;
+    stage.scene.actors[0] = squally;
+    stage.scene.actors[1] = guano;
+    stage.presentation.party = battle.party;
+    stage.presentation.warrior = battle.warrior;
+    stage.presentation.waterfall = battle.waterfall;
+    stage.presentation.goblins = battle.goblins;
+    stage.presentation.shamans = battle.shamans;
+    stage.presentation.sentries = battle.sentries;
+    stage.presentation.bombers = battle.bombers;
+    stage.presentation.swordsmen = battle.swordsmen;
+    stage.presentation.troll = battle.troll;
+    stage.presentation.orc = battle.orc;
+    stage.presentation.shadow = battle.shadow;
+    stage.presentation.textures = battle.textures;
+    stage.presentation.x = formation.points[2].x;
+    stage.presentation.y = formation.points[2].floor;
+    stage.presentation.player_x = formation.points[0].x;
+    stage.presentation.player_y = formation.points[0].floor;
+    stage.presentation.facing_left = true;
+    transition first < actors.length && second < actors.length && |nodes|::reset(@mutable stage.scene.arena) && formation.count == expected && |battlefield|::bind_party(
+            @mutable stage.scene,
+            formation,
+            lights,
+            actors
+        ) && |training|::bind(@mutable stage.presentation, @mutable stage.scene.arena, @actors[first]) && (!battle.party || |training|::bind_ally(
+            @mutable stage.presentation,
+            @mutable stage.scene.arena,
+            @actors[second]
+        )) {
+        true -> {
+            place(@mutable stage.scene.arena, stage.presentation.root, formation.points[2]);
+            place(@mutable stage.scene.arena, stage.presentation.ally.root, formation.points[3]);
+            let shield: |nodes|::NodeHandle = match battle.waterfall {
+                true -> stage.presentation.ally_shield,
+                false -> stage.presentation.shield
+            };
+            match battle.waterfall || battle.warrior {
+                true -> offset(@mutable stage.scene.arena, shield, 0.0, formation.points[3].floor - formation.points[2].floor, formation.points[3].depth),
+                false -> {}
+            };
+            |battlefield|::sort(@mutable stage.scene.arena, 1);
+            transition {
+                _ -> true
+            }
+        },
+        false -> false
+    }
+}
+
+public machine begin_potion(
+    stage: @mutable Stage,
+    battle: @mutable |training|::Battle,
+    mana: bool,
+    bottle: |sprites|::SpriteHandle
+) {
+    stage.presentation.item.remaining = battle.item.remaining;
+    |potion|::begin(@mutable stage.presentation.item, mana, bottle, @mutable stage.scene.arena);
+    battle.item.remaining = stage.presentation.item.remaining;
+    battle.item.mana = stage.presentation.item.mana;
+    battle.item.impact = stage.presentation.item.impact;
+}
+
+machine sync(
+    view: @mutable |training|::Battle,
+    battle: @|training|::Battle,
+    formation: @|combat|::Formation
+)
+    terminates?
+{
+    view.active = true;
+    view.hp = battle.hp;
+    view.ally.hp = battle.ally.hp;
+    view.ally.attacking = battle.ally.attacking;
+    view.ally.selected = battle.ally.selected;
+    view.ally_cast = battle.ally_cast;
+    view.counter = battle.counter;
+    view.timer = battle.timer;
+    view.cast = battle.cast;
+    view.axe = battle.axe;
+    view.buff_time = battle.buff_time;
+    view.fortitude = battle.fortitude;
+    view.casting_haste = battle.casting_haste;
+    view.exposed = battle.exposed;
+    view.weakened = battle.weakened;
+    view.pulses = battle.pulses;
+    view.reversed = battle.reversed;
+    view.island.fire = battle.island.fire;
+    view.island.player.seconds = battle.island.player.seconds;
+    view.island.helper.seconds = battle.island.helper.seconds;
+    view.item.remaining = battle.item.remaining;
+    view.impact = battle.impact;
+    view.bolt = battle.bolt;
+    // Project the same shot into the combat map, keeping the simulation's
+    // time of contact even though the two actors are farther apart here.
+    transition battle.flight.launched && battle.flight.contact > 0.0 {
+        true -> {
+            let owner: |combat|::Spawn = match battle.ally_cast {
+                true -> formation.points[3],
+                false -> formation.points[2]
+            };
+            view.flight = |shadow_bolt|::launch(owner.x, owner.floor, true, view.player_x, view.player_y);
+            view.flight.elapsed = battle.flight.elapsed * view.flight.contact / battle.flight.contact;
+        },
+        false -> {
+            view.flight.launched = false;
+        }
+    }
+}
+
+// Training's platformer poses assume a horizontal pair. Shift the effect
+// anchors to the ally's authored platform, preserving animation offsets.
+machine offset(
+    arena: @mutable |nodes|::NodeArena,
+    handle: |nodes|::NodeHandle,
+    dx: f32,
+    dy: f32,
+    depth: f32
+) {
+    let index: u64 = handle.index;
+    transition index > 0 && index < arena.nodes.length && |nodes|::valid(arena, handle) {
+        true -> {
+            arena.nodes[index].position.x = arena.nodes[index].position.x + dx * 0.5;
+            arena.nodes[index].position.y = arena.nodes[index].position.y + dy * 0.5;
+            arena.nodes[index].position.z = depth * 0.5;
+        },
+        false -> {}
+    }
+}
+
+machine ally_effects(
+    view: @mutable |training|::Battle,
+    arena: @mutable |nodes|::NodeArena,
+    point: |combat|::Spawn
+) {
+    let selected: bool = view.ally.selected;
+    view.ally.selected = true;
+    let dx: f32 = point.x - |training|::target (view);
+    view.ally.selected = selected;
+    let dy: f32 = point.floor - view.y;
+    offset(arena, view.ally.root, dx, 0.0, point.depth);
+    match view.waterfall || view.warrior {
+        true -> {
+            let shield: |nodes|::NodeHandle = match view.waterfall {
+                true -> view.ally_shield,
+                false -> view.shield
+            };
+            offset(arena, shield, dx, 0.0, point.depth);
+        },
+        false -> {}
+    };
+    transition {
+        view.bombers || view.shamans -> {},
+        view.sentries && view.axe && view.counter <= 0.25 -> {
+            let progress: f32 = view.counter * 4.0;
+            offset(arena, view.effect, dx * progress, dy * progress, point.depth * progress);
+        },
+        view.goblins && !view.reversed && view.ally_cast -> offset(arena, view.effect, dx, dy, point.depth),
+        !view.goblins && selected && !view.axe -> offset(arena, view.effect, dx, dy, point.depth),
+        _ -> {}
+    }
+}
+
+machine heroes(
+    scene: @mutable |battlefield|::Scene,
+    formation: @|combat|::Formation,
+    battle: @|training|::Battle,
+    actors: @[|animation|::Rig; |rigs|::COUNT],
+    guano: bool,
+    ms: f32
+)
+    terminates?
+{
+    let origin: |combat|::Spawn = formation.points[0];
+    let target_point: |combat|::Spawn = match battle.party && battle.ally.selected {
+        true -> formation.points[3],
+        false -> formation.points[2]
+    };
+    let remaining: f32 = match battle.pound {
+        true -> battle.punch * 1.125,
+        false -> battle.punch
+    };
+    let reach: f32 = match remaining > 0.225 {
+        true -> (0.45 - remaining) * 4.0,
+        false -> remaining * 4.0
+    };
+    let first: u64 = scene.actors[0].span.first.index;
+    match first > 0 && first < scene.arena.nodes.length {
+        true -> {
+            let root: |nodes|::NodeHandle = scene.arena.nodes[first].parent;
+            place(@mutable scene.arena, root, origin);
+            offset(
+                @mutable scene.arena,
+                root,
+                (target_point.x - origin.x - 120.0) * reach,
+                (target_point.floor - origin.floor) * reach,
+                origin.depth + (target_point.depth - origin.depth) * reach
+            );
+        },
+        false -> {}
+    };
+    let clip: u64 = match {
+        battle.item.remaining > 1.0 -> 7,
+        battle.punch > 0.0 -> 6,
+        _ -> 0
+    };
+    let elapsed: f32 = match {
+        clip != 6 -> ms,
+        battle.pound -> ms * 2.25,
+        _ -> ms * 2.0
+    };
+    |animation|::play(@actors[|rigs|::SQUALLY], @mutable scene.arena, @mutable scene.actors[0], clip, elapsed, false);
+    transition guano {
+        true -> |animation|::play(@actors[|rigs|::GUANO], @mutable scene.arena, @mutable scene.actors[1], 0, ms, false),
+        false -> |prison|::fade(@mutable scene.arena, scene.actors[1].span.first.index, scene.actors[1].span.length, 0)
+    }
+}
+
+public machine animate(
+    stage: @mutable Stage,
+    formation: @|combat|::Formation,
+    battle: @|training|::Battle,
+    actors: @[|animation|::Rig; |rigs|::COUNT],
+    frames: @[|sprites|::SpriteHandle; 23],
+    guano: bool,
+    ms: f32
+)
+    terminates?
+{
+    let first: u64 = leader(battle);
+    let second: u64 = ally(battle);
+    let elapsed: f32 = match battle.open {
+        true -> 0.0,
+        false -> ms
+    };
+    transition first < actors.length && second < actors.length {
+        true -> {
+            sync(@mutable stage.presentation, battle, formation);
+            |torch|::tick(@mutable stage.scene.lights, @mutable stage.scene.arena, elapsed * 0.001);
+            heroes(@mutable stage.scene, formation, battle, actors, guano, elapsed);
+            |training|::animate(@mutable stage.presentation, @mutable stage.scene.arena, @actors[first], frames, elapsed);
+            transition battle.party {
+                true -> {
+                    |potion|::animate(@stage.presentation.item, @mutable stage.scene.arena, formation.points[0].x, formation.points[0].floor);
+                    |training|::animate_ally(@mutable stage.presentation, @mutable stage.scene.arena, @actors[second], elapsed);
+                    ally_effects(@mutable stage.presentation, @mutable stage.scene.arena, formation.points[3]);
+                },
+                false -> {}
+            }
+        },
+        false -> {}
+    }
+}
