@@ -14,10 +14,19 @@ public const COUNT: u64 = 5;
 // CombatSpawn.cpp gives actors draw priority over terrain at the same depth.
 const Z_SORT_OFFSET: f32 = 1.0;
 
+public data BattleBehavior {
+    player_first: bool;
+    enemy_first: bool;
+    no_items: bool;
+    no_defend: bool;
+}
+
 public data Party {
     field: u64;
     leader: u16;
     ally: u16;
+    leader_behavior: BattleBehavior;
+    ally_behavior: BattleBehavior;
 }
 
 // Only scenery and the authored layout are shared. The party, combat state
@@ -61,6 +70,55 @@ machine field_for(
     }
 }
 
+// StrUtils::splitOn treats commas and spaces as separate delimiters.
+machine read_behavior(
+    behavior: @mutable BattleBehavior,
+    bytes: @[u8],
+    start: u64,
+    end: u64
+)
+    terminates?
+{
+    let comma: u64 = |xml|::find(bytes, start, end, ",");
+    let stop: u64 = |xml|::find(bytes, start, comma, " ");
+    transition start <= stop && stop <= end && end <= bytes.length {
+        true -> {
+            let token: @[u8] = @bytes[start..stop];
+            match {
+                token == "player-first-strike" -> {
+                    behavior.player_first = true;
+                },
+                token == "enemy-first-strike" -> {
+                    behavior.enemy_first = true;
+                },
+                token == "no-items" -> {
+                    behavior.no_items = true;
+                },
+                token == "no-defend" -> {
+                    behavior.no_defend = true;
+                },
+                _ -> {}
+            };
+            transition {
+                stop < end -> read_behavior(behavior, bytes, stop + 1, end),
+                _ -> {}
+            }
+        },
+        false -> {}
+    }
+}
+
+machine behavior_for(
+    map: @|tmx|::Map,
+    enemy: |tmx|::Object,
+    behavior: @mutable BattleBehavior
+)
+    terminates?
+{
+    let value: |xml|::Span = |tmx|::prop(map, enemy, "battle-behavior");
+    read_behavior(behavior, @map.bytes[..], value.start, value.end);
+}
+
 public machine party(
     map: @|tmx|::Map,
     group: @[u8],
@@ -81,12 +139,14 @@ public machine party(
                         field < COUNT && out.leader == 0 -> {
                             out.field = field;
                             out.leader = object.id as u16;
+                            behavior_for(map, object, @mutable out.leader_behavior);
                             transition {
                                 _ -> party(map, group, out, index + 1)
                             }
                         },
                         group.length > 0 && out.ally == 0 && |tmx|::contains (map, object, "components", "ally") -> {
                             out.ally = object.id as u16;
+                            behavior_for(map, object, @mutable out.ally_behavior);
                             transition {
                                 _ -> party(map, group, out, index + 1)
                             }
@@ -161,12 +221,29 @@ machine bind(
     point.bound && |combat|::bind(formation, slot, source, point.x, point.floor, point.depth + Z_SORT_OFFSET)
 }
 
+// CombatMap checks enemy-first-strike before player-first-strike on each
+// enemy. The ally is processed after the leader, even if listed first in TMX.
+machine first_strike(
+    behavior: @BattleBehavior,
+    incoming: bool
+) -> bool {
+    match {
+        behavior.player_first -> true,
+        behavior.enemy_first -> false,
+        _ -> incoming
+    }
+}
+
 public machine place(
     formation: @mutable |combat|::Formation,
     layout: @Layout,
     team: @Party
 ) -> bool {
     formation.endian_forest = true;
+    let leader_first: bool = first_strike(@team.leader_behavior, formation.first_strike);
+    formation.first_strike = first_strike(@team.ally_behavior, leader_first);
+    formation.no_items = team.leader_behavior.no_items || team.ally_behavior.no_items;
+    formation.no_defend = team.leader_behavior.no_defend || team.ally_behavior.no_defend;
     transition {
         _ ->
             bind(formation, 0, layout.points[0], 0) && bind(formation, 1, layout.points[1], 0) && bind(formation, 2, layout.points[2], team.leader)

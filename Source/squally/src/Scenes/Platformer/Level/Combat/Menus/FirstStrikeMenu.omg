@@ -1,0 +1,142 @@
+use src/Resources/MapLoader.omg as loader;
+use src/Resources/drawing.omg;
+use src/Menus/Dialogue/PlatformerDialogueBox.omg as labels;
+use {squally_engine}/src/rendering/renderer.omg;
+use {squally_engine}/src/rendering/sprites.omg;
+use {omega}/language/core/authority/filesystem_authority.omg as fs;
+use {omega}/language/core/authority/presentation_authority.omg as presentation;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/math/math.omg;
+use {omega}/language/core/numeric/numeric_policy.omg as numeric;
+
+// ItemFrame is 427 x 189. The 960 x 540 renderer draws UI at half size.
+const WIDTH: i32 = 214;
+const HEIGHT: i32 = 95;
+const H1: f32 = 16.0;
+const OUTLINE: f32 = 1.0;
+const FADE_MS: f32 = 250.0;
+const HOLD_MS: f32 = 2000.0;
+const RISE_MS: f32 = 750.0;
+const CENTER_X: i32 = 480;
+const CENTER_Y: i32 = 270;
+const OFFSET_Y: i32 = 128;
+const LEFT: i32 = CENTER_X - WIDTH / 2;
+const TOP: i32 = CENTER_Y - OFFSET_Y - (HEIGHT - 1) / 2;
+
+machine label(
+    canvas: @mutable |drawing|::Canvas,
+    value: @[u8],
+    x: f32,
+    y: f32,
+    color: u32
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    |labels|::label(canvas, value, H1, x, y, |floats|::F32::from_u32(WIDTH as u32), |floats|::F32::from_u32(HEIGHT as u32), |labels|::CENTER, true, color)
+}
+
+machine paint(
+    canvas: @mutable |drawing|::Canvas
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    mutable text: [u8; 128];
+    let length: u64 = |drawing|::english(canvas, "Combat/FirstStrike.json");
+    transition length > 0 && length <= text.length && length <= canvas.json.length && |drawing|::substitute(
+            @mutable text[..],
+            @canvas.json[0..length],
+            "",
+            0,
+            0
+        ) == length {
+        true -> {
+            let value: @[u8] = @text[0..length];
+            transition {
+                _ ->
+                    |drawing|::begin(canvas, WIDTH as u32, HEIGHT as u32, 0) && |drawing|::picture(canvas, "../UI/Combat/ItemFrame.png", 0, 0, WIDTH, HEIGHT)
+                        && label(canvas, value, 0.0 - OUTLINE, 0.0, 0xFF000000) && label(canvas, value, OUTLINE, 0.0, 0xFF000000) && label(
+                        canvas,
+                        value,
+                        0.0,
+                        0.0 - OUTLINE,
+                        0xFF000000
+                    ) && label(canvas, value, 0.0, OUTLINE, 0xFF000000) && label(canvas, value, 0.0, 0.0, 0xFFFFFFFF)
+            }
+        },
+        false -> false
+    }
+}
+
+public machine load(
+    resources: @mutable |loader|::Workspace,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32]
+) -> |sprites|::SpriteHandle
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let painted: bool = paint(@mutable resources.canvas);
+    |loader|::finish_image(resources, arena, pool, painted)
+}
+
+public machine opacity(
+    player_first: bool,
+    elapsed_ms: f32
+) -> u8 {
+    transition {
+        !player_first || elapsed_ms <= 0.0 || elapsed_ms >= FADE_MS + HOLD_MS + RISE_MS -> 0,
+        elapsed_ms >= FADE_MS -> 255,
+        _ -> {
+            let alpha: u8 in |numeric|::Saturating = |floats|::U8::from_f32(255.0 * elapsed_ms / FADE_MS);
+            transition {
+                _ -> alpha as - |numeric|::Saturating
+            }
+        }
+    }
+}
+
+// EaseSineInOut moves the center from mid-screen + 256 to screen height + 256.
+// The software framebuffer measures Y downwards from the top.
+public machine top(
+    elapsed_ms: f32
+) -> i32 {
+    transition {
+        elapsed_ms <= FADE_MS + HOLD_MS -> TOP,
+        elapsed_ms >= FADE_MS + HOLD_MS + RISE_MS -> TOP - CENTER_Y,
+        _ -> {
+            let progress: f32 = (elapsed_ms - FADE_MS - HOLD_MS) / RISE_MS;
+            let ease: f32 = 0.5 - 0.5 * |floats|::F32::from_f64(|math|::cos(|floats|::F64::from_f32(progress) * 3.141592653589793f64));
+            let displacement: u16 in |numeric|::Saturating = |floats|::U16::from_f32(270.0 * ease + 0.5);
+            let pixels: u16 = displacement as - |numeric|::Saturating;
+            transition {
+                _ -> TOP - (pixels as i32)
+            }
+        }
+    }
+}
+
+public machine draw(
+    sprite: |sprites|::SpriteHandle,
+    player_first: bool,
+    elapsed_ms: f32,
+    pixels: @mutable [u32],
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32]
+)
+    terminates?
+{
+    let alpha: u8 = opacity(player_first, elapsed_ms);
+    transition alpha > 0 {
+        true -> {
+            mutable frame: |renderer|::Draw;
+            frame.sprite = sprite;
+            frame.opacity = alpha;
+            frame.x = LEFT;
+            frame.y = top(elapsed_ms);
+            |renderer|::blit(pixels, |renderer|::Size { width: 960, height: 540 }, arena, pool, frame);
+        },
+        false -> {}
+    }
+}
