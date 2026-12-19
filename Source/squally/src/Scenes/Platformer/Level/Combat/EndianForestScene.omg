@@ -1,6 +1,9 @@
+use src/Scenes/Platformer/Level/Combat/Attacks/Buffs/Strength/Strength.omg as strength;
+use {omega}/language/core/math/math.omg;
 use src/Scenes/Platformer/Level/Combat/Attacks/Buffs/Fortitude/Fortitude.omg as fortitude;
 use src/Scenes/Platformer/Level/Combat/Buffs/Defend/Defend.omg as defend;
 use src/Scenes/Platformer/Level/Combat/Timeline.omg as timeline;
+use src/Resources/motion.omg;
 use {omega}/language/core/float/float_operations.omg as floats;
 use {omega}/language/core/numeric/numeric_policy.omg as numeric;
 use src/Scenes/Platformer/Level/Combat/CombatMap.omg as combat;
@@ -20,6 +23,10 @@ use {squally_engine}/src/nodes/node_arena.omg as nodes;
 public data Stage {
     defend: |nodes|::NodeHandle;
     guard_age: f32;
+    helper_guard_age: f32;
+    bell_age: f32;
+    bell: |nodes|::NodeHandle;
+    ally_heal: |nodes|::NodeHandle;
     scene: |battlefield|::Scene;
     presentation: |training|::Battle;
 }
@@ -87,6 +94,8 @@ public machine build(
     mutable guano: |animation|::Playback;
     stage.presentation = fresh;
     stage.guard_age = 0.0;
+    stage.helper_guard_age = 0.0;
+    stage.bell_age = 0.0;
     stage.scene.lights = flames;
     stage.scene.actors[0] = squally;
     stage.scene.actors[1] = guano;
@@ -116,7 +125,8 @@ public machine build(
             @mutable stage.presentation,
             @mutable stage.scene.arena,
             @actors[second]
-        )) && (!(battle.orc || battle.troll) || bind_solo(stage, formation)) && (!battle.troll || bind_fortitude(stage, formation)) {
+        )) && (!(battle.orc || battle.troll || formation.ogre_party) || bind_actions(stage, formation)) && (!(battle.troll || formation.ogre_party)
+            || bind_buff(stage, formation)) && (!formation.ogre_party || bind_helper(stage, formation)) {
         true -> {
             place(@mutable stage.scene.arena, stage.presentation.root, formation.points[2]);
             place(@mutable stage.scene.arena, stage.presentation.ally.root, formation.points[3]);
@@ -326,29 +336,34 @@ public machine animate(
         true -> {
             sync(@mutable stage.presentation, battle, formation);
             |torch|::tick(@mutable stage.scene.lights, @mutable stage.scene.arena, elapsed * 0.001);
-            match (battle.orc && formation.timeline.orc_grunt) || (battle.troll && formation.timeline.troll) {
-                true -> solo_encounter(stage, formation, actors, frames, elapsed, first),
+            transition formation.ogre_party && formation.timeline.ogre_party {
+                true -> ogre_encounter(stage, formation, actors, frames, elapsed),
                 false -> {
-                    heroes(@mutable stage.scene, formation, battle, actors, guano, elapsed);
-                    |training|::animate(@mutable stage.presentation, @mutable stage.scene.arena, @actors[first], frames, elapsed);
+                    match (battle.orc && formation.timeline.orc_grunt) || (battle.troll && formation.timeline.troll) {
+                        true -> solo_encounter(stage, formation, actors, frames, elapsed, first),
+                        false -> {
+                            heroes(@mutable stage.scene, formation, battle, actors, guano, elapsed);
+                            |training|::animate(@mutable stage.presentation, @mutable stage.scene.arena, @actors[first], frames, elapsed);
+                        }
+                    };
+                    transition battle.party {
+                        true -> {
+                            |potion|::animate(@stage.presentation.item, @mutable stage.scene.arena, formation.points[0].x, formation.points[0].floor);
+                            |training|::animate_ally(@mutable stage.presentation, @mutable stage.scene.arena, @actors[second], elapsed);
+                            ally_effects(@mutable stage.presentation, @mutable stage.scene.arena, formation.points[3]);
+                        },
+                        false -> {}
+                    }
                 }
-            };
-            transition battle.party {
-                true -> {
-                    |potion|::animate(@stage.presentation.item, @mutable stage.scene.arena, formation.points[0].x, formation.points[0].floor);
-                    |training|::animate_ally(@mutable stage.presentation, @mutable stage.scene.arena, @actors[second], elapsed);
-                    ally_effects(@mutable stage.presentation, @mutable stage.scene.arena, formation.points[3]);
-                },
-                false -> {}
             }
         },
         false -> {}
     }
 }
 
-// The two solo actors have no ally rig. Keep projectiles and guard effects
+// Keep projectiles and guard effects
 // independent of the enemy's healing animation.
-machine bind_solo(
+machine bind_actions(
     stage: @mutable Stage,
     formation: @|combat|::Formation
 ) -> bool {
@@ -370,32 +385,35 @@ machine bind_solo(
 
 // Defend.cpp pulses the aura between full scale and 95% over two half seconds.
 machine guard(
-    stage: @mutable Stage,
+    arena: @mutable |nodes|::NodeArena,
+    handle: |nodes|::NodeHandle,
+    previous: f32,
     active: bool,
     ms: f32
-) {
-    let index: u64 = stage.defend.index;
-    let age: f32 = stage.guard_age + ms * 0.001;
-    stage.guard_age = match {
+) -> f32 {
+    let index: u64 = handle.index;
+    let age: f32 = previous + ms * 0.001;
+    let current: f32 = match {
         !active -> 0.0,
         age >= 1.0 -> age - 1.0,
         _ -> age
     };
-    transition index > 0 && index < stage.scene.arena.nodes.length {
+    match index > 0 && index < arena.nodes.length {
         true -> {
-            stage.scene.arena.nodes[index].opacity = match active {
+            arena.nodes[index].opacity = match active {
                 true -> 255,
                 false -> 0
             };
-            let pulse: f32 = match stage.guard_age < 0.5 {
-                true -> 1.0 - stage.guard_age * 0.1,
-                false -> 0.9 + stage.guard_age * 0.1
+            let pulse: f32 = match current < 0.5 {
+                true -> 1.0 - current * 0.1,
+                false -> 0.9 + current * 0.1
             };
             // DefendAura is loaded at its full 512px size. The combat arena uses half-size units.
-            stage.scene.arena.nodes[index].sprite_scale = 0.5 * pulse;
+            arena.nodes[index].sprite_scale = 0.5 * pulse;
         },
         false -> {}
-    }
+    };
+    current
 }
 
 machine self_throw(
@@ -436,30 +454,34 @@ machine self_throw(
 }
 
 machine healing(
-    stage: @mutable Stage,
+    arena: @mutable |nodes|::NodeArena,
+    handle: |nodes|::NodeHandle,
     formation: @|combat|::Formation,
-    frames: @[|sprites|::SpriteHandle; 23]
-) {
-    let index: u64 = stage.presentation.effect.index;
-    let remaining: f32 = formation.timeline.healing[2].animation;
+    frames: @[|sprites|::SpriteHandle; 23],
+    actor: u64
+)
+    requires actor < 5
+{
+    let index: u64 = handle.index;
+    let remaining: f32 = formation.timeline.healing[actor].animation;
     let elapsed: u16 in |numeric|::Saturating = |floats|::U16::from_f32((1.15 - remaining) * 20.0);
     let frame: u16 = elapsed as - |numeric|::Saturating;
-    transition index > 0 && index < stage.scene.arena.nodes.length {
+    transition index > 0 && index < arena.nodes.length {
         true -> {
-            transition remaining > 0.0 && frame < 23 && formation.fighters[2].health > 0 {
+            transition remaining > 0.0 && frame < 23 && formation.fighters[actor].health > 0 {
                 true -> {
-                    let point: |combat|::Spawn = formation.points[2];
+                    let point: |combat|::Spawn = formation.points[actor];
                     // The 252-pixel heal sprite is bottom anchored 12 pixels below the feet.
-                    stage.scene.arena.nodes[index].position = |nodes|::Vec3 {
+                    arena.nodes[index].position = |nodes|::Vec3 {
                         x: point.x * 0.5,
                         y: point.floor * 0.5 + 57.0,
                         z: point.depth * 0.5
                     };
-                    stage.scene.arena.nodes[index].sprite = frames[frame as u64];
-                    stage.scene.arena.nodes[index].opacity = 255;
+                    arena.nodes[index].sprite = frames[frame as u64];
+                    arena.nodes[index].opacity = 255;
                 },
                 false -> {
-                    stage.scene.arena.nodes[index].opacity = 0;
+                    arena.nodes[index].opacity = 0;
                 }
             }
         },
@@ -487,17 +509,26 @@ machine pose(
     let age: f32 = turns.elapsed * 1000.0;
     transition {
         dead -> {
-            let step: f32 = |training|::frame_step(rig, playback, 3, ms);
+            let death: u64 = match actor == 0 {
+                true -> |motion|::SQUALLY_DEATH,
+                false -> 3
+            };
+            let end: f32 = rig.clips[death].length;
+            let step: f32 = match {
+                playback.clip != death || playback.elapsed + ms < end -> ms,
+                playback.elapsed + 1.0 < end -> end - playback.elapsed - 1.0,
+                _ -> 0.0
+            };
             transition {
-                _ -> |animation|::play(rig, arena, playback, 3, step, true)
+                _ -> |animation|::play(rig, arena, playback, death, step, actor >= 2)
             }
         },
         turns.casting && turns.actor == actor && age >= 0.0 && clip < rig.clip_count && clip < rig.clips.length && age < rig.clips[clip].length -> {
             playback.clip = clip;
             playback.elapsed = age;
-            |animation|::play(rig, arena, playback, clip, 0.0, actor == 2);
+            |animation|::play(rig, arena, playback, clip, 0.0, actor >= 2);
         },
-        _ -> |animation|::play(rig, arena, playback, 0, ms, actor == 2)
+        _ -> |animation|::play(rig, arena, playback, 0, ms, actor >= 2)
     }
 }
 
@@ -512,23 +543,22 @@ machine solo_encounter(
     terminates?
     requires enemy < actors.length
 {
-    pose(@actors[|rigs|::SQUALLY], @mutable stage.scene.arena, @mutable stage.scene.actors[0], @formation.timeline, 0, false, ms);
+    pose(@actors[|rigs|::SQUALLY], @mutable stage.scene.arena, @mutable stage.scene.actors[0], @formation.timeline, 0, formation.fighters[0].health == 0, ms);
     pose(@actors[enemy], @mutable stage.scene.arena, @mutable stage.presentation.actor, @formation.timeline, 2, formation.fighters[2].health == 0, ms);
     |prison|::fade(@mutable stage.scene.arena, stage.scene.actors[1].span.first.index, stage.scene.actors[1].span.length, 0);
-    guard(stage, formation.timeline.guard.resets_left > 0, ms);
+    stage.guard_age = guard(@mutable stage.scene.arena, stage.defend, stage.guard_age, formation.timeline.guard.resets_left > 0, ms);
     self_throw(stage, formation);
-    healing(stage, formation, frames);
+    healing(@mutable stage.scene.arena, stage.presentation.effect, formation, frames, 2);
     match formation.timeline.troll {
-        true -> fortitude_effects(stage, formation),
+        true -> buff_effects(stage, formation, |fortitude|::DURATION, formation.timeline.fortitude.remaining),
         false -> {}
     };
 }
 
-// The troll's Fortitude owns an independent DefendAura, a one-second
-// yellow ChantAura2 flash and a Speed.plist emitter at the entity's feet.
-const TROLL_CENTER: f32 = 248.0 * 0.25;
+// Fortitude and Strength share ChantAura2 and Speed.plist. Only Fortitude has a shield.
+const BUFF_CENTER: f32 = 248.0 * 0.25;
 
-machine bind_fortitude(
+machine bind_buff(
     stage: @mutable Stage,
     formation: @|combat|::Formation
 ) -> bool
@@ -541,7 +571,7 @@ machine bind_fortitude(
             mutable aura: |nodes|::Node;
             aura.position = |nodes|::Vec3 {
                 x: point.x * 0.5,
-                y: point.floor * 0.5 + TROLL_CENTER,
+                y: point.floor * 0.5 + BUFF_CENTER,
                 z: point.depth * 0.5
             };
             aura.sprite_scale = 0.5;
@@ -583,14 +613,15 @@ machine bind_speed(
     }
 }
 
-machine fortitude_effects(
+machine buff_effects(
     stage: @mutable Stage,
-    formation: @|combat|::Formation
+    formation: @|combat|::Formation,
+    duration: f32,
+    remaining: f32
 )
     terminates?
 {
-    let remaining: f32 = formation.timeline.fortitude.remaining;
-    let elapsed: f32 = |fortitude|::DURATION - remaining;
+    let elapsed: f32 = duration - remaining;
     let active: bool = remaining > 0.0 && formation.fighters[2].health > 0;
     let bubble: u64 = stage.presentation.shield.index;
     let chant: u64 = stage.presentation.ring.index;
@@ -600,7 +631,12 @@ machine fortitude_effects(
                 true -> |battlefield|::fade_in(elapsed),
                 false -> 0
             };
-            stage.scene.arena.nodes[bubble].opacity = opacity;
+            match formation.timeline.troll {
+                true -> {
+                    stage.scene.arena.nodes[bubble].opacity = opacity;
+                },
+                false -> {}
+            };
             stage.scene.arena.nodes[chant].opacity = match active && elapsed > 0.75 {
                 true -> |battlefield|::fade_in(1.0 - elapsed),
                 false -> opacity
@@ -608,23 +644,142 @@ machine fortitude_effects(
         },
         false -> {}
     };
-    speed_effects(@mutable stage.scene, formation, 0);
+    speed_effects(@mutable stage.scene, formation, duration, remaining, 0);
 }
 
 machine speed_effects(
     scene: @mutable |battlefield|::Scene,
     formation: @|combat|::Formation,
+    duration: f32,
+    remaining: f32,
     index: u64
 )
     terminates?
 {
     transition index < |battlefield|::PARTICLES_PER_ACTOR && index < scene.effects.length {
         true -> {
-            |battlefield|::speed_particle(scene, formation, index, 2, |fortitude|::DURATION, formation.timeline.fortitude.remaining);
+            |battlefield|::speed_particle(scene, formation, index, 2, duration, remaining);
             transition {
-                _ -> speed_effects(scene, formation, index + 1)
+                _ -> speed_effects(scene, formation, duration, remaining, index + 1)
             }
         },
         false -> {}
     }
+}
+
+// Guano's defenses use the same DefendAura as Squally. Distract adds
+// a swinging bell above his head, independently of the shield duration.
+machine bind_helper(
+    stage: @mutable Stage,
+    formation: @|combat|::Formation
+) -> bool {
+    let point: |combat|::Spawn = formation.points[1];
+    let shield: u64 = stage.presentation.shield.index;
+    transition shield > 0 && shield < stage.scene.arena.nodes.length {
+        true -> {
+            stage.scene.arena.nodes[shield].position = |nodes|::Vec3 {
+                x: point.x * 0.5,
+                y: point.floor * 0.5 + 32.0,
+                z: point.depth * 0.5
+            };
+            mutable bell: |nodes|::Node;
+            bell.sprite = formation.distract_bell;
+            bell.sprite_scale = 0.375;
+            bell.position = |nodes|::Vec3 {
+                x: point.x * 0.5,
+                y: point.floor * 0.5 + 96.0,
+                z: point.depth * 0.5
+            };
+            stage.bell = |nodes|::insert(@mutable stage.scene.arena, bell);
+            mutable heal: |nodes|::Node;
+            heal.position.z = formation.points[3].depth * 0.5;
+            stage.ally_heal = |nodes|::insert(@mutable stage.scene.arena, heal);
+            transition {
+                _ -> stage.bell.index > 0 && stage.ally_heal.index > 0
+            }
+        },
+        false -> false
+    }
+}
+
+// DistractVfx::applyDistractVfx makes one short linear turn followed by
+// four EaseSineInOut rotations and a quarter-second fade.
+machine swing(
+    start: f32,
+    end: f32,
+    elapsed: f32
+) -> f32 {
+    let progress: f64 = |floats|::F64::from_f32(elapsed / 0.15);
+    let eased: f32 = |floats|::F32::from_f64((1.0f64 - |math|::cos(3.141592653589793f64 * progress)) * 0.5f64);
+    start + (end - start) * eased
+}
+
+machine bell_angle(
+    age: f32
+) -> f32 {
+    match {
+        age < 0.075 -> 15.0 * age / 0.075,
+        age < 0.225 -> swing(15.0, -30.0, age - 0.075),
+        age < 0.375 -> swing(-30.0, 30.0, age - 0.225),
+        age < 0.525 -> swing(30.0, -30.0, age - 0.375),
+        age < 0.675 -> swing(-30.0, 30.0, age - 0.525),
+        _ -> 30.0
+    }
+}
+
+machine distract(
+    stage: @mutable Stage,
+    active: bool,
+    ms: f32
+) {
+    let age: f32 = match {
+        !active -> 0.0,
+        stage.bell_age >= 0.925 -> 0.925,
+        _ -> stage.bell_age + ms * 0.001
+    };
+    stage.bell_age = age;
+    let index: u64 = stage.bell.index;
+    transition index > 0 && index < stage.scene.arena.nodes.length {
+        true -> {
+            stage.scene.arena.nodes[index].rotation_deg = bell_angle(age);
+            stage.scene.arena.nodes[index].opacity = match active {
+                true -> |battlefield|::fade_in(0.925 - age),
+                false -> 0
+            };
+        },
+        false -> {}
+    }
+}
+
+machine ogre_encounter(
+    stage: @mutable Stage,
+    formation: @|combat|::Formation,
+    actors: @[|animation|::Rig; |rigs|::COUNT],
+    frames: @[|sprites|::SpriteHandle; 23],
+    ms: f32
+)
+    terminates?
+{
+    let turns: @|timeline|::Timeline = @formation.timeline;
+    let helper: bool = turns.has_guano && formation.fighters[1].health > 0;
+    pose(@actors[|rigs|::SQUALLY], @mutable stage.scene.arena, @mutable stage.scene.actors[0], turns, 0, formation.fighters[0].health == 0, ms);
+    match turns.has_guano {
+        true -> pose(@actors[|rigs|::GUANO], @mutable stage.scene.arena, @mutable stage.scene.actors[1], turns, 1, !helper, ms),
+        false -> |prison|::fade(@mutable stage.scene.arena, stage.scene.actors[1].span.first.index, stage.scene.actors[1].span.length, 0)
+    };
+    pose(@actors[|rigs|::OGRE], @mutable stage.scene.arena, @mutable stage.presentation.actor, turns, 2, formation.fighters[2].health == 0, ms);
+    pose(@actors[|rigs|::ORC_GRUNT], @mutable stage.scene.arena, @mutable stage.presentation.ally.actor, turns, 3, formation.fighters[3].health == 0, ms);
+    stage.guard_age = guard(@mutable stage.scene.arena, stage.defend, stage.guard_age, turns.guard.resets_left > 0, ms);
+    stage.helper_guard_age = guard(
+        @mutable stage.scene.arena,
+        stage.presentation.shield,
+        stage.helper_guard_age,
+        helper && turns.helper_guard.resets_left > 0,
+        ms
+    );
+    distract(stage, helper && turns.distract, ms);
+    |battlefield|::potion_flight(@mutable stage.scene, formation, stage.presentation.textures[14]);
+    healing(@mutable stage.scene.arena, stage.presentation.effect, formation, frames, 2);
+    healing(@mutable stage.scene.arena, stage.ally_heal, formation, frames, 3);
+    buff_effects(stage, formation, |strength|::DURATION, turns.strength.remaining);
 }

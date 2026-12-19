@@ -20,7 +20,9 @@ const ENTRY_OFFSET: i32 = 36;
 const LINE_OFFSET: i32 = 24;
 const CAST_PERCENTAGE: f32 = 0.75;
 const PLAYER: u64 = 0;
+const GUANO: u64 = 1;
 const ENEMY: u64 = 2;
+const GRUNT: u64 = 3;
 
 public data Art {
     sword: |sprites|::SpriteHandle;
@@ -34,6 +36,10 @@ public data Art {
     dummy: |sprites|::SpriteHandle;
     orc_grunt: |sprites|::SpriteHandle;
     troll: |sprites|::SpriteHandle;
+    ogre: |sprites|::SpriteHandle;
+    guano: |sprites|::SpriteHandle;
+    distract: |sprites|::SpriteHandle;
+    strength: |sprites|::SpriteHandle;
     fortitude: |sprites|::SpriteHandle;
     slash: |sprites|::SpriteHandle;
     defend: |sprites|::SpriteHandle;
@@ -216,6 +222,10 @@ public machine load(
     art.axe_swing = image(canvas, arena, pool, "../UI/Menus/Icons/Axe.png", 32, 32);
     art.axe_cleave = image(canvas, arena, pool, "../UI/Menus/Icons/AxeSlash.png", 32, 32);
     art.orc_grunt = image(canvas, arena, pool, "Entities/Enemies/EndianForest/OrcGrunt/Emblem.png", 32, 32);
+    art.ogre = image(canvas, arena, pool, "Entities/Enemies/EndianForest/Ogre/Emblem.png", 32, 32);
+    art.guano = image(canvas, arena, pool, "Entities/Helpers/EndianForest/Guano/Emblem.png", 32, 25);
+    art.strength = image(canvas, arena, pool, "../UI/Menus/Icons/Gauntlet.png", 32, 32);
+    art.distract = image(canvas, arena, pool, "../UI/Menus/Icons/Bell.png", 30, 32);
     art.troll = image(canvas, arena, pool, "Entities/Enemies/EndianForest/Troll/Emblem.png", 29, 32);
     art.fortitude = image(canvas, arena, pool, "../UI/Menus/Icons/ShieldGlowBlue.png", 32, 32);
     art.slash = image(canvas, arena, pool, "../UI/Menus/Icons/SwordSlash.png", 30, 32);
@@ -231,7 +241,8 @@ public machine load(
                 && art.enemy_selected.index > 0 && art.squally.index > 0 && art.dummy.index > 0 && art.skull.index > 0 && art.overlay.index > 0
                 && art.heal.index > 0 && art.punch.index > 0 && art.pound.index > 0 && art.axe_swing.index > 0 && art.axe_cleave.index > 0 && art.event.index > 0
                 && art.orc_grunt.index > 0 && art.slash.index > 0 && art.defend.index > 0 && art.flask.index > 0 && art.health_potion.index > 0
-                && art.mana_potion.index > 0 && art.flask_event.index > 0 && art.troll.index > 0 && art.fortitude.index > 0
+                && art.mana_potion.index > 0 && art.flask_event.index > 0 && art.troll.index > 0 && art.ogre.index > 0 && art.guano.index > 0
+                && art.strength.index > 0 && art.distract.index > 0 && art.fortitude.index > 0
     }
 }
 
@@ -310,7 +321,7 @@ machine entry(
     art: @Art,
     battle: @|timeline|::Timeline,
     slot: u64,
-    alive: bool,
+    fighters: @[|stats|::Vitals; 5],
     pixels: @mutable [u32],
     arena: @|sprites|::SpriteArena,
     pool: @[u32]
@@ -318,7 +329,7 @@ machine entry(
     terminates?
     requires slot < 5
 {
-    let player: bool = slot == PLAYER;
+    let player: bool = slot < ENEMY;
     let selected: bool = battle.choosing && battle.target == slot;
     let circle: |sprites|::SpriteHandle = match {
         player && selected -> art.player_selected,
@@ -327,8 +338,11 @@ machine entry(
         _ -> art.enemy
     };
     let emblem: |sprites|::SpriteHandle = match {
-        !alive -> art.skull,
-        player -> art.squally,
+        fighters[slot].health == 0 -> art.skull,
+        slot == PLAYER -> art.squally,
+        slot == GUANO -> art.guano,
+        slot == GRUNT -> art.orc_grunt,
+        battle.ogre_party -> art.ogre,
         battle.troll -> art.troll,
         battle.orc_grunt -> art.orc_grunt,
         _ -> art.dummy
@@ -345,6 +359,7 @@ machine entry(
     icon(art.line, x, line_y, 255, pixels, arena, pool);
     icon(circle, x, y, 255, pixels, arena, pool);
     icon(emblem, x, y, 255, pixels, arena, pool);
+    targets(art, battle, fighters, slot, PLAYER, x, y, false, pixels, arena, pool);
 }
 
 machine attack_icon(
@@ -358,6 +373,9 @@ machine attack_icon(
     transition {
         caster == ENEMY && battle.training_dummy -> art.heal,
         caster == ENEMY && battle.troll && action.label == |timeline|::CAST_FORTITUDE -> art.fortitude,
+        caster == ENEMY && battle.ogre_party && action.label == |timeline|::CAST_STRENGTH -> art.strength,
+        caster == GUANO && action.label == |timeline|::DISTRACT -> art.distract,
+        caster == GUANO && action.label == |timeline|::HELPER_SLASH -> art.axe_swing,
         action.label == |timeline|::THROW_FLASK -> art.flask,
         action.label == |timeline|::SLASH -> art.slash,
         action.label == |timeline|::DEFEND -> art.defend,
@@ -370,42 +388,46 @@ machine attack_icon(
     }
 }
 
-// Each recipient shares one overlay across all staged casts targeting it.
-machine target(
+// Each recipient shares one overlay across all living actors' staged casts.
+// TimelineEntry adds the action icons in party order above the emblem.
+machine targets(
     art: @Art,
     battle: @|timeline|::Timeline,
     fighters: @[|stats|::Vitals; 5],
-    slot: u64,
+    recipient: u64,
+    caster: u64,
+    x: i32,
+    y: i32,
+    overlay: bool,
     pixels: @mutable [u32],
     arena: @|sprites|::SpriteArena,
     pool: @[u32]
 )
     terminates?
-    requires slot < 5
 {
-    let player: bool = fighters[PLAYER].health > 0 && battle.entries[PLAYER].staged && battle.entries[PLAYER].action.target == slot;
-    let enemy: bool = fighters[ENEMY].health > 0 && battle.entries[ENEMY].staged && battle.entries[ENEMY].action.target == slot;
-    transition player || enemy {
+    transition caster <= GRUNT {
         true -> {
-            let x: i32 = position(battle.entries[slot].progress);
-            let y: i32 = match slot == PLAYER {
-                true -> CENTER_Y - ENTRY_OFFSET,
-                false -> CENTER_Y + ENTRY_OFFSET
+            let present: bool = match {
+                caster == GUANO -> battle.has_guano,
+                caster == GRUNT -> battle.ogre_party,
+                _ -> true
             };
-            icon(art.overlay, x, y, 128, pixels, arena, pool);
-            match player {
-                true -> icon(attack_icon(art, battle, PLAYER), x, y, 255, pixels, arena, pool),
+            let staged: bool = present && fighters[caster].health > 0 && battle.entries[caster].staged && battle.entries[caster].action.target == recipient;
+            match staged && !overlay {
+                true -> icon(art.overlay, x, y, 128, pixels, arena, pool),
                 false -> {}
             };
-            match enemy {
-                true -> icon(attack_icon(art, battle, ENEMY), x, y, 255, pixels, arena, pool),
+            match staged {
+                true -> icon(attack_icon(art, battle, caster), x, y, 255, pixels, arena, pool),
                 false -> {}
             };
+            transition {
+                _ -> targets(art, battle, fighters, recipient, caster + 1, x, y, overlay || staged, pixels, arena, pool)
+            }
         },
         false -> {}
     }
 }
-
 public machine draw(
     art: @Art,
     battle: @|timeline|::Timeline,
@@ -417,13 +439,23 @@ public machine draw(
     terminates?
 {
     icon(art.sword, CENTER_X - 23, CENTER_Y, 255, pixels, arena, pool);
-    match battle.orc_grunt || battle.troll {
-        true -> events(art, true, battle.healing[ENEMY].ticks, pixels, arena, pool),
-        false -> events(art, false, battle.training_heal.remaining, pixels, arena, pool)
+    match battle.training_dummy {
+        true -> events(art, false, battle.training_heal.remaining, pixels, arena, pool),
+        false -> events(art, true, battle.healing[ENEMY].ticks, pixels, arena, pool)
     };
-    entry(art, battle, PLAYER, fighters[PLAYER].health > 0, pixels, arena, pool);
-    entry(art, battle, ENEMY, fighters[ENEMY].health > 0, pixels, arena, pool);
-    target (art, battle, fighters, PLAYER, pixels, arena, pool);
-    target (art, battle, fighters, ENEMY, pixels, arena, pool);
+    match battle.ogre_party {
+        true -> events(art, true, battle.healing[GRUNT].ticks, pixels, arena, pool),
+        false -> {}
+    };
+    entry(art, battle, PLAYER, fighters, pixels, arena, pool);
+    match battle.has_guano {
+        true -> entry(art, battle, GUANO, fighters, pixels, arena, pool),
+        false -> {}
+    };
+    entry(art, battle, ENEMY, fighters, pixels, arena, pool);
+    match battle.ogre_party {
+        true -> entry(art, battle, GRUNT, fighters, pixels, arena, pool),
+        false -> {}
+    };
     icon(art.labels, CENTER_X, CENTER_Y, 255, pixels, arena, pool);
 }

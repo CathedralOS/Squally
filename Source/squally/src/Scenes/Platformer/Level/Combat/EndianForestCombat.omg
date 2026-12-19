@@ -7,6 +7,8 @@ use src/Scenes/Platformer/Components/Combat/Tutorials/TrainingHealTutorialBehavi
 use src/Entities/Platformer/StatsTables/StatsTables.omg as stats;
 use src/forest.omg;
 use src/Scenes/Platformer/Level/Combat/Attacks/Buffs/Fortitude/Fortitude.omg as fortitude;
+use src/Scenes/Platformer/Level/Combat/Attacks/Buffs/Strength/Strength.omg as strength;
+use src/Objects/Platformer/ItemPools/DropPools/EndianForest/DropPoolEFGeneric.omg as drops;
 use src/Scenes/Platformer/Inventory/Items/Consumables/Health/IncrementHealthFlask/IncrementHealth.omg as increment;
 use src/hacker_mode.omg as hacking;
 use src/Resources/SeaRoute.omg as sea;
@@ -32,6 +34,8 @@ public machine begin(
     state.selected = |choices|::ATTACK_INDEX;
     level.formation.timeline.equipment = level.life.equipment;
     match {
+        level.formation.ogre_party ->
+            |timeline|::start_ogre_party(@mutable level.formation.timeline, level.life.rank, level.formation.first_strike, level.encounter.joined),
         level.formation.prison_troll -> |timeline|::start_troll(@mutable level.formation.timeline, level.life.rank, level.formation.first_strike),
         level.formation.increment_health_tutorial ->
             |timeline|::start_orc_grunt(@mutable level.formation.timeline, level.life.rank, level.formation.first_strike),
@@ -40,6 +44,20 @@ public machine begin(
     level.formation.timeline.seed = level.seed;
     level.formation.fighters[0] = |stats|::Vitals { health: level.life.health, mana: level.life.mana };
     level.formation.fighters[2] = level.formation.timeline.limits[2];
+    match level.formation.ogre_party {
+        true -> {
+            level.formation.fighters[1] = match level.encounter.joined {
+                true -> |stats|::Vitals {
+                        health: level.life.helper_health,
+                        mana: level.life.helper_mana
+                    },
+                false -> |stats|::Vitals { health: 0, mana: 0 }
+            };
+            level.formation.fighters[3] = level.formation.timeline.limits[3];
+            level.battle.ally.hp = level.formation.fighters[3].health;
+        },
+        false -> {}
+    };
     level.battle.leader_mp = level.formation.fighters[2].mana;
     level.battle.buff_time = 0.0;
 }
@@ -48,6 +66,13 @@ public machine editing_fortitude(
     level: @|forest|::Level
 ) -> bool {
     level.formation.timeline.troll && level.formation.timeline.fortitude.remaining > 0.0 && level.formation.timeline.healing[2].ticks == 0
+}
+
+public machine editing_strength(
+    level: @|forest|::Level
+) -> bool {
+    level.formation.ogre_party && level.formation.fighters[2].health > 0 && level.formation.timeline.strength.remaining > 0.0 && level.formation.timeline.healing[2].ticks == 0
+        && level.formation.timeline.healing[3].ticks == 0
 }
 
 machine edit(
@@ -61,7 +86,9 @@ machine edit(
         key == 13 && level.battle.typed == 3 -> {
             match {
                 editing_fortitude(level) -> |fortitude|::edit(@mutable level.formation.timeline.fortitude),
-                level.formation.timeline.orc_grunt || level.formation.timeline.troll -> |increment|::edit(@mutable level.formation.timeline.healing[2]),
+                editing_strength(level) -> |strength|::edit(@mutable level.formation.timeline.strength),
+                level.formation.timeline.healing[3].ticks > 0 -> |increment|::edit(@mutable level.formation.timeline.healing[3]),
+                level.formation.timeline.healing[2].ticks > 0 -> |increment|::edit(@mutable level.formation.timeline.healing[2]),
                 _ -> |heal|::edit(@mutable level.formation.timeline.training_heal)
             };
             level.battle.open = false;
@@ -69,12 +96,49 @@ machine edit(
         editing_fortitude(level) -> {
             level.battle.typed = |hacking|::edit(level.battle.typed, key, 65, 68, 68);
         },
-        level.formation.timeline.orc_grunt || level.formation.timeline.troll -> {
+        level.formation.timeline.healing[2].ticks > 0 || level.formation.timeline.healing[3].ticks > 0 -> {
             level.battle.typed = |hacking|::edit(level.battle.typed, key, 68, 69, 67);
         },
         _ -> {
             level.battle.typed = |hacking|::edit(level.battle.typed, key, 83, 85, 66);
         }
+    }
+}
+
+// TargetSelectionMenu wraps to the right. Left on the first living
+// target returns to the parent menu.
+machine select_next(
+    state: @mutable State,
+    level: @mutable |forest|::Level,
+    left: bool
+) {
+    let friendly: bool = state.menu == |choices|::ITEM_TARGET;
+    let first: u64 = match friendly {
+        true -> 0,
+        false -> 2
+    };
+    let second: u64 = match friendly {
+        true -> 1,
+        false -> 3
+    };
+    let current: u64 = level.formation.timeline.target;
+    transition {
+        left && current == second && first < 5 && level.formation.fighters[first].health > 0 -> {
+            level.formation.timeline.target = first;
+        },
+        left -> {
+            state.menu = match friendly {
+                true -> |choices|::ITEMS,
+                false -> |choices|::ATTACK
+            };
+        },
+        current == first && second < 5 && level.formation.fighters[second].health > 0 -> {
+            level.formation.timeline.target = second;
+        },
+        first < 5 && level.formation.fighters[first].health > 0 -> {
+            level.formation.timeline.target = first;
+        },
+        _ -> {}
     }
 }
 
@@ -98,11 +162,14 @@ public machine input(
     transition {
         speaking && (state.tutorial.open || key != 9) -> {},
         level.battle.open -> edit(level, key),
-        key == 9 && ((state.tutorial.allowed && level.formation.timeline.training_heal.remaining > 0) || editing_fortitude(level) || ((level.formation.timeline.orc_grunt || level.formation.timeline.troll) && level.formation.timeline.healing[2].ticks > 0)) -> {
+        key == 9 && ((state.tutorial.allowed && level.formation.timeline.training_heal.remaining > 0) || editing_fortitude(level) || editing_strength(level) || level.formation.timeline.healing[2].ticks > 0 || level.formation.timeline.healing[3].ticks > 0) -> {
             level.battle.open = true;
             level.battle.typed = 0;
         },
         !level.formation.timeline.choosing -> {},
+        (state.menu == |choices|::ITEM_TARGET || state.menu == |choices|::TARGET) && (key == 39 || key == 68 || key == 37 || key == 65) -> {
+            select_next(state, level, key == 37 || key == 65)
+        },
         state.menu == |choices|::ITEM_TARGET && back -> {
             state.menu = |choices|::ITEMS;
         },
@@ -111,8 +178,8 @@ public machine input(
             transition row < level.formation.items.count && row < 2 {
                 true -> {
                     let item: |combat_items|::Entry = level.formation.items.entries[row];
-                    let caster: u64 = level.formation.timeline.actor;
-                    match |combat|::throw_potion(@mutable level.formation, caster, item.mana, item.bottle, item.quantity) {
+                    let recipient: u64 = level.formation.timeline.target;
+                    match |combat|::throw_potion(@mutable level.formation, recipient, item.mana, item.bottle, item.quantity) {
                         true -> {
                             state.menu = |choices|::CLOSED;
                         },
@@ -126,6 +193,7 @@ public machine input(
             state.menu = |choices|::CHOICES;
         },
         state.menu == |choices|::ITEMS && forward -> {
+            level.formation.timeline.target = level.formation.timeline.actor;
             state.menu = |choices|::ITEM_TARGET;
         },
         state.menu == |choices|::ITEMS -> {
@@ -144,8 +212,23 @@ public machine input(
             state.menu = |choices|::ATTACK;
         },
         state.menu == |choices|::TARGET && confirm -> {
-            |timeline|::input(@mutable level.formation.timeline, @level.formation.fighters, key);
+            match level.formation.select_pound && |timeline|::has_pound(@level.formation.timeline) {
+                true -> |timeline|::stage_attack(@mutable level.formation.timeline, true),
+                false -> |timeline|::input(@mutable level.formation.timeline, @level.formation.fighters, key)
+            };
             state.menu = |choices|::CLOSED;
+        },
+        state.menu == |choices|::DEFEND && level.formation.timeline.actor == 1 && (key == 87 || key == 38 || key == 83 || key == 40) -> {
+            level.formation.select_distract = key == 83 || key == 40;
+        },
+        state.menu == |choices|::DEFEND && forward && !level.formation.no_defend && level.formation.timeline.actor == 1 -> {
+            |timeline|::guard_helper(@mutable level.formation.timeline, @mutable level.formation.fighters, level.formation.select_distract);
+            match level.formation.timeline.casting {
+                true -> {
+                    state.menu = |choices|::CLOSED;
+                },
+                false -> {}
+            };
         },
         state.menu == |choices|::DEFEND && forward && !level.formation.no_defend -> {
             |timeline|::defend_self(@mutable level.formation.timeline);
@@ -154,7 +237,15 @@ public machine input(
         (state.menu == |choices|::DEFEND || state.menu == |choices|::ATTACK) && back -> {
             state.menu = |choices|::CHOICES;
         },
+        state.menu == |choices|::ATTACK && |timeline|::has_pound(@level.formation.timeline) && (key == 87 || key == 38 || key == 83 || key == 40) -> {
+            level.formation.select_pound = key == 87 || key == 38;
+        },
+        state.menu == |choices|::ATTACK && forward && level.formation.select_pound && level.formation.fighters[0].mana < |timeline|::POUND_COST -> {},
         state.menu == |choices|::ATTACK && forward -> {
+            level.formation.timeline.target = match level.formation.fighters[2].health > 0 {
+                true -> 2,
+                false -> 3
+            };
             state.menu = |choices|::TARGET;
         },
         state.menu != |choices|::CHOICES -> {},
@@ -169,9 +260,11 @@ public machine input(
             state.menu = |choices|::ITEMS;
         },
         forward && state.selected == |choices|::DEFEND_INDEX && !level.formation.no_defend -> {
+            level.formation.select_distract = level.formation.timeline.actor == 1;
             state.menu = |choices|::DEFEND;
         },
         forward && state.selected == |choices|::ATTACK_INDEX -> {
+            level.formation.select_pound = false;
             state.menu = |choices|::ATTACK;
         },
         _ -> {}
@@ -199,6 +292,23 @@ public machine pointer(
             state.pressed = |choices|::NO_HIT;
             state.hover = |choices|::NO_HIT;
             transition {
+                (state.menu == |choices|::TARGET || state.menu == |choices|::ITEM_TARGET) && (clicked == |choices|::TARGET_INDEX || clicked == |choices|::SECOND_TARGET_INDEX) -> {
+                    level.formation.timeline.target = match {
+                        state.menu == |choices|::ITEM_TARGET && clicked == |choices|::TARGET_INDEX -> 0,
+                        state.menu == |choices|::ITEM_TARGET -> 1,
+                        clicked == |choices|::TARGET_INDEX -> 2,
+                        _ -> 3
+                    };
+                    input(state, level, 13)
+                },
+                state.menu == |choices|::ATTACK && (clicked == |choices|::POUND_INDEX || clicked == |choices|::PUNCH_INDEX) -> {
+                    level.formation.select_pound = clicked == |choices|::POUND_INDEX;
+                    input(state, level, 13)
+                },
+                state.menu == |choices|::DEFEND && (clicked == |choices|::DISTRACT_INDEX || clicked == |choices|::GUARD_INDEX) -> {
+                    level.formation.select_distract = clicked == |choices|::DISTRACT_INDEX;
+                    input(state, level, 13)
+                },
                 state.menu == |choices|::ITEMS && clicked >= |choices|::FIRST_ITEM_INDEX && clicked - |choices|::FIRST_ITEM_INDEX < level.formation.items.count -> {
                     level.formation.items.selected = clicked - |choices|::FIRST_ITEM_INDEX;
                     input(state, level, 13)
@@ -210,8 +320,7 @@ public machine pointer(
                 state.menu == |choices|::CHOICES && clicked <= |choices|::DEFEND_INDEX && state.selected != clicked -> {
                     state.selected = clicked;
                 },
-                clicked <= |choices|::DEFEND_INDEX || clicked == |choices|::GUARD_INDEX || clicked == |choices|::PUNCH_INDEX || clicked == |choices|::TARGET_INDEX ->
-                    input(state, level, 13),
+                clicked <= |choices|::DEFEND_INDEX -> input(state, level, 13),
                 _ -> {}
             }
         },
@@ -247,15 +356,27 @@ public machine tick(
                 },
                 false -> {}
             };
-            let uses_flask: bool = level.formation.timeline.orc_grunt || level.formation.timeline.troll;
-            let remaining: u8 = match uses_flask {
-                true -> level.formation.timeline.healing[2].ticks,
-                false -> level.formation.timeline.training_heal.remaining
+            let uses_flask: bool = level.formation.timeline.orc_grunt || level.formation.timeline.troll || level.formation.ogre_party;
+            let healing_ally: bool = level.formation.timeline.healing[3].ticks > 0;
+            let remaining: u8 = match {
+                healing_ally -> level.formation.timeline.healing[3].ticks,
+                uses_flask -> level.formation.timeline.healing[2].ticks,
+                _ -> level.formation.timeline.training_heal.remaining
             };
             let casting: bool = level.formation.timeline.casting;
             let actor: u64 = level.formation.timeline.actor;
             let elapsed: f32 = level.formation.timeline.elapsed;
-            level.battle.buff_time = level.formation.timeline.fortitude.remaining;
+            match level.formation.ogre_party {
+                true -> {
+                    level.battle.ally.hp = level.formation.fighters[3].health;
+                    level.life.helper_health = level.formation.fighters[1].health;
+                    level.life.helper_mana = level.formation.fighters[1].mana;
+                    level.battle.buff_time = level.formation.timeline.strength.remaining;
+                },
+                false -> {
+                    level.battle.buff_time = level.formation.timeline.fortitude.remaining;
+                }
+            };
             level.battle.hp = level.formation.fighters[2].health;
             level.battle.leader_mp = level.formation.fighters[2].mana;
             level.life.health = level.formation.fighters[0].health;
@@ -265,13 +386,15 @@ public machine tick(
                 true -> 0.45 - elapsed * 1.125,
                 false -> 0.0
             };
-            level.battle.reversed = remaining > 0 && match uses_flask {
-                true -> level.formation.timeline.healing[2].hack_time > 0.0,
-                false -> level.formation.timeline.training_heal.edited > 0.0
+            level.battle.reversed = remaining > 0 && match {
+                healing_ally -> level.formation.timeline.healing[3].hack_time > 0.0,
+                uses_flask -> level.formation.timeline.healing[2].hack_time > 0.0,
+                _ -> level.formation.timeline.training_heal.edited > 0.0
             };
-            level.battle.cast = remaining > 0 || (casting && actor == 2 && elapsed >= 0.0);
+            level.battle.cast = remaining > 0 || (casting && actor >= 2 && elapsed >= 0.0);
             level.battle.pulses = match {
-                uses_flask && level.formation.timeline.spent_flask[2] && remaining <= |increment|::TICKS -> (|increment|::TICKS - remaining) as u16,
+                uses_flask && (level.formation.timeline.spent_flask[2] || level.formation.timeline.spent_flask[3]) && remaining <= |increment|::TICKS ->
+                    (|increment|::TICKS - remaining) as u16,
                 !uses_flask && remaining <= |heal|::TICKS -> (|heal|::TICKS - remaining) as u16,
                 _ -> 0
             };
@@ -282,7 +405,21 @@ public machine tick(
                 level.formation.timeline.won -> {
                     level.battle.active = false;
                     level.battle.won = true;
-                    level.battle.pending = level.formation.prison_troll;
+                    level.battle.pending = level.formation.prison_troll || level.formation.ogre_party;
+                    match level.formation.ogre_party {
+                        true -> {
+                            // SquallyCombatRespawnBehavior soft-revives only Squally on victory.
+                            level.life.health = match level.life.health == 0 {
+                                true -> 1,
+                                false -> level.life.health
+                            };
+                            level.battle.loot = match level.battle.loot == 0 {
+                                true -> |drops|::sample(level.seed),
+                                false -> level.battle.loot
+                            };
+                        },
+                        false -> {}
+                    };
                     level.battle.notice = 3.0;
                     |sea|::sync_training(@mutable level.passage, true);
                 },
