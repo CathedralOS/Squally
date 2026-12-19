@@ -1,0 +1,179 @@
+use src/Scenes/Platformer/Quests/LambdaCrypts/ElricsDemise/ElricsPlea.omg as plea;
+use src/Scenes/Platformer/Quests/LambdaCrypts/ElricsDemise/TalkToAmelia.omg as amelia;
+use src/Scenes/Platformer/Quests/LambdaCrypts/ElricsDemise/TalkToNebea.omg as nebea;
+use src/Entities/Platformer/Npcs/LambdaCrypts/Elric.omg as elric_actor;
+use src/Entities/Platformer/Npcs/LambdaCrypts/Amelia.omg as amelia_actor;
+use src/Entities/Platformer/Npcs/LambdaCrypts/PrincessNebea.omg as nebea_actor;
+use src/Events/DialogueEvents.omg as events;
+use src/Resources/ActorRigs.omg as actors;
+use src/forest.omg;
+use {squally_engine}/src/animation.omg;
+use {squally_engine}/src/rendering/sprites.omg;
+
+public data Actor [copy] {
+    case Squally;
+    case Scrappy;
+    case Guano;
+    case Gecky;
+    case Grim;
+    case Elric;
+    case Amelia;
+    case Nebea;
+}
+
+public data Speakers [copy] {
+    left: Actor;
+    right: Actor;
+    speaking_left: bool;
+}
+
+public machine elric_line(
+    page: u64
+) -> Speakers {
+    let left: Actor = match page {
+        |plea|::WHAT -> Actor::Scrappy,
+        |plea|::PICK_HIS_POCKETS -> Actor::Guano,
+        |plea|::OK -> Actor::Gecky,
+        _ -> Actor::Squally
+    };
+    Speakers {
+        left: left,
+        right: Actor::Elric,
+        speaking_left: !(left in Actor::Squally)
+    }
+}
+
+public machine amelia_line(
+    page: u64
+) -> Speakers {
+    Speakers {
+        left: Actor::Scrappy,
+        right: Actor::Amelia,
+        speaking_left: page == |amelia|::BITTEN
+    }
+}
+
+public machine nebea_line(
+    page: u64
+) -> Speakers {
+    let left: Actor = match page {
+        |nebea|::GECKY_OH -> Actor::Gecky,
+        |nebea|::GRIM_SOULS -> Actor::Grim,
+        |nebea|::GUANO_BRUTAL -> Actor::Guano,
+        |nebea|::LEADS_TO_PEAKS -> Actor::Squally,
+        _ -> Actor::Scrappy
+    };
+    let right: Actor = match page == |nebea|::LEADS_TO_PEAKS {
+        true -> Actor::Scrappy,
+        false -> Actor::Nebea
+    };
+    let speaking_left: bool = page == |nebea|::ELRIC_IS_DYING || left in Actor::Gecky || left in Actor::Grim || left in Actor::Guano;
+    Speakers { left: left, right: right, speaking_left: speaking_left }
+}
+
+public machine appearance(
+    actor: Actor
+) -> |animation|::Appearance {
+    match actor {
+        Actor::Squally -> |events|::squally_appearance(),
+        Actor::Scrappy -> |events|::scrappy_appearance(),
+        Actor::Elric -> |events|::appearance(|elric_actor|::SCALE),
+        Actor::Amelia -> |events|::appearance(|amelia_actor|::SCALE),
+        Actor::Nebea -> |events|::appearance(|nebea_actor|::SCALE),
+        _ -> |events|::appearance(1.0)
+    }
+}
+
+public data Conversation {
+    previews: |events|::Previews;
+    panel: |sprites|::SpriteHandle;
+    pending_ms: f32;
+}
+
+public machine update(
+    conversation: @mutable Conversation,
+    level: @|forest|::Level,
+    rigs: @[|animation|::Rig; |actors|::COUNT],
+    scrappy: @|animation|::Rig
+)
+    terminates?
+{
+    // Key presses can redraw a new line before the next simulation tick.
+    let elapsed_ms: f32 = conversation.pending_ms;
+    conversation.pending_ms = 0.0;
+    transition {
+        |nebea|::busy(@level.nebea) ->
+            show(conversation, nebea_line(level.nebea.page), |nebea|::panel(@level.nebea), level, level.nebea.resident, rigs, scrappy, elapsed_ms),
+        |amelia|::busy(@level.amelia) ->
+            show(conversation, amelia_line(level.amelia.page), |amelia|::panel(@level.amelia), level, level.amelia.resident, rigs, scrappy, elapsed_ms),
+        |plea|::busy(@level.elric) ->
+            show(conversation, elric_line(level.elric.page), |plea|::panel(@level.elric), level, level.elric.resident, rigs, scrappy, elapsed_ms),
+        _ -> {
+            conversation.panel.index = 0;
+        }
+    }
+}
+
+machine show(
+    conversation: @mutable Conversation,
+    speakers: Speakers,
+    panel: |sprites|::SpriteHandle,
+    level: @|forest|::Level,
+    resident: u64,
+    rigs: @[|animation|::Rig; |actors|::COUNT],
+    scrappy: @|animation|::Rig,
+    elapsed_ms: f32
+)
+    terminates?
+{
+    let companion: u64 = match speakers.left {
+        Actor::Gecky -> |actors|::GECKY,
+        Actor::Grim -> |actors|::GRIM,
+        Actor::Guano -> |actors|::GUANO,
+        _ -> |actors|::SQUALLY
+    };
+    transition {
+        speakers.right in Actor::Scrappy -> animate(conversation, speakers, panel, @rigs[|actors|::SQUALLY], scrappy, elapsed_ms),
+        resident > 0 && resident <= level.resident_count && resident <= level.residents.length -> {
+            transition {
+                speakers.left in Actor::Scrappy -> animate(conversation, speakers, panel, scrappy, @level.residents[resident - 1].rig, elapsed_ms),
+                _ -> animate(conversation, speakers, panel, @rigs[companion], @level.residents[resident - 1].rig, elapsed_ms)
+            }
+        },
+        _ -> {
+            conversation.panel.index = 0;
+        }
+    }
+}
+
+machine animate(
+    conversation: @mutable Conversation,
+    speakers: Speakers,
+    panel: |sprites|::SpriteHandle,
+    left: @|animation|::Rig,
+    right: @|animation|::Rig,
+    elapsed_ms: f32
+)
+    terminates?
+{
+    let same_line: bool = panel.index == conversation.panel.index;
+    transition panel.index > 0 && (same_line || |events|::pair(
+            @mutable conversation.previews,
+            left,
+            right,
+            appearance(speakers.left),
+            appearance(speakers.right)
+        )) {
+        true -> {
+            conversation.panel = panel;
+            let delta: f32 = match same_line {
+                true -> elapsed_ms,
+                false -> 0.0
+            };
+            |events|::idle(@mutable conversation.previews, left, right, delta);
+        },
+        false -> {
+            conversation.panel.index = 0;
+        }
+    }
+}
