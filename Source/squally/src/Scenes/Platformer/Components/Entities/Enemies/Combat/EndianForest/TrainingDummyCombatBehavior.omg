@@ -1,0 +1,199 @@
+use src/Scenes/Platformer/Level/Combat/Timeline.omg as timeline;
+use src/Scenes/Platformer/Level/Combat/Attacks/Abilities/TrainingHeal/TrainingHeal.omg as heal;
+use src/Scenes/Platformer/Level/Combat/Menus/ChoicesMenu/ChoicesMenu.omg as choices;
+use src/Scenes/Platformer/Components/Combat/Tutorials/TrainingHealTutorialBehavior.omg as tutorial;
+use src/Entities/Platformer/StatsTables/StatsTables.omg as stats;
+use src/forest.omg;
+use src/hacker_mode.omg as hacking;
+use src/Resources/SeaRoute.omg as sea;
+
+public data State {
+    tutorial: |tutorial|::State;
+    menu: u8;
+    selected: u8;
+    hover: u8;
+    pressed: u8;
+    dragged: bool;
+}
+
+public machine begin(
+    state: @mutable State,
+    level: @mutable |forest|::Level
+) {
+    |tutorial|::reset(@mutable state.tutorial);
+    state.hover = |choices|::NO_HIT;
+    state.pressed = |choices|::NO_HIT;
+    state.dragged = false;
+    state.menu = |choices|::CLOSED;
+    state.selected = |choices|::ATTACK_INDEX;
+    level.formation.timeline.equipment = level.life.equipment;
+    |timeline|::start_training_dummy(@mutable level.formation.timeline, level.life.rank, level.formation.first_strike);
+    level.formation.timeline.seed = level.seed;
+    level.formation.fighters[0] = |stats|::Vitals { health: level.life.health, mana: level.life.mana };
+    level.formation.fighters[2] = level.formation.timeline.limits[2];
+    level.battle.leader_mp = level.formation.fighters[2].mana;
+}
+
+machine edit(
+    level: @mutable |forest|::Level,
+    key: u64
+) {
+    transition {
+        key == 27 || key == 9 -> {
+            level.battle.open = false;
+        },
+        key == 13 && level.battle.typed == 3 -> {
+            |heal|::edit(@mutable level.formation.timeline.training_heal);
+            level.battle.open = false;
+        },
+        _ -> {
+            level.battle.typed = |hacking|::edit(level.battle.typed, key, 83, 85, 66);
+        }
+    }
+}
+
+public machine input(
+    state: @mutable State,
+    level: @mutable |forest|::Level,
+    key: u64
+)
+    terminates?
+{
+    state.hover = |choices|::NO_HIT;
+    state.pressed = |choices|::NO_HIT;
+    let speaking: bool = state.tutorial.open;
+    match speaking {
+        true -> |tutorial|::input(@mutable state.tutorial, key),
+        false -> {}
+    };
+    let back: bool = key == 27 || key == 8 || key == 65 || key == 37;
+    let confirm: bool = key == 13 || key == 32;
+    let forward: bool = confirm || key == 68 || key == 39;
+    transition {
+        speaking && (state.tutorial.open || key != 9) -> {},
+        level.battle.open -> edit(level, key),
+        key == 9 && state.tutorial.allowed && level.formation.timeline.training_heal.remaining > 0 -> {
+            level.battle.open = true;
+            level.battle.typed = 0;
+        },
+        !level.formation.timeline.choosing -> {},
+        state.menu == |choices|::TARGET && back -> {
+            state.menu = |choices|::ATTACK;
+        },
+        state.menu == |choices|::TARGET && confirm -> {
+            |timeline|::input(@mutable level.formation.timeline, @level.formation.fighters, key);
+            state.menu = |choices|::CLOSED;
+        },
+        state.menu == |choices|::ATTACK && back -> {
+            state.menu = |choices|::CHOICES;
+        },
+        state.menu == |choices|::ATTACK && forward -> {
+            state.menu = |choices|::TARGET;
+        },
+        state.menu != |choices|::CHOICES -> {},
+        (key == 87 || key == 38) && state.selected > 0 -> {
+            state.selected = state.selected - 1;
+        },
+        (key == 83 || key == 40) && state.selected < |choices|::DEFEND_INDEX -> {
+            state.selected = state.selected + 1;
+        },
+        forward && state.selected == |choices|::ATTACK_INDEX -> {
+            state.menu = |choices|::ATTACK;
+        },
+        _ -> {}
+    }
+}
+
+public machine pointer(
+    state: @mutable State,
+    level: @mutable |forest|::Level,
+    hit: u8,
+    down: bool,
+    up: bool
+)
+    terminates?
+{
+    state.hover = hit;
+    transition {
+        state.tutorial.open || level.battle.open || !level.formation.timeline.choosing -> {},
+        down -> {
+            state.pressed = hit;
+            state.dragged = false;
+        },
+        up -> {
+            let clicked: u8 = |choices|::activation(state.pressed, hit, state.dragged);
+            state.pressed = |choices|::NO_HIT;
+            state.hover = |choices|::NO_HIT;
+            transition {
+                state.menu == |choices|::ATTACK && clicked <= |choices|::DEFEND_INDEX -> {
+                    state.menu = |choices|::CHOICES;
+                    state.selected = clicked;
+                },
+                state.menu == |choices|::CHOICES && clicked == |choices|::ATTACK_INDEX && state.selected != clicked -> {
+                    state.selected = clicked;
+                },
+                clicked == |choices|::ATTACK_INDEX || clicked == |choices|::PUNCH_INDEX || clicked == |choices|::TARGET_INDEX -> input(state, level, 13),
+                _ -> {}
+            }
+        },
+        state.pressed != |choices|::NO_HIT -> {
+            state.dragged = true;
+        },
+        _ -> {}
+    }
+}
+
+public machine tick(
+    state: @mutable State,
+    level: @mutable |forest|::Level,
+    dt: f32
+)
+    terminates?
+{
+    transition {
+        state.tutorial.open || level.battle.open -> {},
+        _ -> {
+            |timeline|::tick(@mutable level.formation.timeline, @mutable level.formation.fighters, dt);
+            match level.formation.timeline.heal_applied {
+                true -> {
+                    level.formation.timeline.heal_applied = false;
+                    |tutorial|::applied(@mutable state.tutorial);
+                },
+                false -> {}
+            };
+            match state.menu == |choices|::CLOSED && level.formation.timeline.choosing {
+                true -> {
+                    state.menu = |choices|::CHOICES;
+                    state.selected = |choices|::ATTACK_INDEX;
+                },
+                false -> {}
+            };
+            let remaining: u8 = level.formation.timeline.training_heal.remaining;
+            let casting: bool = level.formation.timeline.casting;
+            let actor: u64 = level.formation.timeline.actor;
+            let elapsed: f32 = level.formation.timeline.elapsed;
+            level.battle.hp = level.formation.fighters[2].health;
+            level.battle.leader_mp = level.formation.fighters[2].mana;
+            level.life.mana = level.formation.fighters[0].mana;
+            level.battle.punch = match casting && actor == 0 && elapsed >= 0.0 && elapsed < 0.4 {
+                true -> 0.45 - elapsed * 1.125,
+                false -> 0.0
+            };
+            level.battle.reversed = remaining > 0 && level.formation.timeline.training_heal.edited > 0.0;
+            level.battle.cast = remaining > 0 || (casting && actor == 2 && elapsed >= 0.0);
+            level.battle.pulses = match remaining <= |heal|::TICKS {
+                true -> (|heal|::TICKS - remaining) as u16,
+                false -> 0
+            };
+            match level.formation.timeline.won {
+                true -> {
+                    level.battle.active = false;
+                    level.battle.won = true;
+                    level.battle.notice = 3.0;
+                    |sea|::sync_training(@mutable level.passage, true);
+                },
+                false -> {}
+            };
+        }
+    }
+}
