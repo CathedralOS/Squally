@@ -1,3 +1,5 @@
+use src/Scenes/Platformer/Components/Entities/Enemies/Overworld/Generic/MainhandThrow/MainhandThrowOutOfCombatAttackBehavior.omg as mainhand_throw;
+use src/Scenes/Platformer/Level/Combat/Attacks/Abilities/ThrowWeapon/ThrowWeapon.omg as weapon;
 use src/Scenes/Platformer/Level/Combat/TimelinePanels.omg as timeline_panels;
 use {omega}/language/core/float/float_operations.omg as floats;
 use {omega}/language/core/numeric/numeric_policy.omg as numeric;
@@ -26,6 +28,10 @@ public data Ally {
 }
 
 public data Battle {
+    throw_attack: |mainhand_throw|::Attack;
+    mainhand_throw: bool;
+    warning_icon: |sprites|::SpriteHandle;
+    warning_node: |nodes|::NodeHandle;
     equipment: |equipment|::Loadout;
     party: bool;
     warrior: bool;
@@ -128,7 +134,11 @@ public machine complete(
         b.orc -> b.loaded == 15,
         _ -> b.loaded == 14
     };
-    (b.loaded == 0 && b.x == 0.0) || (ready && ((b.swordsmen && b.x < b.left) || (!b.swordsmen && b.x > b.right)) && b.right > b.left && b.top > b.bottom)
+    match {
+        b.loaded == 0 && b.x == 0.0 -> true,
+        b.warrior -> ready && b.x > 0.0,
+        _ -> ready && ((b.swordsmen && b.x < b.left) || (!b.swordsmen && b.x > b.right)) && b.right > b.left && b.top > b.bottom
+    }
 }
 
 public machine bind(
@@ -155,6 +165,7 @@ public machine bind(
     b.effect = |nodes|::insert(scene, root);
     transition {
         b.root.index == 0 || !ok || b.effect.index == 0 -> false,
+        b.mainhand_throw -> bind_throw(b, scene, rig),
         b.troll || b.party -> {
             root.position.y = b.y * 0.5 + 34.0;
             root.sprite = b.textures[23];
@@ -180,6 +191,39 @@ public machine bind(
             }
         },
         _ -> true
+    }
+}
+
+const ATTACK_THROW: u64 = 1;
+// The flipped OrcWarrior mainhand rotation at the 600 ms release pose.
+const LEFT_RELEASE_ANGLE: f32 = -163.94;
+const WARRIOR_HEIGHT: f32 = 228.0;
+const WARNING_CLEARANCE: f32 = 64.0;
+const WEAPON_HIDDEN: f32 = 2.0;
+const WEAPON_FADE: f32 = 0.5;
+const PROJECTILE_FADE: f32 = 0.15;
+
+machine bind_throw(
+    battle: @mutable Battle,
+    scene: @mutable |nodes|::NodeArena,
+    rig: @|animation|::Rig
+) -> bool {
+    let blade: u64 = battle.effect.index;
+    transition blade > 0 && blade < scene.nodes.length && rig.mainhand.index > 0 && battle.warning_icon.index > 0 && rig.clip_count > ATTACK_THROW {
+        true -> {
+            battle.throw_attack.animation_duration = rig.clips[ATTACK_THROW].length * 0.001;
+            scene.nodes[blade].sprite = rig.mainhand;
+            scene.nodes[blade].sprite_scale = 0.5;
+            mutable warning: |nodes|::Node;
+            warning.parent = battle.root;
+            warning.sprite = battle.warning_icon;
+            warning.position.y = (WARRIOR_HEIGHT + WARNING_CLEARANCE) * 0.5;
+            battle.warning_node = |nodes|::insert(scene, warning);
+            transition {
+                _ -> battle.warning_node.index > 0 && battle.throw_attack.animation_duration > |mainhand_throw|::ONSET
+            }
+        },
+        false -> false
     }
 }
 
@@ -309,8 +353,9 @@ public machine animate(
     update_fortitude(b, scene);
     let id: u64 = b.root.index;
     let fx: u64 = b.effect.index;
-    transition id > 0 && id < 4096 && fx > 0 && fx < 4096 {
-        true -> {
+    transition {
+        b.mainhand_throw -> animate_throw(b, scene, rig, ms),
+        id > 0 && id < 4096 && fx > 0 && fx < 4096 -> {
             let remaining: f32 = match {
                 b.ally.attacking || b.axe -> 0.0,
                 b.sentries -> b.counter * |haste|::speed(b.buff_time, b.weakened),
@@ -397,6 +442,104 @@ public machine animate(
                 true -> |animation|::play(rig, scene, @mutable b.actor, clip, step, b.facing_left),
                 false -> {}
             }
+        },
+        _ -> {}
+    }
+}
+
+machine fade_opacity(
+    seconds: f32,
+    duration: f32
+) -> u8 {
+    let value: u16 in |numeric|::Saturating = |floats|::U16::from_f32(255.0 * seconds / duration);
+    let alpha: u16 = value as - |numeric|::Saturating;
+    match {
+        alpha < 255 -> alpha as u8,
+        _ -> 255
+    }
+}
+
+// The SCML draw order changes between AttackThrow and Idle.
+machine fade_mainhand(
+    scene: @mutable |nodes|::NodeArena,
+    sprite: |sprites|::SpriteHandle,
+    index: u64,
+    remaining: u64,
+    opacity: u8
+)
+    terminates?
+{
+    transition {
+        remaining == 0 || index == 0 || index >= scene.nodes.length -> {},
+        scene.nodes[index].sprite.index == sprite.index -> {
+            scene.nodes[index].opacity = opacity;
+        },
+        _ -> fade_mainhand(scene, sprite, index + 1, remaining - 1, opacity)
+    }
+}
+
+machine animate_throw(
+    battle: @mutable Battle,
+    scene: @mutable |nodes|::NodeArena,
+    rig: @|animation|::Rig,
+    ms: f32
+)
+    terminates?
+{
+    let root: u64 = battle.root.index;
+    let blade: u64 = battle.effect.index;
+    let warning: u64 = battle.warning_node.index;
+    let attack: @|mainhand_throw|::Attack = @battle.throw_attack;
+    transition root > 0 && root < scene.nodes.length && blade > 0 && blade < scene.nodes.length && warning > 0 && warning < scene.nodes.length {
+        true -> {
+            scene.nodes[root].position.x = match battle.won {
+                true -> -2048.0,
+                false -> battle.x * 0.5
+            };
+            scene.nodes[warning].opacity = match !battle.won && attack.warning {
+                true -> 255,
+                false -> 0
+            };
+            match {
+                battle.won -> {},
+                attack.attacking && attack.elapsed < attack.animation_duration -> {
+                    battle.actor.clip = ATTACK_THROW;
+                    battle.actor.elapsed = attack.elapsed * 1000.0;
+                    |animation|::play(rig, scene, @mutable battle.actor, ATTACK_THROW, 0.0, battle.facing_left);
+                },
+                _ -> |animation|::play(rig, scene, @mutable battle.actor, 0, ms, battle.facing_left)
+            };
+            let since_release: f32 = attack.elapsed - |mainhand_throw|::ONSET;
+            match !battle.won && since_release >= 0.0 && since_release < WEAPON_HIDDEN + WEAPON_FADE {
+                true ->
+                    fade_mainhand(
+                        scene,
+                        rig.mainhand,
+                        battle.actor.span.first.index,
+                        battle.actor.span.length,
+                        fade_opacity(since_release - WEAPON_HIDDEN, WEAPON_FADE)
+                    ),
+                false -> {}
+            };
+            match !battle.won && attack.flying {
+                true -> {
+                    let position: |nodes|::Vec3 = |weapon|::position(attack.arc, attack.age);
+                    scene.nodes[blade].position = |nodes|::Vec3 {
+                        x: position.x * 0.5,
+                        y: position.y * 0.5,
+                        z: position.z * 0.5
+                    };
+                    let release_angle: f32 = match attack.arc.target.x < attack.arc.origin.x {
+                        true -> LEFT_RELEASE_ANGLE,
+                        false -> -LEFT_RELEASE_ANGLE
+                    };
+                    scene.nodes[blade].rotation_deg = release_angle + |weapon|::rotation(attack.arc, attack.age);
+                    scene.nodes[blade].opacity = fade_opacity(|mainhand_throw|::LIFETIME - attack.age, PROJECTILE_FADE);
+                },
+                false -> {
+                    scene.nodes[blade].opacity = 0;
+                }
+            };
         },
         false -> {}
     }
@@ -567,6 +710,7 @@ public machine reset(
     b: @mutable Battle,
     won: bool
 ) {
+    |mainhand_throw|::reset(@mutable b.throw_attack);
     mutable island: |bombers|::Island;
     b.island = island;
     mutable patrol: |swords|::Patrol;
@@ -686,7 +830,6 @@ public machine approach(
             };
             b.buff_time = match {
                 b.bombers || b.swordsmen || b.goblins || b.shamans || b.sentries -> 0.0,
-                b.warrior -> 0.0,
                 b.party -> 12.0,
                 b.troll -> 16.0,
                 _ -> 0.0

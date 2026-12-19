@@ -189,6 +189,10 @@ use src/Objects/Platformer/Interactables/Chests/Chest.omg as treasure;
 use {squally_engine}/src/animation.omg;
 use src/Objects/Platformer/ItemPools/DropPools/EndianForest/DropPoolEFGeneric.omg as drops;
 use src/Scenes/Platformer/Level/Huds/Components/QuickPotion.omg as quick;
+use src/Scenes/Platformer/Components/Entities/Enemies/Overworld/Generic/MainhandThrow/MainhandThrowOutOfCombatAttackBehavior.omg as mainhand_throw;
+use src/Scenes/Platformer/Components/Entities/Squally/Collision/SquallyWeaponCollisionBehavior.omg as player_weapon;
+use src/Resources/records.omg;
+use src/Scenes/Platformer/Components/Entities/Squally/Abilities/SquallyOutOfCombatAttackBehavior.omg as overworld_attack;
 use src/training.omg;
 use src/Scenes/Platformer/Level/Huds/Components/QuickWarp.omg as tornado;
 use src/Objects/Platformer/Physics/Wind/WindSetSpeedPreview.omg as gusts;
@@ -947,11 +951,12 @@ public machine apply_record(
             }
         },
 
-        (kind == 21 || kind == 26 || kind == 51 || kind == 76 || kind == 78 || kind == 93 || kind == 104 || kind == 115 || kind == 118 || kind == 145 || kind == 160) && level.battle.x == 0.0 && level.objects.pending == 0 -> {
+        (kind == 21 || kind == 26 || kind == 51 || kind == 76 || kind == |records|::RIVERBANK_PARTY || kind == 93 || kind == 104 || kind == 115 || kind == 118 || kind == 145 || kind == 160) && level.battle.x == 0.0 && level.objects.pending == 0 -> {
             level.battle.orc = kind == 26;
             level.battle.troll = kind == 51;
-            level.battle.party = kind == 76 || kind == 78 || kind == 93 || kind == 104 || kind == 115 || kind == 118 || kind == 145 || kind == 160;
-            level.battle.warrior = kind == 78;
+            level.battle.party = kind == 76 || kind == |records|::RIVERBANK_PARTY || kind == 93 || kind == 104 || kind == 115 || kind == 118 || kind == 145
+                || kind == 160;
+            level.battle.warrior = kind == |records|::RIVERBANK_PARTY;
             level.battle.waterfall = kind == 93;
             level.battle.goblins = kind == 104;
             level.battle.shamans = kind == 115;
@@ -3395,7 +3400,11 @@ machine move_player(
     };
     level.battle.island.seed = level.seed;
     level.battle.island.helper_alive = level.encounter.joined && level.life.helper_health > 0;
-    |training|::approach(@mutable level.battle, x, level.position.y, dt, level.encounter.joined && !|combat|::forest_party(@level.formation), landed);
+    match !level.battle.warrior {
+        true ->
+            |training|::approach(@mutable level.battle, x, level.position.y, dt, level.encounter.joined && !|combat|::forest_party(@level.formation), landed),
+        false -> {}
+    };
     |arrival|::enter(@mutable level.arrival, x, level.position.y, level.encounter.joined);
     dragon_tick(level, x, dt);
     level.opening.engaged = level.opening.engaged || (level.formation.loot == 0 && level.grogg.combat.right > 0.0 && x >= level.grogg.combat.left
@@ -4383,6 +4392,67 @@ public machine engage_desert(
     level.formation.timeline.seed = level.seed;
 }
 
+// The Zone_2_0 Warrior never chases. An active punch, a projectile hit,
+// or physical contact engages the same group-b combat formation.
+public machine riverbank(
+    level: @mutable Level,
+    rig: @|animation|::Rig,
+    dt: f32
+)
+    terminates?
+{
+    transition level.battle.mainhand_throw && level.formation.warrior_party && !level.formation.engaged && !level.battle.active && !level.battle.won
+            && level.life.health > 0 && !level.fallen && dt > 0.0 {
+        true -> {
+            let origin: |nodes|::Vec3 = |nodes|::Vec3 { x: level.battle.x, y: level.battle.y, z: 0.0 };
+            mutable targets: |mainhand_throw|::Targets;
+            targets.player = |nodes|::Vec3 {
+                x: level.position.x,
+                y: level.position.y,
+                z: |sea|::depth(@level.passage)
+            };
+            let helper: |nodes|::NodeHandle = level.helper.root;
+            match level.helper.following && level.life.helper_health > 0 && |nodes|::valid(@level.scene, helper) {
+                true -> {
+                    let at: |nodes|::Vec3 = |nodes|::world_position(@level.scene, helper);
+                    targets.helper = |nodes|::Vec3 { x: at.x * 2.0, y: at.y * 2.0 + 64.0, z: at.z * 2.0 };
+                    targets.helper_alive = true;
+                },
+                false -> {}
+            };
+            let enemy_hit: bool = |mainhand_throw|::tick(@mutable level.battle.throw_attack, origin, targets, dt);
+            level.battle.facing_left = level.battle.throw_attack.facing_left;
+            let player: u64 = level.player.index;
+            let first: bool = !enemy_hit && level.attacking && player > 0 && player < level.scene.nodes.length && |player_weapon|::hits(
+                rig,
+                level.attack_time,
+                level.scene.nodes[player].flip_x,
+                level.life.equipment.mainhand,
+                origin.x - targets.player.x,
+                origin.y + 114.0 - targets.player.y,
+                origin.z - targets.player.z
+            );
+            match enemy_hit || first {
+                true -> {
+                    level.battle.player_x = targets.player.x;
+                    level.battle.player_y = targets.player.y;
+                    level.formation.first_strike = first;
+                    level.battle.active = true;
+                    level.battle.throw_attack.flying = false;
+                    level.battle.throw_attack.warning = false;
+                    level.attacking = false;
+                    level.left = false;
+                    level.right = false;
+                    level.rise = false;
+                    level.dive = false;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    }
+}
+
 machine interact(
     level: @mutable Level,
     dt: f32
@@ -4391,7 +4461,7 @@ machine interact(
 {
     let elapsed: f32 = level.attack_time + dt;
     let start: bool = level.punch && !level.attacking && !level.encounter.active;
-    level.attacking = start || (level.attacking && elapsed < 0.45);
+    level.attacking = start || (level.attacking && elapsed < |overworld_attack|::duration(level.life.equipment.mainhand));
     level.attack_time = match start || !level.attacking {
         true -> 0.0,
         false -> elapsed
@@ -4404,7 +4474,7 @@ machine interact(
                 x: level.position.x,
                 y: level.position.y,
                 facing_left: level.scene.nodes[index].flip_x,
-                striking: level.attacking && level.attack_time >= 0.2 && level.attack_time < 0.35
+                striking: level.attacking && |overworld_attack|::active(level.life.equipment.mainhand, level.attack_time)
             };
             level.desert.helper = level.helper.root;
             level.desert.helper_alive = level.helper.following && level.life.helper_health > 0;
@@ -5055,7 +5125,7 @@ public machine motion_clip(
         level.encounter.active -> 0,
         level.battle.item.remaining > 1.0 -> 7,
         level.battle.punch > 0.0 -> 6,
-        level.attacking -> 3,
+        level.attacking -> |overworld_attack|::clip(level.life.equipment.mainhand),
         immersed(level) && level.left != level.right -> 4,
         immersed(level) -> 5,
         !level.grounded && level.velocity_y > 0.01 -> 2,

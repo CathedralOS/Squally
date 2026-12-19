@@ -1,0 +1,226 @@
+use src/Scenes/Platformer/Components/Entities/Enemies/Combat/AgroBehavior.omg as agro;
+use src/Scenes/Platformer/Level/Combat/Attacks/Abilities/ThrowWeapon/ThrowWeapon.omg as weapon;
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {squally_engine}/src/physics/CollisionObject.omg as collision;
+use {omega}/language/core/math/math.omg;
+
+public const ONSET: f32 = 0.6;
+const SUSTAIN: f32 = 0.15;
+const COOLDOWN: f32 = 3.5;
+public const LIFETIME: f32 = 3.0;
+const SECONDS_PER_256: f32 = 0.75;
+const AGRO_RANGE_Z: f32 = 24.0;
+const WARRIOR_HEIGHT: f32 = 228.0;
+const WARRIOR_WIDTH: f32 = 256.0;
+const SQUALLY_SIZE: f32 = 128.0 * 0.92;
+// AttackThrow at 600ms, relative to the feet in the original SCML.
+const HAND_X: f32 = 14.62;
+const HAND_Y: f32 = 197.80;
+
+public data Attack {
+    animation_duration: f32;
+    active_time: f32;
+    alert: bool;
+    warning: bool;
+    warning_time: f32;
+    facing_left: bool;
+    attacking: bool;
+    elapsed: f32;
+    flying: bool;
+    arc: |weapon|::Arc;
+    age: f32;
+}
+
+public data Targets [copy] {
+    player: |nodes|::Vec3;
+    helper: |nodes|::Vec3;
+    helper_alive: bool;
+}
+
+public machine reset(
+    attack: @mutable Attack
+) {
+    attack.active_time = 0.0;
+    attack.alert = false;
+    attack.warning = false;
+    attack.warning_time = 0.0;
+    attack.facing_left = true;
+    attack.attacking = false;
+    attack.elapsed = 0.0;
+    attack.flying = false;
+    attack.age = 0.0;
+}
+
+machine hand(
+    origin: |nodes|::Vec3,
+    left: bool
+) -> |nodes|::Vec3 {
+    |nodes|::Vec3 {
+        x: origin.x + match left {
+            true -> HAND_X,
+            false -> -HAND_X
+        },
+        y: origin.y + HAND_Y,
+        z: origin.z
+    }
+}
+
+// createProjectile computes velocity at the mainhand. The shared
+// EntityOutOfCombatAttackBehavior then moves the projectile to the
+// entity center without recomputing its velocity.
+machine launch(
+    attack: @mutable Attack,
+    origin: |nodes|::Vec3,
+    target: |nodes|::Vec3
+) {
+    let release: |nodes|::Vec3 = hand(origin, attack.facing_left);
+    let dx: f32 = target.x - release.x;
+    let dy: f32 = target.y - release.y;
+    let dz: f32 = target.z - release.z;
+    let center_y: f32 = origin.y + WARRIOR_HEIGHT * 0.5;
+    attack.arc = |weapon|::Arc {
+        origin: |nodes|::Vec3 { x: origin.x, y: center_y, z: origin.z },
+        target: |nodes|::Vec3 { x: origin.x + dx, y: center_y + dy, z: origin.z + dz },
+        duration: |math|::sqrt_f32(dx * dx + dy * dy + dz * dz) * SECONDS_PER_256 / 256.0
+    };
+    attack.flying = true;
+    attack.age = 0.0;
+}
+
+machine intersects(
+    arc: |weapon|::Arc,
+    targets: Targets,
+    age: f32,
+    end: f32
+) -> bool
+    terminates?
+{
+    let blade: |nodes|::Vec3 = |weapon|::position(arc, age);
+    let angle: f32 = |weapon|::rotation(arc, age);
+    let next: f32 = age + 1.0 / 120.0;
+    transition {
+        |weapon|::touches(blade, angle, age, false, targets.player, SQUALLY_SIZE, SQUALLY_SIZE) -> true,
+        targets.helper_alive && |weapon|::touches(blade, angle, age, false, targets.helper, 64.0, 128.0) -> true,
+        age < end ->
+            intersects(
+                arc,
+                targets,
+                match next < end {
+                    true -> next,
+                    false -> end
+                },
+                end
+            ),
+        _ -> false
+    }
+}
+
+machine in_range(
+    delta: f32,
+    range: f32
+) -> bool {
+    delta >= -range && delta <= range
+}
+
+// MainhandThrow disables chase. AgroBehavior pauses its warning clock
+// while AttackThrow plays, but hasAgro() becomes true on detection.
+machine notice(
+    attack: @mutable Attack,
+    origin: |nodes|::Vec3,
+    player: |nodes|::Vec3,
+    dt: f32
+) {
+    let nearby: bool = in_range(player.x - origin.x, |agro|::AGRO_RANGE_X) && in_range(player.y - SQUALLY_SIZE * 0.5 - origin.y, |agro|::AGRO_RANGE_Y)
+        && in_range(player.z - origin.z, AGRO_RANGE_Z);
+    match {
+        attack.active_time < |agro|::INITIAL_DELAY || (attack.attacking && attack.elapsed < attack.animation_duration) -> {},
+        !attack.alert && nearby -> {
+            attack.alert = true;
+            attack.warning = true;
+            attack.warning_time = |agro|::ENGAGE_DELAY;
+            attack.facing_left = player.x < origin.x;
+        },
+        attack.warning_time > 0.0 -> {
+            attack.warning_time = attack.warning_time - dt;
+        },
+        _ -> {
+            attack.alert = nearby;
+            attack.warning = false;
+            match nearby {
+                true -> {
+                    attack.facing_left = player.x < origin.x;
+                },
+                false -> {}
+            };
+        }
+    };
+    match attack.alert && !attack.attacking {
+        true -> {
+            attack.attacking = true;
+            attack.elapsed = 0.0;
+        },
+        false -> {}
+    }
+}
+
+public machine tick(
+    attack: @mutable Attack,
+    origin: |nodes|::Vec3,
+    targets: Targets,
+    dt: f32
+) -> bool
+    terminates?
+{
+    let previous: f32 = attack.elapsed;
+    mutable flight_time: f32 = dt;
+    match attack.attacking {
+        true -> {
+            attack.elapsed = previous + dt;
+            match previous < ONSET && attack.elapsed >= ONSET {
+                true -> {
+                    launch(attack, origin, targets.player);
+                    flight_time = attack.elapsed - ONSET;
+                },
+                false -> {}
+            };
+            attack.attacking = attack.elapsed < ONSET + SUSTAIN + COOLDOWN;
+        },
+        false -> {}
+    };
+    notice(attack, origin, targets.player, dt);
+    attack.active_time = attack.active_time + dt;
+    mutable struck: bool = false;
+    match attack.flying {
+        true -> {
+            let next: f32 = attack.age + flight_time;
+            let end: f32 = match next < LIFETIME {
+                true -> next,
+                false -> LIFETIME
+            };
+            struck = intersects(attack.arc, targets, attack.age, end);
+            attack.age = end;
+            attack.flying = !struck && end < LIFETIME;
+        },
+        false -> {}
+    };
+    let center: |nodes|::Vec3 = targets.player;
+    let held: |nodes|::Vec3 = hand(origin, attack.facing_left);
+    let swinging: bool = attack.attacking && attack.elapsed >= ONSET && attack.elapsed < ONSET + SUSTAIN;
+    let player_size: f32 = SQUALLY_SIZE * 0.9;
+    transition {
+        struck -> true,
+        attack.active_time < |agro|::CONTACT_DELAY -> false,
+        swinging && |collision|::overlaps(center.x - held.x, center.y - held.y, center.z - held.z, 0.0, 104.0, 183.0, player_size, player_size) -> true,
+        _ ->
+            |collision|::overlaps(
+                center.x - origin.x,
+                center.y - origin.y - WARRIOR_HEIGHT * 0.5,
+                center.z - origin.z,
+                0.0,
+                WARRIOR_WIDTH * 0.9,
+                WARRIOR_HEIGHT * 0.9,
+                player_size,
+                player_size
+            )
+    }
+}
