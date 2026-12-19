@@ -28,6 +28,7 @@ use src/Resources/terrain.omg;
 use src/Resources/tmx.omg;
 use src/Objects/Platformer/Decor/FireplaceFire.omg as fireplace;
 use src/Resources/combat.omg;
+use src/Resources/ForestBattlefields.omg as fields;
 use src/Resources/records.omg;
 use src/Resources/contours.omg;
 use src/Resources/zones.omg;
@@ -513,6 +514,89 @@ public machine battlefield(
     }
 }
 
+public data ForestFields {
+    fields: [|fields|::Layout; 5];
+}
+
+// Preserve the overworld TMX. Combat records are consumed only after the
+// overworld stream has finished binding its terrain and quest objects.
+public machine load_forest_field(
+    resources: @mutable Workspace,
+    level: @mutable |forest|::Level,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32],
+    cache: @mutable ForestFields
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let tag: @[u8] = match {
+        !level.battle.party -> "",
+        level.battle.warrior -> "group-b",
+        _ -> "group-a"
+    };
+    mutable team: |fields|::Party;
+    transition |fields|::party(@resources.scene, tag, @mutable team, 1) && team.field < cache.fields.length {
+        true -> {
+            let field: u64 = team.field;
+            transition {
+                field < cache.fields.length && cache.fields[field].loaded > 0 && |fields|::place(@mutable level.formation, @cache.fields[field], @team) -> {
+                    |fields|::restore(@mutable level.formation, @cache.fields[field]);
+                    transition {
+                        _ -> true
+                    }
+                },
+                field < cache.fields.length && cache.fields[field].loaded == 0 -> read_field(resources, level, arena, pool, @mutable cache.fields[field], @team),
+                _ -> false
+            }
+        },
+        false -> false
+    }
+}
+
+machine read_field(
+    resources: @mutable Workspace,
+    level: @mutable |forest|::Level,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32],
+    layout: @mutable |fields|::Layout,
+    team: @|fields|::Party
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    mutable map: |tmx|::Map;
+    let zone: u64 = resources.scene.zone;
+    resources.stream.used = 0;
+    transition |tmx|::load(@mutable map, @mutable resources.canvas, zone, true, |fields|::path(team.field)) && |fields|::spawns(@map, layout, 1)
+            && |fields|::place(@mutable level.formation, layout, team) {
+        true -> {
+            let start: u64 = map.sky.start;
+            let end: u64 = map.sky.end;
+            transition start < end && end <= map.bytes.length && combat_sky(@mutable resources.stream, @map.bytes[start..end]) && |objects|::battlefield(
+                    @map,
+                    @mutable resources.ground,
+                    @mutable resources.stream
+                ) {
+                true -> {
+                    let length: u64 = resources.stream.used;
+                    transition layers(resources, level, arena, pool, 0, length) && level.formation.loaded > 0 && level.formation.zoom > 0.0 && level.formation.camera_count >= level.formation.count {
+                        true -> {
+                            |fields|::capture(layout, @level.formation);
+                            transition {
+                                _ -> true
+                            }
+                        },
+                        false -> false
+                    }
+                },
+                false -> false
+            }
+        },
+        false -> false
+    }
+}
+
 public machine load_map(
     w: @mutable Workspace,
     level: @mutable |forest|::Level,
@@ -804,7 +888,7 @@ machine scenery(
         // is absent from the source resources. Load it if supplied later.
         level.formation.desert && kind == DECORATION && image.sprite.index == 0 && @w.stream.bytes[at + 26..end] == "Decor/Ruins/Background/CombatGround.png" ->
             true,
-        (level.formation.gorgon || level.formation.desert) && kind == SKY && image.sprite.index > 0 -> {
+        (level.formation.gorgon || level.formation.desert || level.formation.endian_forest) && kind == SKY && image.sprite.index > 0 -> {
             mutable sky: |nodes|::Node;
             sky.sprite = image.sprite;
             sky.sprite_scale = 1.0;
@@ -815,7 +899,7 @@ machine scenery(
                 _ -> |combat_map|::scenery(@mutable level.formation, sky, DECORATION)
             }
         },
-        (level.formation.gorgon || level.formation.desert) && kind == REPEAT_X && image.sprite.index > 0 && ratio > 0 && ratio < 65536 -> {
+        (level.formation.gorgon || level.formation.desert || level.formation.endian_forest) && kind == REPEAT_X && image.sprite.index > 0 && ratio > 0 && ratio < 65536 -> {
             let scale: f32 = |floats|::F32::from_u64(ratio) / 1024.0;
             let tile_width: f32 = |floats|::F32::from_u16(image.width) * scale * 2.0;
             transition {

@@ -195,7 +195,6 @@ use src/Resources/ActorRigs.omg as actor_rigs;
 use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/EndianForest/EFHexusTier.omg as forest_duel;
 use src/Scenes/Platformer/Quests/EndianForest/WaterSpellbook/WaterSpellbook.omg as water_spell;
 use src/Entities/Platformer/StatsTables/StatsTables.omg as stats;
-use src/Scenes/Platformer/Inventory/Items/Consumables/ThrowPotion.omg as potion;
 use src/guano.omg;
 use src/Scenes/Platformer/Components/Entities/Friendly/UnderflowRuins/RupertBehavior.omg as rupert;
 use src/Scenes/Platformer/Components/Entities/Friendly/UnderflowRuins/PoseidonBehavior.omg as poseidon;
@@ -253,6 +252,7 @@ use src/Scenes/Platformer/Quests/EndianForest/PerceptronEncounter/PerceptronEnco
 use {squally_engine}/src/animation.omg;
 use {omega}/language/core/float/float_operations.omg as floats;
 use src/Scenes/Platformer/Level/Combat/CombatScene.omg as battlefield;
+use src/Scenes/Platformer/Level/Combat/EndianForestScene.omg as forest_scene;
 use src/Scenes/Platformer/Level/Huds/FadeHuds/TriangleFadeHud.omg as triangles;
 use src/Scenes/Platformer/Level/Combat/CombatMap.omg as combat;
 use src/Scenes/Platformer/Level/Combat/Timeline.omg as timeline;
@@ -349,6 +349,8 @@ data Game {
     agnes_battle: |battlefield|::Scene;
     bone_fiend_battle: |battlefield|::Scene;
     mystic_battle: |battlefield|::Scene;
+    forest_stage: |forest_scene|::Stage;
+    forest_fields: |map_loader|::ForestFields;
     zombie_elric_battle: |battlefield|::Scene;
     reanimated_pigs_battle: |battlefield|::Scene;
     zombies_battle: |battlefield|::Scene;
@@ -864,6 +866,8 @@ machine launch(
                     zone == |sea|::ZONE_2_4 && !|desert_resources|::load_purple_mermaid(@mutable game.resources, @mutable game.zones[|sea|::ZONE_2_4], @game.zones[|sea|::ZONE_2_1]) ->
                         231,
                     zone == |sea|::ZONE_2_6 && !load_cistern_residents(game) -> 235,
+                    game.zones[zone].battle.x > 0.0 && !|map_loader|::load_forest_field(@mutable game.resources, @mutable game.zones[zone], @mutable game.sprites, @mutable game.pool[..], @mutable game.forest_fields) ->
+                        600 + (zone as i32),
                     zone + 1 < |zones|::ZONE_COUNT -> load_map(game, zone + 1),
                     _ -> load_motion(game, 0)
                 }
@@ -4293,7 +4297,26 @@ machine launch(
         terminates?
     {
         let now: u64 = Clock::milliseconds();
+        let current: u64 = zone_index(game.zone);
         transition {
+            game.playing && game.zones[current].battle.active && !game.zones[current].formation.engaged -> {
+                transition |forest_scene|::build(
+                        @mutable game.forest_stage,
+                        @game.zones[current].formation,
+                        @game.zones[current].battle,
+                        @game.zones[|sea|::CASTLE_TOWN].torches,
+                        @game.rigs
+                    ) && |combat|::enter_forest(@mutable game.zones[current].formation) {
+                    true -> {
+                        |forest|::pause_for_dialogue(@mutable game.zones[current]);
+                        game.last_ms = Clock::milliseconds();
+                        transition {
+                            _ -> blocks? pump(game)
+                        }
+                    },
+                    false -> blocks? finish(game, 700 + (current as i32))
+                }
+            },
             !game.playing && game.selecting -> {
                 Clock::sleep(16);
                 transition {
@@ -5182,6 +5205,11 @@ machine render_screen(
                 @game.sprites,
                 @game.pool[..]
             );
+            potion_hud(game);
+        },
+        game.playing && game.zones[zone_index(game.zone)].battle.active && |combat|::visible(@game.zones[zone_index(game.zone)].formation) -> {
+            |renderer|::render(@mutable game.pixels[..], size, @game.forest_stage.scene.arena, @game.sprites, @game.pool[..], game.forest_stage.scene.lens);
+            |forest|::combat_hud(@game.zones[zone_index(game.zone)], @mutable game.pixels[..], @game.sprites, @game.pool[..]);
             potion_hud(game);
         },
         game.playing && game.zones[zone_index(game.zone)].formation.engaged -> {
@@ -6475,6 +6503,10 @@ machine keyboard(
         level.after_fight.speaking || level.return_to_queen_again.page != 0 -> {},
         level.ambush.speaking && down && !repeated && (key == 13 || key == 32) -> |forest|::engage_gorgon(level),
         level.ambush.approach.started && !level.formation.engaged -> {},
+        level.battle.active && |combat|::visible(@level.formation) && down && !repeated -> {
+            level.life.mana = |training|::action(@mutable level.battle, key, level.life.rank, level.life.mana, level.seed);
+        },
+        level.battle.active -> {},
         level.formation.desert && level.formation.engaged && level.formation.timeline.lost && down && !repeated && (key == 13 || key == 32) ->
             |forest|::engage_desert(level),
         level.formation.gorgon && level.formation.engaged && level.formation.timeline.lost && down && !repeated && (key == 13 || key == 32) ->
@@ -6522,10 +6554,7 @@ machine keyboard(
             }
         },
         level.greeting.page != 0 -> {},
-        level.battle.active && down && !repeated -> {
-            level.life.mana = |training|::action(@mutable level.battle, key, level.life.rank, level.life.mana, level.seed);
-        },
-        level.battle.active -> {},
+
         down && !repeated && key == 9 && rail_hint(level) -> {
             level.left = false;
             level.right = false;
@@ -6607,9 +6636,6 @@ machine animate_enemy(
                 @game.zones[2].life.frames,
                 dt_ms
             );
-            let x: f32 = game.zones[36].position.x;
-            let y: f32 = game.zones[36].position.y;
-            |potion|::animate(@game.zones[36].battle.item, @mutable game.zones[36].scene, x, y);
             |training|::animate_ally(@mutable game.zones[36].battle, @mutable game.zones[36].scene, @game.rigs[|actor_rigs|::ORC_BOMBER], dt_ms);
         },
         zone == 33 -> {
@@ -6620,9 +6646,6 @@ machine animate_enemy(
                 @game.zones[2].life.frames,
                 dt_ms
             );
-            let x: f32 = game.zones[33].position.x;
-            let y: f32 = game.zones[33].position.y;
-            |potion|::animate(@game.zones[33].battle.item, @mutable game.zones[33].scene, x, y);
             |training|::animate_ally(@mutable game.zones[33].battle, @mutable game.zones[33].scene, @game.rigs[|actor_rigs|::ORC_SWORDSMAN], dt_ms);
         },
         zone == 18 -> {
@@ -6633,9 +6656,6 @@ machine animate_enemy(
                 @game.zones[2].life.frames,
                 dt_ms
             );
-            let x: f32 = game.zones[18].position.x;
-            let y: f32 = game.zones[18].position.y;
-            |potion|::animate(@game.zones[18].battle.item, @mutable game.zones[18].scene, x, y);
             |training|::animate_ally(@mutable game.zones[18].battle, @mutable game.zones[18].scene, @game.rigs[|actor_rigs|::TROLL], dt_ms);
         },
         zone == 28 -> {
@@ -6646,9 +6666,6 @@ machine animate_enemy(
                 @game.zones[2].life.frames,
                 dt_ms
             );
-            let x: f32 = game.zones[28].position.x;
-            let y: f32 = game.zones[28].position.y;
-            |potion|::animate(@game.zones[28].battle.item, @mutable game.zones[28].scene, x, y);
             |training|::animate_ally(@mutable game.zones[28].battle, @mutable game.zones[28].scene, @game.rigs[|actor_rigs|::ORC_WARRIOR], dt_ms);
         },
         zone == 27 -> {
@@ -6659,9 +6676,6 @@ machine animate_enemy(
                 @game.zones[2].life.frames,
                 dt_ms
             );
-            let x: f32 = game.zones[27].position.x;
-            let y: f32 = game.zones[27].position.y;
-            |potion|::animate(@game.zones[27].battle.item, @mutable game.zones[27].scene, x, y);
             |training|::animate_ally(@mutable game.zones[27].battle, @mutable game.zones[27].scene, @game.rigs[|actor_rigs|::GOBLIN_SHAMAN], dt_ms);
         },
         zone == 22 -> {
@@ -6672,9 +6686,6 @@ machine animate_enemy(
                 @game.zones[2].life.frames,
                 dt_ms
             );
-            let x: f32 = game.zones[22].position.x;
-            let y: f32 = game.zones[22].position.y;
-            |potion|::animate(@game.zones[22].battle.item, @mutable game.zones[22].scene, x, y);
             |training|::animate_ally(@mutable game.zones[22].battle, @mutable game.zones[22].scene, @game.rigs[|actor_rigs|::GOBLIN_WARRIOR_PIG], dt_ms);
         },
         zone == 23 -> {
@@ -6685,9 +6696,6 @@ machine animate_enemy(
                 @game.zones[2].life.frames,
                 dt_ms
             );
-            let x: f32 = game.zones[23].position.x;
-            let y: f32 = game.zones[23].position.y;
-            |potion|::animate(@game.zones[23].battle.item, @mutable game.zones[23].scene, x, y);
             |training|::animate_ally(@mutable game.zones[23].battle, @mutable game.zones[23].scene, @game.rigs[|actor_rigs|::TROLL], dt_ms);
         },
         zone == 20 -> {
@@ -6698,9 +6706,6 @@ machine animate_enemy(
                 @game.zones[2].life.frames,
                 dt_ms
             );
-            let x: f32 = game.zones[20].position.x;
-            let y: f32 = game.zones[20].position.y;
-            |potion|::animate(@game.zones[20].battle.item, @mutable game.zones[20].scene, x, y);
             |training|::animate_ally(@mutable game.zones[20].battle, @mutable game.zones[20].scene, @game.rigs[|actor_rigs|::ORC_GRUNT], dt_ms);
         },
         zone == 10 ->
@@ -8229,6 +8234,72 @@ machine update_bridge(
     }
 }
 
+machine forest_battle_frame(
+    game: @mutable Game,
+    zone: u64,
+    budget: u64
+)
+    terminates?
+    requires zone < |zones|::ZONE_COUNT
+{
+    transition |combat|::visible(@game.zones[zone].formation) {
+        false -> {
+            |combat|::advance(@mutable game.zones[zone].formation, budget);
+            match |combat|::visible(@game.zones[zone].formation) {
+                true -> animate_forest_battle(game, zone, 0.0),
+                false -> {}
+            };
+        },
+        true -> {
+            advance_forest_battle(@mutable game.zones[zone], budget);
+            transition game.zones[zone].battle.active {
+                true -> animate_forest_battle(game, zone, |floats|::F32::from_u64(budget)),
+                false -> {
+                    |combat|::reset(@mutable game.zones[zone].formation);
+                    apply_level(game, zone);
+                    update_actor(game, 0.0);
+                }
+            }
+        }
+    }
+}
+
+machine animate_forest_battle(
+    game: @mutable Game,
+    zone: u64,
+    elapsed_ms: f32
+)
+    terminates?
+    requires zone < |zones|::ZONE_COUNT
+{
+    |forest_scene|::animate(
+        @mutable game.forest_stage,
+        @game.zones[zone].formation,
+        @game.zones[zone].battle,
+        @game.rigs,
+        @game.zones[2].life.frames,
+        game.zones[zone].encounter.joined && game.zones[zone].life.helper_health > 0,
+        elapsed_ms
+    );
+}
+
+machine advance_forest_battle(
+    level: @mutable |forest|::Level,
+    remaining: u64
+)
+    terminates?
+{
+    let dt: u64 = match remaining > 16 {
+        true -> 16,
+        false -> remaining
+    };
+    |forest|::tick_combat(level, |floats|::F32::from_u64(dt) * 0.001);
+    transition {
+        remaining > 16 && level.battle.active -> advance_forest_battle(level, remaining - 16),
+        _ -> {}
+    }
+}
+
 machine combat_frame(
     game: @mutable Game,
     budget: u64
@@ -8861,6 +8932,7 @@ machine animate(
     };
     transition game.playing {
         true -> {
+            let current_zone: u64 = zone_index(game.zone);
             game.elric_dialogue.pending_ms = |floats|::F32::from_u64(budget);
             match game.zones[zone_index(game.zone)].encounter.active {
                 true ->
@@ -8880,6 +8952,7 @@ machine animate(
                     }
                 },
                 game.zones[zone_index(game.zone)].table.offering || |keeper|::busy(@game.zones[zone_index(game.zone)].shopkeeper) || |shop|::busy(@game.zones[zone_index(game.zone)].shop) -> {},
+                game.zones[current_zone].battle.active && !game.potion.open -> forest_battle_frame(game, current_zone, budget),
                 game.zones[zone_index(game.zone)].formation.engaged && (game.zones[zone_index(game.zone)].formation.timeline.editing || |fireball|::paused(@game.zones[zone_index(game.zone)].formation.timeline.fire)) -> {},
                 game.zones[zone_index(game.zone)].formation.desert && game.zones[zone_index(game.zone)].formation.engaged -> desert_frame(game, budget),
                 game.zone == 38 && game.zones[38].formation.engaged -> siege_frame(game, budget),
@@ -9033,7 +9106,7 @@ machine animate(
         pursue(game, ms * 0.001);
         update_actor(game, ms);
         // Publish a crossing at the authored spawn before applying any more held movement.
-        transition game.pursuit.page == 0 && remaining > 16 && before == game.zone && !game.zones[zone_index(before)].formation.engaged {
+        transition game.pursuit.page == 0 && remaining > 16 && before == game.zone && !game.zones[zone_index(before)].battle.active && !game.zones[zone_index(before)].formation.engaged {
             true -> step(game, remaining - 16),
             false -> {}
         }
@@ -9052,7 +9125,7 @@ machine potion_available(
 ) -> bool {
     let zone: u64 = zone_index(game.zone);
     choosing_item(@game.zones[zone]) || !game.zones[zone_index(game.zone)].table.active && ((game.potion.unlocked && free(@game.zones[zone]))
-        || (game.zones[zone].life.health > 0 && |training|::can_throw(@game.zones[zone].battle)))
+        || (|combat|::visible(@game.zones[zone].formation) && game.zones[zone].life.health > 0 && |training|::can_throw(@game.zones[zone].battle)))
 }
 
 machine free(
@@ -9339,7 +9412,7 @@ machine potion_event(
                     game.potion.open = !staged;
                 },
                 false -> {
-                    |potion|::begin(@mutable game.zones[zone].battle.item, mana, bottle, @mutable game.zones[zone].scene);
+                    |forest_scene|::begin_potion(@mutable game.forest_stage, @mutable game.zones[zone].battle, mana, bottle);
                     game.potion.open = false;
                 }
             };
