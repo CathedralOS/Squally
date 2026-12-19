@@ -38,6 +38,52 @@ public machine frame(
         && |d|::box(canvas, SPEAKER, 780, 0, 136, 160)
 }
 
+use {omega}/language/core/float/float_operations.omg as floats;
+
+// Recurring interactions supply a portrait image. Preserve its aspect ratio
+// inside the clip and flip the right speaker to face the conversation.
+machine portrait(
+    canvas: @mutable |d|::Canvas,
+    path: @[u8],
+    right: bool
+) -> bool
+    reaches |d|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let image: u64 = |d|::open(canvas, path);
+    mutable width: u32;
+    mutable height: u32;
+    mutable saved: u32;
+    let ready: bool = image != 0 && |d|::Native::GdipGetImageWidth(image, @mutable width) == 0 && |d|::Native::GdipGetImageHeight(image, @mutable height) == 0
+        && width > 0 && height > 0 && |d|::Native::GdipSaveGraphics(canvas.context, @mutable saved) == 0;
+    let painted: bool = match ready && width > 0 && height > 0 {
+        true -> {
+            let w: f32 = |floats|::F32::from_u32(width);
+            let h: f32 = |floats|::F32::from_u32(height);
+            let scale: f32 = match w > h {
+                true -> 120.0 / w,
+                false -> 120.0 / h
+            };
+            let center: f32 = match right {
+                true -> -848.0,
+                false -> 80.0
+            };
+            (!right || |d|::Native::GdipScaleWorldTransform(canvas.context, -1.0, 1.0, 0) == 0) && |d|::Native::GdipDrawImageRect(
+                canvas.context,
+                image,
+                center - w * scale * 0.5,
+                80.0 - h * scale * 0.5,
+                w * scale,
+                h * scale
+            ) == 0
+        },
+        false -> false
+    };
+    let restored: bool = !ready || |d|::Native::GdipRestoreGraphics(canvas.context, saved) == 0;
+    let closed: bool = image == 0 || |d|::Native::GdipDisposeImage(image) == 0;
+    painted && restored && closed
+}
+
 public machine portraits(
     canvas: @mutable |d|::Canvas,
     left: @[u8],
@@ -46,10 +92,40 @@ public machine portraits(
     reaches |d|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
     terminates?
 {
-    frame(canvas) && |d|::Native::GdipSetInterpolationMode(canvas.context, 7) == 0 && (left.length == 0 || |d|::picture(canvas, left, 24, 24, 112, 112))
-        && (right.length == 0 || |d|::picture(canvas, right, 792, 24, 112, 112))
+    frame(canvas) && |d|::Native::GdipSetInterpolationMode(canvas.context, 7) == 0 && (left.length == 0 || portrait(canvas, left, false)) && (right.length == 0
+        || portrait(canvas, right, true))
 }
 
+public machine option(
+    canvas: @mutable |d|::Canvas,
+    text: @[u8],
+    top: i32,
+    selected: bool
+) -> bool
+    reaches |d|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    (!selected || |d|::box(canvas, SPEAKER, 160, top, 608, 30)) && label(canvas, text, H3, 168.0, |floats|::F32::from_i32(top), 592.0, 30.0, LEFT, true, INK)
+}
+
+public machine localized_option(
+    canvas: @mutable |d|::Canvas,
+    path: @[u8],
+    top: i32,
+    selected: bool
+) -> bool
+    reaches |d|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    mutable text: [u8; 512];
+    let length: u64 = |d|::english(canvas, path);
+    transition length > 0 && length <= text.length && |d|::insert(@mutable text[..], @canvas.json[0..length], 0, 0) {
+        true -> option(canvas, @text[0..length], top, selected),
+        false -> false
+    }
+}
+
+use src/Engine/UI/FX/TypeWriterEffect.omg as writer;
 // The font collection belongs only to this painting pass. No system font registration.
 public machine label(
     canvas: @mutable |d|::Canvas,
@@ -66,6 +142,24 @@ public machine label(
     reaches |d|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
     terminates?
 {
+    let rect: [f32; 4] = [x, y, width, height];
+    mutable ignored: |writer|::Layout;
+    text_layout(canvas, value, size, @rect, alignment, center_y, color, @mutable ignored)
+}
+
+public machine text_layout(
+    canvas: @mutable |d|::Canvas,
+    value: @[u8],
+    size: f32,
+    rect: @[f32; 4],
+    alignment: i32,
+    center_y: bool,
+    color: u32,
+    effect: @mutable |writer|::Layout
+) -> bool
+    reaches |d|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
     mutable collection: u64;
     mutable family: u64;
     mutable found: i32;
@@ -77,8 +171,7 @@ public machine label(
         @mutable family,
         @mutable found
     ) == 0 && found == 1;
-    let rect: [f32; 4] = [x, y, width, height];
-    let painted: bool = loaded && draw_label(canvas.context, family, value, size, @rect, alignment, center_y, color);
+    let painted: bool = loaded && draw_label(canvas.context, family, value, size, rect, alignment, center_y, color, effect);
     // GdipGetFontCollectionFamilyList lends the collection's family until it closes.
     let closed: bool = collection == 0 || |d|::Native::GdipDeletePrivateFontCollection(@mutable collection) == 0;
     painted && closed
@@ -92,7 +185,8 @@ machine draw_label(
     rect: @[f32; 4],
     alignment: i32,
     center_y: bool,
-    color: u32
+    color: u32,
+    effect: @mutable |writer|::Layout
 ) -> bool
     reaches |d|::Native + |presentation|::SurfacePresentation
     terminates?
@@ -132,11 +226,98 @@ machine draw_label(
             true -> CENTER,
             false -> LEFT
         }
-    ) == 0 && |d|::Native::GdipDrawString(context, @line, n, font, rect, format, brush) == 0;
+    ) == 0 && |d|::Native::GdipDrawString(context, @line, n, font, rect, format, brush) == 0 && (!effect.collect || measure(
+        context,
+        @line,
+        n,
+        font,
+        rect,
+        format,
+        effect
+    ));
     let released: bool = brush == 0 || |d|::Native::GdipDeleteBrush(brush) == 0;
     let reset: bool = format == 0 || |d|::Native::GdipDeleteStringFormat(format) == 0;
     let deleted: bool = font == 0 || |d|::Native::GdipDeleteFont(font) == 0;
     drawn && released && reset && deleted
+}
+
+// Measure ranges against the complete label. Revealing prefixes would
+// otherwise move a right-aligned sentence or reflow wrapped words.
+machine measure(
+    context: u64,
+    line: @[u16; 1024],
+    n: i32,
+    font: u64,
+    rect: @[f32; 4],
+    format: u64,
+    layout: @mutable |writer|::Layout
+) -> bool
+    reaches |d|::Native + |presentation|::SurfacePresentation
+    terminates?
+{
+    mutable region: u64;
+    let created: bool = |d|::Native::GdipCreateRegion(@mutable region) == 0;
+    let ready: bool = created && ranges(context, line, n, font, rect, format, layout, region, 0);
+    let freed: bool = region == 0 || |d|::Native::GdipDeleteRegion(region) == 0;
+    ready && freed
+}
+machine ranges(
+    context: u64,
+    line: @[u16; 1024],
+    n: i32,
+    font: u64,
+    rect: @[f32; 4],
+    format: u64,
+    layout: @mutable |writer|::Layout,
+    region: u64,
+    index: u64
+) -> bool
+    reaches |d|::Native + |presentation|::SurfacePresentation
+    terminates?
+{
+    transition {
+        n > 0 && index == (n as u64) -> {
+            layout.count = index;
+            transition {
+                _ -> true
+            }
+        },
+        index < layout.letters.length && index < 128 -> {
+            let span: [i32; 2] = [index as i32, 1];
+            let regions: [u64; 1] = [region];
+            mutable bounds: [f32; 4];
+            transition |d|::Native::GdipSetStringFormatMeasurableCharacterRanges(format, 1, @span) == 0 && |d|::Native::GdipMeasureCharacterRanges(
+                    context,
+                    line,
+                    n,
+                    font,
+                    rect,
+                    format,
+                    1,
+                    @regions
+                ) == 0 && |d|::Native::GdipGetRegionBounds(region, context, @mutable bounds) == 0 {
+                true -> {
+                    layout.letters[index] = |writer|::Bounds {
+                        // GDI+ measures advances, so the first glyph's ink can overhang its range.
+                        left: |writer|::pixel(
+                            match index == 0 {
+                                true -> bounds[0] - 1.0,
+                                false -> bounds[0]
+                            }
+                        ),
+                        top: |writer|::pixel(bounds[1]),
+                        right: |writer|::pixel(bounds[0] + bounds[2]),
+                        bottom: |writer|::pixel(bounds[1] + bounds[3])
+                    };
+                    transition {
+                        _ -> ranges(context, line, n, font, rect, format, layout, region, index + 1)
+                    }
+                },
+                false -> false
+            }
+        },
+        _ -> false
+    }
 }
 
 public machine line(
