@@ -117,6 +117,7 @@ public data Formation {
     loaded: u64;
     elapsed_ms: u64;
     points: [Spawn; 5];
+    weapon_arc: |weapon|::Arc;
     fighters: [|stats|::Vitals; 5];
     count: u64;
     engaged: bool;
@@ -840,6 +841,109 @@ public machine throw_potion(
     }
 }
 
+const SQUALLY: u64 = 0;
+const GUANO: u64 = 1;
+const WARRIOR: u64 = 2;
+const TROLL: u64 = 3;
+const NO_CONTACT: u64 = 5;
+
+machine center(
+    point: Spawn,
+    slot: u64
+) -> |nodes|::Vec3 {
+    let offset: f32 = match {
+        slot == SQUALLY -> |weapon|::SQUALLY_TARGET_Y,
+        slot == GUANO -> |weapon|::GUANO_TARGET_Y,
+        slot == WARRIOR -> 228.0 * 0.5,
+        _ -> 248.0 * 0.5
+    };
+    |nodes|::Vec3 { x: point.x, y: point.floor + offset, z: point.depth }
+}
+
+machine contact(
+    f: @Formation,
+    blade: |nodes|::Vec3,
+    angle: f32,
+    age: f32,
+    slot: u64
+) -> u64
+    terminates?
+{
+    transition {
+        slot <= TROLL -> {
+            let body: |nodes|::Vec3 = center(f.points[slot], slot);
+            let width: f32 = match {
+                slot == SQUALLY -> 128.0 * 0.92,
+                slot == GUANO -> 64.0,
+                _ -> 256.0
+            };
+            let height: f32 = (body.y - f.points[slot].floor) * 2.0;
+            transition {
+                f.fighters[slot].health > 0 && |weapon|::touches(blade, angle, age, slot == WARRIOR, body, width, height) -> slot,
+                _ -> contact(f, blade, angle, age, slot + 1)
+            }
+        },
+        _ -> NO_CONTACT
+    }
+}
+
+// Subdivide long frames so a fast-moving blade cannot skip a fighter.
+// At the end of the arc an empty contact resolves without damage.
+machine sweep_weapon(
+    f: @mutable Formation,
+    age: f32,
+    until: f32
+)
+    terminates?
+{
+    let arc: |weapon|::Arc = f.weapon_arc;
+    let recipient: u64 = contact(f, |weapon|::position(arc, age), |weapon|::rotation(arc, age), age, SQUALLY);
+    let next: f32 = age + 1.0 / 120.0;
+    transition {
+        recipient != NO_CONTACT || age >= arc.duration -> {
+            f.timeline.entries[WARRIOR].action.target = recipient;
+            f.timeline.entries[WARRIOR].action.impact = f.timeline.entries[WARRIOR].action.launch + age;
+        },
+        age < until && next > age ->
+            sweep_weapon(
+                f,
+                match next < until {
+                    true -> next,
+                    false -> until
+                },
+                until
+            ),
+        _ -> {}
+    }
+}
+
+machine advance_weapon(
+    f: @mutable Formation,
+    dt: f32
+)
+    terminates?
+{
+    let action: |timeline|::Cast = f.timeline.entries[WARRIOR].action;
+    let duration: f32 = f.weapon_arc.duration;
+    let start: f32 = f.timeline.elapsed - action.launch;
+    let end: f32 = f.timeline.elapsed + dt - action.launch;
+    transition action.label == |timeline|::THROW_WEAPON && end >= 0.0 && dt > 0.0 {
+        true ->
+            sweep_weapon(
+                f,
+                match start > 0.0 {
+                    true -> start,
+                    false -> 0.0
+                },
+                match end < duration {
+                    true -> end,
+                    false -> duration
+                }
+            ),
+        false -> {}
+    }
+}
+
 // ThrowFlamingWeapon uses 0.5 seconds per 256 world units, fireballs 0.3,
 // including the depth difference between the two spawn platforms.
 public machine tick(
@@ -849,6 +953,10 @@ public machine tick(
     terminates?
 {
     let before: bool = f.timeline.casting;
+    match before && f.warrior_party && f.timeline.actor == WARRIOR && !f.timeline.hit {
+        true -> advance_weapon(f, dt),
+        false -> {}
+    };
     |timeline|::tick(@mutable f.timeline, @mutable f.fighters, dt);
     let i: u64 = f.timeline.actor;
     transition !before && f.timeline.casting && i < 5 {
@@ -869,16 +977,13 @@ public machine tick(
                 },
                 f.warrior_party && i == 2 && action.label == |timeline|::THROW_WEAPON && j < 2 -> {
                     let hand: Spawn = f.points[i];
-                    let hero: Spawn = f.points[j];
-                    let target_height: f32 = match j == 0 {
-                        true -> |weapon|::SQUALLY_TARGET_Y,
-                        false -> |weapon|::GUANO_TARGET_Y
+                    let origin: |nodes|::Vec3 = |nodes|::Vec3 {
+                        x: hand.x + |weapon|::RELEASE_X,
+                        y: hand.floor + |weapon|::RELEASE_Y,
+                        z: hand.depth
                     };
-                    f.timeline.entries[i].action.impact = action.launch + |weapon|::flight(
-                        hero.x - hand.x - |weapon|::RELEASE_X,
-                        hero.floor + target_height - hand.floor - |weapon|::RELEASE_Y,
-                        hero.depth - hand.depth
-                    );
+                    f.weapon_arc = |weapon|::launch(origin, center(f.points[j], j));
+                    f.timeline.entries[i].action.impact = action.launch + f.weapon_arc.duration;
                 },
                 !opening_encounter(f) && action.launch > 0.0 && j < 5 -> {
                     let a: Spawn = f.points[i];
