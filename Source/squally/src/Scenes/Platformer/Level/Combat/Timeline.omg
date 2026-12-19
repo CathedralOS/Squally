@@ -4,6 +4,10 @@ use src/Scenes/Platformer/Level/Combat/Attacks/Buffs/ThickHide/ThickHide.omg as 
 use src/Scenes/Platformer/Level/Combat/Attacks/Abilities/TrainingHeal/TrainingHeal.omg as training_heal;
 use src/Scenes/Platformer/Components/Entities/Enemies/Combat/EndianForest/OrcGruntCombatBehavior.omg as grunt;
 use src/Scenes/Platformer/Level/Combat/Attacks/Buffs/Fortitude/Fortitude.omg as fortitude;
+use src/Scenes/Platformer/Components/Entities/Enemies/Combat/EndianForest/OgreCombatBehavior.omg as ogre;
+use src/Scenes/Platformer/Level/Combat/Attacks/Buffs/Strength/Strength.omg as strength;
+use src/Scenes/Platformer/Components/Entities/Helpers/Combat/Guano/GuanoAttackBehavior.omg as guano_attack;
+use src/Scenes/Platformer/Level/Combat/Buffs/Distract/CastDistract.omg as distract;
 use src/Scenes/Platformer/Components/Entities/Enemies/Combat/EndianForest/TrollCombatBehavior.omg as troll;
 use src/Scenes/Platformer/Level/Combat/Buffs/Defend/Defend.omg as defend;
 use src/Scenes/Platformer/Components/Entities/Enemies/Combat/LambdaCrypts/ZombieCombatBehavior.omg as zombie;
@@ -101,6 +105,12 @@ const CAST_STONE_SKIN_HASTE: u64 = 12;
 public const SLASH: u64 = 13;
 public const DEFEND: u64 = 20;
 public const CAST_FORTITUDE: u64 = 21;
+public const CAST_STRENGTH: u64 = 22;
+public const DISTRACT: u64 = 23;
+public const POUND_COST: u16 = 5;
+public const POUND_PERCENT: u16 = 150;
+public const POUND: u64 = 10;
+public const HELPER_SLASH: u64 = 11;
 const DROP_TIME_BOMB: u64 = 14;
 const THROW_FLAMING_WEAPON: u64 = 15;
 const WEAVE_DELAY: f32 = 0.25;
@@ -189,6 +199,11 @@ public data Timeline {
     training_dummy: bool;
     orc_grunt: bool;
     troll: bool;
+    ogre_party: bool;
+    has_guano: bool;
+    distract: bool;
+    helper_guard: |defend|::Guard;
+    strength: |strength|::Buff;
     fortitude: |fortitude|::Buff;
     guard: |defend|::Guard;
     training_heal: |training_heal|::Buff;
@@ -313,6 +328,29 @@ public machine start(
     t.limits[2] = |stats|::king_grogg();
     t.limits[3] = |stats|::goblin_shaman();
     t.limits[4] = |stats|::goblin_shaman();
+}
+
+public machine start_ogre_party(
+    t: @mutable Timeline,
+    rank: u16,
+    first_strike: bool,
+    has_guano: bool
+) {
+    initialize(t, rank, first_strike);
+    t.ogre_party = true;
+    t.has_guano = has_guano;
+    t.limits[2] = |stats|::ogre();
+    t.limits[3] = |stats|::orc_grunt();
+    match first_strike {
+        true -> {
+            t.entries[2] = entry(0.575, |ogre|::SPEED + 0.025);
+            t.entries[3] = entry(0.45, |grunt|::SPEED + 0.01);
+        },
+        false -> {
+            t.entries[2] = entry(0.725, |ogre|::SPEED + 0.05);
+            t.entries[3] = entry(0.325, |grunt|::SPEED + 0.025);
+        }
+    };
 }
 
 public machine start_troll(
@@ -790,6 +828,12 @@ machine initialize(
     t.training_dummy = false;
     t.orc_grunt = false;
     t.troll = false;
+    t.ogre_party = false;
+    t.has_guano = false;
+    t.distract = false;
+    t.helper_guard.resets_left = 0;
+    mutable fresh_strength: |strength|::Buff;
+    t.strength = fresh_strength;
     mutable empty_fortitude: |fortitude|::Buff;
     t.fortitude = empty_fortitude;
     t.guard.resets_left = 0;
@@ -1529,6 +1573,11 @@ machine enemy(
     let target: u64 = match {
         v[0].health == 0 -> 1,
         v[1].health == 0 -> 0,
+        t.ogre_party ->
+            match |distract|::target (v, @t.limits, t.rank, t.distract, pick) == 1 {
+                true -> 1,
+                false -> 0
+            },
         // BasicSlash chooses the highest remaining health fraction through
         // level five. CombatAIHelper keeps the first target on ties.
         t.desert && t.rank <= 5 && (v[0].health as u32) * (t.limits[1].health as u32) >= (v[1].health as u32) * (t.limits[0].health as u32) -> 0,
@@ -1539,6 +1588,62 @@ machine enemy(
     let choice: |tongues|::Choice = |tongues|::choose(mp, t.entries[target].curse);
     let n: u16 = (roll(t) % 2) as u16;
     transition {
+        t.ogre_party && i == 2 -> {
+            let action: |ogre|::Choice = |ogre|::choose(mp, t.strength, pick);
+            transition {
+                _ ->
+                    Cast {
+                        target: match action.strength {
+                            true -> i,
+                            false -> target
+                        },
+                        clip: match action.strength {
+                            true -> 1,
+                            false -> 2
+                        },
+                        label: match action.strength {
+                            true -> CAST_STRENGTH,
+                            false -> SLASH
+                        },
+                        cost: action.cost,
+                        damage: action.damage,
+                        curse: false,
+                        launch: 0.0,
+                        impact: action.impact,
+                        recover: action.recover
+                    }
+            }
+        },
+        t.ogre_party && i == 3 -> {
+            let recipient: u64 = |grunt|::flask_target(v, @t.limits, t.spent_flask[i], pick);
+            let action: |grunt|::Choice = |grunt|::choose(v[i].health, t.limits[i].health, true, pick);
+            transition {
+                recipient < 5 ->
+                    Cast {
+                        target: recipient,
+                        clip: 1,
+                        label: THROW_FLASK,
+                        cost: 0,
+                        damage: 0,
+                        curse: false,
+                        launch: 0.0,
+                        impact: |potion|::RELEASE + |potion|::FLIGHT,
+                        recover: |potion|::RELEASE + |potion|::RECOVERY
+                    },
+                _ ->
+                    Cast {
+                        target: target,
+                        clip: 2,
+                        label: SLASH,
+                        cost: 0,
+                        damage: action.damage,
+                        curse: false,
+                        launch: 0.0,
+                        impact: action.impact,
+                        recover: action.recover
+                    }
+            }
+        },
         t.troll -> {
             let action: |troll|::Choice = |troll|::choose(v[i].health, t.limits[i].health, mp, t.spent_flask[i], t.fortitude, pick);
             transition {
@@ -2121,6 +2226,40 @@ public machine throw_potion(
 }
 
 // TimelineEntry::stageCast performs a defensive cast immediately at the choice marker.
+public machine guard_helper(
+    turns: @mutable Timeline,
+    fighters: @mutable [|stats|::Vitals; 5],
+    use_distract: bool
+) {
+    let mana: u16 = fighters[1].mana;
+    transition turns.choosing && turns.actor == 1 && !turns.casting && turns.has_guano && (!use_distract || mana >= |distract|::COST) {
+        true -> {
+            mutable action: Cast;
+            action.target = 1;
+            action.clip = 5;
+            action.label = match use_distract {
+                true -> DISTRACT,
+                false -> DEFEND
+            };
+            action.impact = |guano_attack|::CAST_TIME;
+            action.recover = action.impact + |guano_attack|::RECOVERY;
+            match use_distract && mana >= |distract|::COST {
+                true -> {
+                    fighters[1].mana = mana - |distract|::COST;
+                },
+                false -> {}
+            };
+            turns.entries[1].action = action;
+            turns.entries[1].staged = true;
+            turns.choosing = false;
+            turns.casting = true;
+            turns.hit = false;
+            turns.elapsed = -1.0;
+        },
+        false -> {}
+    }
+}
+
 public machine defend_self(
     t: @mutable Timeline
 ) {
@@ -2140,6 +2279,12 @@ public machine defend_self(
         },
         false -> {}
     }
+}
+
+public machine has_pound(
+    t: @Timeline
+) -> bool {
+    t.actor == 0 && t.rank >= 2 && t.equipment.mainhand == 0
 }
 
 public machine input(
@@ -2214,9 +2359,23 @@ public machine input(
                 false -> {}
             }
         },
-        i < 2 && target >= 2 && target < 5 && v[target].health > 0 && (key == 32 || key == 13 || (pound && v[i].mana >= 5)) -> {
+        i < 2 && target >= 2 && target < 5 && v[target].health > 0 && (key == 32 || key == 13 || (pound && v[i].mana >= POUND_COST)) -> {
+            stage_attack(t, pound)
+        },
+        _ -> {}
+    }
+}
+
+public machine stage_attack(
+    t: @mutable Timeline,
+    pound: bool
+) {
+    let i: u64 = t.actor;
+    let target: u64 = t.target;
+    transition t.choosing && i < 2 && target >= 2 && target < 5 {
+        true -> {
             let cost: u16 = match pound {
-                true -> 5,
+                true -> POUND_COST,
                 false -> 0
             };
             let clip: u64 = match i == 0 {
@@ -2224,8 +2383,8 @@ public machine input(
                 false -> 2
             };
             let label: u64 = match {
-                i == 1 -> 11,
-                pound -> 10,
+                i == 1 -> HELPER_SLASH,
+                pound -> POUND,
                 _ -> 9
             };
             let delay: f32 = match i == 0 {
@@ -2238,9 +2397,10 @@ public machine input(
                 clip: clip,
                 label: label,
                 cost: cost,
-                damage: match i == 0 {
-                    true -> |equipment|::damage(t.equipment, seed, pound, t.rank),
-                    false -> |stats|::unarmed(seed, pound, t.rank)
+                damage: match {
+                    i == 0 -> |equipment|::damage(t.equipment, seed, pound, t.rank),
+                    t.ogre_party -> |guano_attack|::damage(seed, t.rank),
+                    _ -> |stats|::unarmed(seed, pound, t.rank)
                 },
                 curse: false,
                 launch: 0.0,
@@ -2250,7 +2410,7 @@ public machine input(
             t.entries[i].staged = true;
             t.choosing = false;
         },
-        _ -> {}
+        false -> {}
     }
 }
 
@@ -2323,6 +2483,12 @@ machine ready(
                 _ -> ready(t, v, i + 1)
             }
         },
+        i == 1 && t.entries[1].progress >= 1.0 && (t.entries[1].action.label == DEFEND || t.entries[1].action.label == DISTRACT) -> {
+            reset_helper(t);
+            transition {
+                _ -> ready(t, v, i + 1)
+            }
+        },
         i == 0 && t.entries[0].progress >= 1.0 && t.entries[0].action.label == DEFEND -> {
             reset_player(t);
             transition {
@@ -2334,7 +2500,7 @@ machine ready(
             t.entries[i].action.target = match {
                 target < 5 && v[target].health > 0 -> target,
                 i < 2 && throwing(t.entries[i].action) -> i,
-                t.minotaur && i >= 2 && t.entries[i].action.label == THROW_FLASK -> i,
+                (t.ogre_party || t.minotaur) && i >= 2 && t.entries[i].action.label == THROW_FLASK -> i,
                 i >= 2 && v[0].health > 0 -> 0,
                 i >= 2 -> 1,
                 v[2].health > 0 -> 2,
@@ -2362,6 +2528,16 @@ machine ready(
     }
 }
 
+machine reset_helper(
+    t: @mutable Timeline
+) {
+    t.entries[1].progress = 0.0;
+    t.entries[1].staged = false;
+    t.entries[1].bonus = 0.0;
+    |defend|::reset(@mutable t.helper_guard);
+    t.distract = t.distract && t.helper_guard.resets_left > 0;
+}
+
 machine reset_player(
     t: @mutable Timeline
 ) {
@@ -2381,7 +2557,7 @@ machine interrupt(
     let e: Entry = t.entries[j];
     t.entries[j].progress = match {
         health == 0 -> 0.0,
-        j == 0 && e.staged && e.action.label == DEFEND -> e.progress * 0.25,
+        j < 2 && e.staged && (e.action.label == DEFEND || e.action.label == DISTRACT) -> e.progress * 0.25,
         e.staged -> e.progress * 0.5,
         _ -> e.progress
     };
@@ -2390,6 +2566,68 @@ machine interrupt(
         false -> e.bonus
     };
     t.entries[j].staged = false;
+}
+
+// CastDistract requests a new target for each staged enemy attack.
+machine reevaluate(
+    t: @mutable Timeline,
+    fighters: @[|stats|::Vitals; 5],
+    enemy_index: u64
+)
+    requires enemy_index >= 2 && enemy_index < 4
+{
+    transition t.entries[enemy_index].staged && t.entries[enemy_index].action.label == SLASH {
+        true -> {
+            let seed: u64 = roll(t);
+            t.entries[enemy_index].action.target = |distract|::target (fighters, @t.limits, t.rank, true, seed);
+        },
+        false -> {}
+    }
+}
+
+machine forest_slash(
+    t: @mutable Timeline,
+    fighters: @mutable [|stats|::Vitals; 5],
+    recipient: u64,
+    incoming: u16
+)
+    requires recipient < 2
+{
+    let base: u16 = match recipient == 0 {
+        true -> |equipment|::mitigate(t.equipment, incoming),
+        false -> incoming
+    };
+    let modified: i32 = match t.actor == 2 {
+        true -> |strength|::damage(t.strength, base),
+        false -> base as i32
+    };
+    let magnitude: i64 = match modified < 0 {
+        true -> -(modified as i64),
+        false -> modified as i64
+    };
+    let bounded: u16 = match magnitude >= 0 && magnitude <= 65535 {
+        true -> magnitude as u16,
+        false -> 65535
+    };
+    let hit: u16 = match recipient == 1 {
+        true -> |defend|::block(@mutable t.helper_guard, bounded),
+        false -> |defend|::block(@mutable t.guard, bounded)
+    };
+    t.distract = t.distract && t.helper_guard.resets_left > 0;
+    let hp: u16 = fighters[recipient].health;
+    let restored: u32 = (hp as u32) + (hit as u32);
+    let maximum: u16 = t.limits[recipient].health;
+    fighters[recipient].health = match {
+        hp == 0 -> 0,
+        modified < 0 && restored < (maximum as u32) -> restored as u16,
+        modified < 0 -> maximum,
+        hp > hit -> hp - hit,
+        _ -> 0
+    };
+    match modified > 0 && hit > 0 {
+        true -> interrupt(t, recipient, fighters[recipient].health),
+        false -> {}
+    };
 }
 
 machine apply(
@@ -2407,6 +2645,25 @@ machine apply(
         t.actor == 0 && a.label == DEFEND -> {
             t.guard = |defend|::cast();
         },
+        t.ogre_party && t.actor == 1 && (a.label == DEFEND || a.label == DISTRACT) -> {
+            t.helper_guard = |defend|::cast();
+            t.distract = a.label == DISTRACT;
+            match t.distract {
+                true -> {
+                    reevaluate(t, v, 2);
+                    reevaluate(t, v, 3);
+                },
+                false -> {}
+            };
+        },
+        t.ogre_party && t.actor == 2 && a.label == CAST_STRENGTH -> {
+            t.strength = |strength|::cast();
+        },
+        t.ogre_party && t.actor == 3 && a.label == THROW_FLASK && (j == 2 || j == 3) -> {
+            t.spent_flask[3] = true;
+            t.healing[j] = |increment|::start();
+        },
+        t.ogre_party && t.actor >= 2 && a.label == SLASH && j < 2 -> forest_slash(t, v, j, a.damage),
         t.troll && t.actor == 2 && a.label == CAST_FORTITUDE -> {
             t.fortitude = |fortitude|::cast();
         },
@@ -2716,7 +2973,8 @@ machine resolve(
             };
             t.casting = false;
             match {
-                i == 0 && a.label == DEFEND -> {},
+                i < 2 && (a.label == DEFEND || a.label == DISTRACT) -> {},
+                i == 1 && t.ogre_party -> reset_helper(t),
                 i == 0 -> reset_player(t),
                 _ -> {
                     t.entries[i].progress = 0.0;
@@ -2989,6 +3247,14 @@ public machine tick(
         _ -> {
             move (t, v, dt, 0);
             match {
+                t.ogre_party -> {
+                    |strength|::advance(@mutable t.strength, dt);
+                    let leader_ticks: u8 = |increment|::tick(@mutable t.healing[2], t.entries[2].progress, dt);
+                    let ally_ticks: u8 = |increment|::tick(@mutable t.healing[3], t.entries[3].progress, dt);
+                    v[2].health = |increment|::apply(t.healing[2], v[2].health, t.limits[2].health, leader_ticks);
+                    v[3].health = |increment|::apply(t.healing[3], v[3].health, t.limits[3].health, ally_ticks);
+                    t.won = v[2].health == 0 && v[3].health == 0;
+                },
                 t.orc_grunt || t.troll -> {
                     |fortitude|::advance(@mutable t.fortitude, dt);
                     let pulses: u8 = |increment|::tick(@mutable t.healing[2], t.entries[2].progress, dt);

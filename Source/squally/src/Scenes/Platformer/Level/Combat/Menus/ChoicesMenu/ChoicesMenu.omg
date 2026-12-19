@@ -1,8 +1,10 @@
 use src/Scenes/Platformer/Level/Combat/Menus/ChoicesMenu/ItemsMenu.omg as items;
+use src/Scenes/Platformer/Level/Combat/Buffs/Distract/CastDistract.omg as distract;
 use src/Scenes/Platformer/Level/Combat/Menus/ChoicesMenu/RadialEntry.omg as radial;
 use src/Scenes/Platformer/Level/Combat/CombatMap.omg as combat;
 use src/Scenes/Platformer/Level/Combat/CombatScene.omg as battlefield;
 use src/Resources/drawing.omg;
+use src/Scenes/Platformer/Level/Combat/Timeline.omg as timeline;
 use src/Resources/MapLoader.omg as loader;
 use {squally_engine}/src/nodes/node_arena.omg as nodes;
 use {squally_engine}/src/rendering/camera.omg;
@@ -28,6 +30,9 @@ public const PUNCH_INDEX: u8 = 3;
 public const TARGET_INDEX: u8 = 4;
 public const GUARD_INDEX: u8 = 5;
 public const FIRST_ITEM_INDEX: u8 = 6;
+public const SECOND_TARGET_INDEX: u8 = 8;
+public const DISTRACT_INDEX: u8 = 9;
+public const POUND_INDEX: u8 = 10;
 const ITEM_ANGLE: f64 = 0.3490658503988659f64;
 public const NO_HIT: u8 = 255;
 const INTRO_ENEMY_WIDTH: f32 = 256.0;
@@ -43,18 +48,22 @@ const SQUALLY_HEIGHT: f32 = 128.0;
 const SQUALLY_SCALE: f32 = 0.92;
 const DUMMY_AND_GRUNT_HEIGHT: f32 = 218.0;
 const TROLL_HEIGHT: f32 = 248.0;
+const GUANO_HEIGHT: f32 = 128.0;
+const GUANO_WIDTH: f32 = 64.0;
 
 // EntitySelectionBehavior and the selection light share the entity's bounds.
 machine enemy_height(
     formation: @|combat|::Formation
 ) -> f32 {
-    match formation.timeline.troll {
+    match formation.timeline.troll || formation.ogre_party {
         true -> TROLL_HEIGHT,
         false -> DUMMY_AND_GRUNT_HEIGHT
     }
 }
 
 public data Art {
+    guano: |radial|::GuanoArt;
+    unarmed: |radial|::PoundArt;
     item: |radial|::ItemStyle;
     hover_item: |radial|::ItemStyle;
     adjacent_item: |radial|::ItemStyle;
@@ -160,7 +169,8 @@ public machine load(
     art.hover_guard = |radial|::paint(resources, arena, pool, |radial|::attack_circle(), |radial|::shield(), "Combat/Defensives/Defend.json", 41, true);
     transition {
         _ ->
-            art.health_target.index > 0 && art.mana_target.index > 0 && |radial|::load_items(resources, @mutable art.item, arena, pool, true, false)
+            |radial|::load_guano(resources, @mutable art.guano, arena, pool) && |radial|::load_pound(resources, @mutable art.unarmed, arena, pool)
+                && art.health_target.index > 0 && art.mana_target.index > 0 && |radial|::load_items(resources, @mutable art.item, arena, pool, true, false)
                 && |radial|::load_items(resources, @mutable art.hover_item, arena, pool, true, true) && |radial|::load_items(
                 resources,
                 @mutable art.adjacent_item,
@@ -233,11 +243,15 @@ data Point [copy] {
 }
 
 machine origin(
-    player: |camera|::Projection
+    player: |camera|::Projection,
+    helper: bool
 ) -> Point {
     Point {
         x: player.x - 32.0,
-        y: 540.0 - player.y_up - SQUALLY_HEIGHT * SQUALLY_SCALE * 0.25
+        y: 540.0 - player.y_up - match helper {
+            true -> GUANO_HEIGHT * 0.25,
+            false -> SQUALLY_HEIGHT * SQUALLY_SCALE * 0.25
+        }
     }
 }
 
@@ -308,26 +322,47 @@ public machine hit(
 {
     let view: |camera|::View = |camera|::resolve(@scene.arena, scene.lens, 960, 540);
     let pointer: Point = Point { x: |floats|::F32::from_i32(x), y: |floats|::F32::from_i32(y) };
-    let anchor: Point = origin(project(view, formation.points[0]));
+    let helper: bool = formation.timeline.actor == 1;
+    let anchor: Point = origin(
+        project(
+            view,
+            match helper {
+                true -> formation.points[1],
+                false -> formation.points[0]
+            }
+        ),
+        helper
+    );
     let choice: u8 = wheel_index(menu, selected);
     let submenu: bool = menu == ATTACK || menu == DEFEND || menu == ITEMS;
     transition {
         x < 0 || y < 0 || x >= 960 || y >= 540 -> NO_HIT,
-        menu == ITEM_TARGET && items_enabled(formation) -> item_target(project(view, formation.points[0]), pointer),
+        menu == ITEM_TARGET && items_enabled(formation) ->
+            match {
+                formation.fighters[0].health > 0 && over_actor(project(view, formation.points[0]), pointer, SQUALLY_HEIGHT * SQUALLY_SCALE, SQUALLY_HEIGHT * SQUALLY_SCALE) ->
+                    TARGET_INDEX,
+                formation.timeline.has_guano && formation.fighters[1].health > 0 && over_actor(project(view, formation.points[1]), pointer, GUANO_WIDTH, GUANO_HEIGHT) ->
+                    SECOND_TARGET_INDEX,
+                _ -> NO_HIT
+            },
         menu == ITEMS && items_enabled(formation) && over_item(anchor, @formation.items, 0, pointer) -> FIRST_ITEM_INDEX,
         menu == ITEMS && items_enabled(formation) && over_item(anchor, @formation.items, 1, pointer) -> FIRST_ITEM_INDEX + 1,
-        menu == TARGET -> {
-            let enemy: |camera|::Projection = project(view, formation.points[2]);
-            let half_width: f32 = INTRO_ENEMY_WIDTH * enemy.scale * 0.25;
-            let feet: f32 = 540.0 - enemy.y_up;
-            transition pointer.x >= enemy.x - half_width && pointer.x <= enemy.x + half_width && pointer.y >= feet - enemy_height(formation) * enemy.scale * 0.5
-                    && pointer.y <= feet {
-                true -> TARGET_INDEX,
-                false -> NO_HIT
-            }
-        },
-        menu == ATTACK && over_button(anchor, PUNCH_INDEX, choice, pointer) -> PUNCH_INDEX,
-        menu == DEFEND && !formation.no_defend && over_button(anchor, GUARD_INDEX, choice, pointer) -> GUARD_INDEX,
+        menu == TARGET ->
+            match {
+                formation.fighters[2].health > 0 && over_actor(project(view, formation.points[2]), pointer, INTRO_ENEMY_WIDTH, enemy_height(formation)) ->
+                    TARGET_INDEX,
+                formation.ogre_party && formation.fighters[3].health > 0 && over_actor(project(view, formation.points[3]), pointer, INTRO_ENEMY_WIDTH, DUMMY_AND_GRUNT_HEIGHT) ->
+                    SECOND_TARGET_INDEX,
+                _ -> NO_HIT
+            },
+        menu == DEFEND && !formation.no_defend && helper && over_skill(anchor, formation.select_distract, false, pointer) -> GUARD_INDEX,
+        menu == DEFEND && !formation.no_defend && helper && formation.fighters[1].mana >= |distract|::COST && over_skill(anchor, formation.select_distract, true, pointer) ->
+            DISTRACT_INDEX,
+        menu == ATTACK && |timeline|::has_pound(@formation.timeline) && formation.fighters[0].mana >= |timeline|::POUND_COST && over_skill(anchor, !formation.select_pound, false, pointer) ->
+            POUND_INDEX,
+        menu == ATTACK && |timeline|::has_pound(@formation.timeline) && over_skill(anchor, !formation.select_pound, true, pointer) -> PUNCH_INDEX,
+        menu == ATTACK && !|timeline|::has_pound(@formation.timeline) && over_button(anchor, PUNCH_INDEX, choice, pointer) -> PUNCH_INDEX,
+        menu == DEFEND && !helper && !formation.no_defend && over_button(anchor, GUARD_INDEX, choice, pointer) -> GUARD_INDEX,
         (submenu || (menu == CHOICES && items_enabled(formation))) && over_button(anchor, ITEMS_INDEX, choice, pointer) -> ITEMS_INDEX,
         (submenu || (menu == CHOICES && !formation.no_defend)) && over_button(anchor, DEFEND_INDEX, choice, pointer) -> DEFEND_INDEX,
         (submenu || menu == CHOICES) && over_button(anchor, ATTACK_INDEX, choice, pointer) -> ATTACK_INDEX,
@@ -341,7 +376,7 @@ public machine activation(
     released: u8,
     dragged: bool
 ) -> u8 {
-    match !dragged && pressed == released && pressed <= FIRST_ITEM_INDEX + 1 {
+    match !dragged && pressed == released && pressed <= POUND_INDEX {
         true -> pressed,
         false -> NO_HIT
     }
@@ -420,16 +455,54 @@ public machine draw_hover(
     terminates?
 {
     let view: |camera|::View = |camera|::resolve(@scene.arena, scene.lens, 960, 540);
-    let player: |camera|::Projection = project(view, formation.points[0]);
-    let enemy: |camera|::Projection = project(view, formation.points[2]);
-    let center: f32 = SQUALLY_HEIGHT * SQUALLY_SCALE * 0.25;
+    let helper: bool = formation.timeline.actor == 1;
+    let focus_helper: bool = match menu == ITEM_TARGET {
+        true -> formation.timeline.target == 1,
+        false -> helper
+    };
+    let player: |camera|::Projection = project(
+        view,
+        match focus_helper {
+            true -> formation.points[1],
+            false -> formation.points[0]
+        }
+    );
+    let second: bool = formation.ogre_party && formation.timeline.target == 3;
+    let enemy: |camera|::Projection = project(
+        view,
+        match second {
+            true -> formation.points[3],
+            false -> formation.points[2]
+        }
+    );
+    let height: f32 = match second {
+        true -> DUMMY_AND_GRUNT_HEIGHT,
+        false -> enemy_height(formation)
+    };
+    let center: f32 = match focus_helper {
+        true -> GUANO_HEIGHT * 0.25,
+        false -> SQUALLY_HEIGHT * SQUALLY_SCALE * 0.25
+    };
     transition {
         menu == TARGET -> {
             let size: f32 = |floats|::F32::from_u16(TARGET_LIGHT);
             let left: f32 = enemy.x - 64.0 * enemy.scale - size * 0.5;
-            let bottom: f32 = 540.0 - enemy.y_up + (128.0 - enemy_height(formation) * 0.25) * enemy.scale;
+            let bottom: f32 = 540.0 - enemy.y_up + (128.0 - height * 0.25) * enemy.scale;
             blit(pixels, arena, pool, art.target_light, left, bottom - size, 255, true);
-            blit(pixels, arena, pool, art.target, 373.0, 39.0, 255, false);
+            blit(
+                pixels,
+                arena,
+                pool,
+                match {
+                    helper -> art.guano.slash_target,
+                    formation.select_pound -> art.unarmed.pound_target,
+                    _ -> art.target
+                },
+                373.0,
+                39.0,
+                255,
+                false
+            );
         },
         menu == CHOICES || menu == ATTACK || (menu == DEFEND && !formation.no_defend) || ((menu == ITEMS || menu == ITEM_TARGET) && items_enabled(formation)) -> {
             let size: f32 = |floats|::F32::from_u16(PLAYER_LIGHT);
@@ -445,7 +518,7 @@ public machine draw_hover(
                     blit(pixels, arena, pool, banner, 373.0, 39.0, 255, false);
                 },
                 false -> {
-                    let anchor: Point = origin(player);
+                    let anchor: Point = origin(player, helper);
                     let submenu: bool = menu == ATTACK || menu == DEFEND || menu == ITEMS;
                     let choice: u8 = wheel_index(menu, selected);
                     button(pixels, arena, pool, @art.items, ITEMS_INDEX, choice, submenu, anchor, hover, items_enabled(formation));
@@ -456,10 +529,76 @@ public machine draw_hover(
                             item_button(pixels, arena, pool, art, @formation.items, 0, anchor, hover);
                             item_button(pixels, arena, pool, art, @formation.items, 1, anchor, hover);
                         },
+                        menu == ATTACK && |timeline|::has_pound(@formation.timeline) -> {
+                            let strong: bool = formation.select_pound;
+                            let enabled: bool = formation.fighters[0].mana >= |timeline|::POUND_COST;
+                            let pound: |sprites|::SpriteHandle = match {
+                                !strong && hover == POUND_INDEX -> art.unarmed.hover_adjacent_pound,
+                                !strong -> art.unarmed.adjacent_pound,
+                                hover == POUND_INDEX -> art.unarmed.hover_pound,
+                                _ -> art.unarmed.pound
+                            };
+                            let punch: |sprites|::SpriteHandle = match {
+                                strong && hover == PUNCH_INDEX -> art.unarmed.hover_adjacent_punch,
+                                strong -> art.unarmed.adjacent_punch,
+                                hover == PUNCH_INDEX -> art.hover_punch,
+                                _ -> art.punch
+                            };
+                            let upper: Point = skill_center(anchor, !strong, false);
+                            let lower: Point = skill_center(anchor, !strong, true);
+                            blit(
+                                pixels,
+                                arena,
+                                pool,
+                                pound,
+                                upper.x - 20.0,
+                                upper.y - 20.0,
+                                match enabled {
+                                    true -> 255,
+                                    false -> DIMMED
+                                },
+                                false
+                            );
+                            blit(pixels, arena, pool, punch, lower.x - 20.0, lower.y - 20.0, 255, false);
+                        },
+                        menu == DEFEND && helper -> {
+                            let bell: bool = formation.select_distract;
+                            let enabled: bool = formation.fighters[1].mana >= |distract|::COST;
+                            let guard: |sprites|::SpriteHandle = match {
+                                bell && hover == GUARD_INDEX -> art.guano.hover_adjacent_guard,
+                                bell -> art.guano.adjacent_guard,
+                                hover == GUARD_INDEX -> art.hover_guard,
+                                _ -> art.guard
+                            };
+                            let skill: |sprites|::SpriteHandle = match {
+                                !bell && hover == DISTRACT_INDEX -> art.guano.hover_adjacent_distract,
+                                !bell -> art.guano.adjacent_distract,
+                                hover == DISTRACT_INDEX -> art.guano.hover_distract,
+                                _ -> art.guano.distract
+                            };
+                            let shield: Point = skill_center(anchor, bell, false);
+                            let distract_button: Point = skill_center(anchor, bell, true);
+                            blit(pixels, arena, pool, guard, shield.x - 20.0, shield.y - 20.0, 255, false);
+                            blit(
+                                pixels,
+                                arena,
+                                pool,
+                                skill,
+                                distract_button.x - 20.0,
+                                distract_button.y - 20.0,
+                                match enabled {
+                                    true -> 255,
+                                    false -> DIMMED
+                                },
+                                false
+                            );
+                        },
                         submenu -> {
                             let skill: |sprites|::SpriteHandle = match {
                                 menu == DEFEND && hover == GUARD_INDEX -> art.hover_guard,
                                 menu == DEFEND -> art.guard,
+                                helper && hover == PUNCH_INDEX -> art.guano.hover_slash,
+                                helper -> art.guano.slash,
                                 hover == PUNCH_INDEX -> art.hover_punch,
                                 _ -> art.punch
                             };
@@ -511,16 +650,47 @@ machine over_item(
     index < menu.count && pointer.x >= center.x - half && pointer.x <= center.x + half && pointer.y >= center.y - half && pointer.y <= center.y + half
 }
 
-machine item_target(
-    player: |camera|::Projection,
+machine over_actor(
+    actor: |camera|::Projection,
+    pointer: Point,
+    width: f32,
+    height: f32
+) -> bool {
+    let half: f32 = width * actor.scale * 0.25;
+    let feet: f32 = 540.0 - actor.y_up;
+    pointer.x >= actor.x - half && pointer.x <= actor.x + half && pointer.y >= feet - height * actor.scale * 0.5 && pointer.y <= feet
+}
+
+machine skill_center(
+    anchor: Point,
+    selected: bool,
+    lower_row: bool
+) -> Point {
+    item_center(
+        anchor,
+        match lower_row {
+            true -> 1,
+            false -> 0
+        },
+        match selected {
+            true -> 1,
+            false -> 0
+        }
+    )
+}
+
+machine over_skill(
+    anchor: Point,
+    selected: bool,
+    lower_row: bool,
     pointer: Point
-) -> u8 {
-    let half: f32 = SQUALLY_HEIGHT * SQUALLY_SCALE * player.scale * 0.25;
-    let feet: f32 = 540.0 - player.y_up;
-    match pointer.x >= player.x - half && pointer.x <= player.x + half && pointer.y >= feet - half * 2.0 && pointer.y <= feet {
-        true -> TARGET_INDEX,
-        false -> NO_HIT
-    }
+) -> bool {
+    let point: Point = skill_center(anchor, selected, lower_row);
+    let half: f32 = match selected == lower_row {
+        true -> HALF_BUTTON,
+        false -> HALF_BUTTON * 0.85
+    };
+    pointer.x >= point.x - half && pointer.x <= point.x + half && pointer.y >= point.y - half && pointer.y <= point.y + half
 }
 
 machine item_button(
