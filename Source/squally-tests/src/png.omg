@@ -1,0 +1,213 @@
+use {squally_engine}/src/rendering/Png.omg as png;
+machine expect(
+    ok: bool
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> {
+            crash Trap;
+        }
+    }
+}
+public machine check()
+    terminates?
+    crashes? Trap
+{
+    mutable decoder: |png|::Decoder;
+    indexed(@mutable decoder);
+    rgba(@mutable decoder);
+    interlaced(@mutable decoder);
+}
+
+// Each fixture splits its zlib stream across two IDAT chunks. Checksums
+// were calculated independently from the engine.
+machine signature(
+    file: @mutable [u8]
+)
+    terminates?
+{
+    let magic: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
+    copy(file, @magic[..], 0);
+}
+machine chunk(
+    dest: @mutable [u8],
+    kind: @[u8],
+    payload: @[u8],
+    crc: u32
+)
+    terminates?
+    crashes? Trap
+{
+    let count: u64 = payload.length;
+    transition count < 256 && dest.length == count + 12 && dest.length >= 12 {
+        true -> {
+            dest[3] = count as u8;
+            copy(@mutable dest[4..8], kind, 0);
+            let end: u64 = dest.length - 4;
+            copy(@mutable dest[8..end], payload, 0);
+            dest[dest.length - 4] = (crc >> 24) as u8;
+            dest[dest.length - 3] = ((crc >> 16) % 256) as u8;
+            dest[dest.length - 2] = ((crc >> 8) % 256) as u8;
+            dest[dest.length - 1] = (crc % 256) as u8;
+        },
+        false -> {
+            crash Trap;
+        }
+    }
+}
+machine copy(
+    dest: @mutable [u8],
+    src: @[u8],
+    index: u64
+)
+    terminates?
+{
+    transition index < dest.length && index < src.length {
+        true -> {
+            dest[index] = src[index];
+            transition {
+                _ -> copy(dest, src, index + 1)
+            }
+        },
+        false -> {}
+    }
+}
+
+// Palette entries without a tRNS value default to opaque.
+machine indexed(
+    decoder: @mutable |png|::Decoder
+)
+    terminates?
+    crashes? Trap
+{
+    mutable file: [u8; 111];
+    signature(@mutable file[..]);
+    let header: [u8; 13] = [0, 0, 0, 2, 0, 0, 0, 1, 8, 3, 0, 0, 0];
+    chunk(@mutable file[8..33], "IHDR", @header[..], 0xc3fc8fb8);
+    let palette: [u8; 6] = [10, 20, 30, 40, 50, 60];
+    chunk(@mutable file[33..51], "PLTE", @palette[..], 0xd51bb4e9);
+    let transparency: [u8; 1] = [128];
+    chunk(@mutable file[51..64], "tRNS", @transparency[..], 0xad5e5b46);
+    let start: [u8; 3] = [120, 156, 99];
+    chunk(@mutable file[64..79], "IDAT", @start[..], 0xaa6782be);
+    let rest: [u8; 8] = [96, 96, 4, 0, 0, 4, 0, 2];
+    chunk(@mutable file[79..99], "IDAT", @rest[..], 0xc7833a3f);
+    let empty: [u8; 0] = [];
+    chunk(@mutable file[99..111], "IEND", @empty[..], 0xae426082);
+    mutable pixels: [u8; 8];
+    let expected: [u8; 8] = [30, 20, 10, 128, 60, 50, 40, 255];
+    file[41] = 11;
+    expect(!|png|::decode(decoder, @mutable file[..], @mutable pixels[..]));
+    file[41] = 10;
+    expect(|png|::decode(decoder, @mutable file[..], @mutable pixels[..]));
+    expect(@pixels[..] == @expected[..]);
+}
+
+// Sub on the first row, then Paeth using the reconstructed first row.
+machine rgba(
+    decoder: @mutable |png|::Decoder
+)
+    terminates?
+    crashes? Trap
+{
+    mutable file: [u8; 90];
+    signature(@mutable file[..]);
+    let header: [u8; 13] = [0, 0, 0, 2, 0, 0, 0, 2, 8, 6, 0, 0, 0];
+    chunk(@mutable file[8..33], "IHDR", @header[..], 0x72b60d24);
+    let start: [u8; 3] = [120, 156, 99];
+    chunk(@mutable file[33..48], "IDAT", @start[..], 0xaa6782be);
+    let rest: [u8; 18] = [
+        228,
+        18,
+        145,
+        211,
+        96,
+        1,
+        1,
+        38,
+        38,
+        38,
+        38,
+        16,
+        13,
+        0,
+        7,
+        56,
+        0,
+        146
+    ];
+    chunk(@mutable file[48..78], "IDAT", @rest[..], 0xd385598a);
+    let empty: [u8; 0] = [];
+    chunk(@mutable file[78..90], "IEND", @empty[..], 0xae426082);
+    mutable pixels: [u8; 16];
+    let expected: [u8; 16] = [30, 20, 10, 40, 34, 24, 14, 44, 32, 22, 12, 42, 38, 28, 18, 48];
+
+    expect(|png|::decode(decoder, @mutable file[..], @mutable pixels[..]));
+    expect(@pixels[..] == @expected[..]);
+}
+
+// Adam7 skips empty passes on a 2 by 2 image. The RGB key marks one transparent pixel.
+machine interlaced(
+    decoder: @mutable |png|::Decoder
+)
+    terminates?
+    crashes? Trap
+{
+    mutable file: [u8; 110];
+    signature(@mutable file[..]);
+    let header: [u8; 13] = [0, 0, 0, 2, 0, 0, 0, 2, 8, 2, 0, 0, 1];
+    chunk(@mutable file[8..33], "IHDR", @header[..], 0x8ad3aae5);
+    let transparency: [u8; 6] = [0, 10, 0, 20, 0, 30];
+    chunk(@mutable file[33..51], "tRNS", @transparency[..], 0xc53629ff);
+    let start: [u8; 3] = [120, 156, 99];
+    chunk(@mutable file[51..66], "IDAT", @start[..], 0xaa6782be);
+    let rest: [u8; 20] = [
+        224,
+        18,
+        145,
+        99,
+        224,
+        17,
+        83,
+        96,
+        208,
+        48,
+        178,
+        113,
+        11,
+        136,
+        2,
+        0,
+        9,
+        235,
+        2,
+        5
+    ];
+    chunk(@mutable file[66..98], "IDAT", @rest[..], 0x2ad65d96);
+    let empty: [u8; 0] = [];
+    chunk(@mutable file[98..110], "IEND", @empty[..], 0xae426082);
+    mutable pixels: [u8; 16];
+    let expected: [u8; 16] = [
+        30,
+        20,
+        10,
+        0,
+        32,
+        22,
+        12,
+        255,
+        60,
+        50,
+        40,
+        255,
+        90,
+        80,
+        70,
+        255
+    ];
+
+    expect(|png|::decode(decoder, @mutable file[..], @mutable pixels[..]));
+    expect(@pixels[..] == @expected[..]);
+}

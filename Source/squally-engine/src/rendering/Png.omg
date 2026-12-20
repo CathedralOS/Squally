@@ -1,0 +1,297 @@
+use src/rendering/PngChunks.omg as chunks;
+use src/compression/Inflate.omg as inflate;
+
+public data Decoder {
+    image: |chunks|::Image;
+    stream: |inflate|::Stream;
+    // Two RGBA scanlines at the sprite arena's maximum width, plus filter bytes.
+    even: [u8; 262141];
+    odd: [u8; 262141];
+}
+
+data Pass {
+    first: u64;
+    step: u64;
+    vertical: u64;
+    bytes: u64;
+}
+
+// The compressed input is scratch storage. Output is straight-alpha BGRA,
+// ready for the renderer's upload_bgra conversion.
+public machine decode(
+    decoder: @mutable Decoder,
+    file: @mutable [u8],
+    output: @mutable [u8]
+) -> bool
+    terminates?
+{
+    transition {
+        |chunks|::read(@mutable decoder.image, file) -> {
+            let length: u64 = decoder.image.length;
+            let width: u64 = decoder.image.width;
+            let height: u64 = decoder.image.height;
+            transition {
+                length <= file.length && width <= 65535 && height <= 65535 && width * height * 4 <= output.length && |inflate|::open(@mutable decoder.stream, @file[0..length]) ->
+                    passes(decoder, @file[0..length], output, 0) && |inflate|::finish(@mutable decoder.stream, @file[0..length]),
+                _ -> false
+            }
+        },
+        _ -> false
+    }
+}
+machine passes(
+    decoder: @mutable Decoder,
+    bytes: @[u8],
+    output: @mutable [u8],
+    index: u64
+) -> bool
+    terminates?
+{
+    // Adam7 offsets and strides. A non-interlaced image uses one full pass.
+    let start_x: [u64; 7] = [0, 4, 0, 2, 0, 1, 0];
+    let start_y: [u64; 7] = [0, 0, 4, 0, 2, 0, 1];
+    let step_x: [u64; 7] = [8, 8, 4, 4, 2, 2, 1];
+    let step_y: [u64; 7] = [8, 8, 8, 4, 4, 2, 2];
+    let width: u64 = decoder.image.width;
+    let stride: u64 = decoder.image.stride;
+    transition {
+        index == 7 || (index > 0 && !decoder.image.interlaced) -> true,
+        index < 7 -> {
+            mutable pass: Pass;
+            pass.first = start_x[index];
+            pass.step = match decoder.image.interlaced {
+                true -> step_x[index],
+                false -> 1
+            };
+            pass.vertical = match decoder.image.interlaced {
+                true -> step_y[index],
+                false -> 1
+            };
+            let first: u64 = pass.first;
+            let step: u64 = pass.step;
+            transition {
+                first >= width || start_y[index] >= decoder.image.height -> passes(decoder, bytes, output, index + 1),
+                width <= 65535 && stride <= 4 && step > 0 && step <= 8 -> {
+                    pass.bytes = 1 + ((width - first + step - 1) / step) * stride;
+                    transition {
+                        rows(decoder, bytes, output, @pass, start_y[index], true, true) -> passes(decoder, bytes, output, index + 1),
+                        _ -> false
+                    }
+                },
+                _ -> false
+            }
+        },
+        _ -> false
+    }
+}
+machine rows(
+    decoder: @mutable Decoder,
+    bytes: @[u8],
+    output: @mutable [u8],
+    pass: @Pass,
+    y: u64,
+    even: bool,
+    first: bool
+) -> bool
+    terminates?
+{
+    let count: u64 = pass.bytes;
+    transition {
+        y >= decoder.image.height -> true,
+        count <= decoder.even.length && y < 65536 && pass.vertical > 0 && pass.vertical <= 8 -> {
+            let ok: bool = match even {
+                true ->
+                    |inflate|::read(@mutable decoder.stream, bytes, @mutable decoder.even[0..count]) && row(
+                        @decoder.image,
+                        pass,
+                        @mutable decoder.even[0..count],
+                        @decoder.odd[0..count],
+                        output,
+                        y,
+                        first
+                    ),
+                false ->
+                    |inflate|::read(@mutable decoder.stream, bytes, @mutable decoder.odd[0..count]) && row(
+                        @decoder.image,
+                        pass,
+                        @mutable decoder.odd[0..count],
+                        @decoder.even[0..count],
+                        output,
+                        y,
+                        first
+                    )
+            };
+            transition {
+                ok -> rows(decoder, bytes, output, pass, y + pass.vertical, !even, false),
+                _ -> false
+            }
+        },
+        _ -> false
+    }
+}
+machine row(
+    image: @|chunks|::Image,
+    pass: @Pass,
+    current: @mutable [u8],
+    previous: @[u8],
+    output: @mutable [u8],
+    y: u64,
+    first: bool
+) -> bool
+    terminates?
+{
+    transition {
+        current.length > 1 && current[0] <= 4 && image.width <= 65535 && y <= 65535 -> {
+            let filter: u8 = current[0];
+            transition {
+                filter == 0 || unfilter(current, previous, image.stride, first, filter, 1) ->
+                    pixels(image, current, output, pass.first, pass.step, y * image.width, 1),
+                _ -> false
+            }
+        },
+        _ -> false
+    }
+}
+
+machine unfilter(
+    row: @mutable [u8],
+    previous: @[u8],
+    stride: u64,
+    first: bool,
+    filter: u8,
+    index: u64
+) -> bool
+    terminates?
+{
+    transition {
+        index == row.length -> true,
+        index < row.length && index < previous.length -> {
+            let left: u64 = match index > stride {
+                true -> row[index - stride] as u64,
+                false -> 0
+            };
+            let above: u64 = match first {
+                true -> 0,
+                false -> previous[index] as u64
+            };
+            let corner: u64 = match !first && index > stride {
+                true -> previous[index - stride] as u64,
+                false -> 0
+            };
+            let prediction: u64 = match filter {
+                1 -> left,
+                2 -> above,
+                3 -> (left + above) / 2,
+                _ -> paeth(left, above, corner)
+            };
+            row[index] = (((row[index] as u64) + prediction % 256) % 256) as u8;
+            transition {
+                _ -> unfilter(row, previous, stride, first, filter, index + 1)
+            }
+        },
+        _ -> false
+    }
+}
+machine difference(
+    first: u64,
+    second: u64
+) -> u64 {
+    match first >= second {
+        true -> first - second,
+        false -> second - first
+    }
+}
+machine paeth(
+    left: u64,
+    above: u64,
+    corner: u64
+) -> u64
+    requires left <= 255 && above <= 255 && corner <= 255
+{
+    let horizontal: u64 = difference(above, corner);
+    let vertical: u64 = difference(left, corner);
+    let diagonal: u64 = difference(left + above, corner * 2);
+    transition {
+        horizontal <= vertical && horizontal <= diagonal -> left,
+        vertical <= diagonal -> above,
+        _ -> corner
+    }
+}
+
+machine pixels(
+    image: @|chunks|::Image,
+    row: @[u8],
+    output: @mutable [u8],
+    x: u64,
+    step: u64,
+    base: u64,
+    offset: u64
+) -> bool
+    terminates?
+{
+    let stride: u64 = image.stride;
+    transition {
+        offset == row.length -> true,
+        offset < row.length && stride > 0 && stride <= 4 && stride <= row.length - offset && offset <= 262141 && x < image.width && x < 65536 && step <= 8 && base < 4294967296 -> {
+            let dest: u64 = (base + x) * 4;
+            mutable color: |chunks|::Color;
+            transition {
+                pixel(image, row, offset, @mutable color) && output.length >= 4 && dest <= output.length - 4 && dest < output.length && dest + 1 < output.length && dest + 2 < output.length && dest + 3 < output.length -> {
+                    output[dest] = color.blue;
+                    output[dest + 1] = color.green;
+                    output[dest + 2] = color.red;
+                    output[dest + 3] = color.alpha;
+                    transition {
+                        _ -> pixels(image, row, output, x + step, step, base, offset + stride)
+                    }
+                },
+                _ -> false
+            }
+        },
+        _ -> false
+    }
+}
+machine pixel(
+    image: @|chunks|::Image,
+    row: @[u8],
+    offset: u64,
+    color: @mutable |chunks|::Color
+) -> bool {
+    transition {
+        image.color == |chunks|::INDEXED && offset < row.length -> {
+            let index: u64 = row[offset] as u64;
+            transition index < image.colors && index < image.palette.length {
+                true -> {
+                    let entry: |chunks|::Color = image.palette[index];
+                    color.red = entry.red;
+                    color.green = entry.green;
+                    color.blue = entry.blue;
+                    color.alpha = entry.alpha;
+                    transition {
+                        _ -> true
+                    }
+                },
+                false -> false
+            }
+        },
+        row.length >= 3 && offset <= row.length - 3 -> {
+            color.red = row[offset];
+            color.green = row[offset + 1];
+            color.blue = row[offset + 2];
+            color.alpha = 255;
+            match {
+                image.color == |chunks|::RGBA && row.length >= 4 && offset <= row.length - 4 -> {
+                    color.alpha = row[offset + 3];
+                },
+                image.transparent && color.red == image.key.red && color.green == image.key.green && color.blue == image.key.blue -> {
+                    color.alpha = 0;
+                },
+                _ -> {}
+            };
+            transition {
+                _ -> true
+            }
+        },
+        _ -> false
+    }
+}

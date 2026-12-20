@@ -1,0 +1,290 @@
+use src/compression/DeflateCodes.omg as codes;
+use src/compression/DeflateTables.omg as tables;
+
+// RFC 1950 zlib stream with RFC 1951 DEFLATE blocks, no preset dictionary.
+// Keep the same input slice for every read. Output slices may be reused.
+public data Stream {
+    reader: |codes|::Reader;
+    tables: |tables|::Tables;
+    window: [u8; 32768];
+    window_size: u64;
+    produced: u64;
+    sum: u64;
+    weighted: u64;
+    last: bool;
+    in_block: bool;
+    stored: u64;
+    distance: u64;
+    remaining: u64;
+    done: bool;
+}
+const END_BLOCK: u64 = 256;
+const ADLER_MODULUS: u64 = 65521;
+
+public machine open(
+    stream: @mutable Stream,
+    bytes: @[u8]
+) -> bool {
+    stream.reader.failed = true;
+    stream.reader.position = 16;
+    stream.produced = 0;
+    stream.sum = 1;
+    stream.weighted = 0;
+    stream.last = false;
+    stream.in_block = false;
+    stream.stored = 0;
+    stream.remaining = 0;
+    stream.done = false;
+    transition {
+        bytes.length >= 8 && bytes.length <= 0xffffffff && bytes[0] % 16 == 8 && bytes[0] / 16 <= 7 && (bytes[1] & 32) == 0 && ((bytes[0] as u64) * 256 + (bytes[1] as u64)) % 31 == 0 -> {
+            stream.window_size = 256 << ((bytes[0] as u64) / 16 % 8);
+            stream.reader.limit = (bytes.length - 4) * 8;
+            stream.reader.failed = false;
+            transition {
+                _ -> true
+            }
+        },
+        _ -> false
+    }
+}
+
+machine block(
+    stream: @mutable Stream,
+    bytes: @[u8]
+) -> bool
+    terminates?
+{
+    stream.last = |codes|::take(@mutable stream.reader, bytes, 1) == 1;
+    let kind: u64 = |codes|::take(@mutable stream.reader, bytes, 2);
+    stream.in_block = kind != 0;
+    transition {
+        stream.reader.failed -> false,
+        kind == 0 -> {
+            let padding: u64 = (8 - stream.reader.position % 8) % 8;
+            _ = |codes|::take(@mutable stream.reader, bytes, padding);
+            let count: u64 = |codes|::take(@mutable stream.reader, bytes, 16);
+            let complement: u64 = |codes|::take(@mutable stream.reader, bytes, 16);
+            stream.stored = count;
+            transition {
+                _ -> !stream.reader.failed && (count ^ complement) == 65535
+            }
+        },
+        kind == 1 -> |tables|::fixed(@mutable stream.tables),
+        kind == 2 -> |tables|::dynamic(@mutable stream.tables, @mutable stream.reader, bytes),
+        _ -> false
+    }
+}
+
+machine match_length(
+    reader: @mutable |codes|::Reader,
+    bytes: @[u8],
+    code: u64
+) -> u64 {
+    let base: [u64; 29] = [
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        13,
+        15,
+        17,
+        19,
+        23,
+        27,
+        31,
+        35,
+        43,
+        51,
+        59,
+        67,
+        83,
+        99,
+        115,
+        131,
+        163,
+        195,
+        227,
+        258
+    ];
+    transition {
+        code >= 257 && code <= 285 -> {
+            let extra: u64 = match code >= 265 && code < 285 {
+                true -> (code - 265) / 4 + 1,
+                false -> 0
+            };
+            transition {
+                _ -> base[code - 257] % 259 + |codes|::take(reader, bytes, extra) % 32
+            }
+        },
+        _ -> 0
+    }
+}
+machine back_reference(
+    stream: @mutable Stream,
+    bytes: @[u8],
+    code: u64
+) -> bool
+    terminates?
+{
+    let length: u64 = match_length(@mutable stream.reader, bytes, code);
+    let symbol: u64 = |codes|::symbol(@mutable stream.reader, bytes, @stream.tables.distances);
+    transition {
+        length >= 3 && length <= 258 && symbol < 30 && !stream.reader.failed -> {
+            let extra: u64 = match symbol < 4 {
+                true -> 0,
+                false -> symbol / 2 - 1
+            };
+            let base: u64 = match symbol < 4 {
+                true -> symbol + 1,
+                false -> 1 + ((2 + symbol % 2) << (extra % 14))
+            };
+            let distance: u64 = base % 32769 + |codes|::take(@mutable stream.reader, bytes, extra) % 8192;
+            stream.distance = distance;
+            stream.remaining = length;
+            transition {
+                _ -> !stream.reader.failed && distance > 0 && distance <= stream.window_size && distance <= stream.produced
+            }
+        },
+        _ -> false
+    }
+}
+
+machine emit(
+    stream: @mutable Stream,
+    output: @mutable [u8],
+    index: u64,
+    value: u8
+) -> bool {
+    let offset: u64 = stream.produced;
+    transition index < output.length && offset < 0xffffffffffffffff {
+        true -> {
+            output[index] = value;
+            stream.window[offset % 32768] = value;
+            stream.produced = offset + 1;
+            stream.sum = (stream.sum % ADLER_MODULUS + (value as u64)) % ADLER_MODULUS;
+            stream.weighted = (stream.weighted % ADLER_MODULUS + stream.sum % ADLER_MODULUS) % ADLER_MODULUS;
+            transition {
+                _ -> true
+            }
+        },
+        false -> false
+    }
+}
+
+public machine read(
+    stream: @mutable Stream,
+    bytes: @[u8],
+    output: @mutable [u8]
+) -> bool
+    terminates?
+{
+    transition {
+        stream.reader.failed || stream.done -> false,
+        fill(stream, bytes, output, 0, false) -> true,
+        _ -> {
+            stream.reader.failed = true;
+            transition {
+                _ -> false
+            }
+        }
+    }
+}
+
+// Require the end marker immediately after the requested image, with no
+// extra payload bytes before the big-endian Adler-32.
+public machine finish(
+    stream: @mutable Stream,
+    bytes: @[u8]
+) -> bool
+    terminates?
+{
+    mutable empty: [u8; 0];
+    let valid: bool = !stream.reader.failed && !stream.done && fill(stream, bytes, @mutable empty[..], 0, true);
+    let offset: u64 = stream.reader.position / 8 + match stream.reader.position % 8 == 0 {
+        true -> 0,
+        false -> 1
+    };
+    transition {
+        valid && bytes.length >= 4 && offset == bytes.length - 4 -> {
+            let weighted: u64 = (bytes[offset] as u64) * 256 + (bytes[offset + 1] as u64);
+            let sum: u64 = (bytes[offset + 2] as u64) * 256 + (bytes[offset + 3] as u64);
+            stream.done = weighted == stream.weighted && sum == stream.sum;
+            stream.reader.failed = !stream.done;
+            transition {
+                _ -> stream.done
+            }
+        },
+        _ -> {
+            stream.reader.failed = true;
+            transition {
+                _ -> false
+            }
+        }
+    }
+}
+
+machine fill(
+    stream: @mutable Stream,
+    bytes: @[u8],
+    output: @mutable [u8],
+    index: u64,
+    finishing: bool
+) -> bool
+    terminates?
+{
+    transition {
+        stream.reader.failed -> false,
+        index == output.length && !finishing -> true,
+        stream.remaining > 0 -> {
+            let distance: u64 = stream.distance;
+            let produced: u64 = stream.produced;
+            transition {
+                distance <= produced && index < output.length -> {
+                    let value: u8 = stream.window[(produced - distance) % 32768];
+                    stream.remaining = stream.remaining - 1;
+                    transition {
+                        emit(stream, output, index, value) -> fill(stream, bytes, output, index + 1, finishing),
+                        _ -> false
+                    }
+                },
+                _ -> false
+            }
+        },
+        stream.stored > 0 -> {
+            let value: u64 = |codes|::take(@mutable stream.reader, bytes, 8);
+            stream.stored = stream.stored - 1;
+            transition {
+                index < output.length && value < 256 && emit(stream, output, index, value as u8) -> fill(stream, bytes, output, index + 1, finishing),
+                _ -> false
+            }
+        },
+        !stream.in_block && stream.last -> finishing,
+        !stream.in_block -> {
+            transition {
+                block(stream, bytes) -> fill(stream, bytes, output, index, finishing),
+                _ -> false
+            }
+        },
+        _ -> {
+            let code: u64 = |codes|::symbol(@mutable stream.reader, bytes, @stream.tables.literals);
+            transition {
+                stream.reader.failed -> false,
+                code == END_BLOCK -> {
+                    stream.in_block = false;
+                    transition {
+                        _ -> fill(stream, bytes, output, index, finishing)
+                    }
+                },
+                finishing -> false,
+                code < END_BLOCK && index < output.length && emit(stream, output, index, code as u8) -> fill(stream, bytes, output, index + 1, finishing),
+                code > END_BLOCK && back_reference(stream, bytes, code) -> fill(stream, bytes, output, index, finishing),
+                _ -> false
+            }
+        }
+    }
+}

@@ -1,0 +1,231 @@
+// DEFLATE stores fields least significant bit first, but Huffman codes
+// most significant bit first. Leave the Adler-32 trailer available for
+// lookahead and check each consumed field against the payload boundary.
+public data Reader {
+    position: u64;
+    limit: u64;
+    failed: bool;
+}
+public data Tree {
+    count: [u64; 16];
+    first: [u64; 16];
+    base: [u64; 16];
+    symbols: [u64; 288];
+    shortest: u64;
+    longest: u64;
+}
+
+machine peek(
+    reader: @Reader,
+    bytes: @[u8]
+) -> u64 {
+    let offset: u64 = reader.position / 8;
+    transition {
+        bytes.length >= 3 && offset <= bytes.length - 3 && offset < bytes.length && offset + 1 < bytes.length && offset + 2 < bytes.length -> {
+            let word: u64 = (bytes[offset] as u64) + (bytes[offset + 1] as u64) * 256 + (bytes[offset + 2] as u64) * 65536;
+            transition {
+                _ -> word >>(reader.position % 8)
+            }
+        },
+        _ -> 0
+    }
+}
+public machine take(
+    reader: @mutable Reader,
+    bytes: @[u8],
+    width: u64
+) -> u64 {
+    transition {
+        !reader.failed && width <= 16 && reader.position <= reader.limit && width <= reader.limit - reader.position -> {
+            let value: u64 = peek(reader, bytes) % (1u64 << width);
+            reader.position = reader.position + width;
+            transition {
+                _ -> value
+            }
+        },
+        _ -> {
+            reader.failed = true;
+            transition {
+                _ -> 0
+            }
+        }
+    }
+}
+
+// In canonical order codes of the same width are consecutive. The first
+// code of the next width is twice the next unused code of this width.
+public machine build(
+    tree: @mutable Tree,
+    lengths: @[u8],
+    allow_single: bool,
+    allow_empty: bool
+) -> bool
+    terminates?
+{
+    mutable cursor: [u64; 16];
+    tree.shortest = 16;
+    tree.longest = 0;
+    clear(tree, 0);
+    transition {
+        lengths.length > 288 || !histogram(tree, lengths, 0) -> false,
+        tree.longest == 0 -> allow_empty,
+        _ -> offsets(tree, @mutable cursor, 1, 0, 0, allow_single) && order(tree, @mutable cursor, lengths, 0)
+    }
+    machine clear(
+        tree: @mutable Tree,
+        width: u64
+    )
+        terminates?
+    {
+        transition width < tree.count.length {
+            true -> {
+                tree.count[width] = 0;
+                transition {
+                    _ -> clear(tree, width + 1)
+                }
+            },
+            false -> {}
+        }
+    }
+    machine histogram(
+        tree: @mutable Tree,
+        lengths: @[u8],
+        index: u64
+    ) -> bool
+        terminates?
+    {
+        transition {
+            index == lengths.length -> true,
+            index < lengths.length -> {
+                let width: u64 = lengths[index] as u64;
+                transition {
+                    width == 0 -> histogram(tree, lengths, index + 1),
+                    width <= 15 && tree.count[width] < 288 -> {
+                        tree.count[width] = tree.count[width] + 1;
+                        match width < tree.shortest {
+                            true -> {
+                                tree.shortest = width;
+                            },
+                            false -> {}
+                        };
+                        match width > tree.longest {
+                            true -> {
+                                tree.longest = width;
+                            },
+                            false -> {}
+                        };
+                        transition {
+                            _ -> histogram(tree, lengths, index + 1)
+                        }
+                    },
+                    _ -> false
+                }
+            },
+            _ -> false
+        }
+    }
+    machine offsets(
+        tree: @mutable Tree,
+        cursor: @mutable [u64; 16],
+        width: u64,
+        code: u64,
+        base: u64,
+        allow_single: bool
+    ) -> bool
+        terminates?
+    {
+        transition {
+            width <= 15 && code <= 32768 && base <= 288 && tree.count[width] <= 288 -> {
+                let next: u64 = code + tree.count[width];
+                tree.first[width] = code;
+                tree.base[width] = base;
+                cursor[width] = base;
+                transition {
+                    next >(1u64 << width) -> false,
+                    width == tree.longest -> (next == (1u64 << width) || (allow_single && width == 1 && next == 1)),
+                    _ -> offsets(tree, cursor, width + 1, next * 2, base + tree.count[width], allow_single)
+                }
+            },
+            _ -> false
+        }
+    }
+    machine order(
+        tree: @mutable Tree,
+        cursor: @mutable [u64; 16],
+        lengths: @[u8],
+        index: u64
+    ) -> bool
+        terminates?
+    {
+        transition {
+            index == lengths.length -> true,
+            index < lengths.length -> {
+                let width: u64 = lengths[index] as u64;
+                transition {
+                    width == 0 -> order(tree, cursor, lengths, index + 1),
+                    width <= 15 && cursor[width] < tree.symbols.length -> {
+                        tree.symbols[cursor[width]] = index;
+                        cursor[width] = cursor[width] + 1;
+                        transition {
+                            _ -> order(tree, cursor, lengths, index + 1)
+                        }
+                    },
+                    _ -> false
+                }
+            },
+            _ -> false
+        }
+    }
+}
+
+machine reverse(
+    word: u64
+) -> u64 {
+    let pairs: u64 = ((word & 0x5555) << 1) | ((word >> 1) & 0x5555);
+    let nibbles: u64 = ((pairs & 0x3333) << 2) | ((pairs >> 2) & 0x3333);
+    let octets: u64 = ((nibbles & 0x0f0f) << 4) | ((nibbles >> 4) & 0x0f0f);
+    ((octets % 256) << 8) | ((octets >> 8) % 256)
+}
+public machine symbol(
+    reader: @mutable Reader,
+    bytes: @[u8],
+    tree: @Tree
+) -> u64
+    terminates?
+{
+    let word: u64 = reverse(peek(reader, bytes));
+    transition {
+        _ -> find(reader, tree, word, tree.shortest)
+    }
+    machine find(
+        reader: @mutable Reader,
+        tree: @Tree,
+        word: u64,
+        width: u64
+    ) -> u64
+        terminates?
+    {
+        transition {
+            !reader.failed && width <= tree.longest && width <= 15 && reader.position <= reader.limit && width <= reader.limit - reader.position -> {
+                let prefix: u64 = word >>(16 - width);
+                let first: u64 = tree.first[width];
+                let base: u64 = tree.base[width];
+                transition {
+                    prefix >= first && prefix - first < tree.count[width] && base < 288 && prefix < 65536 && base + (prefix - first) < tree.symbols.length -> {
+                        reader.position = reader.position + width;
+                        transition {
+                            _ -> tree.symbols[base + (prefix - first)]
+                        }
+                    },
+                    _ -> find(reader, tree, word, width + 1)
+                }
+            },
+            _ -> {
+                reader.failed = true;
+                transition {
+                    _ -> 0
+                }
+            }
+        }
+    }
+}
