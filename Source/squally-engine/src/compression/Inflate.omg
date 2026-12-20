@@ -20,6 +20,9 @@ public data Stream {
 }
 const END_BLOCK: u64 = 256;
 const ADLER_MODULUS: u64 = 65521;
+// Within 4096 bytes the running sum and weighted sum both fit in 32 bits,
+// even when starting at 65520 and adding only 0xff bytes.
+const ADLER_BATCH: u64 = 4096;
 
 public machine open(
     stream: @mutable Stream,
@@ -166,8 +169,18 @@ machine emit(
             output[index] = value;
             stream.window[offset % 32768] = value;
             stream.produced = offset + 1;
-            stream.sum = (stream.sum % ADLER_MODULUS + (value as u64)) % ADLER_MODULUS;
-            stream.weighted = (stream.weighted % ADLER_MODULUS + stream.sum % ADLER_MODULUS) % ADLER_MODULUS;
+            let sum: u64 = (stream.sum & 0xffffffff) + (value as u64);
+            let weighted: u64 = (stream.weighted & 0xffffffff) + sum;
+            match stream.produced % ADLER_BATCH == 0 {
+                true -> {
+                    stream.sum = sum % ADLER_MODULUS;
+                    stream.weighted = weighted % ADLER_MODULUS;
+                },
+                false -> {
+                    stream.sum = sum;
+                    stream.weighted = weighted;
+                }
+            };
             transition {
                 _ -> true
             }
@@ -213,7 +226,7 @@ public machine finish(
         valid && bytes.length >= 4 && offset == bytes.length - 4 -> {
             let weighted: u64 = (bytes[offset] as u64) * 256 + (bytes[offset + 1] as u64);
             let sum: u64 = (bytes[offset + 2] as u64) * 256 + (bytes[offset + 3] as u64);
-            stream.done = weighted == stream.weighted && sum == stream.sum;
+            stream.done = weighted == stream.weighted % ADLER_MODULUS && sum == stream.sum % ADLER_MODULUS;
             stream.reader.failed = !stream.done;
             transition {
                 _ -> stream.done
@@ -225,6 +238,46 @@ public machine finish(
                 _ -> false
             }
         }
+    }
+}
+
+// Expand a whole match, or the portion that fits in this scanline.
+// Write each byte back to the window before reading the next so overlapping
+// matches (including a run with distance one) work across the wrap point.
+machine copy_match(
+    stream: @mutable Stream,
+    output: @mutable [u8],
+    index: u64,
+    end: u64,
+    source: u64,
+    produced: u64,
+    sum: u64,
+    weighted: u64
+) -> bool
+    terminates?
+{
+    transition {
+        index == end -> {
+            stream.produced = produced;
+            stream.sum = sum;
+            stream.weighted = weighted;
+            transition {
+                _ -> true
+            }
+        },
+        index < output.length && produced < 0xffffffffffffffff && source <= produced -> {
+            let value: u8 = stream.window[source % 32768];
+            output[index] = value;
+            stream.window[produced % 32768] = value;
+            let next: u64 = (sum & 0xffffffff) + (value as u64);
+            let total: u64 = (weighted & 0xffffffff) + next;
+            transition {
+                (produced + 1) % ADLER_BATCH == 0 ->
+                    copy_match(stream, output, index + 1, end, source + 1, produced + 1, next % ADLER_MODULUS, total % ADLER_MODULUS),
+                _ -> copy_match(stream, output, index + 1, end, source + 1, produced + 1, next, total)
+            }
+        },
+        _ -> false
     }
 }
 
@@ -245,10 +298,17 @@ machine fill(
             let produced: u64 = stream.produced;
             transition {
                 distance <= produced && index < output.length -> {
-                    let value: u8 = stream.window[(produced - distance) % 32768];
-                    stream.remaining = stream.remaining - 1;
+                    let available: u64 = output.length - index;
+                    let count: u64 = match stream.remaining < available {
+                        true -> stream.remaining,
+                        false -> available
+                    };
+                    let sum: u64 = stream.sum;
+                    let weighted: u64 = stream.weighted;
+                    stream.remaining = stream.remaining - count;
                     transition {
-                        emit(stream, output, index, value) -> fill(stream, bytes, output, index + 1, finishing),
+                        copy_match(stream, output, index, index + count, produced - distance, produced, sum, weighted) ->
+                            fill(stream, bytes, output, index + count, finishing),
                         _ -> false
                     }
                 },

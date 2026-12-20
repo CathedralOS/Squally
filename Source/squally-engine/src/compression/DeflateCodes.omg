@@ -6,12 +6,20 @@ public data Reader {
     limit: u64;
     failed: bool;
 }
+// DEFLATE's fixed codes fit in nine bits. Short dynamic codes take the
+// same path. Longer prefixes fall through to canonical decoding.
+const PREFIX_BITS: u64 = 9;
+const PREFIX_COUNT: u64 = 1 << PREFIX_BITS;
+data Prefix {
+    width: u8;
+    symbol: u16;
+}
 public data Tree {
+    prefixes: [Prefix; PREFIX_COUNT];
     count: [u64; 16];
     first: [u64; 16];
     base: [u64; 16];
     symbols: [u64; 288];
-    shortest: u64;
     longest: u64;
 }
 
@@ -63,14 +71,52 @@ public machine build(
     terminates?
 {
     mutable cursor: [u64; 16];
-    tree.shortest = 16;
     tree.longest = 0;
     clear(tree, 0);
+    clear_prefixes(tree, 0);
     transition {
         lengths.length > 288 || !histogram(tree, lengths, 0) -> false,
         tree.longest == 0 -> allow_empty,
         _ -> offsets(tree, @mutable cursor, 1, 0, 0, allow_single) && order(tree, @mutable cursor, lengths, 0)
     }
+    machine clear_prefixes(
+        tree: @mutable Tree,
+        index: u64
+    )
+        terminates?
+    {
+        transition index < tree.prefixes.length {
+            true -> {
+                tree.prefixes[index].width = 0;
+                transition {
+                    _ -> clear_prefixes(tree, index + 1)
+                }
+            },
+            false -> {}
+        }
+    }
+
+    // Each code matches every possible continuation of its low bits.
+    machine cache(
+        tree: @mutable Tree,
+        index: u64,
+        width: u64,
+        symbol: u64
+    )
+        terminates?
+    {
+        transition index < tree.prefixes.length && width > 0 && width <= PREFIX_BITS && symbol < 288 {
+            true -> {
+                tree.prefixes[index].width = width as u8;
+                tree.prefixes[index].symbol = symbol as u16;
+                transition {
+                    _ -> cache(tree, index + (1u64 << width), width, symbol)
+                }
+            },
+            false -> {}
+        }
+    }
+
     machine clear(
         tree: @mutable Tree,
         width: u64
@@ -102,12 +148,6 @@ public machine build(
                     width == 0 -> histogram(tree, lengths, index + 1),
                     width <= 15 && tree.count[width] < 288 -> {
                         tree.count[width] = tree.count[width] + 1;
-                        match width < tree.shortest {
-                            true -> {
-                                tree.shortest = width;
-                            },
-                            false -> {}
-                        };
                         match width > tree.longest {
                             true -> {
                                 tree.longest = width;
@@ -164,7 +204,17 @@ public machine build(
                 transition {
                     width == 0 -> order(tree, cursor, lengths, index + 1),
                     width <= 15 && cursor[width] < tree.symbols.length -> {
-                        tree.symbols[cursor[width]] = index;
+                        let slot: u64 = cursor[width];
+                        let base: u64 = tree.base[width];
+                        let first: u64 = tree.first[width];
+                        match width <= PREFIX_BITS && slot >= base && first < PREFIX_COUNT {
+                            true -> {
+                                let code: u64 = first + (slot - base);
+                                cache(tree, reverse(code) >>(16 - width), width, index);
+                            },
+                            false -> {}
+                        };
+                        tree.symbols[slot] = index;
                         cursor[width] = cursor[width] + 1;
                         transition {
                             _ -> order(tree, cursor, lengths, index + 1)
@@ -193,9 +243,17 @@ public machine symbol(
 ) -> u64
     terminates?
 {
-    let word: u64 = reverse(peek(reader, bytes));
+    let word: u64 = peek(reader, bytes);
+    let entry: @Prefix = @tree.prefixes[word % PREFIX_COUNT];
+    let width: u64 = entry.width as u64;
     transition {
-        _ -> find(reader, tree, word, tree.shortest)
+        width > 0 && !reader.failed && reader.position <= reader.limit && width <= reader.limit - reader.position && reader.position <= 0xffffffffffffffff - width -> {
+            reader.position = reader.position + width;
+            transition {
+                _ -> entry.symbol as u64
+            }
+        },
+        _ -> find(reader, tree, reverse(word), PREFIX_BITS + 1)
     }
     machine find(
         reader: @mutable Reader,
