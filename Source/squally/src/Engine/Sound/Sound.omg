@@ -1,146 +1,256 @@
+use {squally_engine}/src/audio/Mixer.omg as mixer;
+
+// Windows x64 audio endpoint. Only the operating system sees the queued
+// buffers. Decoding, sample rate conversion and mixing stay in Omega.
 public boundary trait Native {
-    machine sfSoundBuffer_createFromMemory(
-        bytes: @[u8; 1048576],
-        length: u64
+    machine waveOutOpen(
+        handle: @mutable u64,
+        device: u32,
+        format: @[u16; 9],
+        callback: u64,
+        instance: u64,
+        flags: u32
+    ) -> u32
+        reaches Native;
+    machine waveOutPrepareHeader(
+        handle: u64,
+        header: u64,
+        size: u32
+    ) -> u32
+        reaches Native;
+    machine waveOutWrite(
+        handle: u64,
+        header: u64,
+        size: u32
+    ) -> u32
+        reaches Native;
+    machine waveOutUnprepareHeader(
+        handle: u64,
+        header: u64,
+        size: u32
+    ) -> u32
+        reaches Native;
+    machine waveOutPause(
+        handle: u64
+    ) -> u32
+        reaches Native;
+    machine waveOutRestart(
+        handle: u64
+    ) -> u32
+        reaches Native;
+    machine waveOutReset(
+        handle: u64
+    ) -> u32
+        reaches Native;
+    machine waveOutClose(
+        handle: u64
+    ) -> u32
+        reaches Native;
+    machine LocalAlloc(
+        flags: u32,
+        size: u64
     ) -> u64
         reaches Native;
-    machine sfSoundBuffer_destroy(
-        buffer: u64
-    )
-        reaches Native;
-    machine sfSound_create(
+    machine LocalFree(
+        address: u64
     ) -> u64
         reaches Native;
-    machine sfSound_destroy(
-        voice: u64
+    machine copy_header(
+        dest: u64,
+        source: @[u64; 6],
+        size: u64
     )
         reaches Native;
-    machine sfSound_setBuffer(
-        voice: u64,
-        buffer: u64
-    )
-        reaches Native;
-    machine sfSound_setVolume(
-        voice: u64,
-        volume: f32
-    )
-        reaches Native;
-    machine sfSound_play(
-        voice: u64
-    )
-        reaches Native;
-    machine sfSound_getStatus(
-        voice: u64
-    ) -> i32
-        reaches Native;
-    machine sfSound_pause(
-        voice: u64
-    )
-        reaches Native;
-    machine sfSound_stop(
-        voice: u64
+    machine copy_samples(
+        dest: u64,
+        source: @[f32; 2048],
+        size: u64
     )
         reaches Native;
 }
+const DEFAULT_DEVICE: u32 = 0xffffffff;
+const IEEE_FLOAT: u16 = 3;
+const HEADER_BYTES: u32 = 48;
+const FRAME_BYTES: u64 = 8;
+const BLOCK_FRAMES: u64 = 1024;
+const STILL_PLAYING: u32 = 33;
 
-// sfSound borrows its decoded buffer for the lifetime of the binding.
-// The compressed input can be reused as soon as createFromMemory returns.
-public data Sound {
-    buffer: u64;
-    voice: u64;
+public data Device {
+    handle: u64;
+    buffers: [u64; 3];
+    samples: [f32; 2048];
 }
 
-public machine release(
-    effect: @mutable Sound
+public machine open(
+    device: @mutable Device
 )
     reaches Native
 {
-    match effect.voice != 0 {
+    // WAVEFORMATEX contains two little-endian 32-bit rates among its 16-bit fields.
+    let rate: u64 = |mixer|::OUTPUT_RATE;
+    let bytes_per_second: u64 = |mixer|::OUTPUT_RATE * FRAME_BYTES;
+    let format: [u16; 9] = [
+        IEEE_FLOAT,
+        2,
+        (rate % 65536) as u16,
+        (rate / 65536) as u16,
+        (bytes_per_second % 65536) as u16,
+        (bytes_per_second / 65536) as u16,
+        8,
+        32,
+        0
+    ];
+    mutable handle: u64;
+    match Native::waveOutOpen(@mutable handle, DEFAULT_DEVICE, @format, 0, 0, 0) == 0 {
         true -> {
-            Native::sfSound_destroy(effect.voice);
-            effect.voice = 0;
+            device.handle = handle;
         },
-        false -> {}
-    };
-    match effect.buffer != 0 {
-        true -> {
-            Native::sfSoundBuffer_destroy(effect.buffer);
-            effect.buffer = 0;
-        },
-        false -> {}
+        false -> {
+            device.handle = 0;
+        }
     };
 }
-
-public machine load(
-    effect: @mutable Sound,
-    bytes: @[u8; 1048576],
-    length: u64
-)
-    reaches Native
-{
-    release(effect);
-    match length > 0 && length <= bytes.length {
-        true -> {
-            effect.buffer = Native::sfSoundBuffer_createFromMemory(bytes, length);
-        },
-        false -> {}
-    };
-    match effect.buffer != 0 {
-        true -> {
-            effect.voice = Native::sfSound_create();
-        },
-        false -> {}
-    };
-    match effect.voice != 0 {
-        true -> {
-            Native::sfSound_setBuffer(effect.voice, effect.buffer);
-            // ConfigManager defaults sound volume to half of SFML's 0–100 scale.
-            Native::sfSound_setVolume(effect.voice, 50.0);
-        },
-        false -> {}
-    };
-}
-
-public machine play(
-    effect: @Sound
-)
-    reaches Native
-{
-    match effect.voice != 0 {
-        true -> Native::sfSound_play(effect.voice),
-        false -> {}
-    };
-}
-
-const PAUSED: i32 = 1;
-const PLAYING: i32 = 2;
 
 public machine freeze(
-    effect: @Sound,
+    device: @Device,
     paused: bool
 )
     reaches Native
 {
-    transition effect.voice != 0 {
-        true -> {
-            let status: i32 = Native::sfSound_getStatus(effect.voice);
-            match {
-                paused && status == PLAYING -> Native::sfSound_pause(effect.voice),
-                !paused && status == PAUSED -> Native::sfSound_play(effect.voice),
-                _ -> {}
-            };
+    match {
+        device.handle == 0 -> {},
+        paused -> {
+            _ = Native::waveOutPause(device.handle);
         },
-        false -> {}
-    }
+        _ -> {
+            _ = Native::waveOutRestart(device.handle);
+        }
+    };
 }
-
 public machine stop(
-    effect: @Sound
+    device: @Device
 )
     reaches Native
 {
-    match effect.voice != 0 {
-        true -> Native::sfSound_stop(effect.voice),
+    match device.handle != 0 {
+        true -> {
+            _ = Native::waveOutReset(device.handle);
+        },
         false -> {}
     };
+}
+
+// A prepared WAVEHDR and its samples must stay at fixed addresses until
+// the driver returns them. Keep both in one allocation per queue slot.
+public machine pump(
+    device: @mutable Device,
+    mixer: @mutable |mixer|::Mixer
+)
+    reaches Native
+    terminates?
+{
+    transition device.handle != 0 && !mixer.paused {
+        true -> fill(device, mixer, 0),
+        false -> {}
+    }
+    machine fill(
+        device: @mutable Device,
+        mixer: @mutable |mixer|::Mixer,
+        index: u64
+    )
+        reaches Native
+        terminates?
+    {
+        transition index < device.buffers.length {
+            true -> {
+                let handle: u64 = device.handle;
+                let buffer: u64 = device.buffers[index];
+                let status: u32 = match buffer != 0 {
+                    true -> Native::waveOutUnprepareHeader(handle, buffer, HEADER_BYTES),
+                    false -> 0
+                };
+                transition {
+                    status == STILL_PLAYING -> fill(device, mixer, index + 1),
+                    status != 0 -> {},
+                    _ -> {
+                        let frames: u64 = |mixer|::render(mixer, @mutable device.samples[..]);
+                        transition frames > 0 && frames <= BLOCK_FRAMES {
+                            true -> {
+                                let address: u64 = match buffer == 0 {
+                                    true -> Native::LocalAlloc(0, (HEADER_BYTES as u64) + BLOCK_FRAMES * FRAME_BYTES),
+                                    false -> buffer
+                                };
+                                device.buffers[index] = address;
+                                transition {
+                                    submit(device, address, frames) -> fill(device, mixer, index + 1),
+                                    _ -> {}
+                                }
+                            },
+                            false -> {}
+                        }
+                    }
+                }
+            },
+            false -> {}
+        }
+    }
+}
+machine submit(
+    device: @Device,
+    buffer: u64,
+    frames: u64
+) -> bool
+    reaches Native
+{
+    transition buffer > 0 && buffer <= 0xffffffffffffffff - 48 && frames <= BLOCK_FRAMES {
+        true -> {
+            let samples: u64 = buffer + (HEADER_BYTES as u64);
+            let bytes: u64 = frames * FRAME_BYTES;
+            let header: [u64; 6] = [samples, bytes, 0, 0, 0, 0];
+            Native::copy_header(buffer, @header, HEADER_BYTES as u64);
+            Native::copy_samples(samples, @device.samples, bytes);
+            transition {
+                _ -> Native::waveOutPrepareHeader(device.handle, buffer, HEADER_BYTES) == 0 && Native::waveOutWrite(device.handle, buffer, HEADER_BYTES) == 0
+            }
+        },
+        false -> false
+    }
+}
+public machine release(
+    device: @mutable Device
+)
+    reaches Native
+    terminates?
+{
+    stop(device);
+    retire(device, 0);
+    match device.handle != 0 && Native::waveOutClose(device.handle) == 0 {
+        true -> {
+            device.handle = 0;
+        },
+        false -> {}
+    };
+    machine retire(
+        device: @mutable Device,
+        index: u64
+    )
+        reaches Native
+        terminates?
+    {
+        transition index < device.buffers.length {
+            true -> {
+                let address: u64 = device.buffers[index];
+                match address != 0 && Native::waveOutUnprepareHeader(device.handle, address, HEADER_BYTES) == 0 {
+                    true -> {
+                        device.buffers[index] = Native::LocalFree(address);
+                    },
+                    false -> {}
+                };
+                transition {
+                    _ -> retire(device, index + 1)
+                }
+            },
+            false -> {}
+        }
+    }
 }

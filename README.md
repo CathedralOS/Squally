@@ -39,11 +39,6 @@ Copy `Resources/Private` into the checkout as described below. To use an existin
 
 Build Squally with `omega build Source/squally/build.omg`.
 
-The game requires two 64-bit Windows audio libraries at launch. Place both in `Source/squally/build` beside `omega-program.exe`.
-
-- Copy `CSFML/bin/csfml-audio-2.dll` from [CSFML 2.6.1](https://www.sfml-dev.org/download/csfml/#261).
-- Copy `bin/Win64/soft_oal.dll` from [OpenAL Soft](https://openal-soft.org/) and name the copy `OpenAL32.dll`.
-
 ```sh
 cd Source/squally/build
 ./omega-program.exe
