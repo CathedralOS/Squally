@@ -83,21 +83,124 @@ machine upload_channels(
         requires arena.used <= pool.length
         requires size <= pool.length - arena.used
     {
-        let next: u64 = arena.count + 1;
         let opaque: bool = convert(pool, arena.used, rgba, 0, true, blue_first);
-        arena.sprites[next] = Sprite {
-            offset: arena.used as u32,
-            width: width,
-            height: height,
-            columns: 0,
-            opaque: opaque
-        };
-        arena.used = arena.used + size;
-        arena.count = next;
         transition {
-            _ -> SpriteHandle { index: next }
+            _ -> publish(arena, width, height, opaque)
         }
     }
+}
+
+machine publish(
+    arena: @mutable SpriteArena,
+    width: u16,
+    height: u16,
+    opaque: bool
+) -> SpriteHandle
+    requires arena.count < arena.sprites.length - 1
+    requires arena.used < 4294967296
+{
+    let next: u64 = arena.count + 1;
+    arena.sprites[next] = Sprite {
+        offset: arena.used as u32,
+        width: width,
+        height: height,
+        columns: 0,
+        opaque: opaque
+    };
+    arena.used = arena.used + (width as u64) * (height as u64);
+    arena.count = next;
+    transition {
+        _ -> SpriteHandle { index: next }
+    }
+}
+
+// Box-filter straight BGRA directly into the premultiplied sprite pool.
+// Repeat the edge texel when the last block is only one row or column.
+public machine upload_half_bgra(
+    arena: @mutable SpriteArena,
+    pool: @mutable [u32],
+    width: u16,
+    height: u16,
+    bgra: @[u8]
+) -> SpriteHandle
+    terminates?
+{
+    let columns: u64 = ((width as u64) + 1) / 2;
+    let rows: u64 = ((height as u64) + 1) / 2;
+    let stride: u64 = (width as u64) * 4;
+    let size: u64 = columns * rows;
+    transition size > 0 && stride * (height as u64) == bgra.length && arena.count < arena.sprites.length - 1 && arena.used < 4294967296 && arena.used <= pool.length
+            && size <= pool.length - arena.used {
+        true -> {
+            let opaque: bool = reduce(pool, arena.used, bgra, width, height, 0, 0, true);
+            transition {
+                _ -> publish(arena, columns as u16, rows as u16, opaque)
+            }
+        },
+        false -> SpriteHandle { index: 0 }
+    }
+}
+
+machine reduce(
+    pool: @mutable [u32],
+    destination: u64,
+    bgra: @[u8],
+    width: u16,
+    height: u16,
+    row: u32,
+    column: u32,
+    opaque: bool
+) -> bool
+    terminates?
+{
+    transition {
+        row >= (height as u32) -> opaque,
+        column >= (width as u32) -> reduce(pool, destination, bgra, width, height, row + 2, 0, opaque),
+        _ -> {
+            let stride: u64 = (width as u64) * 4;
+            let top: u64 = (row as u64) * stride + (column as u64) * 4;
+            let right: u64 = match column + 1 < (width as u32) {
+                true -> 4,
+                false -> 0
+            };
+            let bottom: u64 = match row + 1 < (height as u32) {
+                true -> top + stride,
+                false -> top
+            };
+            transition {
+                destination < pool.length && bgra.length >= 4 && top <= bgra.length - 4 && top + right <= bgra.length - 4 && bottom <= bgra.length - 4 && bottom + right <= bgra.length - 4 -> {
+                    let pixel: u32 = average(bgra, top, top + right, bottom, bottom + right);
+                    pool[destination] = pixel;
+                    transition {
+                        _ -> reduce(pool, destination + 1, bgra, width, height, row, column + 2, opaque && pixel >= 0xff000000)
+                    }
+                },
+                _ -> false
+            }
+        }
+    }
+}
+
+machine average(
+    bgra: @[u8],
+    top_left: u64,
+    top_right: u64,
+    bottom_left: u64,
+    bottom_right: u64
+) -> u32
+    requires bgra.length >= 4
+    requires top_left <= bgra.length - 4 && top_right <= bgra.length - 4
+    requires bottom_left <= bgra.length - 4 && bottom_right <= bgra.length - 4
+{
+    let alpha_tl: u32 = bgra[top_left + 3] as u32;
+    let alpha_tr: u32 = bgra[top_right + 3] as u32;
+    let alpha_bl: u32 = bgra[bottom_left + 3] as u32;
+    let alpha_br: u32 = bgra[bottom_right + 3] as u32;
+    let alpha: u32 = (alpha_tl + alpha_tr + alpha_bl + alpha_br + 2) / 4;
+    let blue: u32 = ((bgra[top_left] as u32) * alpha_tl + (bgra[top_right] as u32) * alpha_tr + (bgra[bottom_left] as u32) * alpha_bl + (bgra[bottom_right] as u32) * alpha_br + 510) / 1020;
+    let green: u32 = ((bgra[top_left + 1] as u32) * alpha_tl + (bgra[top_right + 1] as u32) * alpha_tr + (bgra[bottom_left + 1] as u32) * alpha_bl + (bgra[bottom_right + 1] as u32) * alpha_br + 510) / 1020;
+    let red: u32 = ((bgra[top_left + 2] as u32) * alpha_tl + (bgra[top_right + 2] as u32) * alpha_tr + (bgra[bottom_left + 2] as u32) * alpha_bl + (bgra[bottom_right + 2] as u32) * alpha_br + 510) / 1020;
+    (alpha * 16777216) | (red * 65536) | (green * 256) | blue
 }
 
 // Store premultiplied ARGB words. Opaque pixels can be copied straight
