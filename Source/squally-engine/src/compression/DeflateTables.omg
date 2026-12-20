@@ -1,0 +1,190 @@
+use src/compression/DeflateCodes.omg as codes;
+
+public data Tables {
+    literals: |codes|::Tree;
+    distances: |codes|::Tree;
+}
+public machine fixed(
+    tables: @mutable Tables
+) -> bool
+    terminates?
+{
+    mutable lengths: [u8; 320];
+    fill(@mutable lengths, 0);
+    transition {
+        _ ->
+            |codes|::build(@mutable tables.literals, @lengths[0..288], false, false) && |codes|::build(
+                @mutable tables.distances,
+                @lengths[288..320],
+                false,
+                false
+            )
+    }
+    machine fill(
+        lengths: @mutable [u8; 320],
+        index: u64
+    )
+        terminates?
+    {
+        transition index < lengths.length {
+            true -> {
+                match {
+                    index < 144 -> {
+                        lengths[index] = 8;
+                    },
+                    index < 256 -> {
+                        lengths[index] = 9;
+                    },
+                    index < 280 -> {
+                        lengths[index] = 7;
+                    },
+                    index < 288 -> {
+                        lengths[index] = 8;
+                    },
+                    _ -> {
+                        lengths[index] = 5;
+                    }
+                };
+                transition {
+                    _ -> fill(lengths, index + 1)
+                }
+            },
+            false -> {}
+        }
+    }
+}
+
+public machine dynamic(
+    tables: @mutable Tables,
+    reader: @mutable |codes|::Reader,
+    bytes: @[u8]
+) -> bool
+    terminates?
+{
+    let literal_count: u64 = 257 + |codes|::take(reader, bytes, 5) % 32;
+    let distance_count: u64 = 1 + |codes|::take(reader, bytes, 5) % 32;
+    let length_count: u64 = 4 + |codes|::take(reader, bytes, 4) % 16;
+    mutable alphabet: [u8; 19];
+    mutable tree: |codes|::Tree;
+    mutable lengths: [u8; 320];
+    let total: u64 = literal_count + distance_count;
+    transition {
+        literal_count <= 286 && total <= 320 && literal_count <= total && read_alphabet(@mutable alphabet, reader, bytes, 0, length_count) && |codes|::build(@mutable tree, @alphabet[..], false, false) && expand(@mutable lengths, reader, bytes, @tree, 0, total) && lengths[256] != 0 ->
+            |codes|::build(@mutable tables.literals, @lengths[0..literal_count], true, false) && |codes|::build(
+                @mutable tables.distances,
+                @lengths[literal_count..total],
+                true,
+                true
+            ),
+        _ -> false
+    }
+}
+machine read_alphabet(
+    alphabet: @mutable [u8; 19],
+    reader: @mutable |codes|::Reader,
+    bytes: @[u8],
+    index: u64,
+    count: u64
+) -> bool
+    terminates?
+{
+    let order: [u8; 19] = [
+        16,
+        17,
+        18,
+        0,
+        8,
+        7,
+        9,
+        6,
+        10,
+        5,
+        11,
+        4,
+        12,
+        3,
+        13,
+        2,
+        14,
+        1,
+        15
+    ];
+    transition {
+        reader.failed -> false,
+        index == count -> true,
+        index < order.length && (order[index] as u64) < alphabet.length -> {
+            alphabet[order[index] as u64] = (|codes|::take(reader, bytes, 3) % 8) as u8;
+            transition {
+                _ -> read_alphabet(alphabet, reader, bytes, index + 1, count)
+            }
+        },
+        _ -> false
+    }
+}
+// Runs may cross from the literal alphabet to the distance alphabet.
+machine expand(
+    lengths: @mutable [u8; 320],
+    reader: @mutable |codes|::Reader,
+    bytes: @[u8],
+    tree: @|codes|::Tree,
+    index: u64,
+    total: u64
+) -> bool
+    terminates?
+{
+    transition {
+        reader.failed -> false,
+        index == total -> true,
+        index < total && index < lengths.length -> {
+            let code: u64 = |codes|::symbol(reader, bytes, tree);
+            transition {
+                code < 16 -> {
+                    lengths[index] = code as u8;
+                    transition {
+                        _ -> expand(lengths, reader, bytes, tree, index + 1, total)
+                    }
+                },
+                code <= 18 && (index > 0 || code != 16) -> {
+                    let count: u64 = match code {
+                        16 -> 3 + |codes|::take(reader, bytes, 2) % 4,
+                        17 -> 3 + |codes|::take(reader, bytes, 3) % 8,
+                        _ -> 11 + |codes|::take(reader, bytes, 7) % 128
+                    };
+                    let length: u8 = match code == 16 && index > 0 {
+                        true -> lengths[index - 1],
+                        false -> 0
+                    };
+                    transition {
+                        count <= total - index && count <= 138 -> {
+                            repeat(lengths, index, count, length);
+                            transition {
+                                _ -> expand(lengths, reader, bytes, tree, index + count, total)
+                            }
+                        },
+                        _ -> false
+                    }
+                },
+                _ -> false
+            }
+        },
+        _ -> false
+    }
+    machine repeat(
+        lengths: @mutable [u8; 320],
+        index: u64,
+        count: u64,
+        length: u8
+    )
+        terminates?
+    {
+        transition count > 0 && index < lengths.length {
+            true -> {
+                lengths[index] = length;
+                transition {
+                    _ -> repeat(lengths, index + 1, count - 1, length)
+                }
+            },
+            false -> {}
+        }
+    }
+}

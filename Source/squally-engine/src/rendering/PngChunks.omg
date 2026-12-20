@@ -1,0 +1,282 @@
+// PNG metadata and concatenated IDAT payload. The caller supplies a writable
+// copy of the file so the compressed data can be compacted in place.
+public const RGB: u8 = 2;
+public const INDEXED: u8 = 3;
+public const RGBA: u8 = 6;
+public data Color [copy] {
+    red: u8;
+    green: u8;
+    blue: u8;
+    alpha: u8;
+}
+public data Image {
+    width: u64;
+    height: u64;
+    color: u8;
+    stride: u64;
+    interlaced: bool;
+    palette: [Color; 256];
+    colors: u64;
+    transparent: bool;
+    key: Color;
+    length: u64;
+    started: bool;
+    ended: bool;
+    crc: [u32; 256];
+}
+machine big32(
+    bytes: @[u8],
+    offset: u64
+) -> u64
+    requires bytes.length >= 4 && offset <= bytes.length - 4
+{
+    (bytes[offset] as u64) * 16777216 + (bytes[offset + 1] as u64) * 65536 + (bytes[offset + 2] as u64) * 256 + (bytes[offset + 3] as u64)
+}
+machine initialize(
+    table: @mutable [u32; 256],
+    index: u64
+)
+    terminates?
+{
+    transition index < table.length {
+        true -> {
+            table[index] = polynomial(index as u32, 8);
+            transition {
+                _ -> initialize(table, index + 1)
+            }
+        },
+        false -> {}
+    }
+    machine polynomial(
+        value: u32,
+        remaining: u64
+    ) -> u32
+        terminates?
+    {
+        transition {
+            remaining == 0 -> value,
+            value % 2 == 1 -> polynomial((value >> 1) ^ 0xedb88320, remaining - 1),
+            _ -> polynomial(value >> 1, remaining - 1)
+        }
+    }
+}
+machine checksum(
+    image: @Image,
+    bytes: @[u8],
+    offset: u64,
+    crc: u32
+) -> u64
+    terminates?
+{
+    transition offset < bytes.length {
+        true -> {
+            let index: u64 = ((crc ^ (bytes[offset] as u32)) % 256) as u64;
+            let next: u32 = (crc >> 8) ^ image.crc[index];
+            transition {
+                _ -> checksum(image, bytes, offset + 1, next)
+            }
+        },
+        false -> (crc ^ 0xffffffff) as u64
+    }
+}
+public machine read(
+    image: @mutable Image,
+    bytes: @mutable [u8]
+) -> bool
+    terminates?
+{
+    image.length = 0;
+    image.colors = 0;
+    image.transparent = false;
+    image.started = false;
+    image.ended = false;
+    initialize(@mutable image.crc, 0);
+    transition {
+        bytes.length >= 33 && bytes.length <= 0xffffffff && bytes[0] == 137 && @bytes[1..4] == "PNG" && big32(bytes, 4) == 0x0d0a1a0a -> chunks(image, bytes, 8),
+        _ -> false
+    }
+}
+machine chunks(
+    image: @mutable Image,
+    bytes: @mutable [u8],
+    offset: u64
+) -> bool
+    terminates?
+{
+    transition {
+        bytes.length >= 12 && offset <= bytes.length - 12 && offset <= 0xffffffff -> {
+            let length: u64 = big32(bytes, offset);
+            transition {
+                length <= 0x7fffffff && length <= bytes.length - offset - 12 -> {
+                    let begin: u64 = offset + 8;
+                    let end: u64 = begin + length;
+                    transition {
+                        end > bytes.length - 4 -> false,
+                        checksum(image, @bytes[0..end], offset + 4, 0xffffffff) != big32(bytes, end) -> false,
+                        offset == 8 -> {
+                            transition {
+                                @bytes[offset + 4..begin] == "IHDR" && header(image, @bytes[begin..end]) -> chunks(image, bytes, end + 4),
+                                _ -> false
+                            }
+                        },
+                        @bytes[offset + 4..begin] == "IDAT" -> {
+                            transition {
+                                !image.ended && (image.color != INDEXED || image.colors > 0) && compact(image, bytes, begin, end) ->
+                                    chunks(image, bytes, end + 4),
+                                _ -> false
+                            }
+                        },
+                        @bytes[offset + 4..begin] == "IEND" -> (length == 0 && image.length > 0 && end + 4 == bytes.length),
+                        _ -> {
+                            image.ended = image.started;
+                            transition {
+                                optional(image, @bytes[offset + 4..begin], @bytes[begin..end]) -> chunks(image, bytes, end + 4),
+                                _ -> false
+                            }
+                        }
+                    }
+                },
+                _ -> false
+            }
+        },
+        _ -> false
+    }
+}
+machine header(
+    image: @mutable Image,
+    bytes: @[u8]
+) -> bool {
+    transition bytes.length == 13 && bytes[8] == 8 && bytes[10] == 0 && bytes[11] == 0 && bytes[12] <= 1 {
+        true -> {
+            image.width = big32(bytes, 0);
+            image.height = big32(bytes, 4);
+            image.color = bytes[9];
+            image.interlaced = bytes[12] == 1;
+            match {
+                image.color == RGB -> {
+                    image.stride = 3;
+                },
+                image.color == INDEXED -> {
+                    image.stride = 1;
+                },
+                image.color == RGBA -> {
+                    image.stride = 4;
+                },
+                _ -> {
+                    image.stride = 0;
+                }
+            };
+            transition {
+                _ -> image.width > 0 && image.height > 0 && image.width <= 65535 && image.height <= 65535 && image.stride > 0
+            }
+        },
+        false -> false
+    }
+}
+machine compact(
+    image: @mutable Image,
+    bytes: @mutable [u8],
+    source: u64,
+    end: u64
+) -> bool
+    terminates?
+{
+    let dest: u64 = image.length;
+    transition {
+        source == end -> {
+            image.started = true;
+            transition {
+                _ -> true
+            }
+        },
+        source < bytes.length && dest < source -> {
+            bytes[dest] = bytes[source];
+            image.length = dest + 1;
+            transition {
+                _ -> compact(image, bytes, source + 1, end)
+            }
+        },
+        _ -> false
+    }
+}
+machine optional(
+    image: @mutable Image,
+    kind: @[u8],
+    payload: @[u8]
+) -> bool
+    terminates?
+{
+    transition {
+        kind == "PLTE" ->
+            !image.started && image.colors == 0 && !image.transparent && payload.length > 0 && payload.length <= 768 && payload.length % 3 == 0
+                && palette(image, payload, 0),
+        kind == "tRNS" -> {
+            transition {
+                image.started || image.transparent -> false,
+                image.color == INDEXED && payload.length <= image.colors -> {
+                    image.transparent = true;
+                    transition {
+                        _ -> alpha(image, payload, 0)
+                    }
+                },
+                image.color == RGB && payload.length == 6 && payload[0] == 0 && payload[2] == 0 && payload[4] == 0 -> {
+                    image.transparent = true;
+                    image.key = Color {
+                        red: payload[1],
+                        green: payload[3],
+                        blue: payload[5],
+                        alpha: 0
+                    };
+                    transition {
+                        _ -> true
+                    }
+                },
+                _ -> false
+            }
+        },
+        _ -> (kind.length == 4 && (kind[0] & 32) != 0)
+    }
+}
+machine palette(
+    image: @mutable Image,
+    bytes: @[u8],
+    offset: u64
+) -> bool
+    terminates?
+{
+    let index: u64 = image.colors;
+    transition {
+        offset == bytes.length -> true,
+        index < image.palette.length && bytes.length >= 3 && offset <= bytes.length - 3 -> {
+            image.palette[index] = Color {
+                red: bytes[offset],
+                green: bytes[offset + 1],
+                blue: bytes[offset + 2],
+                alpha: 255
+            };
+            image.colors = index + 1;
+            transition {
+                _ -> palette(image, bytes, offset + 3)
+            }
+        },
+        _ -> false
+    }
+}
+machine alpha(
+    image: @mutable Image,
+    bytes: @[u8],
+    index: u64
+) -> bool
+    terminates?
+{
+    transition {
+        index == bytes.length -> true,
+        index < bytes.length && index < image.palette.length -> {
+            image.palette[index].alpha = bytes[index];
+            transition {
+                _ -> alpha(image, bytes, index + 1)
+            }
+        },
+        _ -> false
+    }
+}
