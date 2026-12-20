@@ -1,0 +1,174 @@
+use {squally_engine}/src/audio/Vorbis.omg as vorbis;
+use {squally_engine}/src/audio/BitReader.omg as bits;
+use {squally_engine}/src/audio/Codebooks.omg as books;
+machine expect(
+    ok: bool
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> {
+            crash Trap;
+        }
+    }
+}
+machine setup(
+    tables: @mutable |books|::Tables,
+    packet: @[u8]
+) -> bool
+    terminates?
+{
+    mutable reader: |bits|::Reader;
+    transition {
+        _ -> |books|::read(tables, @mutable reader, packet)
+    }
+}
+public machine check()
+    terminates?
+    crashes? Trap
+{
+    mutable reader: |bits|::Reader;
+    let packet: [u8; 5] = [0x5d, 0x34, 0x12, 0xf0, 0xab];
+    expect(|bits|::read(@mutable reader, @packet[..], 4) == 13);
+    expect(|bits|::read(@mutable reader, @packet[..], 32) == 0xbf012345);
+    expect(|bits|::read(@mutable reader, @packet[..], 4) == 10 && !reader.failed);
+    expect(|bits|::read(@mutable reader, @packet[..], 1) == 0 && reader.failed);
+    mutable tables: |books|::Tables;
+    mutable audio: |bits|::Reader;
+    mutable output: [f32; 2];
+    let one: [u8; 1] = [1];
+    // Synthetic setup packets beginning at the book count. Both vector books use minimum -1 and delta 1.
+    let ordered: [u8; 20] = [
+        0x0,
+        0x42,
+        0x43,
+        0x56,
+        0x2,
+        0x0,
+        0x4,
+        0x0,
+        0x0,
+        0x3,
+        0x23,
+        0x0,
+        0x0,
+        0x50,
+        0x3c,
+        0x0,
+        0x0,
+        0x50,
+        0x4c,
+        0xaa
+    ];
+    setup_packet(@mutable tables, @ordered[..]);
+    // Four length-two codes, lattice factors [2,5], cumulative. Code 10 selects entry 2.
+    expect(setup(@mutable tables, @ordered[..]));
+    expect(|books|::vector(@tables, 0, @mutable audio, @one[..], @mutable output[..]));
+    expect(output[0] == 1.0 && output[1] == 5.0 && audio.position == 2);
+    expect(!setup(@mutable tables, @ordered[0..19]));
+    let explicit: [u8; 22] = [
+        0x0,
+        0x42,
+        0x43,
+        0x56,
+        0x2,
+        0x0,
+        0x2,
+        0x0,
+        0x0,
+        0x0,
+        0x20,
+        0x1,
+        0x0,
+        0x80,
+        0xe2,
+        0x1,
+        0x0,
+        0x80,
+        0x62,
+        0x62,
+        0x3a,
+        0x1
+    ];
+    // Direct vectors [3,2] and [7,4], no accumulation.
+    audio.position = 0;
+    expect(setup(@mutable tables, @explicit[..]));
+    expect(|books|::vector(@tables, 0, @mutable audio, @one[..], @mutable output[..]));
+    expect(output[0] == 6.0 && output[1] == 3.0);
+    let sparse: [u8; 11] = [0x0, 0x42, 0x43, 0x56, 0x2, 0x0, 0x3, 0x0, 0x0, 0xa, 0x0];
+    // Only the middle entry is used. Either bit selects it.
+    audio.position = 0;
+    expect(setup(@mutable tables, @sparse[..]));
+    expect(|books|::scalar(@tables, 0, @mutable audio, @one[..]) == 1);
+    expect(|books|::scalar(@tables, 0, @mutable audio, @one[..]) == 1 && audio.position == 2);
+    let mixed: [u8; 13] = [
+        0x0,
+        0x42,
+        0x43,
+        0x56,
+        0x2,
+        0x0,
+        0x4,
+        0x0,
+        0x0,
+        0x4,
+        0x20,
+        0x4,
+        0x0
+    ];
+    // Lengths [2,1,3,3] assign codes 00, 1, 010, 011 in declaration order.
+    let codes: [u8; 2] = [0x94, 1];
+    audio.position = 0;
+    expect(setup(@mutable tables, @mixed[..]));
+    expect(|books|::scalar(@tables, 0, @mutable audio, @codes[..]) == 0);
+    expect(|books|::scalar(@tables, 0, @mutable audio, @codes[..]) == 1);
+    expect(|books|::scalar(@tables, 0, @mutable audio, @codes[..]) == 2);
+    expect(|books|::scalar(@tables, 0, @mutable audio, @codes[..]) == 3 && audio.position == 9);
+    expect(|books|::scalar(@tables, 0, @mutable audio, @one[..]) == |books|::INVALID && audio.failed);
+    // Three length-one codes oversubscribe the tree. Two length-two codes leave it incomplete.
+    let over: [u8; 12] = [0x0, 0x42, 0x43, 0x56, 0x2, 0x0, 0x3, 0x0, 0x0, 0x0, 0x0, 0x0];
+    let under: [u8; 11] = [0x0, 0x42, 0x43, 0x56, 0x2, 0x0, 0x2, 0x0, 0x0, 0x84, 0x0];
+    expect(!setup(@mutable tables, @over[..]));
+    expect(!setup(@mutable tables, @under[..]));
+}
+
+machine setup_packet(
+    tables: @mutable |books|::Tables,
+    ordered: @[u8]
+)
+    terminates?
+    crashes? Trap
+{
+    mutable stream: |vorbis|::Stream;
+    mutable reader: |bits|::Reader;
+    mutable packet: [u8; 30];
+    packet[0] = 5;
+    copy(@mutable packet[1..7], "vorbis", 0);
+    copy(@mutable packet[7..27], ordered, 0);
+    stream.container.length = 30;
+    expect(|vorbis|::read_codebooks(@stream, @packet[..], tables, @mutable reader));
+    expect(tables.count == 1 && reader.position == 238);
+    stream.container.length = 29;
+    expect(!|vorbis|::read_codebooks(@stream, @packet[..], tables, @mutable reader));
+    stream.container.length = 30;
+    packet[28] = 1;
+    expect(!|vorbis|::read_codebooks(@stream, @packet[..], tables, @mutable reader));
+    machine copy(
+        output: @mutable [u8],
+        input: @[u8],
+        index: u64
+    )
+        terminates?
+    {
+        transition index < input.length && index < output.length {
+            true -> {
+                output[index] = input[index];
+                transition {
+                    _ -> copy(output, input, index + 1)
+                }
+            },
+            false -> {}
+        }
+    }
+}

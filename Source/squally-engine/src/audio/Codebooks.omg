@@ -1,0 +1,470 @@
+use src/audio/BitReader.omg as bits;
+
+// Each internal link points to two adjacent branches. Leaves hold an entry number.
+const LEAF: u64 = 0x1000000;
+// The unaligned 24-bit sync word spells BCV in little-endian order.
+const SYNC: u64 = 0x564342;
+public const INVALID: u64 = 0xffffffffffffffff;
+public data Book {
+    root: u64;
+    entries: u64;
+    dimensions: u64;
+    lookup: u64;
+    minimum: f32;
+    delta: f32;
+    sequence: bool;
+    start: u64;
+    values: u64;
+}
+public data Tables {
+    count: u64;
+    books: [Book; 256];
+    next: u64;
+    links: [u32; 65536];
+    used: u64;
+    factors: [u16; 32768];
+}
+
+// A split leaves the right sibling free at that depth. Taking the deepest
+// available prefix first assigns the leftmost code of each requested length.
+data Builder {
+    free: [u64; 33];
+    active: u64;
+}
+machine assign(
+    tables: @mutable Tables,
+    builder: @mutable Builder,
+    entry: u64,
+    length: u64,
+    depth: u64
+) -> bool
+    terminates?
+{
+    transition {
+        depth > 32 || length > 32 || entry >= LEAF -> false,
+        builder.free[depth] == 0 && depth > 0 -> assign(tables, builder, entry, length, depth - 1),
+        builder.free[depth] > 0 -> {
+            let slot: u64 = builder.free[depth];
+            builder.free[depth] = 0;
+            transition {
+                _ -> split(tables, builder, entry, length, depth, slot)
+            }
+        },
+        _ -> false
+    }
+    machine split(
+        tables: @mutable Tables,
+        builder: @mutable Builder,
+        entry: u64,
+        length: u64,
+        depth: u64,
+        slot: u64
+    ) -> bool
+        terminates?
+    {
+        let next: u64 = tables.next;
+        transition {
+            slot >= tables.links.length -> false,
+            depth == length && entry < LEAF && builder.active < LEAF -> {
+                tables.links[slot] = (LEAF + entry) as u32;
+                builder.active = builder.active + 1;
+                transition {
+                    _ -> true
+                }
+            },
+            depth < length && depth < 32 && next <= tables.links.length - 2 -> {
+                tables.links[slot] = next as u32;
+                builder.free[depth + 1] = next + 1;
+                tables.next = next + 2;
+                transition {
+                    _ -> split(tables, builder, entry, length, depth + 1, next)
+                }
+            },
+            _ -> false
+        }
+    }
+}
+
+machine unordered(
+    tables: @mutable Tables,
+    builder: @mutable Builder,
+    reader: @mutable |bits|::Reader,
+    packet: @[u8],
+    sparse: bool,
+    entry: u64,
+    total: u64
+) -> bool
+    terminates?
+{
+    transition {
+        reader.failed -> false,
+        entry == total -> true,
+        entry < total && sparse && |bits|::read(reader, packet, 1) == 0 -> unordered(tables, builder, reader, packet, sparse, entry + 1, total),
+        entry < total -> {
+            let length: u64 = 1 + |bits|::read(reader, packet, 5) % 32;
+            transition {
+                assign(tables, builder, entry, length, length) -> unordered(tables, builder, reader, packet, sparse, entry + 1, total),
+                _ -> false
+            }
+        },
+        _ -> false
+    }
+}
+
+machine ordered(
+    tables: @mutable Tables,
+    builder: @mutable Builder,
+    reader: @mutable |bits|::Reader,
+    packet: @[u8],
+    entry: u64,
+    total: u64,
+    length: u64
+) -> bool
+    terminates?
+{
+    transition {
+        reader.failed -> false,
+        entry == total -> true,
+        entry < total && length <= 32 -> {
+            let count: u64 = |bits|::read(reader, packet, |bits|::ilog(total - entry));
+            transition {
+                count <= total - entry && run(tables, builder, entry, entry + count, length) ->
+                    ordered(tables, builder, reader, packet, entry + count, total, length + 1),
+                _ -> false
+            }
+        },
+        _ -> false
+    }
+    machine run(
+        tables: @mutable Tables,
+        builder: @mutable Builder,
+        entry: u64,
+        end: u64,
+        length: u64
+    ) -> bool
+        terminates?
+    {
+        transition {
+            entry == end -> true,
+            entry < end && assign(tables, builder, entry, length, length) -> run(tables, builder, entry + 1, end, length),
+            _ -> false
+        }
+    }
+}
+
+machine tree(
+    tables: @mutable Tables,
+    reader: @mutable |bits|::Reader,
+    packet: @[u8],
+    root: u64,
+    total: u64
+) -> bool
+    terminates?
+{
+    mutable builder: Builder;
+    builder.free[0] = root;
+    let ordered_lengths: bool = |bits|::read(reader, packet, 1) == 1;
+    let first: u64 = match ordered_lengths {
+        true -> |bits|::read(reader, packet, 5),
+        false -> |bits|::read(reader, packet, 1)
+    };
+    let valid: bool = match ordered_lengths {
+        true -> ordered(tables, @mutable builder, reader, packet, 0, total, 1 + first % 32),
+        false -> unordered(tables, @mutable builder, reader, packet, first == 1, 0, total)
+    };
+    let active: u64 = builder.active;
+    transition {
+        !valid || active == 0 || root > tables.links.length - 3 -> false,
+        // Single-entry books consume one bit and accept either branch.
+        active == 1 && tables.next == root + 3 -> {
+            tables.links[root + 2] = tables.links[root + 1];
+            transition {
+                _ -> true
+            }
+        },
+        active < LEAF -> (tables.next == root + active * 2 - 1),
+        _ -> false
+    }
+}
+
+public machine scalar(
+    tables: @Tables,
+    index: u64,
+    reader: @mutable |bits|::Reader,
+    packet: @[u8]
+) -> u64
+    terminates?
+{
+    transition {
+        index < tables.count && index < tables.books.length -> descend(tables, tables.books[index].root, reader, packet),
+        _ -> INVALID
+    }
+    machine descend(
+        tables: @Tables,
+        slot: u64,
+        reader: @mutable |bits|::Reader,
+        packet: @[u8]
+    ) -> u64
+        terminates?
+    {
+        transition {
+            !reader.failed && slot < tables.links.length -> {
+                let link: u64 = tables.links[slot] as u64;
+                transition {
+                    link >= LEAF -> link - LEAF,
+                    link > slot && link < tables.next -> {
+                        let branch: u64 = |bits|::read(reader, packet, 1);
+                        transition {
+                            _ -> descend(tables, link + branch % 2, reader, packet)
+                        }
+                    },
+                    _ -> INVALID
+                }
+            },
+            _ -> INVALID
+        }
+    }
+}
+
+// The setup header uses a signed 21-bit mantissa with a biased binary exponent.
+machine unpack(
+    raw: u64
+) -> f32
+    terminates?
+{
+    let magnitude: f32 = (((raw / 65536) % 32) as u16) as f32 * 65536.0 + ((raw % 65536) as u16) as f32;
+    let signed: f32 = match raw >= 2147483648 {
+        true -> 0.0 - magnitude,
+        false -> magnitude
+    };
+    transition {
+        _ -> scale(signed, (raw / 2097152) % 1024)
+    }
+    machine scale(
+        value: f32,
+        exponent: u64
+    ) -> f32
+        terminates?
+    {
+        transition {
+            exponent > 788 -> scale(value * 2.0, exponent - 1),
+            exponent < 788 -> scale(value * 0.5, exponent + 1),
+            _ -> value
+        }
+    }
+}
+
+// Largest base whose dimensions-th power fits in the entry count.
+machine lattice(
+    entries: u64,
+    dimensions: u64,
+    low: u64,
+    high: u64
+) -> u64
+    terminates?
+{
+    transition {
+        low < high && high <= LEAF -> {
+            let middle: u64 = low + (high - low + 1) / 2;
+            transition {
+                fits(entries, dimensions, middle) -> lattice(entries, dimensions, middle, high),
+                middle > 0 -> lattice(entries, dimensions, low, middle - 1),
+                _ -> 0
+            }
+        },
+        _ -> low
+    }
+    machine fits(
+        limit: u64,
+        remaining: u64,
+        base: u64
+    ) -> bool
+        terminates?
+    {
+        transition {
+            remaining == 0 || base == 1 -> true,
+            base > 1 && base <= limit -> fits(limit / base, remaining - 1, base),
+            _ -> false
+        }
+    }
+}
+
+machine lookup(
+    tables: @mutable Tables,
+    book: @mutable Book,
+    reader: @mutable |bits|::Reader,
+    packet: @[u8]
+) -> bool
+    terminates?
+{
+    book.lookup = |bits|::read(reader, packet, 4);
+    let entries: u64 = book.entries;
+    let dimensions: u64 = book.dimensions;
+    transition {
+        reader.failed -> false,
+        book.lookup == 0 -> true,
+        book.lookup <= 2 && entries < LEAF && dimensions < 65536 -> {
+            book.minimum = unpack(|bits|::read(reader, packet, 32));
+            book.delta = unpack(|bits|::read(reader, packet, 32));
+            let width: u64 = 1 + |bits|::read(reader, packet, 4) % 16;
+            book.sequence = |bits|::read(reader, packet, 1) == 1;
+            book.start = tables.used;
+            book.values = match book.lookup == 1 {
+                true -> lattice(entries, dimensions, 1, entries),
+                false -> entries * dimensions
+            };
+            transition {
+                _ -> factors(tables, reader, packet, width, book.values)
+            }
+        },
+        _ -> false
+    }
+    machine factors(
+        tables: @mutable Tables,
+        reader: @mutable |bits|::Reader,
+        packet: @[u8],
+        width: u64,
+        remaining: u64
+    ) -> bool
+        terminates?
+    {
+        let next: u64 = tables.used;
+        transition {
+            reader.failed -> false,
+            remaining == 0 -> true,
+            next < tables.factors.length -> {
+                tables.factors[next] = (|bits|::read(reader, packet, width) % 65536) as u16;
+                tables.used = next + 1;
+                transition {
+                    _ -> factors(tables, reader, packet, width, remaining - 1)
+                }
+            },
+            _ -> false
+        }
+    }
+}
+
+// Start at the codebook count immediately following the setup packet signature.
+public machine read(
+    tables: @mutable Tables,
+    reader: @mutable |bits|::Reader,
+    packet: @[u8]
+) -> bool
+    terminates?
+{
+    tables.next = 1;
+    tables.used = 0;
+    tables.count = 0;
+    let total: u64 = 1 + |bits|::read(reader, packet, 8) % 256;
+    transition {
+        _ -> books(tables, reader, packet, total)
+    }
+    machine books(
+        tables: @mutable Tables,
+        reader: @mutable |bits|::Reader,
+        packet: @[u8],
+        total: u64
+    ) -> bool
+        terminates?
+    {
+        let root: u64 = tables.next;
+        let index: u64 = tables.count;
+        transition {
+            reader.failed -> false,
+            index == total -> true,
+            index < tables.books.length && root < tables.links.length && |bits|::read(reader, packet, 24) == SYNC -> {
+                mutable book: Book;
+                book.root = root;
+                tables.next = root + 1;
+                book.dimensions = |bits|::read(reader, packet, 16);
+                book.entries = |bits|::read(reader, packet, 24);
+                transition {
+                    book.dimensions > 0 && book.entries > 0 && tree(tables, reader, packet, root, book.entries) && lookup(tables, @mutable book, reader, packet) -> {
+                        tables.books[index] = book;
+                        tables.count = index + 1;
+                        transition {
+                            _ -> books(tables, reader, packet, total)
+                        }
+                    },
+                    _ -> false
+                }
+            },
+            _ -> false
+        }
+    }
+}
+
+public machine vector(
+    tables: @Tables,
+    index: u64,
+    reader: @mutable |bits|::Reader,
+    packet: @[u8],
+    output: @mutable [f32]
+) -> bool
+    terminates?
+{
+    transition {
+        index < tables.count && index < tables.books.length -> {
+            let book: @Book = @tables.books[index];
+            transition {
+                book.lookup > 0 && book.values > 0 && book.dimensions <= output.length -> {
+                    let entry: u64 = scalar(tables, index, reader, packet);
+                    transition {
+                        entry < book.entries && entry < LEAF && book.dimensions < 65536 -> {
+                            let offset: u64 = match book.lookup == 1 {
+                                true -> entry,
+                                false -> entry * book.dimensions
+                            };
+                            transition {
+                                _ -> expand(tables, book, output, offset, 0, 0.0)
+                            }
+                        },
+                        _ -> false
+                    }
+                },
+                _ -> false
+            }
+        },
+        _ -> false
+    }
+    machine expand(
+        tables: @Tables,
+        book: @Book,
+        output: @mutable [f32],
+        offset: u64,
+        component: u64,
+        previous: f32
+    ) -> bool
+        terminates?
+    {
+        let count: u64 = book.values;
+        transition {
+            component == book.dimensions -> true,
+            component < output.length && count > 0 && count <= tables.factors.length && book.start < tables.factors.length -> {
+                let factor: u64 = match book.lookup == 1 {
+                    true -> offset % count,
+                    false -> offset
+                };
+                transition {
+                    factor < count && book.start + factor < tables.used && book.start + factor < tables.factors.length && offset < 0xffffffffffffffff -> {
+                        let value: f32 = (tables.factors[book.start + factor] as f32) * book.delta + book.minimum + previous;
+                        output[component] = value;
+                        let next: u64 = match book.lookup == 1 {
+                            true -> offset / count,
+                            false -> offset + 1
+                        };
+                        let last: f32 = match book.sequence {
+                            true -> value,
+                            false -> 0.0
+                        };
+                        transition {
+                            _ -> expand(tables, book, output, next, component + 1, last)
+                        }
+                    },
+                    _ -> false
+                }
+            },
+            _ -> false
+        }
+    }
+}
