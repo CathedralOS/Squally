@@ -1,3 +1,5 @@
+use {squally_engine}/src/compression/Base64.omg as base64;
+use {squally_engine}/src/rendering/Png.omg as png;
 use src/Resources/xml.omg;
 use {omega}/language/core/authority/filesystem_authority.omg as fs;
 use {omega}/language/core/authority/presentation_authority.omg as presentation;
@@ -143,13 +145,6 @@ public boundary trait Native {
         order: i32
     ) -> i32
         reaches |presentation|::SurfacePresentation;
-    machine GdipBitmapGetPixel(
-        image: u64,
-        x: i32,
-        y: i32,
-        argb: @mutable u32
-    ) -> i32
-        reaches |presentation|::SurfacePresentation;
     machine GdipCreatePen1(
         color: u32,
         width: f32,
@@ -224,35 +219,33 @@ public boundary trait Native {
         token: u64
     )
         reaches |presentation|::SurfacePresentation;
-    machine CryptStringToBinaryA(
-        input: @[u8; 16777216],
-        n: u32,
-        flags: u32,
-        output: @mutable [u8; 1048576],
+    machine ReadImage(
+        file: u64,
+        bytes: @mutable [u8; 8388608],
+        size: u32,
         count: @mutable u32,
-        skip: u64,
-        format: u64
-    ) -> i32
-        reaches |presentation|::SurfacePresentation;
-    machine SHCreateMemStream(
-        src: @[u8; 1048576],
-        n: u32
-    ) -> u64
-        reaches |presentation|::SurfacePresentation;
-    machine IUnknown_AtomicRelease(
-        stream: @mutable u64
-    )
-        reaches |presentation|::SurfacePresentation;
-    machine GdipLoadImageFromStream(
-        stream: u64,
-        image: @mutable u64
-    ) -> i32
-        reaches |presentation|::SurfacePresentation;
-    machine GdipLoadImageFromFile(
-        path: @[u16; 1024],
-        image: @mutable u64
+        overlap: u64
     ) -> i32
         reaches |fs|::FilesystemContentRead;
+    machine bitmap_view(
+        width: i32,
+        height: i32,
+        stride: i32,
+        format: i32,
+        pixels: @mutable [u8; 134217728],
+        bitmap: @mutable u64
+    ) -> i32
+        reaches |presentation|::SurfacePresentation;
+    machine GdipCloneBitmapAreaI(
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        format: i32,
+        bitmap: u64,
+        copy: @mutable u64
+    ) -> i32
+        reaches |presentation|::SurfacePresentation;
     machine GdipDisposeImage(
         image: u64
     ) -> i32
@@ -505,7 +498,17 @@ public boundary trait Native {
         reaches |presentation|::SurfacePresentation;
 }
 
+data TerrainImage {
+    path: [u16; 1024];
+    bitmap: u64;
+}
+
 public data Canvas {
+    terrain: [TerrainImage; 32];
+    next_terrain: u64;
+    decoder: |png|::Decoder;
+    compressed: [u8; 8388608];
+    decoded: [u8; 134217728];
     root: [u16; 1024];
     prefix: u64;
     pixels: [u8; 16777216];
@@ -573,18 +576,184 @@ public machine initialize(
     }
 }
 
+// Load the UTF-16 path already assembled by the resource or SCML reader.
+public machine decode_file(
+    canvas: @mutable Canvas,
+    flipped: bool
+) -> bool
+    reaches Native + |fs|::FilesystemContentRead
+    terminates?
+{
+    let file: u64 = Native::CreateFileW(@canvas.root, 2147483648, 1, 0, 3, 128, 0);
+    mutable count: u32;
+    let read: bool = file != 0xffffffffffffffff && Native::ReadImage(file, @mutable canvas.compressed, 8388608, @mutable count, 0) != 0;
+    let closed: bool = file != 0xffffffffffffffff && Native::CloseHandle(file) != 0;
+    transition {
+        _ -> read && closed && decode_png(canvas, count as u64, flipped)
+    }
+}
+machine decode_png(
+    canvas: @mutable Canvas,
+    length: u64,
+    flipped: bool
+) -> bool
+    terminates?
+{
+    transition {
+        length > 0 && length <= canvas.compressed.length ->
+            |png|::decode_oriented(@mutable canvas.decoder, @mutable canvas.compressed[0..length], @mutable canvas.decoded[..], flipped),
+        _ -> false
+    }
+}
+
 public machine open(
     c: @mutable Canvas,
     path: @[u8]
 ) -> u64
-    reaches Native + |fs|::FilesystemContentRead
+    reaches Native + |fs|::FilesystemContentRead + |presentation|::SurfacePresentation
     terminates?
 {
     let start: u64 = c.prefix;
+    transition {
+        append(@mutable c.root, start, path, 0) && decode_file(c, false) -> bitmap(c, true),
+        _ -> 0
+    }
+}
+
+// Terrain fills and edge strips borrow one immutable bitmap at a time.
+// Finish drawing it before the next request can reuse its slot.
+public machine terrain_image(
+    canvas: @mutable Canvas,
+    path: @[u8]
+) -> u64
+    reaches Native + |fs|::FilesystemContentRead + |presentation|::SurfacePresentation
+    terminates?
+{
+    let start: u64 = canvas.prefix;
+    transition {
+        !append(@mutable canvas.root, start, path, 0) -> 0,
+        _ -> lookup(canvas, 0)
+    }
+
+    machine lookup(
+        canvas: @mutable Canvas,
+        slot: u64
+    ) -> u64
+        terminates?
+    {
+        transition {
+            slot >= canvas.terrain.length -> load(canvas),
+            canvas.terrain[slot].bitmap == 0 -> load(canvas),
+            same_path(@canvas.terrain[slot].path, @canvas.root, 0) -> canvas.terrain[slot].bitmap,
+            _ -> lookup(canvas, slot + 1)
+        }
+    }
+
+    // The trim painter changes the prefix, so compare the entire resolved
+    // path up to its terminator, including the terrain directory.
+    machine same_path(
+        cached: @[u16; 1024],
+        requested: @[u16; 1024],
+        index: u64
+    ) -> bool
+        terminates?
+    {
+        transition {
+            index >= 1024 -> false,
+            cached[index] != requested[index] -> false,
+            requested[index] == 0 -> true,
+            _ -> same_path(cached, requested, index + 1)
+        }
+    }
+
+    machine load(
+        canvas: @mutable Canvas
+    ) -> u64
+        terminates?
+    {
+        let slot: u64 = canvas.next_terrain;
+        transition {
+            slot < canvas.terrain.length && decode_file(canvas, false) -> {
+                let image: u64 = bitmap(canvas, true);
+                transition {
+                    image == 0 -> 0,
+                    _ -> {
+                        match canvas.terrain[slot].bitmap != 0 {
+                            true -> {
+                                _ = Native::GdipDisposeImage(canvas.terrain[slot].bitmap);
+                            },
+                            false -> {}
+                        };
+                        canvas.terrain[slot].path = canvas.root;
+                        canvas.terrain[slot].bitmap = image;
+                        canvas.next_terrain = (slot + 1) % canvas.terrain.length;
+                        transition {
+                            _ -> image
+                        }
+                    }
+                }
+            },
+            _ -> 0
+        }
+    }
+}
+
+public machine release_terrain(
+    canvas: @mutable Canvas
+)
+    reaches |presentation|::SurfacePresentation
+    terminates?
+{
+    canvas.next_terrain = 0;
+    release(canvas, 0);
+
+    machine release(
+        canvas: @mutable Canvas,
+        slot: u64
+    )
+        terminates?
+    {
+        transition {
+            slot < canvas.terrain.length && canvas.terrain[slot].bitmap != 0 -> {
+                _ = Native::GdipDisposeImage(canvas.terrain[slot].bitmap);
+                canvas.terrain[slot].bitmap = 0;
+                transition {
+                    _ -> release(canvas, slot + 1)
+                }
+            },
+            _ -> {}
+        }
+    }
+}
+
+const ARGB32: i32 = 0x26200A;
+// A composite such as the portcullis keeps several images alive across
+// decodes. Synchronous draws can borrow the scratch until disposal.
+machine bitmap(
+    canvas: @mutable Canvas,
+    retain: bool
+) -> u64
+    reaches Native + |presentation|::SurfacePresentation
+{
+    let width: u64 = canvas.decoder.image.width;
+    let height: u64 = canvas.decoder.image.height;
+    mutable view: u64;
     mutable image: u64;
-    transition append(@mutable c.root, start, path, 0) && Native::GdipLoadImageFromFile(@c.root, @mutable image) == 0 {
-        true -> image,
-        false -> 0
+    transition {
+        width > 0 && height > 0 && width <= 65535 && height <= 65535 && width * height * 4 <= canvas.decoded.length && Native::bitmap_view(width as i32, height as i32, (width * 4) as i32, ARGB32, @mutable canvas.decoded, @mutable view) == 0 -> {
+            transition {
+                !retain -> view,
+                _ -> {
+                    let copied: bool = Native::GdipCloneBitmapAreaI(0, 0, width as i32, height as i32, ARGB32, view, @mutable image) == 0;
+                    _ = Native::GdipDisposeImage(view);
+                    transition {
+                        copied -> image,
+                        _ -> 0
+                    }
+                }
+            }
+        },
+        _ -> 0
     }
 }
 
@@ -709,7 +878,11 @@ public machine picture(
     reaches Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
     terminates?
 {
-    let image: u64 = open(c, path);
+    let start: u64 = c.prefix;
+    let image: u64 = match append(@mutable c.root, start, path, 0) && decode_file(c, false) {
+        true -> bitmap(c, false),
+        false -> 0
+    };
     let ok: bool = image != 0 && Native::GdipDrawImageRectI(c.context, image, x, y, w, h) == 0;
     let released: bool = image == 0 || Native::GdipDisposeImage(image) == 0;
     ok && released
@@ -1178,26 +1351,24 @@ machine decode_particle(
 {
     let start: u64 = span.start;
     let stop: u64 = span.end;
-    mutable size: u32 = 1048576;
-    transition start < stop && stop <= 1048576 && insert(@mutable c.pixels[..], @c.json[start..stop], 0, 0) && Native::CryptStringToBinaryA(
-            @c.pixels,
-            (stop - start) as u32,
-            1,
-            @mutable c.json,
-            @mutable size,
-            0,
-            0
-        ) != 0 && size > 0 && size <= 1048576 {
+
+    transition start < stop && stop <= c.json.length {
         true -> {
-            mutable stream: u64 = Native::SHCreateMemStream(@c.json, size);
-            mutable image: u64;
-            let drawn: bool = stream != 0 && Native::GdipLoadImageFromStream(stream, @mutable image) == 0 && match as_scenery {
-                true -> sample_scenery(c, image, rotation),
-                false -> begin(c, 64, 64, 0) && Native::GdipDrawImageRectI(c.context, image, 0, 0, 64, 64) == 0
-            };
-            let disposed: bool = image == 0 || Native::GdipDisposeImage(image) == 0;
-            Native::IUnknown_AtomicRelease(@mutable stream);
-            drawn && disposed
+            let size: u64 = |base64|::decode(@c.json[start..stop], @mutable c.compressed[..]);
+            transition decode_png(c, size, false) {
+                true -> {
+                    let image: u64 = bitmap(c, true);
+                    let drawn: bool = image != 0 && match as_scenery {
+                        true -> sample_scenery(c, image, rotation),
+                        false -> begin(c, 64, 64, 0) && Native::GdipDrawImageRectI(c.context, image, 0, 0, 64, 64) == 0
+                    };
+                    let disposed: bool = image == 0 || Native::GdipDisposeImage(image) == 0;
+                    transition {
+                        _ -> drawn && disposed
+                    }
+                },
+                false -> false
+            }
         },
         false -> false
     }
