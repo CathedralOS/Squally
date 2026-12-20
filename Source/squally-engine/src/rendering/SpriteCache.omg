@@ -1,0 +1,130 @@
+use src/rendering/sprites.omg;
+use src/rendering/spans.omg;
+
+// Cache immutable images for the lifetime of their sprite arena. Each
+// chain links sprite handles in descending allocation order. Zero is empty.
+const BUCKETS: u64 = 4093;
+const SAMPLES: u64 = 64;
+public data Cache {
+    heads: [u16; BUCKETS];
+    previous: [u16; |sprites|::CAPACITY];
+}
+
+public machine intern_bgra(
+    cache: @mutable Cache,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32],
+    width: u16,
+    height: u16,
+    bgra: @[u8]
+) -> |sprites|::SpriteHandle
+    terminates?
+{
+    let size: u64 = (width as u64) * (height as u64);
+    transition size > 0 && size * 4 == bgra.length {
+        true -> {
+            // An odd stride avoids repeatedly sampling the same column
+            // in power-of-two textures with transparent borders.
+            let stride: u64 = ((size + SAMPLES - 1) / SAMPLES) | 1;
+            let step: u64 = stride * 4;
+            let key: u64 = bucket(bgra, step, 0, (width as u64) * 65536 + (height as u64)) % BUCKETS;
+            let head: u16 = cache.heads[key];
+            let found: u64 = find(cache, arena, pool, bgra, width, height, head as u64);
+            transition {
+                found > 0 -> |sprites|::SpriteHandle { index: found },
+                _ -> {
+                    let sprite: |sprites|::SpriteHandle = |sprites|::upload_bgra(arena, pool, width, height, bgra);
+                    let id: u64 = sprite.index;
+                    match id > 0 && id < cache.previous.length {
+                        true -> {
+                            cache.previous[id] = head;
+                            cache.heads[key] = id as u16;
+                        },
+                        false -> {}
+                    };
+                    transition {
+                        _ -> sprite
+                    }
+                }
+            }
+        },
+        false -> |sprites|::SpriteHandle { index: 0 }
+    }
+}
+
+// Sample at most 64 pixels. A bucket is only a hint, never an identity.
+machine bucket(
+    bgra: @[u8],
+    step: u64,
+    offset: u64,
+    key: u64
+) -> u64
+    terminates?
+    requires key <= 0xffffffff
+{
+    transition {
+        bgra.length >= 4 && offset <= bgra.length - 4 -> {
+            let mixed: u64 = (key * 16777619 + (|sprites|::pixel_word(bgra, offset, true) as u64)) & 0xffffffff;
+            transition {
+                step > 0 && step < bgra.length - offset -> bucket(bgra, step, offset + step, mixed),
+                _ -> mixed
+            }
+        },
+        _ -> key
+    }
+}
+
+machine find(
+    cache: @Cache,
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32],
+    bgra: @[u8],
+    width: u16,
+    height: u16,
+    id: u64
+) -> u64
+    terminates?
+{
+    transition id > 0 && id <= arena.count && id < arena.sprites.length && id < cache.previous.length {
+        true -> {
+            let image: |sprites|::Sprite = arena.sprites[id];
+            let next: u64 = cache.previous[id] as u64;
+            transition {
+                image.width == width && image.height == height && equal(image, pool, bgra, 0, 0, 0) -> id,
+                next < id -> find(cache, arena, pool, bgra, width, height, next),
+                _ -> 0
+            }
+        },
+        false -> 0
+    }
+}
+
+// Compare the premultiplied words that would actually be uploaded. Large
+// images can already be compacted into a directory of shared row spans.
+machine equal(
+    image: |sprites|::Sprite,
+    pool: @[u32],
+    bgra: @[u8],
+    source: u64,
+    row: u32,
+    column: u32
+) -> bool
+    terminates?
+{
+    transition {
+        row >= (image.height as u32) -> source == bgra.length,
+        column >= (image.width as u32) -> equal(image, pool, bgra, source, row + 1, 0),
+        bgra.length >= 4 && source <= bgra.length - 4 && column < 65536 -> {
+            let start: u64 = image.offset as u64;
+            let pixel: u64 = match image.columns > 0 {
+                true -> |spans|::address(pool, start + (row as u64) * (image.columns as u64), column as u16),
+                false -> start + (row as u64) * (image.width as u64) + (column as u64)
+            };
+            transition {
+                pixel < pool.length && pool[pixel] == |sprites|::pixel_word(bgra, source, true) -> equal(image, pool, bgra, source + 4, row, column + 1),
+                _ -> false
+            }
+        },
+        _ -> false
+    }
+}
