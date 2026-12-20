@@ -1,0 +1,121 @@
+use src/Objects/Platformer/Projectiles/PlayerProjectile.omg as projectile;
+use src/Resources/MapLoader.omg as loader;
+use src/Resources/drawing.omg;
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {squally_engine}/src/rendering/sprites.omg;
+use {omega}/language/core/authority/presentation_authority.omg as presentation;
+use {omega}/language/core/authority/filesystem_authority.omg as fs;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/numeric/numeric_policy.omg as numeric;
+
+const ORB_FRAMES: u64 = 36;
+const FRAME_SECONDS: f32 = 0.05;
+
+public data Art {
+    wooden_arrow: |sprites|::SpriteHandle;
+    hunters_arrow: |sprites|::SpriteHandle;
+    electric_orb: [|sprites|::SpriteHandle; ORB_FRAMES];
+}
+
+public machine load(
+    resources: @mutable |loader|::Workspace,
+    art: @mutable Art,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32]
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let wooden: bool = |drawing|::decor(@mutable resources.canvas, "Items/Equipment/Weapons/Bows/WoodenArrow.png");
+    art.wooden_arrow = |loader|::finish_image(resources, arena, pool, wooden);
+    let hunters: bool = |drawing|::decor(@mutable resources.canvas, "Items/Equipment/Weapons/Bows/HuntersArrow.png");
+    art.hunters_arrow = |loader|::finish_image(resources, arena, pool, hunters);
+    transition {
+        art.wooden_arrow.index > 0 && art.hunters_arrow.index > 0 -> load_orb(resources, art, arena, pool, 0),
+        _ -> false
+    }
+}
+
+machine load_orb(
+    resources: @mutable |loader|::Workspace,
+    art: @mutable Art,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32],
+    frame: u64
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let source: @[u8] = "FX/ElectricOrb/ElectricOrb_0000.png";
+    mutable path: [u8; 40];
+    transition {
+        frame == art.electric_orb.length -> true,
+        frame < art.electric_orb.length && source.length >= 6 && source.length <= path.length && |drawing|::insert(@mutable path[..], source, 0, 0) -> {
+            let tens: u64 = source.length - 6;
+            path[tens] = 48 + ((frame / 10) % 10) as u8;
+            path[tens + 1] = 48 + (frame % 10) as u8;
+            let drawn: bool = |drawing|::decor(@mutable resources.canvas, @path[0..source.length]);
+            art.electric_orb[frame] = |loader|::finish_image(resources, arena, pool, drawn);
+            transition {
+                art.electric_orb[frame].index > 0 -> load_orb(resources, art, arena, pool, frame + 1),
+                _ -> false
+            }
+        },
+        _ -> false
+    }
+}
+
+machine opacity(
+    age: f32
+) -> u8 {
+    let remaining: f32 = |projectile|::LIFETIME - age;
+    let alpha: u16 in |numeric|::Saturating = |floats|::U16::from_f32(255.0 * remaining / |projectile|::FADE);
+    let value: u16 = alpha as - |numeric|::Saturating;
+    match {
+        value < 255 -> value as u8,
+        _ -> 255
+    }
+}
+
+public machine render(
+    art: @Art,
+    scene: @mutable |nodes|::NodeArena,
+    shot: @|projectile|::Shot
+) {
+    let index: u64 = shot.node.index;
+    transition index < scene.nodes.length && |nodes|::valid(scene, shot.node) {
+        true -> {
+            let bolt: bool = shot.kind == |projectile|::ENERGY_BOLT;
+            let arrow: bool = shot.kind == |projectile|::WOODEN_ARROW || shot.kind == |projectile|::HUNTERS_ARROW;
+            transition shot.active && (arrow || bolt) && shot.age < |projectile|::LIFETIME {
+                true -> {
+                    let elapsed: u16 in |numeric|::Saturating = |floats|::U16::from_f32(shot.age / FRAME_SECONDS);
+                    let frame: u16 = elapsed as - |numeric|::Saturating;
+                    scene.nodes[index].sprite = match {
+                        bolt -> art.electric_orb[(frame as u64) % ORB_FRAMES],
+                        shot.kind == |projectile|::WOODEN_ARROW -> art.wooden_arrow,
+                        _ -> art.hunters_arrow
+                    };
+                    // Projectile rotates its contents 180 degrees when facing
+                    // right. Both arrow sprites point up and add 270 Cocos degrees.
+                    scene.nodes[index].rotation_deg = match {
+                        bolt && shot.left -> 0.0,
+                        bolt -> 180.0,
+                        shot.left -> 90.0,
+                        _ -> -90.0
+                    };
+                    scene.nodes[index].position = |nodes|::Vec3 {
+                        x: shot.position.x * 0.5,
+                        y: shot.position.y * 0.5,
+                        z: shot.position.z * 0.5
+                    };
+                    scene.nodes[index].opacity = opacity(shot.age);
+                },
+                false -> {
+                    scene.nodes[index].opacity = 0;
+                }
+            }
+        },
+        false -> {}
+    }
+}

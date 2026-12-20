@@ -1,3 +1,4 @@
+use src/Objects/Platformer/Projectiles/PlayerProjectile.omg as projectile;
 use src/Objects/Platformer/Projectiles/Enemy/OverworldShadowBolt.omg as shadow_bolt;
 use src/Objects/Platformer/Projectiles/Enemy/OverworldBoomerang.omg as boomerang;
 use src/Scenes/Platformer/Components/Entities/Enemies/Overworld/CastleValgrind/AbominationOutOfCombatAttackBehavior.omg as throw_attack;
@@ -456,7 +457,7 @@ machine ranged_encounter(
             let struck: bool = |shadow_bolt|::tick(bolt, scene, player.x, player.y, helper, helper_alive, flight_time);
             let swinging: bool = group.attacking && group.swing >= CAST_ONSET && group.swing < CAST_ONSET + CAST_SUSTAIN;
             transition {
-                _ -> ranged_contact(group, scene, player, elapsed, struck, swinging)
+                _ -> contact(group, scene, player, elapsed, struck, swinging)
             }
         }
     }
@@ -467,7 +468,7 @@ data Strike [copy] {
     first: bool;
 }
 
-machine ranged_contact(
+machine contact(
     group: @Group,
     scene: @|nodes|::NodeArena,
     player: |interactions|::Player,
@@ -477,7 +478,7 @@ machine ranged_contact(
 ) -> Strike
     terminates?
 {
-    let first: bool = !struck && punched(group, player);
+    let first: bool = !struck && player_hit(group, scene, player);
     let engaged: bool = match {
         struck || first -> true,
         elapsed < CONTACT_DELAY -> false,
@@ -528,17 +529,41 @@ machine abomination_encounter(
             let struck: bool = |boomerang|::tick(@mutable desert.boomerang, scene, player.x, player.y, helper, alive, flight_time);
             let swinging: bool = |throw_attack|::weapon_active(@desert.group_a.throwing);
             transition {
-                _ -> ranged_contact(@desert.group_a, scene, player, desert.elapsed, struck, swinging)
+                _ -> contact(@desert.group_a, scene, player, desert.elapsed, struck, swinging)
             }
         }
     }
 }
 
-machine punched(
+// The root is stored at half resolution, but group movement, projectile
+// segments and entity bounds all use the original map coordinates.
+machine shot_hit(
     group: @Group,
+    scene: @|nodes|::NodeArena,
     player: |interactions|::Player
-) -> bool {
-    |interactions|::punch_hits(player, group.x - player.x, group.y + group.height * 0.5 - player.y, group.width * 0.5, group.height * 0.5)
+) -> bool
+    terminates?
+{
+    let root: u64 = group.root.index;
+    transition {
+        player.shot.swept && !group.defeated && root < scene.nodes.length && |nodes|::valid(scene, group.root) ->
+            |projectile|::hits(@player.shot, group.x, group.y + group.height * 0.5, scene.nodes[root].position.z * 2.0, group.width, group.height),
+        _ -> false
+    }
+}
+
+machine player_hit(
+    group: @Group,
+    scene: @|nodes|::NodeArena,
+    player: |interactions|::Player
+) -> bool
+    terminates?
+{
+    |interactions|::punch_hits(player, group.x - player.x, group.y + group.height * 0.5 - player.y, group.width * 0.5, group.height * 0.5) || shot_hit(
+        group,
+        scene,
+        player
+    )
 }
 
 machine advance(
@@ -548,27 +573,21 @@ machine advance(
     player: |interactions|::Player,
     elapsed: f32,
     dt: f32
-) -> bool
+) -> Strike
     terminates?
 {
     transition {
-        group.defeated || group.root.index == 0 -> false,
+        group.defeated || group.root.index == 0 -> Strike { engaged: false, first: false },
         _ -> {
             match elapsed >= INITIAL_DELAY {
                 true -> pursue(group, route, player, dt),
                 false -> {}
             };
             pose(group, scene, dt);
-            let dx: f32 = group.x - player.x;
-            let dy: f32 = group.y + group.height * 0.5 - player.y;
+            let swinging: bool = group.attacking && group.swing >= SWING_ONSET && group.swing < SWING_ONSET + SWING_SUSTAIN;
             transition {
-                route.zone != |sea|::ZONE_1_1 && route.ruins.layer != group.layer -> false,
-                punched(group, player) -> true,
-                elapsed < CONTACT_DELAY -> false,
-                within(dx, 64.0 + group.width * 0.5) && within(dy, 64.0 + group.height * 0.5) -> true,
-                group.attacking && group.swing >= SWING_ONSET && group.swing < SWING_ONSET + SWING_SUSTAIN ->
-                    weapon_contact(group, scene, player, group.playback.span.first.index, group.playback.span.length),
-                _ -> false
+                route.zone != |sea|::ZONE_1_1 && route.ruins.layer != group.layer -> Strike { engaged: false, first: false },
+                _ -> contact(group, scene, player, elapsed, false, swinging)
             }
         }
     }
@@ -655,18 +674,24 @@ public machine tick(
         desert.agnes -> {
             let requested: bool = desert.engage_agnes && !desert.group_a.defeated;
             desert.engage_agnes = false;
+            desert.first_strike = !requested && !desert.group_a.defeated && ((desert.group_a.layer == route.ruins.layer && shot_hit(
+                @desert.group_a,
+                scene,
+                player
+            )) || (desert.group_b.layer == route.ruins.layer && shot_hit(@desert.group_b, scene, player)));
             pose(@mutable desert.group_a, scene, dt);
             pose(@mutable desert.group_b, scene, dt);
             transition {
-                _ -> requested
+                _ -> requested || desert.first_strike
             }
         },
         desert.krampus -> {
             let requested: bool = desert.engage_krampus && !desert.group_a.defeated;
             desert.engage_krampus = false;
+            desert.first_strike = !requested && desert.group_a.layer == route.ruins.layer && shot_hit(@desert.group_a, scene, player);
             pose(@mutable desert.group_a, scene, dt);
             transition {
-                _ -> requested
+                _ -> requested || desert.first_strike
             }
         },
         desert.interior_spirit == |spirits|::ABOMINATION -> {
@@ -684,21 +709,21 @@ public machine tick(
         desert.interior_spirit == |spirits|::VAMPIRESS || desert.interior_spirit == |spirits|::VAMPIRE_LORD -> {
             desert.elapsed = desert.elapsed + dt;
             let elapsed: f32 = desert.elapsed;
-            let engaged: bool = advance(@mutable desert.group_a, scene, route, player, elapsed, dt);
-            desert.first_strike = engaged && punched(@desert.group_a, player);
-            desert.haunting = match engaged {
+            let encounter: Strike = advance(@mutable desert.group_a, scene, route, player, elapsed, dt);
+            desert.first_strike = encounter.first;
+            desert.haunting = match encounter.engaged {
                 true -> desert.interior_spirit,
                 false -> 0
             };
             transition {
-                _ -> engaged
+                _ -> encounter.engaged
             }
         },
         route.zone == |sea|::CASTLE_DARK_TOWN -> {
             desert.elapsed = desert.elapsed + dt;
             let elapsed: f32 = desert.elapsed;
-            let baron: bool = advance(@mutable desert.group_a, scene, route, player, elapsed, dt);
-            let reaper: bool = advance(@mutable desert.group_c, scene, route, player, elapsed, dt);
+            let baron: Strike = advance(@mutable desert.group_a, scene, route, player, elapsed, dt);
+            let reaper: Strike = advance(@mutable desert.group_c, scene, route, player, elapsed, dt);
             let wraith: Strike = ranged_encounter(
                 @mutable desert.group_b,
                 @mutable desert.bolt,
@@ -711,14 +736,14 @@ public machine tick(
                 dt
             );
             desert.haunting = match {
-                baron -> |spirits|::SKELETAL_BARON,
-                reaper -> |spirits|::REAPER,
+                baron.engaged -> |spirits|::SKELETAL_BARON,
+                reaper.engaged -> |spirits|::REAPER,
                 wraith.engaged -> |spirits|::WRAITH,
                 _ -> 0
             };
             desert.first_strike = match {
-                baron -> punched(@desert.group_a, player),
-                reaper -> punched(@desert.group_c, player),
+                baron.engaged -> baron.first,
+                reaper.engaged -> reaper.first,
                 _ -> wraith.first
             };
             transition {
@@ -728,22 +753,22 @@ public machine tick(
         desert.graveyard -> {
             desert.elapsed = desert.elapsed + dt;
             let elapsed: f32 = desert.elapsed;
-            let pigs: bool = advance(@mutable desert.group_a, scene, route, player, elapsed, dt);
-            let zombies: bool = advance(@mutable desert.group_b, scene, route, player, elapsed, dt);
-            let undead: bool = advance(@mutable desert.group_c, scene, route, player, elapsed, dt);
-            let elric: bool = advance(@mutable desert.elric, scene, route, player, elapsed, dt);
+            let pigs: Strike = advance(@mutable desert.group_a, scene, route, player, elapsed, dt);
+            let zombies: Strike = advance(@mutable desert.group_b, scene, route, player, elapsed, dt);
+            let undead: Strike = advance(@mutable desert.group_c, scene, route, player, elapsed, dt);
+            let elric: Strike = advance(@mutable desert.elric, scene, route, player, elapsed, dt);
             desert.graveyard_enemy = match {
-                elric -> |combat|::ZOMBIE_ELRIC,
-                pigs -> |combat|::REANIMATED_PIGS,
-                zombies -> |combat|::ZOMBIES,
-                undead -> |combat|::UNDEAD,
+                elric.engaged -> |combat|::ZOMBIE_ELRIC,
+                pigs.engaged -> |combat|::REANIMATED_PIGS,
+                zombies.engaged -> |combat|::ZOMBIES,
+                undead.engaged -> |combat|::UNDEAD,
                 _ -> 0
             };
             desert.first_strike = match {
-                pigs -> punched(@desert.group_a, player),
-                zombies -> punched(@desert.group_b, player),
-                elric -> punched(@desert.elric, player),
-                _ -> undead && punched(@desert.group_c, player)
+                elric.engaged -> elric.first,
+                pigs.engaged -> pigs.first,
+                zombies.engaged -> zombies.first,
+                _ -> undead.first
             };
             transition {
                 _ -> desert.graveyard_enemy != 0
@@ -752,7 +777,7 @@ public machine tick(
         desert.crypts -> {
             desert.elapsed = desert.elapsed + dt;
             let elapsed: f32 = desert.elapsed;
-            let melee: bool = advance(@mutable desert.group_a, scene, route, player, elapsed, dt);
+            let melee: Strike = advance(@mutable desert.group_a, scene, route, player, elapsed, dt);
             let spell: Strike = ranged_encounter(
                 @mutable desert.group_c,
                 @mutable desert.bolt,
@@ -767,10 +792,10 @@ public machine tick(
             desert.fighting_mystics = spell.engaged;
             desert.first_strike = match spell.engaged {
                 true -> spell.first,
-                false -> melee && punched(@desert.group_a, player)
+                false -> melee.first
             };
             transition {
-                _ -> melee || spell.engaged
+                _ -> melee.engaged || spell.engaged
             }
         },
         desert.group_a.casts_shadow_bolt -> {
@@ -799,17 +824,17 @@ public machine tick(
         desert.cavern -> {
             desert.elapsed = desert.elapsed + dt;
             let elapsed: f32 = desert.elapsed;
-            let forest: bool = advance(@mutable desert.group_a, scene, route, player, elapsed, dt);
-            let earth: bool = advance(@mutable desert.group_b, scene, route, player, elapsed, dt);
-            let elementals: bool = advance(@mutable desert.group_c, scene, route, player, elapsed, dt);
-            transition forest || earth || elementals {
+            let forest: Strike = advance(@mutable desert.group_a, scene, route, player, elapsed, dt);
+            let earth: Strike = advance(@mutable desert.group_b, scene, route, player, elapsed, dt);
+            let elementals: Strike = advance(@mutable desert.group_c, scene, route, player, elapsed, dt);
+            transition forest.engaged || earth.engaged || elementals.engaged {
                 true -> {
-                    desert.fighting_earth_golems = earth;
-                    desert.fighting_elementals = elementals;
+                    desert.fighting_earth_golems = earth.engaged;
+                    desert.fighting_elementals = !earth.engaged && elementals.engaged;
                     desert.first_strike = match {
-                        earth -> punched(@desert.group_b, player),
-                        elementals -> punched(@desert.group_c, player),
-                        _ -> punched(@desert.group_a, player)
+                        earth.engaged -> earth.first,
+                        elementals.engaged -> elementals.first,
+                        _ -> forest.first
                     };
                     transition {
                         _ -> true
@@ -820,27 +845,33 @@ public machine tick(
         },
         desert.osiris || desert.rhinoman -> {
             animate_boss(desert, scene, dt);
+            let visible: bool = match desert.rhinoman {
+                true -> desert.rhinoman_opacity > 0,
+                false -> desert.osiris_opacity > 0
+            };
+            desert.first_strike = visible && desert.group_a.layer == route.ruins.layer && shot_hit(@desert.group_a, scene, player);
             transition {
-                _ -> false
+                _ -> desert.first_strike
             }
         },
         desert.medusa -> {
             pose(@mutable desert.group_a, scene, dt);
+            desert.first_strike = desert.group_a.layer == route.ruins.layer && shot_hit(@desert.group_a, scene, player);
             transition {
-                _ -> false
+                _ -> desert.first_strike
             }
         },
         desert.group_a.root.index != 0 || desert.group_b.root.index != 0 -> {
             desert.elapsed = desert.elapsed + dt;
             let elapsed: f32 = desert.elapsed;
-            let first: bool = advance(@mutable desert.group_a, scene, route, player, elapsed, dt);
-            let tigress: bool = advance(@mutable desert.group_b, scene, route, player, elapsed, dt);
-            transition first || tigress {
+            let leader: Strike = advance(@mutable desert.group_a, scene, route, player, elapsed, dt);
+            let tigress: Strike = advance(@mutable desert.group_b, scene, route, player, elapsed, dt);
+            transition leader.engaged || tigress.engaged {
                 true -> {
-                    desert.attacking_tigress = tigress;
-                    desert.first_strike = match tigress {
-                        true -> punched(@desert.group_b, player),
-                        false -> punched(@desert.group_a, player)
+                    desert.attacking_tigress = tigress.engaged;
+                    desert.first_strike = match tigress.engaged {
+                        true -> tigress.first,
+                        false -> leader.first
                     };
                     transition {
                         _ -> true
@@ -871,8 +902,11 @@ public machine select(
         desert.cavern -> |combat|::select_golems(formation, desert.group_a.leader, desert.group_a.ally, desert.first_strike, false, false),
         desert.anubis -> |combat|::select_anubis(formation, desert.group_a.leader, desert.group_a.ally, desert.first_strike),
         desert.mummy -> |combat|::select_mummies(formation, desert.group_a.leader, desert.group_a.ally, desert.first_strike),
-        desert.rhinoman -> |combat|::select_rhinoman(formation, desert.group_a.leader, desert.group_a.ally, desert.group_a.second_ally),
-        desert.agnes -> |combat|::select_agnes(formation, desert.group_a.leader, desert.group_a.ally, false),
+        desert.rhinoman -> {
+            |combat|::select_rhinoman(formation, desert.group_a.leader, desert.group_a.ally, desert.group_a.second_ally);
+            formation.first_strike = desert.first_strike;
+        },
+        desert.agnes -> |combat|::select_agnes(formation, desert.group_a.leader, desert.group_a.ally, desert.first_strike),
         desert.graveyard_enemy == |combat|::ZOMBIE_ELRIC ->
             |combat|::select_elric(formation, desert.elric.leader, desert.elric.ally, desert.elric.second_ally, desert.first_strike),
         desert.graveyard_enemy == |combat|::REANIMATED_PIGS ->
@@ -889,7 +923,10 @@ public machine select(
         desert.barbarians -> |combat|::select_barbarians(formation, desert.group_a.leader, desert.group_a.ally, desert.first_strike),
         desert.thugs -> |combat|::select_thugs(formation, desert.group_a.leader, desert.group_a.ally, desert.first_strike),
         desert.tiki_golems -> |combat|::select_tiki(formation, desert.group_a.leader, desert.group_a.ally, desert.first_strike),
-        desert.krampus -> |combat|::select_krampus(formation, desert.group_a.leader, desert.group_a.ally, desert.group_a.second_ally),
+        desert.krampus -> {
+            |combat|::select_krampus(formation, desert.group_a.leader, desert.group_a.ally, desert.group_a.second_ally);
+            formation.first_strike = desert.first_strike;
+        },
         desert.necromancers ->
             |combat|::select_necromancers(formation, desert.group_a.leader, desert.group_a.ally, desert.group_a.second_ally, desert.first_strike),
         desert.shaman -> |combat|::select_shamans(formation, desert.group_a.leader, desert.group_a.ally, desert.first_strike),
