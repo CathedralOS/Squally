@@ -1,0 +1,104 @@
+use {squally_engine}/src/audio/InverseMdct.omg as mdct;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/math/math.omg;
+machine expect(
+    ok: bool
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> {
+            crash Trap;
+        }
+    }
+}
+public machine check()
+    terminates?
+    crashes? Trap
+{
+    mutable plan: |mdct|::Plan;
+    mutable work: |mdct|::Work;
+    mutable bins: [f32; 4096];
+    expect(!|mdct|::initialize(@mutable plan, 96));
+    expect(|mdct|::initialize(@mutable plan, 64));
+    bins[0] = 0.75;
+    bins[3] = -0.5;
+    bins[14] = 0.125;
+    bins[31] = -0.25;
+    expect(|mdct|::inverse(@plan, @mutable work, @bins[..]));
+    compare(@work, 0);
+    bins[3] = 0.0;
+    bins[14] = 0.0;
+    bins[31] = 0.0;
+    mutable channel: |mdct|::Channel;
+    mutable long: |mdct|::Plan;
+    expect(|mdct|::initialize(@mutable long, 256));
+    expect(|mdct|::inverse(@plan, @mutable work, @bins[..]));
+    expect(|mdct|::overlap(@mutable channel, @work, @plan, 0, 64));
+    expect(|mdct|::inverse(@long, @mutable work, @bins[..]));
+    expect(|mdct|::overlap(@mutable channel, @work, @plan, 64, 256));
+    check_transition(@channel, 64, 256, 0);
+    expect(|mdct|::inverse(@plan, @mutable work, @bins[..]));
+    expect(|mdct|::overlap(@mutable channel, @work, @plan, 256, 64));
+    check_transition(@channel, 256, 64, 0);
+    expect(|mdct|::overlap(@mutable channel, @work, @plan, 64, 64));
+    check_transition(@channel, 64, 64, 0);
+}
+machine compare(
+    work: @|mdct|::Work,
+    index: u64
+)
+    terminates?
+    crashes? Trap
+{
+    transition index < 32 {
+        true -> {
+            let phase: f64 = 3.141592653589793f64 * (|floats|::F64::from_u64(index) + 0.5) / 32.0;
+            let reference: f64 = 0.75 * |math|::cos(phase * 0.5) - 0.5 * |math|::cos(phase * 3.5) + 0.125 * |math|::cos(phase * 14.5) - 0.25 * |math|::cos(phase * 31.5);
+            let error: f64 = |floats|::F64::from_f32(work.cosine_output[index]) - reference;
+            expect(error > - 0.000002 && error < 0.000002);
+            transition {
+                _ -> compare(work, index + 1)
+            }
+        },
+        false -> {}
+    }
+}
+// Independent time-domain reference for a single nonzero frequency bin.
+machine check_transition(
+    channel: @|mdct|::Channel,
+    previous: u64,
+    size: u64,
+    index: u64
+)
+    terminates?
+    crashes? Trap
+{
+    transition previous <= 256 && size <= 256 && index < (previous + size) / 4 && index < 128 {
+        true -> {
+            let old: f64 = |floats|::F64::from_u64(previous);
+            let current: f64 = |floats|::F64::from_u64(size);
+            let time: f64 = |floats|::F64::from_u64(index) + 0.5;
+            let first: f64 = 0.75 * |math|::cos(3.141592653589793f64 * (0.75 + time / old));
+            let second: f64 = 0.75 * |math|::cos(3.141592653589793f64 * (0.5 + (time - old * 0.25) / current));
+            let relative: f64 = (time - old * 0.25) / 32.0 + 0.5;
+            let slope: f64 = |math|::sin(1.5707963267948966f64 * relative);
+            let phase: f64 = 1.5707963267948966f64 * slope * slope;
+            let reference: f64 = match relative <= 0.0 {
+                true -> first,
+                false ->
+                    match relative >= 1.0 {
+                        true -> second,
+                        false -> first * |math|::cos(phase) + second * |math|::sin(phase)
+                    }
+            };
+            let error: f64 = |floats|::F64::from_f32(channel.samples[index]) - reference;
+            expect(error > - 0.000002 && error < 0.000002);
+            transition {
+                _ -> check_transition(channel, previous, size, index + 1)
+            }
+        },
+        false -> {}
+    }
+}

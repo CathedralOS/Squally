@@ -1,0 +1,329 @@
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/math/math.omg;
+
+const PI: f64 = 3.14159265358979323846;
+public data Plan {
+    size: u64;
+    reversed: [u64; 2048];
+    cosine: [f32; 2048];
+    sine: [f32; 2048];
+    root_cos: [f32; 1024];
+    root_sin: [f32; 1024];
+    window: [f32; 4096];
+}
+public data Channel {
+    tail: [f32; 4096];
+    samples: [f32; 4096];
+}
+public data Work {
+    real: [f32; 2048];
+    imaginary: [f32; 2048];
+    cosine_output: [f32; 4096];
+}
+
+public machine initialize(
+    plan: @mutable Plan,
+    size: u64
+) -> bool
+    terminates?
+{
+    transition {
+        size >= 64 && size <= 8192 && (size & (size - 1)) == 0 -> {
+            plan.size = size;
+            let radians: f64 = PI / |floats|::F64::from_u64(size);
+            transition {
+                _ -> coefficients(plan, radians, 0)
+            }
+        },
+        _ -> false
+    }
+    machine coefficients(
+        plan: @mutable Plan,
+        radians: f64,
+        index: u64
+    ) -> bool
+        terminates?
+    {
+        transition {
+            index == plan.size / 2 -> true,
+            index < plan.window.length -> {
+                let position: f64 = |floats|::F64::from_u64(index);
+                let slope: f64 = |math|::sin((position + 0.5) * radians);
+                plan.window[index] = |floats|::F32::from_f64(|math|::sin(PI * 0.5 * slope * slope));
+                match index < plan.size / 4 && index < 2048 {
+                    true -> {
+                        let phase: f64 = (position + 0.125) * 2.0 * radians;
+                        plan.cosine[index] = |floats|::F32::from_f64(|math|::cos(phase));
+                        plan.sine[index] = |floats|::F32::from_f64(|math|::sin(phase));
+                        plan.reversed[index] = reverse(index, plan.size / 4, 0);
+                    },
+                    false -> {}
+                };
+                match index < plan.size / 8 && index < 1024 {
+                    true -> {
+                        let phase: f64 = position * 8.0 * radians;
+                        plan.root_cos[index] = |floats|::F32::from_f64(|math|::cos(phase));
+                        plan.root_sin[index] = |floats|::F32::from_f64(|math|::sin(phase));
+                    },
+                    false -> {}
+                };
+                transition {
+                    _ -> coefficients(plan, radians, index + 1)
+                }
+            },
+            _ -> false
+        }
+    }
+    machine reverse(
+        index: u64,
+        count: u64,
+        result: u64
+    ) -> u64
+        terminates?
+    {
+        transition {
+            count > 1 && result < 2048 -> reverse(index / 2, count / 2, result * 2 + index % 2),
+            _ -> result
+        }
+    }
+}
+
+// Pair even bins with reversed odd bins. Two rotations around a positive-sign
+// FFT of size block/4 give the unnormalized DCT-IV used by the inverse MDCT.
+public machine inverse(
+    plan: @Plan,
+    work: @mutable Work,
+    bins: @[f32]
+) -> bool
+    terminates?
+{
+    let count: u64 = plan.size / 4;
+    transition {
+        count >= 16 && count <= 2048 && bins.length >= count * 2 ->
+            rotate(plan, work, bins, count, 0) && stages(plan, work, count, 1) && unpack(plan, work, count, 0),
+        _ -> false
+    }
+}
+machine rotate(
+    plan: @Plan,
+    work: @mutable Work,
+    bins: @[f32],
+    count: u64,
+    index: u64
+) -> bool
+    terminates?
+{
+    transition {
+        index == count -> true,
+        index < count && count - index > 0 && count <= 2048 && bins.length >= count * 2 -> {
+            let dest: u64 = plan.reversed[index];
+            let reverse: u64 = 2 * (count - index - 1) + 1;
+            transition {
+                2 * index < bins.length && reverse < bins.length -> {
+                    let even: f32 = bins[2 * index];
+                    let odd: f32 = bins[reverse];
+                    transition {
+                        dest < 2048 -> {
+                            work.real[dest] = even * plan.cosine[index] + odd * plan.sine[index];
+                            work.imaginary[dest] = even * plan.sine[index] - odd * plan.cosine[index];
+                            transition {
+                                _ -> rotate(plan, work, bins, count, index + 1)
+                            }
+                        },
+                        _ -> false
+                    }
+                },
+                _ -> false
+            }
+        },
+        _ -> false
+    }
+}
+machine stages(
+    plan: @Plan,
+    work: @mutable Work,
+    count: u64,
+    half: u64
+) -> bool
+    terminates?
+{
+    transition {
+        half == count -> true,
+        half > 0 && half <= 1024 && butterflies(plan, work, count, half, count / half / 2, 0, 0) -> stages(plan, work, count, half * 2),
+        _ -> false
+    }
+}
+machine butterflies(
+    plan: @Plan,
+    work: @mutable Work,
+    count: u64,
+    half: u64,
+    stride: u64,
+    first: u64,
+    root: u64
+) -> bool
+    terminates?
+{
+    transition {
+        first >= count -> true,
+        first < 2048 && half <= 1024 && first + half < 2048 && root < 1024 && stride <= 1024 -> {
+            let second: u64 = first + half;
+            let real: f32 = work.real[second] * plan.root_cos[root] - work.imaginary[second] * plan.root_sin[root];
+            let imaginary: f32 = work.real[second] * plan.root_sin[root] + work.imaginary[second] * plan.root_cos[root];
+            work.real[second] = work.real[first] - real;
+            work.imaginary[second] = work.imaginary[first] - imaginary;
+            work.real[first] = work.real[first] + real;
+            work.imaginary[first] = work.imaginary[first] + imaginary;
+            transition {
+                root + stride == count / 2 -> butterflies(plan, work, count, half, stride, second + 1, 0),
+                _ -> butterflies(plan, work, count, half, stride, first + 1, root + stride)
+            }
+        },
+        _ -> false
+    }
+}
+machine unpack(
+    plan: @Plan,
+    work: @mutable Work,
+    count: u64,
+    index: u64
+) -> bool
+    terminates?
+{
+    transition {
+        index == count -> true,
+        index < count && count - index > 0 && count <= 2048 -> {
+            work.cosine_output[2 * index] = work.real[index] * plan.cosine[index] - work.imaginary[index] * plan.sine[index];
+            work.cosine_output[2 * (count - index - 1) + 1] = work.real[index] * plan.sine[index] + work.imaginary[index] * plan.cosine[index];
+            transition {
+                _ -> unpack(plan, work, count, index + 1)
+            }
+        },
+        _ -> false
+    }
+}
+
+// Align the previous three-quarter point with the current quarter point.
+// A long-to-short transition has a prefix from the old block alone.
+// A short-to-long transition has a suffix from the new block alone.
+public machine overlap(
+    channel: @mutable Channel,
+    work: @Work,
+    window: @Plan,
+    previous: u64,
+    size: u64
+) -> bool
+    terminates?
+{
+    transition {
+        size >= 64 && size <= 8192 && previous <= 8192 && (previous == 0 || window.size == match size < previous { true -> size, false -> previous }) -> {
+            let prefix: u64 = match previous > size {
+                true -> (previous - size) / 4,
+                false -> 0
+            };
+            let skip: u64 = match size > previous {
+                true -> (size - previous) / 4,
+                false -> 0
+            };
+            transition {
+                previous == 0 || mix(channel, work, window, size / 4, prefix, skip, (previous + size) / 4, 0) -> save(channel, work, size / 4, 0),
+                _ -> false
+            }
+        },
+        _ -> false
+    }
+}
+
+// The inverse MDCT is a quarter-block shift and reflection of the DCT-IV.
+machine mix(
+    channel: @mutable Channel,
+    work: @Work,
+    window: @Plan,
+    quarter: u64,
+    prefix: u64,
+    skip: u64,
+    frames: u64,
+    index: u64
+) -> bool
+    terminates?
+{
+    transition {
+        index == frames -> true,
+        index >= 4096 -> false,
+        index < prefix -> {
+            channel.samples[index] = channel.tail[index];
+            transition {
+                _ -> mix(channel, work, window, quarter, prefix, skip, frames, index + 1)
+            }
+        },
+        quarter <= 2048 && skip <= 2048 -> {
+            let offset: u64 = index - prefix;
+            let source: u64 = offset + skip;
+            transition {
+                source < quarter && quarter + source < 4096 -> {
+                    let sample: f32 = work.cosine_output[quarter + source];
+                    transition {
+                        blend(channel, window, index, offset, sample) -> mix(channel, work, window, quarter, prefix, skip, frames, index + 1),
+                        _ -> false
+                    }
+                },
+                source >= quarter && source < 2 * quarter && source < 3 * quarter && 3 * quarter - source > 0 && 3 * quarter - source <= 4096 -> {
+                    let sample: f32 = 0.0 - work.cosine_output[3 * quarter - source - 1];
+                    transition {
+                        blend(channel, window, index, offset, sample) -> mix(channel, work, window, quarter, prefix, skip, frames, index + 1),
+                        _ -> false
+                    }
+                },
+                _ -> false
+            }
+        },
+        _ -> false
+    }
+}
+machine blend(
+    channel: @mutable Channel,
+    window: @Plan,
+    index: u64,
+    offset: u64,
+    sample: f32
+) -> bool {
+    let width: u64 = window.size / 2;
+    transition {
+        index >= 4096 -> false,
+        offset >= width -> {
+            channel.samples[index] = sample;
+            transition {
+                _ -> true
+            }
+        },
+        offset < 4096 && width <= 4096 && width - offset > 0 && width - offset <= 4096 -> {
+            channel.samples[index] = channel.tail[index] * window.window[width - offset - 1] + sample * window.window[offset];
+            transition {
+                _ -> true
+            }
+        },
+        _ -> false
+    }
+}
+machine save(
+    channel: @mutable Channel,
+    work: @Work,
+    quarter: u64,
+    index: u64
+) -> bool
+    terminates?
+{
+    transition {
+        quarter > 2048 -> false,
+        index == quarter -> true,
+        index < quarter && quarter - index > 0 -> {
+            let value: f32 = 0.0 - work.cosine_output[index];
+            channel.tail[quarter - index - 1] = value;
+            channel.tail[quarter + index] = value;
+            transition {
+                _ -> save(channel, work, quarter, index + 1)
+            }
+        },
+        _ -> false
+    }
+}
