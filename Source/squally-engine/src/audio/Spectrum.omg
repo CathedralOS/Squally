@@ -1,0 +1,253 @@
+use src/audio/Residue.omg as residue_config;
+use src/audio/Setup.omg as config;
+use src/audio/BitReader.omg as bits;
+use src/audio/FloorCurve.omg as curves;
+use src/audio/ResidueDecode.omg as residue;
+
+public data Spectrum {
+    channels: [|residue|::Channel; 2];
+    floors: [|curves|::Curve; 2];
+    needed: [bool; 2];
+    bundle: |residue|::Bundle;
+}
+
+// The packet slice must end at the actual payload, excluding any scratch capacity.
+public machine decode(
+    spectrum: @mutable Spectrum,
+    setup: @|config|::Setup,
+    block: @|config|::Block,
+    gains: @|curves|::Gains,
+    reader: @mutable |bits|::Reader,
+    packet: @[u8]
+) -> bool
+    terminates?
+{
+    let bins: u64 = block.size / 2;
+    let index: u64 = block.mapping;
+    transition {
+        setup.channels > 0 && setup.channels <= 2 && bins <= 4096 && index < setup.mapping_count && index < setup.mappings.length -> {
+            let mapping: @|config|::Mapping = @setup.mappings[index];
+            transition {
+                _ ->
+                    prepare(spectrum, setup, block, reader, packet, bins, 0) && propagate(spectrum, mapping, 0) && submaps(
+                        spectrum,
+                        setup,
+                        mapping,
+                        reader,
+                        packet,
+                        bins,
+                        0
+                    ) && uncouple(spectrum, mapping, bins, mapping.steps) && apply(spectrum, setup, gains, bins, 0)
+            }
+        },
+        _ -> false
+    }
+}
+machine prepare(
+    spectrum: @mutable Spectrum,
+    setup: @|config|::Setup,
+    block: @|config|::Block,
+    reader: @mutable |bits|::Reader,
+    packet: @[u8],
+    bins: u64,
+    channel: u64
+) -> bool
+    terminates?
+{
+    transition {
+        channel == setup.channels -> true,
+        channel < 2 && bins <= 4096 && |curves|::read_channel(@mutable spectrum.floors[channel], setup, block, channel, reader, packet) -> {
+            spectrum.needed[channel] = spectrum.floors[channel].present;
+            clear(@mutable spectrum.channels[channel], bins, 0);
+            transition {
+                _ -> prepare(spectrum, setup, block, reader, packet, bins, channel + 1)
+            }
+        },
+        _ -> false
+    }
+    machine clear(
+        values: @mutable |residue|::Channel,
+        bins: u64,
+        index: u64
+    )
+        terminates?
+    {
+        transition index < bins && index < values.bins.length {
+            true -> {
+                values.bins[index] = 0.0;
+                transition {
+                    _ -> clear(values, bins, index + 1)
+                }
+            },
+            false -> {}
+        }
+    }
+}
+
+// Coupled channels share residue even when only one has an active floor.
+machine propagate(
+    spectrum: @mutable Spectrum,
+    mapping: @|config|::Mapping,
+    step: u64
+) -> bool
+    terminates?
+{
+    transition {
+        step == mapping.steps -> true,
+        step < mapping.magnitude.length -> {
+            let magnitude: u64 = mapping.magnitude[step] as u64;
+            let angle: u64 = mapping.angle[step] as u64;
+            transition {
+                magnitude < 2 && angle < 2 && magnitude != angle -> {
+                    let needed: bool = spectrum.needed[magnitude] || spectrum.needed[angle];
+                    spectrum.needed[magnitude] = needed;
+                    spectrum.needed[angle] = needed;
+                    transition {
+                        _ -> propagate(spectrum, mapping, step + 1)
+                    }
+                },
+                _ -> false
+            }
+        },
+        _ -> false
+    }
+}
+machine submaps(
+    spectrum: @mutable Spectrum,
+    setup: @|config|::Setup,
+    mapping: @|config|::Mapping,
+    reader: @mutable |bits|::Reader,
+    packet: @[u8],
+    bins: u64,
+    route: u64
+) -> bool
+    terminates?
+{
+    transition {
+        route == mapping.submaps -> true,
+        route < mapping.residue.length -> {
+            let index: u64 = mapping.residue[route] as u64;
+            transition {
+                index < setup.residue_count && index < setup.residues.length -> {
+                    let settings: @|residue_config|::Residue = @setup.residues[index];
+                    let left: bool = (mapping.mux[0] as u64) == route;
+                    let right: bool = setup.channels == 2 && (mapping.mux[1] as u64) == route;
+                    let all: bool = settings.kind == 2 && ((left && spectrum.needed[0]) || (right && spectrum.needed[1]));
+                    let first: bool = left && (all || spectrum.needed[0]);
+                    let second: bool = right && (all || spectrum.needed[1]);
+                    spectrum.bundle.channels[0] = match first {
+                        true -> 0,
+                        false -> 1
+                    };
+                    spectrum.bundle.channels[1] = 1;
+                    spectrum.bundle.count = match first && second {
+                        true -> 2,
+                        false ->
+                            match first || second {
+                                true -> 1,
+                                false -> 0
+                            }
+                    };
+                    transition {
+                        |residue|::decode(@mutable spectrum.bundle, @mutable spectrum.channels, bins, settings, @setup.tables, reader, packet) ->
+                            submaps(spectrum, setup, mapping, reader, packet, bins, route + 1),
+                        _ -> false
+                    }
+                },
+                _ -> false
+            }
+        },
+        _ -> false
+    }
+}
+
+machine uncouple(
+    spectrum: @mutable Spectrum,
+    mapping: @|config|::Mapping,
+    bins: u64,
+    steps: u64
+) -> bool
+    terminates?
+{
+    transition {
+        steps == 0 -> true,
+        steps <= mapping.magnitude.length -> {
+            let magnitude: u64 = mapping.magnitude[steps - 1] as u64;
+            let angle: u64 = mapping.angle[steps - 1] as u64;
+            transition {
+                magnitude < 2 && angle < 2 && bins <= 4096 -> {
+                    inverse(spectrum, magnitude, angle, bins, 0);
+                    transition {
+                        _ -> uncouple(spectrum, mapping, bins, steps - 1)
+                    }
+                },
+                _ -> false
+            }
+        },
+        _ -> false
+    }
+}
+machine inverse(
+    spectrum: @mutable Spectrum,
+    magnitude: u64,
+    angle: u64,
+    bins: u64,
+    index: u64
+)
+    terminates?
+{
+    transition index < bins && index < 4096 && magnitude < 2 && angle < 2 {
+        true -> {
+            let center: f32 = spectrum.channels[magnitude].bins[index];
+            let difference: f32 = spectrum.channels[angle].bins[index];
+            let other: f32 = match (center > 0.0) == (difference > 0.0) {
+                true -> center - difference,
+                false -> center + difference
+            };
+            match difference > 0.0 {
+                true -> {
+                    spectrum.channels[angle].bins[index] = other;
+                },
+                false -> {
+                    spectrum.channels[magnitude].bins[index] = other;
+                    spectrum.channels[angle].bins[index] = center;
+                }
+            };
+            transition {
+                _ -> inverse(spectrum, magnitude, angle, bins, index + 1)
+            }
+        },
+        false -> {}
+    }
+}
+machine apply(
+    spectrum: @mutable Spectrum,
+    setup: @|config|::Setup,
+    gains: @|curves|::Gains,
+    bins: u64,
+    channel: u64
+) -> bool
+    terminates?
+{
+    transition {
+        channel == setup.channels -> true,
+        channel < 2 && bins <= 4096 && render(@spectrum.floors[channel], setup, gains, @mutable spectrum.channels[channel], bins) ->
+            apply(spectrum, setup, gains, bins, channel + 1),
+        _ -> false
+    }
+}
+
+machine render(
+    curve: @|curves|::Curve,
+    setup: @|config|::Setup,
+    gains: @|curves|::Gains,
+    channel: @mutable |residue|::Channel,
+    bins: u64
+) -> bool
+    terminates?
+{
+    transition {
+        bins <= channel.bins.length -> |curves|::apply(curve, setup, gains, @mutable channel.bins[0..bins]),
+        _ -> false
+    }
+}
