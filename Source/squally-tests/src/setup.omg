@@ -1,0 +1,230 @@
+use {squally_engine}/src/audio/Setup.omg as config;
+use {squally_engine}/src/audio/Vorbis.omg as vorbis;
+use {squally_engine}/src/audio/BitReader.omg as bits;
+
+machine expect(
+    ok: bool
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> {
+            crash Trap;
+        }
+    }
+}
+
+data Packet {
+    bytes: [u8; 128];
+    position: u64;
+}
+machine write(
+    packet: @mutable Packet,
+    value: u64,
+    width: u64
+)
+    terminates?
+    crashes? Trap
+{
+    let position: u64 = packet.position;
+    let offset: u64 = position / 8;
+    transition {
+        width == 0 -> {},
+        offset < packet.bytes.length && position < 1024 -> {
+            let bit: u64 = (value % 2) << (position % 8);
+            packet.bytes[offset] = packet.bytes[offset] | (bit as u8);
+            packet.position = position + 1;
+            transition {
+                _ -> write(packet, value / 2, width - 1)
+            }
+        },
+        _ -> {
+            crash Trap;
+        }
+    }
+}
+
+machine signature(
+    packet: @mutable Packet,
+    text: @[u8],
+    index: u64
+)
+    terminates?
+    crashes? Trap
+{
+    transition index < text.length {
+        true -> {
+            write(packet, text[index] as u64, 8);
+            transition {
+                _ -> signature(packet, text, index + 1)
+            }
+        },
+        false -> {}
+    }
+}
+machine header(
+    packet: @mutable Packet
+)
+    terminates?
+    crashes? Trap
+{
+    write(packet, 5, 8);
+    signature(packet, "vorbis", 0);
+    // One scalar book with two one-bit entries.
+    write(packet, 0, 8);
+    write(packet, 0x564342, 24);
+    write(packet, 1, 16);
+    write(packet, 2, 24);
+    write(packet, 0, 2);
+    write(packet, 0, 5);
+    write(packet, 0, 5);
+    write(packet, 0, 4);
+    write(packet, 0, 22);
+}
+
+machine floor(
+    packet: @mutable Packet,
+    second: u64
+)
+    terminates?
+    crashes? Trap
+{
+    write(packet, 0, 6);
+    write(packet, 1, 16);
+    // One partition, class zero, two positions, no subclass book.
+    write(packet, 1, 5);
+    write(packet, 0, 4);
+    write(packet, 1, 3);
+    write(packet, 0, 2);
+    write(packet, 0, 8);
+    write(packet, 0, 2);
+    write(packet, 5, 4);
+    write(packet, 12, 5);
+    write(packet, second, 5);
+}
+machine residue(
+    packet: @mutable Packet,
+    book: u64
+)
+    terminates?
+    crashes? Trap
+{
+    write(packet, 0, 6);
+    write(packet, 2, 16);
+    write(packet, 0, 24);
+    write(packet, 256, 24);
+    write(packet, 15, 24);
+    write(packet, 0, 6);
+    write(packet, book, 8);
+    write(packet, 0, 4);
+}
+machine mapping(
+    packet: @mutable Packet,
+    angle: u64
+)
+    terminates?
+    crashes? Trap
+{
+    write(packet, 0, 6);
+    write(packet, 0, 16);
+    write(packet, 0, 1);
+    // One stereo coupling step.
+    write(packet, 1, 1);
+    write(packet, 0, 8);
+    write(packet, 0, 1);
+    write(packet, angle, 1);
+    write(packet, 0, 2);
+    write(packet, 0, 24);
+}
+machine modes(
+    packet: @mutable Packet,
+    route: u64,
+    framing: u64
+)
+    terminates?
+    crashes? Trap
+{
+    write(packet, 1, 6);
+    write(packet, 0, 41);
+    write(packet, 1, 1);
+    write(packet, 0, 32);
+    write(packet, route, 8);
+    write(packet, framing, 1);
+}
+
+data Fixture {
+    second_position: u64;
+    classbook: u64;
+    angle: u64;
+    route: u64;
+    framing: u64;
+}
+
+machine parse(
+    setup: @mutable |config|::Setup,
+    stream: @mutable |vorbis|::Stream,
+    fixture: @Fixture
+) -> bool
+    terminates?
+    crashes? Trap
+{
+    mutable packet: Packet;
+    header(@mutable packet);
+    floor(@mutable packet, fixture.second_position);
+    residue(@mutable packet, fixture.classbook);
+    mapping(@mutable packet, fixture.angle);
+    modes(@mutable packet, fixture.route, fixture.framing);
+    stream.container.length = packet.position / 8 + match packet.position % 8 == 0 {
+        true -> 0,
+        false -> 1
+    };
+    transition {
+        _ -> |config|::read(setup, stream, @packet.bytes[..])
+    }
+}
+
+public machine check()
+    terminates?
+    crashes? Trap
+{
+    mutable setup: |config|::Setup;
+    mutable stream: |vorbis|::Stream;
+    stream.channels = 2;
+    stream.small_block = 256;
+    stream.large_block = 2048;
+    mutable fixture: Fixture;
+    fixture.second_position = 7;
+    fixture.angle = 1;
+    fixture.framing = 1;
+    expect(parse(@mutable setup, @mutable stream, @fixture));
+    expect(setup.floors[0].count == 4 && setup.floors[0].lower[3] == 0 && setup.floors[0].upper[3] == 2);
+    expect(setup.residues[0].kind == 2 && setup.residues[0].partition_size == 16);
+    expect(setup.mappings[0].steps == 1 && setup.mappings[0].angle[0] == 1);
+    expect(setup.mode_count == 2);
+    mutable block: |config|::Block;
+    mutable reader: |bits|::Reader;
+    let long: [u8; 1] = [6];
+    let short: [u8; 1] = [0];
+    stream.container.length = 1;
+    expect(|config|::begin_block(@setup, @stream, @long[..], @mutable reader, @mutable block));
+    expect(reader.position == 4 && block.size == 2048 && block.previous_large && !block.next_large);
+    expect(|config|::begin_block(@setup, @stream, @short[..], @mutable reader, @mutable block));
+    expect(reader.position == 2 && block.size == 256 && !block.previous_large && !block.next_large);
+    stream.container.length = 0;
+    expect(!|config|::begin_block(@setup, @stream, @short[..], @mutable reader, @mutable block));
+    fixture.second_position = 12;
+    expect(!parse(@mutable setup, @mutable stream, @fixture));
+    fixture.second_position = 7;
+    fixture.classbook = 1;
+    expect(!parse(@mutable setup, @mutable stream, @fixture));
+    fixture.classbook = 0;
+    fixture.angle = 0;
+    expect(!parse(@mutable setup, @mutable stream, @fixture));
+    fixture.angle = 1;
+    fixture.route = 1;
+    expect(!parse(@mutable setup, @mutable stream, @fixture));
+    fixture.route = 0;
+    fixture.framing = 0;
+    expect(!parse(@mutable setup, @mutable stream, @fixture));
+}

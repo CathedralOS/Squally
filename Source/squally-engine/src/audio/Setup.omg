@@ -1,0 +1,330 @@
+use src/audio/BitReader.omg as bits;
+use src/audio/Codebooks.omg as books;
+use src/audio/Vorbis.omg as vorbis;
+use src/audio/Floor1.omg as floors;
+use src/audio/Residue.omg as residues;
+
+public data Mapping {
+    submaps: u64;
+    steps: u64;
+    magnitude: [u8; 256];
+    angle: [u8; 256];
+    mux: [u8; 255];
+    floor: [u8; 16];
+    residue: [u8; 16];
+}
+public data Mode {
+    large: bool;
+    mapping: u64;
+}
+public data Setup {
+    tables: |books|::Tables;
+    channels: u64;
+    floor_count: u64;
+    floors: [|floors|::Floor; 64];
+    residue_count: u64;
+    residues: [|residues|::Residue; 64];
+    mapping_count: u64;
+    mappings: [Mapping; 64];
+    mode_count: u64;
+    modes: [Mode; 64];
+}
+
+public machine read(
+    setup: @mutable Setup,
+    stream: @|vorbis|::Stream,
+    packet: @[u8]
+) -> bool
+    terminates?
+{
+    mutable reader: |bits|::Reader;
+    let length: u64 = stream.container.length;
+    setup.channels = stream.channels as u64;
+    transition {
+        setup.channels > 0 && length <= packet.length && |vorbis|::read_codebooks(stream, packet, @mutable setup.tables, @mutable reader) ->
+            sections(setup, @mutable reader, @packet[0..length]),
+        _ -> false
+    }
+}
+
+machine sections(
+    setup: @mutable Setup,
+    reader: @mutable |bits|::Reader,
+    packet: @[u8]
+) -> bool
+    terminates?
+{
+    transition {
+        _ ->
+            read_floors(setup, reader, packet, 0) && read_residues(setup, reader, packet, 0) && read_mappings(setup, reader, packet, 0) && read_modes(
+                setup,
+                reader,
+                packet,
+                0
+            ) && |bits|::read(reader, packet, 1) == 1 && !reader.failed
+    }
+}
+
+// Squally's source recordings use floor type 1.
+machine read_floors(
+    setup: @mutable Setup,
+    reader: @mutable |bits|::Reader,
+    packet: @[u8],
+    index: u64
+) -> bool
+    terminates?
+{
+    match index == 0 {
+        true -> {
+            setup.floor_count = 1 + |bits|::read(reader, packet, 6) % 64;
+        },
+        false -> {}
+    };
+    transition {
+        reader.failed -> false,
+        index == setup.floor_count -> true,
+        index < setup.floors.length && |bits|::read(reader, packet, 16) == 1 && |floors|::read(@mutable setup.floors[index], reader, packet, setup.tables.count) ->
+            read_floors(setup, reader, packet, index + 1),
+        _ -> false
+    }
+}
+machine read_residues(
+    setup: @mutable Setup,
+    reader: @mutable |bits|::Reader,
+    packet: @[u8],
+    index: u64
+) -> bool
+    terminates?
+{
+    match index == 0 {
+        true -> {
+            setup.residue_count = 1 + |bits|::read(reader, packet, 6) % 64;
+        },
+        false -> {}
+    };
+    transition {
+        reader.failed -> false,
+        index == setup.residue_count -> true,
+        index < setup.residues.length && |residues|::read(@mutable setup.residues[index], reader, packet, @setup.tables) ->
+            read_residues(setup, reader, packet, index + 1),
+        _ -> false
+    }
+}
+machine read_mappings(
+    setup: @mutable Setup,
+    reader: @mutable |bits|::Reader,
+    packet: @[u8],
+    index: u64
+) -> bool
+    terminates?
+{
+    match index == 0 {
+        true -> {
+            setup.mapping_count = 1 + |bits|::read(reader, packet, 6) % 64;
+        },
+        false -> {}
+    };
+    transition {
+        reader.failed -> false,
+        index == setup.mapping_count -> true,
+        index < setup.mappings.length && |bits|::read(reader, packet, 16) == 0 && mapping(@mutable setup.mappings[index], reader, packet, setup.channels, setup.floor_count, setup.residue_count) ->
+            read_mappings(setup, reader, packet, index + 1),
+        _ -> false
+    }
+}
+machine read_modes(
+    setup: @mutable Setup,
+    reader: @mutable |bits|::Reader,
+    packet: @[u8],
+    index: u64
+) -> bool
+    terminates?
+{
+    match index == 0 {
+        true -> {
+            setup.mode_count = 1 + |bits|::read(reader, packet, 6) % 64;
+        },
+        false -> {}
+    };
+    transition {
+        reader.failed -> false,
+        index == setup.mode_count -> true,
+        index < setup.modes.length && mode(@mutable setup.modes[index], reader, packet, setup.mapping_count) -> read_modes(setup, reader, packet, index + 1),
+        _ -> false
+    }
+}
+machine mode(
+    mode: @mutable Mode,
+    reader: @mutable |bits|::Reader,
+    packet: @[u8],
+    mappings: u64
+) -> bool
+    terminates?
+{
+    mode.large = |bits|::read(reader, packet, 1) == 1;
+    // Vorbis I uses only window type zero and transform type zero.
+    let types: u64 = |bits|::read(reader, packet, 32);
+    mode.mapping = |bits|::read(reader, packet, 8);
+    transition {
+        _ -> types == 0 && mode.mapping < mappings && !reader.failed
+    }
+}
+
+machine mapping(
+    mapping: @mutable Mapping,
+    reader: @mutable |bits|::Reader,
+    packet: @[u8],
+    channels: u64,
+    floors: u64,
+    residues: u64
+) -> bool
+    terminates?
+{
+    mapping.submaps = match |bits|::read(reader, packet, 1) == 1 {
+        true -> 1 + |bits|::read(reader, packet, 4) % 16,
+        false -> 1
+    };
+    mapping.steps = match |bits|::read(reader, packet, 1) == 1 {
+        true -> 1 + |bits|::read(reader, packet, 8) % 256,
+        false -> 0
+    };
+    transition {
+        channels > 0 && coupling(mapping, reader, packet, channels, |bits|::ilog(channels - 1), 0) && |bits|::read(reader, packet, 2) == 0 && mux(mapping, reader, packet, channels, 0) ->
+            routes(mapping, reader, packet, floors, residues, 0),
+        _ -> false
+    }
+}
+machine coupling(
+    mapping: @mutable Mapping,
+    reader: @mutable |bits|::Reader,
+    packet: @[u8],
+    channels: u64,
+    width: u64,
+    index: u64
+) -> bool
+    terminates?
+{
+    transition {
+        reader.failed -> false,
+        index == mapping.steps -> true,
+        index < mapping.magnitude.length -> {
+            let magnitude: u64 = |bits|::read(reader, packet, width);
+            let angle: u64 = |bits|::read(reader, packet, width);
+            transition {
+                magnitude != angle && magnitude < channels && angle < channels && channels <= 255 -> {
+                    mapping.magnitude[index] = magnitude as u8;
+                    mapping.angle[index] = angle as u8;
+                    transition {
+                        _ -> coupling(mapping, reader, packet, channels, width, index + 1)
+                    }
+                },
+                _ -> false
+            }
+        },
+        _ -> false
+    }
+}
+machine mux(
+    mapping: @mutable Mapping,
+    reader: @mutable |bits|::Reader,
+    packet: @[u8],
+    channels: u64,
+    index: u64
+) -> bool
+    terminates?
+{
+    transition {
+        reader.failed -> false,
+        index == channels -> true,
+        index < mapping.mux.length -> {
+            let route: u64 = match mapping.submaps > 1 {
+                true -> |bits|::read(reader, packet, 4),
+                false -> 0
+            };
+            transition {
+                route < mapping.submaps && route < 16 -> {
+                    mapping.mux[index] = route as u8;
+                    transition {
+                        _ -> mux(mapping, reader, packet, channels, index + 1)
+                    }
+                },
+                _ -> false
+            }
+        },
+        _ -> false
+    }
+}
+machine routes(
+    mapping: @mutable Mapping,
+    reader: @mutable |bits|::Reader,
+    packet: @[u8],
+    floors: u64,
+    residues: u64,
+    index: u64
+) -> bool
+    terminates?
+{
+    transition {
+        reader.failed -> false,
+        index == mapping.submaps -> true,
+        index < mapping.floor.length -> {
+            _ = |bits|::read(reader, packet, 8);
+            let floor: u64 = |bits|::read(reader, packet, 8);
+            let residue: u64 = |bits|::read(reader, packet, 8);
+            transition {
+                floor < floors && residue < residues && floors <= 64 && residues <= 64 -> {
+                    mapping.floor[index] = floor as u8;
+                    mapping.residue[index] = residue as u8;
+                    transition {
+                        _ -> routes(mapping, reader, packet, floors, residues, index + 1)
+                    }
+                },
+                _ -> false
+            }
+        },
+        _ -> false
+    }
+}
+
+public data Block {
+    mapping: u64;
+    size: u64;
+    previous_large: bool;
+    next_large: bool;
+}
+public machine begin_block(
+    setup: @Setup,
+    stream: @|vorbis|::Stream,
+    packet: @[u8],
+    reader: @mutable |bits|::Reader,
+    block: @mutable Block
+) -> bool
+    terminates?
+{
+    reader.position = 0;
+    reader.failed = false;
+    let length: u64 = stream.container.length;
+    let count: u64 = setup.mode_count;
+    transition {
+        length <= packet.length && count > 0 && |bits|::read(reader, @packet[0..length], 1) == 0 -> {
+            let index: u64 = |bits|::read(reader, @packet[0..length], |bits|::ilog(count - 1));
+            transition {
+                index < count && index < setup.modes.length -> {
+                    let large: bool = setup.modes[index].large;
+                    block.mapping = setup.modes[index].mapping;
+                    block.size = match large {
+                        true -> stream.large_block,
+                        false -> stream.small_block
+                    };
+                    block.previous_large = large && |bits|::read(reader, @packet[0..length], 1) == 1;
+                    block.next_large = large && |bits|::read(reader, @packet[0..length], 1) == 1;
+                    transition {
+                        _ -> !reader.failed
+                    }
+                },
+                _ -> false
+            }
+        },
+        _ -> false
+    }
+}

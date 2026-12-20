@@ -1,0 +1,190 @@
+use src/audio/BitReader.omg as bits;
+
+public data Class {
+    dimensions: u64;
+    subclasses: u64;
+    master: u64;
+    // Zero means unused. Other values are one plus the scalar book index.
+    selectors: [u64; 8];
+}
+public data Floor {
+    partitions: u64;
+    partition_class: [u64; 31];
+    classes: [Class; 16];
+    multiplier: u64;
+    count: u64;
+    positions: [u64; 65];
+    lower: [u64; 65];
+    upper: [u64; 65];
+}
+
+public machine read(
+    floor: @mutable Floor,
+    reader: @mutable |bits|::Reader,
+    packet: @[u8],
+    books: u64
+) -> bool
+    terminates?
+{
+    floor.partitions = |bits|::read(reader, packet, 5);
+    let count: u64 = partitions(floor, reader, packet, 0, 0);
+    transition {
+        !reader.failed && classes(floor, reader, packet, books, 0, count) -> {
+            floor.multiplier = 1 + |bits|::read(reader, packet, 2) % 4;
+            let width: u64 = |bits|::read(reader, packet, 4) % 16;
+            floor.positions[0] = 0;
+            floor.positions[1] = 1 << width;
+            floor.count = 2;
+            transition {
+                _ -> positions(floor, reader, packet, width, 0, 0)
+            }
+        },
+        _ -> false
+    }
+}
+
+machine partitions(
+    floor: @mutable Floor,
+    reader: @mutable |bits|::Reader,
+    packet: @[u8],
+    index: u64,
+    count: u64
+) -> u64
+    terminates?
+{
+    transition {
+        index < floor.partitions && index < floor.partition_class.length -> {
+            let group: u64 = |bits|::read(reader, packet, 4) % 16;
+            floor.partition_class[index] = group;
+            let next: u64 = match group >= count {
+                true -> group + 1,
+                false -> count
+            };
+            transition {
+                _ -> partitions(floor, reader, packet, index + 1, next)
+            }
+        },
+        _ -> count
+    }
+}
+machine classes(
+    floor: @mutable Floor,
+    reader: @mutable |bits|::Reader,
+    packet: @[u8],
+    books: u64,
+    index: u64,
+    count: u64
+) -> bool
+    terminates?
+{
+    transition {
+        reader.failed -> false,
+        index == count -> true,
+        index < floor.classes.length -> {
+            floor.classes[index].dimensions = 1 + |bits|::read(reader, packet, 3) % 8;
+            let width: u64 = |bits|::read(reader, packet, 2) % 4;
+            floor.classes[index].subclasses = width;
+            let master: u64 = match width > 0 {
+                true -> |bits|::read(reader, packet, 8),
+                false -> 0
+            };
+            floor.classes[index].master = master;
+            transition {
+                master < books && selectors(@mutable floor.classes[index], reader, packet, books, 0, 1 << width) ->
+                    classes(floor, reader, packet, books, index + 1, count),
+                _ -> false
+            }
+        },
+        _ -> false
+    }
+}
+machine
+    selectors(group: @mutable Class, reader: @mutable |bits|::Reader, packet: @[u8], books: u64, index: u64, count: u64)
+    -> bool
+    terminates?
+{
+    transition {
+        index == count -> true,
+        index < group.selectors.length -> {
+            let selector: u64 = |bits|::read(reader, packet, 8);
+            group.selectors[index] = selector;
+            transition {
+                selector <= books -> selectors(group, reader, packet, books, index + 1, count),
+                _ -> false
+            }
+        },
+        _ -> false
+    }
+}
+
+machine positions(
+    floor: @mutable Floor,
+    reader: @mutable |bits|::Reader,
+    packet: @[u8],
+    width: u64,
+    partition: u64,
+    remaining: u64
+) -> bool
+    terminates?
+{
+    let index: u64 = floor.count;
+    transition {
+        reader.failed -> false,
+        remaining > 0 && index < floor.positions.length -> {
+            floor.positions[index] = |bits|::read(reader, packet, width);
+            floor.count = index + 1;
+            transition {
+                neighbors(floor, index, 0, 0, 1) -> positions(floor, reader, packet, width, partition, remaining - 1),
+                _ -> false
+            }
+        },
+        remaining > 0 -> false,
+        partition == floor.partitions -> true,
+        partition < floor.partition_class.length -> {
+            let group: u64 = floor.partition_class[partition];
+            transition {
+                group < floor.classes.length -> {
+                    let dimensions: u64 = floor.classes[group].dimensions;
+                    transition {
+                        _ -> positions(floor, reader, packet, width, partition + 1, dimensions)
+                    }
+                },
+                _ -> false
+            }
+        },
+        _ -> false
+    }
+}
+
+// A floor point is predicted from the closest earlier point on either side.
+machine neighbors(
+    floor: @mutable Floor,
+    index: u64,
+    prior: u64,
+    lower: u64,
+    upper: u64
+) -> bool
+    terminates?
+{
+    transition {
+        index >= floor.positions.length || lower >= floor.positions.length || upper >= floor.positions.length -> false,
+        prior == index -> {
+            floor.lower[index] = lower;
+            floor.upper[index] = upper;
+            transition {
+                _ -> true
+            }
+        },
+        prior < index -> {
+            let position: u64 = floor.positions[prior];
+            let target: u64 = floor.positions[index];
+            transition {
+                position == target -> false,
+                position < target && position > floor.positions[lower] -> neighbors(floor, index, prior + 1, prior, upper),
+                position > target && position < floor.positions[upper] -> neighbors(floor, index, prior + 1, lower, prior),
+                _ -> neighbors(floor, index, prior + 1, lower, upper)
+            }
+        },
+        _ -> false
+    }
+}
