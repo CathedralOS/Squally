@@ -1,0 +1,167 @@
+use {squally_engine}/src/audio/Ogg.omg as ogg;
+use {squally_engine}/src/audio/Vorbis.omg as vorbis;
+machine expect(
+    ok: bool
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> {
+            crash Trap;
+        }
+    }
+}
+
+// Independent checksums keep the parser and its fixtures from sharing a CRC implementation.
+machine stamp(
+    bytes: @mutable [u8],
+    value: @[u8],
+    index: u64
+)
+    terminates?
+{
+    transition index < bytes.length && index < value.length {
+        true -> {
+            bytes[index] = value[index];
+            transition {
+                _ -> stamp(bytes, value, index + 1)
+            }
+        },
+        false -> {}
+    }
+}
+machine word(
+    bytes: @mutable [u8],
+    value: u64
+)
+    requires bytes.length >= 4
+{
+    bytes[0] = (value % 256) as u8;
+    bytes[1] = ((value / 256) % 256) as u8;
+    bytes[2] = ((value / 65536) % 256) as u8;
+    bytes[3] = ((value / 16777216) % 256) as u8;
+}
+machine page_header(
+    bytes: @mutable [u8],
+    flags: u8,
+    granule: u64,
+    serial: u8,
+    sequence: u8,
+    checksum: u64,
+    segments: u8
+)
+    requires bytes.length >= 27
+    terminates?
+{
+    stamp(bytes, "OggS", 0);
+    bytes[5] = flags;
+    word(@mutable bytes[6..10], granule);
+    word(@mutable bytes[10..14], granule / 4294967296);
+    bytes[14] = serial;
+    bytes[18] = sequence;
+    word(@mutable bytes[22..26], checksum);
+    bytes[26] = segments;
+}
+
+public machine check()
+    terminates?
+    crashes? Trap
+{
+    mutable stream: |ogg|::Stream;
+    mutable packet: [u8; 256];
+    mutable page: [u8; 34];
+    page_header(@mutable page[..], 6, 200, 42, 0, 0xa45bab80, 2);
+    page[27] = 2;
+    page[28] = 3;
+    page[29] = 1;
+    page[30] = 2;
+    page[31] = 3;
+    page[32] = 4;
+    page[33] = 5;
+    expect(|ogg|::open(@mutable stream, @page[..]));
+    expect(|ogg|::next(@mutable stream, @page[..], @mutable packet[..]));
+    expect(stream.length == 2 && packet[0] == 1 && packet[1] == 2 && stream.granule == |ogg|::NO_GRANULE);
+    expect(|ogg|::next(@mutable stream, @page[..], @mutable packet[..]));
+    expect(stream.length == 3 && packet[0] == 3 && packet[2] == 5 && stream.granule == 200 && stream.done);
+    expect(!|ogg|::next(@mutable stream, @page[..], @mutable packet[..]));
+    expect(!|ogg|::open(@mutable stream, @page[0..33]));
+    expect(|ogg|::open(@mutable stream, @page[..]));
+    expect(!|ogg|::next(@mutable stream, @page[..], @mutable packet[0..1]));
+    expect(stream.failed && !|ogg|::next(@mutable stream, @page[..], @mutable packet[..]));
+    continued();
+    headers();
+    page[31] = 0;
+    expect(!|ogg|::open(@mutable stream, @page[..]));
+}
+
+// A 255-byte lace continues on the next page. A zero lace then ends an empty packet.
+machine continued()
+    terminates?
+    crashes? Trap
+{
+    mutable stream: |ogg|::Stream;
+    mutable packet: [u8; 256];
+    mutable pages: [u8; 313];
+    page_header(@mutable pages[0..283], 2, |ogg|::NO_GRANULE, 23, 0, 0x382b93c0, 1);
+    pages[27] = 255;
+    page_header(@mutable pages[283..313], 5, 4294967297, 23, 1, 0xd927d607, 2);
+    pages[310] = 1;
+    pages[312] = 42;
+    expect(|ogg|::open(@mutable stream, @pages[..]));
+    expect(|ogg|::next(@mutable stream, @pages[..], @mutable packet[..]));
+    expect(stream.length == 256 && packet[255] == 42 && stream.granule == |ogg|::NO_GRANULE);
+    expect(|ogg|::next(@mutable stream, @pages[..], @mutable packet[..]));
+    expect(stream.done && stream.length == 0 && stream.granule == 4294967297);
+    // Valid checksum, missing continuation flag.
+    page_header(@mutable pages[283..313], 4, 4294967297, 23, 1, 0x14ab82b2, 2);
+    expect(|ogg|::open(@mutable stream, @pages[..]));
+    expect(!|ogg|::next(@mutable stream, @pages[..], @mutable packet[..]));
+}
+
+// Minimal synthetic framing through the first codebook sync word.
+machine headers()
+    terminates?
+    crashes? Trap
+{
+    mutable stream: |vorbis|::Stream;
+    mutable packet: [u8; 64];
+    mutable pages: [u8; 143];
+    page_header(@mutable pages[0..58], 2, 0, 123, 0, 0x419cee58, 1);
+    pages[27] = 30;
+    pages[28] = 1;
+    stamp(@mutable pages[29..35], "vorbis", 0);
+    pages[39] = 2;
+    word(@mutable pages[40..44], 44100);
+    pages[56] = 0xb8;
+    pages[57] = 1;
+
+    page_header(@mutable pages[58..114], 0, 0, 123, 1, 0x723559d5, 2);
+    pages[85] = 16;
+    pages[86] = 11;
+    pages[87] = 3;
+    stamp(@mutable pages[88..94], "vorbis", 0);
+    pages[102] = 1;
+    pages[103] = 5;
+    stamp(@mutable pages[104..110], "vorbis", 0);
+    stamp(@mutable pages[111..114], "BCV", 0);
+
+    page_header(@mutable pages[114..143], 4, 132, 123, 2, 0xdacd3fa4, 1);
+    pages[141] = 1;
+
+    expect(|vorbis|::open(@mutable stream, @pages[..], @mutable packet[..]));
+    expect(stream.channels == 2 && stream.sample_rate == 44100 && stream.small_block == 256 && stream.large_block == 2048);
+    expect(stream.container.length == 11 && @packet[8..11] == "BCV");
+    expect(|vorbis|::audio_packet(@mutable stream, @pages[..], @mutable packet[..]));
+    expect(stream.container.done && stream.container.granule == 132);
+
+    // Missing identification framing bit, then a vendor string longer than its packet.
+    pages[57] = 0;
+    word(@mutable pages[22..26], 0x455df3ef);
+    expect(!|vorbis|::open(@mutable stream, @pages[..], @mutable packet[..]));
+    pages[57] = 1;
+    word(@mutable pages[22..26], 0x419cee58);
+    pages[94] = 50;
+    word(@mutable pages[80..84], 0xcd8c2ab2);
+    expect(!|vorbis|::open(@mutable stream, @pages[..], @mutable packet[..]));
+}
