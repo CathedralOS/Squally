@@ -1,5 +1,6 @@
 use src/swing.omg;
-use src/Objects/Platformer/Projectiles/Dart/Dart.omg as dart;
+use src/Objects/Platformer/Traps/Launchers/DartLauncher/DartLauncher.omg as launcher;
+use src/Objects/Platformer/Traps/Launchers/PivotLauncher.omg as pivot;
 use src/Objects/Platformer/Traps/SpikedLog/SpikedLog.omg as logs;
 use {squally_engine}/src/nodes/node_arena.omg as nodes;
 use {squally_engine}/src/rendering/sprites.omg;
@@ -7,20 +8,11 @@ use {squally_engine}/src/rendering/renderer.omg;
 use {omega}/language/core/float/float_operations.omg as floats;
 use {omega}/language/core/numeric/numeric_policy.omg as numeric;
 
-data Trap {
-    sprite: |nodes|::NodeHandle;
-    x: f32;
-    y: f32;
-    velocity: f32;
-    period: f32;
-    timer: f32;
-    travel: f32;
-}
-
 public data Corridor {
     swings: |swing|::Field;
     logs: |logs|::Field;
-    traps: [Trap; 32];
+    traps: [|launcher|::DartLauncher; 32];
+    random: |pivot|::Random;
     count: u64;
     textures: [|sprites|::SpriteHandle; 14];
     loaded: u64;
@@ -74,39 +66,22 @@ public machine add(
     x: f32,
     y: f32,
     up: bool,
-    speed: f32,
-    seed: u16
+    speed: f32
 ) -> bool {
-    let i: u64 = state.count;
-    transition i < 32 && state.loaded == 14 && speed > 0.0 && scene.count <= 4092 {
+    let index: u64 = state.count;
+    transition index < state.traps.length && state.loaded == state.textures.length && |launcher|::bind(
+            @mutable state.traps[index],
+            scene,
+            @state.textures,
+            x,
+            y,
+            up,
+            speed
+        ) {
         true -> {
-            mutable part: |nodes|::Node;
-            part.position.x = x * 0.5;
-            part.position.y = y * 0.5;
-            part.sprite = state.textures[0];
-            part.flip_y = !up;
-            part.opacity = 255;
-            let body: |nodes|::NodeHandle = |nodes|::insert(scene, part);
-            part.sprite = state.textures[1];
-            let wheel: |nodes|::NodeHandle = |nodes|::insert(scene, part);
-            part.sprite = state.textures[2];
-            part.opacity = 0;
-            part.rotation_deg = match up {
-                true -> 90.0,
-                false -> -90.0
-            };
-            state.traps[i].sprite = |nodes|::insert(scene, part);
-            state.traps[i].x = x;
-            state.traps[i].y = y;
-            state.traps[i].velocity = match up {
-                true -> speed,
-                false -> -speed
-            };
-            // Deterministic stagger within the source's 2-4 second range.
-            state.traps[i].period = 2.0 + |floats|::F32::from_u16(seed % 11) * 0.2;
-            state.count = i + 1;
+            state.count = index + 1;
             transition {
-                _ -> (body.index > 0 && wheel.index > 0 && state.traps[i].sprite.index > 0)
+                _ -> true
             }
         },
         false -> false
@@ -135,19 +110,11 @@ public machine reset(
     )
         terminates?
     {
-        transition i < state.count && i < 32 {
+        transition i < state.count && i < state.traps.length {
             true -> {
-                let id: u64 = state.traps[i].sprite.index;
-                state.traps[i].timer = 0.1 + |floats|::F32::from_u64((i * 7) % 13) * 0.15;
-                state.traps[i].travel = 0.0;
-                transition id > 0 && id < 4096 {
-                    true -> {
-                        scene.nodes[id].opacity = 0;
-                        transition {
-                            _ -> clear(state, scene, i + 1)
-                        }
-                    },
-                    false -> {}
+                |launcher|::reset(@mutable state.traps[i], scene);
+                transition {
+                    _ -> clear(state, scene, i + 1)
                 }
             },
             false -> {}
@@ -179,7 +146,7 @@ public machine input(
         },
         key == 13 && state.typed == 3 -> {
             state.open = false;
-            state.paused = 12.0;
+            state.paused = |pivot|::HACK_SECONDS;
         },
         _ -> {
             state.typed = edit(state.typed, key, 78, 79, 80);
@@ -226,6 +193,7 @@ public machine tick(
 ) -> bool
     terminates?
 {
+    let countdown_dt: f32 = decrease(dt, state.paused);
     state.paused = decrease(state.paused, dt);
     state.speech = decrease(state.speech, dt);
     transition {
@@ -245,10 +213,10 @@ public machine tick(
             state.speech = 4.0;
             state.warned = true;
             transition {
-                _ -> visit(state, scene, x, y, dt, false, 0)
+                _ -> visit(state, scene, x, y, dt, countdown_dt, false, 0)
             }
         },
-        _ -> visit(state, scene, x, y, dt, false, 0)
+        _ -> visit(state, scene, x, y, dt, countdown_dt, false, 0)
     }
 
     machine visit(
@@ -257,63 +225,21 @@ public machine tick(
         x: f32,
         y: f32,
         dt: f32,
+        countdown_dt: f32,
         touched: bool,
         i: u64
     ) -> bool
         terminates?
     {
-        transition i < state.count && i < 32 {
+        transition i < state.count && i < state.traps.length {
             true -> {
-                let paused: bool = state.paused > 0.0;
-                let hit: bool = step(@mutable state.traps[i], scene, x, y, dt, paused);
+                let hit: bool = |launcher|::tick(@mutable state.traps[i], scene, @mutable state.random, x, y, dt, countdown_dt);
                 transition {
-                    _ -> visit(state, scene, x, y, dt, touched || hit, i + 1)
+                    _ -> visit(state, scene, x, y, dt, countdown_dt, touched || hit, i + 1)
                 }
             },
             false -> touched
         }
-    }
-}
-
-machine step(
-    item: @mutable Trap,
-    scene: @mutable |nodes|::NodeArena,
-    x: f32,
-    y: f32,
-    dt: f32,
-    paused: bool
-) -> bool {
-    let id: u64 = item.sprite.index;
-    let delta: f32 = match paused {
-        true -> 0.0,
-        false -> dt
-    };
-    item.timer = decrease(item.timer, delta);
-    transition id > 0 && id <= scene.count && id < 4096 {
-        true -> {
-            let start: bool = !paused && item.timer == 0.0;
-            item.timer = match start {
-                true -> item.period,
-                false -> item.timer
-            };
-            let active: bool = start || scene.nodes[id].opacity > 0;
-            item.travel = match start {
-                true -> 0.0,
-                false -> item.travel + dt
-            };
-            let py: f32 = item.y + item.velocity * item.travel;
-            let visible: bool = active && py > item.y - 680.0 && py < item.y + 680.0;
-            let hit: bool = visible && |dart|::touches_squally(item.x - x, py - y);
-            scene.nodes[id].position.y = py * 0.5;
-            scene.nodes[id].opacity = match visible && !hit {
-                true -> 255,
-                false -> 0
-            };
-            transition {
-                _ -> hit
-            }
-        },
-        false -> false
     }
 }
 
