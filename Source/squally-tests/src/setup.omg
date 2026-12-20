@@ -1,3 +1,4 @@
+use {squally_engine}/src/audio/FloorCurve.omg as curves;
 use {squally_engine}/src/audio/Setup.omg as config;
 use {squally_engine}/src/audio/Vorbis.omg as vorbis;
 use {squally_engine}/src/audio/BitReader.omg as bits;
@@ -213,6 +214,7 @@ public machine check()
     expect(reader.position == 2 && block.size == 256 && !block.previous_large && !block.next_large);
     stream.container.length = 0;
     expect(!|config|::begin_block(@setup, @stream, @short[..], @mutable reader, @mutable block));
+    check_curves(@mutable setup, @block);
     fixture.second_position = 12;
     expect(!parse(@mutable setup, @mutable stream, @fixture));
     fixture.second_position = 7;
@@ -227,4 +229,83 @@ public machine check()
     fixture.route = 0;
     fixture.framing = 0;
     expect(!parse(@mutable setup, @mutable stream, @fixture));
+}
+
+machine check_curves(
+    setup: @mutable |config|::Setup,
+    block: @|config|::Block
+)
+    terminates?
+    crashes? Trap
+{
+    mutable gains: |curves|::Gains;
+    |curves|::initialize(@mutable gains);
+    expect(gains.values[0] > 0.00000010649 && gains.values[0] < 0.00000010651 && gains.values[255] == 1.0);
+    mutable curve: |curves|::Curve;
+    mutable spectrum: [f32; 36];
+    mutable reader: |bits|::Reader;
+    // Force the two interior points to use the one-bit book from the setup fixture.
+    setup.floors[0].classes[0].selectors[0] = 1;
+    mutable audio: Packet;
+    write(@mutable audio, 1, 1);
+    write(@mutable audio, 220, 8);
+    write(@mutable audio, 252, 8);
+    write(@mutable audio, 0, 1);
+    write(@mutable audio, 1, 1);
+    write(@mutable audio, 0, 1);
+    expect(|curves|::read_channel(@mutable curve, setup, block, 0, @mutable reader, @audio.bytes[..]));
+    // The zero difference at bin 12 becomes active when bin 7 uses it as a predictor.
+    expect(curve.present && reader.position == 19 && curve.active[2] && curve.active[3]);
+    expect(curve.level[2] == 232 && curve.level[3] == 226);
+    spectrum[0] = 1.0;
+    spectrum[6] = 1.0;
+    spectrum[7] = 1.0;
+    spectrum[12] = 1.0;
+    spectrum[35] = 2.0;
+    expect(|curves|::apply(@curve, setup, @gains, @mutable spectrum[..]));
+    expect(close(spectrum[0], 0.11039993) && close(spectrum[6], 0.15124727));
+    expect(close(spectrum[7], 0.16107617) && close(spectrum[12], 0.23501402));
+    expect(close(spectrum[35], 1.65576519));
+    expect(|curves|::read_channel(@mutable curve, setup, block, 1, @mutable reader, @audio.bytes[..]));
+    expect(!curve.present && reader.position == 20 && !reader.failed);
+    expect(|curves|::apply(@curve, setup, @gains, @mutable spectrum[..]));
+    expect(spectrum[0] == 0.0 && spectrum[12] == 0.0 && spectrum[35] == 0.0);
+
+    // A descending line drops one level per two bins. Truncate it at bin 7.
+
+    mutable descending: Packet;
+    write(@mutable descending, 1, 1);
+    write(@mutable descending, 252, 8);
+    write(@mutable descending, 236, 8);
+    write(@mutable descending, 0, 2);
+    reader.position = 0;
+    expect(|curves|::read_channel(@mutable curve, setup, block, 0, @mutable reader, @descending.bytes[..]));
+    expect(!curve.active[2] && !curve.active[3] && curve.level[3] == 249);
+    spectrum[1] = 1.0;
+    spectrum[2] = 1.0;
+    spectrum[7] = 1.0;
+    expect(|curves|::apply(@curve, setup, @gains, @mutable spectrum[0..7]));
+    expect(close(spectrum[1], 0.82788260) && close(spectrum[2], 0.77736504) && spectrum[7] == 1.0);
+    // A masterbook selects the one-bit book for the first point only.
+    // Prediction zero has no room below it, so code one raises the level.
+    setup.floors[0].classes[0].subclasses = 1;
+    setup.floors[0].classes[0].selectors[0] = 0;
+    setup.floors[0].classes[0].selectors[1] = 1;
+    mutable wrapped: Packet;
+    write(@mutable wrapped, 1, 1);
+    write(@mutable wrapped, 0, 16);
+    write(@mutable wrapped, 1, 1);
+    write(@mutable wrapped, 1, 1);
+    reader.position = 0;
+    expect(|curves|::read_channel(@mutable curve, setup, block, 0, @mutable reader, @wrapped.bytes[..]));
+    expect(reader.position == 19 && curve.level[2] == 1 && curve.active[2] && !curve.active[3]);
+    reader.position = 0;
+    expect(|curves|::read_channel(@mutable curve, setup, block, 0, @mutable reader, @descending.bytes[0..1]));
+    expect(!curve.present && reader.failed);
+}
+machine close(
+    actual: f32,
+    expected: f32
+) -> bool {
+    actual > expected - 0.000001 && actual < expected + 0.000001
 }

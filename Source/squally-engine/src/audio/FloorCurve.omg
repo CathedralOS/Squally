@@ -1,0 +1,389 @@
+use src/audio/Setup.omg as config;
+use src/audio/BitReader.omg as bits;
+use src/audio/Floor1.omg as floors;
+use src/audio/Codebooks.omg as books;
+
+public data Curve {
+    floor_index: u64;
+    present: bool;
+    level: [u64; 65];
+    active: [bool; 65];
+}
+
+// Read channels in stream order. The residue stage can still need a silent
+// channel when a coupling step pairs it with a channel that has a floor.
+public machine read_channel(
+    curve: @mutable Curve,
+    setup: @|config|::Setup,
+    block: @|config|::Block,
+    channel: u64,
+    reader: @mutable |bits|::Reader,
+    packet: @[u8]
+) -> bool
+    terminates?
+{
+    let mapping: u64 = block.mapping;
+    transition {
+        mapping < setup.mapping_count && mapping < setup.mappings.length && channel < setup.channels && channel < 255 -> {
+            let route: u64 = setup.mappings[mapping].mux[channel] as u64;
+            transition {
+                route < setup.mappings[mapping].submaps && route < 16 -> {
+                    let index: u64 = setup.mappings[mapping].floor[route] as u64;
+                    curve.floor_index = index;
+                    transition {
+                        index < setup.floor_count && index < setup.floors.length -> decode(curve, @setup.floors[index], @setup.tables, reader, packet),
+                        _ -> false
+                    }
+                },
+                _ -> false
+            }
+        },
+        _ -> false
+    }
+}
+
+machine decode(
+    curve: @mutable Curve,
+    floor: @|floors|::Floor,
+    tables: @|books|::Tables,
+    reader: @mutable |bits|::Reader,
+    packet: @[u8]
+) -> bool
+    terminates?
+{
+    curve.present = false;
+    let range: u64 = match floor.multiplier {
+        1 -> 256,
+        2 -> 128,
+        3 -> 86,
+        4 -> 64,
+        _ -> 0
+    };
+    transition {
+        range == 0 -> false,
+        |bits|::read(reader, packet, 1) == 0 -> true,
+        _ -> {
+            let width: u64 = |bits|::ilog(range - 1);
+            curve.level[0] = |bits|::read(reader, packet, width);
+            curve.level[1] = |bits|::read(reader, packet, width);
+            curve.active[0] = true;
+            curve.active[1] = true;
+            let valid: bool = curve.level[0] < range && curve.level[1] < range && partitions(curve, floor, tables, reader, packet, range, 0, 2);
+            // Reaching the packet boundary during floor decoding indicates an unused floor.
+            curve.present = valid && !reader.failed;
+            transition {
+                _ -> valid || reader.failed
+            }
+        }
+    }
+}
+
+machine partitions(
+    curve: @mutable Curve,
+    floor: @|floors|::Floor,
+    tables: @|books|::Tables,
+    reader: @mutable |bits|::Reader,
+    packet: @[u8],
+    range: u64,
+    partition: u64,
+    index: u64
+) -> bool
+    terminates?
+{
+    transition {
+        reader.failed -> false,
+        partition == floor.partitions -> (index == floor.count),
+        partition < floor.partition_class.length && index < curve.level.length -> {
+            let group: u64 = floor.partition_class[partition];
+            transition {
+                group < floor.classes.length -> {
+                    let class_info: @|floors|::Class = @floor.classes[group];
+                    let dimensions: u64 = class_info.dimensions;
+                    let code: u64 = match class_info.subclasses == 0 {
+                        true -> 0,
+                        false -> |books|::scalar(tables, class_info.master, reader, packet)
+                    };
+                    transition {
+                        code != |books|::INVALID && dimensions <= 8 && points(curve, floor, tables, reader, packet, range, class_info, code, index, index + dimensions) ->
+                            partitions(curve, floor, tables, reader, packet, range, partition + 1, index + dimensions),
+                        _ -> false
+                    }
+                },
+                _ -> false
+            }
+        },
+        _ -> false
+    }
+}
+machine points(
+    curve: @mutable Curve,
+    floor: @|floors|::Floor,
+    tables: @|books|::Tables,
+    reader: @mutable |bits|::Reader,
+    packet: @[u8],
+    range: u64,
+    group: @|floors|::Class,
+    code: u64,
+    index: u64,
+    end: u64
+) -> bool
+    terminates?
+{
+    let width: u64 = group.subclasses;
+    transition {
+        index == end -> true,
+        width <= 3 && index < floor.positions.length -> {
+            let mask: u64 = (1 << width) - 1;
+            let selector: u64 = group.selectors[(code & mask) % 8];
+            let value: u64 = match selector == 0 {
+                true -> 0,
+                false -> |books|::scalar(tables, selector - 1, reader, packet)
+            };
+            let lower: u64 = floor.lower[index];
+            let upper: u64 = floor.upper[index];
+            transition {
+                value < range && lower < index && upper < index -> {
+                    let prediction: u64 = interpolate(
+                        floor.positions[lower],
+                        curve.level[lower],
+                        floor.positions[upper],
+                        curve.level[upper],
+                        floor.positions[index]
+                    );
+                    curve.level[index] = unwrap(prediction, value, range);
+                    curve.active[index] = value != 0;
+                    match value != 0 {
+                        true -> {
+                            curve.active[lower] = true;
+                            curve.active[upper] = true;
+                        },
+                        false -> {}
+                    };
+                    transition {
+                        _ -> points(curve, floor, tables, reader, packet, range, group, code >> width, index + 1, end)
+                    }
+                },
+                _ -> false
+            }
+        },
+        _ -> false
+    }
+}
+
+// Differences alternate below and above the prediction until one side runs out.
+machine unwrap(
+    prediction: u64,
+    value: u64,
+    range: u64
+) -> u64 {
+    transition {
+        prediction >= range || value >= range || range > 256 -> 0,
+        value >= prediction * 2 -> value,
+        value >= (range - prediction) * 2 -> range - 1 - value,
+        value % 2 == 0 -> prediction + value / 2,
+        (value + 1) / 2 <= prediction -> prediction - (value + 1) / 2,
+        _ -> 0
+    }
+}
+
+// Both prediction and rasterization round the distance from the left endpoint down.
+machine interpolate(
+    left: u64,
+    first: u64,
+    right: u64,
+    last: u64,
+    position: u64
+) -> u64 {
+    transition {
+        left > right || position <= left -> first,
+        right - left == 0 -> first,
+        position >= right -> last,
+        right > 32768 || first > 255 || last > 255 -> 0,
+        last >= first -> first + (last - first) * (position - left) / (right - left),
+        _ -> {
+            let distance: u64 = (first - last) * (position - left) / (right - left);
+            transition {
+                distance <= first -> first - distance,
+                _ -> 0
+            }
+        }
+    }
+}
+
+// Each step in the Vorbis inverse dB table spans 140/256 dB.
+// Split exp((index-255) * 0.11512925 * 140/256) into coarse and fine factors.
+public data Gains {
+    values: [f32; 256];
+}
+public machine initialize(
+    gains: @mutable Gains
+)
+    terminates?
+{
+    let coarse: [f32; 16] = [
+        0.000000273842131,
+        0.000000749894636,
+        0.000002053526113,
+        0.000005623415997,
+        0.000015399272152,
+        0.000042169667500,
+        0.000115478240753,
+        0.000316227868942,
+        0.000865964569982,
+        0.002371374284536,
+        0.006493817636763,
+        0.017782796994354,
+        0.048696758460253,
+        0.133352154067169,
+        0.365174142111909,
+        1.000000000000000
+    ];
+    let fine: [f32; 16] = [
+        0.388905214762,
+        0.414178466181,
+        0.441094115833,
+        0.469758896005,
+        0.500286475051,
+        0.532797908135,
+        0.567422117265,
+        0.604296402531,
+        0.643566986553,
+        0.685389594322,
+        0.729930070715,
+        0.777365038146,
+        0.827882596943,
+        0.881683071259,
+        0.938979803435,
+        1.000000000000
+    ];
+    transition {
+        _ -> fill(gains, @coarse[..], @fine[..], 0)
+    }
+    machine fill(
+        gains: @mutable Gains,
+        coarse: @[f32],
+        fine: @[f32],
+        index: u64
+    )
+        terminates?
+    {
+        transition index < gains.values.length && index / 16 < coarse.length && index % 16 < fine.length {
+            true -> {
+                gains.values[index] = coarse[index / 16] * fine[index % 16];
+                transition {
+                    _ -> fill(gains, coarse, fine, index + 1)
+                }
+            },
+            false -> {}
+        }
+    }
+}
+
+// Apply only after undoing channel coupling. The caller supplies half a block.
+public machine apply(
+    curve: @Curve,
+    setup: @|config|::Setup,
+    gains: @Gains,
+    spectrum: @mutable [f32]
+) -> bool
+    terminates?
+{
+    let index: u64 = curve.floor_index;
+    transition {
+        index < setup.floor_count && index < setup.floors.length -> render(curve, @setup.floors[index], gains, spectrum),
+        _ -> false
+    }
+}
+machine render(
+    curve: @Curve,
+    floor: @|floors|::Floor,
+    gains: @Gains,
+    spectrum: @mutable [f32]
+) -> bool
+    terminates?
+{
+    transition {
+        !curve.present -> silence(spectrum, 0),
+        floor.multiplier > 0 && floor.multiplier <= 4 && floor.count >= 2 -> segments(curve, floor, gains, spectrum, 0, floor.successor[0]),
+        _ -> false
+    }
+    machine silence(
+        spectrum: @mutable [f32],
+        index: u64
+    ) -> bool
+        terminates?
+    {
+        transition {
+            index < spectrum.length -> {
+                spectrum[index] = 0.0;
+                transition {
+                    _ -> silence(spectrum, index + 1)
+                }
+            },
+            _ -> true
+        }
+    }
+}
+
+machine segments(
+    curve: @Curve,
+    floor: @|floors|::Floor,
+    gains: @Gains,
+    spectrum: @mutable [f32],
+    start: u64,
+    end: u64
+) -> bool
+    terminates?
+{
+    let scale: u64 = floor.multiplier;
+    let bins: u64 = spectrum.length;
+    transition {
+        start >= floor.positions.length || end >= floor.positions.length || scale > 4 -> false,
+        floor.positions[start] >= spectrum.length -> true,
+        floor.positions[start] >= floor.positions[end] -> false,
+        end != 1 && (floor.successor[end] >= floor.positions.length || floor.positions[floor.successor[end]] <= floor.positions[end]) -> false,
+        !curve.active[end] && end != 1 -> segments(curve, floor, gains, spectrum, start, floor.successor[end]),
+        curve.level[start] <= 255 && curve.level[end] <= 255 -> {
+            let left: u64 = floor.positions[start];
+            let right: u64 = floor.positions[end];
+            let first: u64 = curve.level[start] * scale;
+            let last: u64 = curve.level[end] * scale;
+            transition {
+                first > 255 || last > 255 || right > 32768 -> false,
+                end == 1 -> line(gains, spectrum, left, first, right, last, left, bins),
+                line(gains, spectrum, left, first, right, last, left, right) -> segments(curve, floor, gains, spectrum, end, floor.successor[end]),
+                _ -> false
+            }
+        },
+        _ -> false
+    }
+}
+
+machine line(
+    gains: @Gains,
+    spectrum: @mutable [f32],
+    left: u64,
+    first: u64,
+    right: u64,
+    last: u64,
+    index: u64,
+    limit: u64
+) -> bool
+    terminates?
+{
+    transition {
+        index >= limit || index >= spectrum.length -> true,
+        _ -> {
+            let level: u64 = interpolate(left, first, right, last, index);
+            transition {
+                level < gains.values.length -> {
+                    spectrum[index] = spectrum[index] * gains.values[level];
+                    transition {
+                        _ -> line(gains, spectrum, left, first, right, last, index + 1, limit)
+                    }
+                },
+                _ -> false
+            }
+        }
+    }
+}
