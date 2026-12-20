@@ -1,3 +1,4 @@
+use src/Objects/Platformer/PlatformerDecorObject.omg as decor;
 use src/Menus/Dialogue/PlatformerDialogueBox.omg as dialogue_box;
 use src/Scenes/Platformer/Level/Combat/TimelinePanels.omg as timeline_panels;
 use src/Objects/Platformer/Transportation/Train.omg as train;
@@ -68,6 +69,7 @@ use {omega}/language/core/authority/filesystem_authority.omg as fs;
 const SKY: u16 = 1;
 const DECORATION: u16 = 2;
 const REPEAT_X: u16 = 4;
+const VASE_BURST: u16 = 88;
 const COMBAT_PANEL: u64 = 130;
 const GROGG_PANEL: u64 = 0;
 const GORGON_PANEL: u64 = 1;
@@ -88,15 +90,13 @@ public data Workspace {
 }
 
 data SceneryCache {
-    images: [SceneryEntry; 1024];
+    images: [SceneryEntry; 8192];
     count: u64;
 }
 
 data SceneryEntry {
     path: [u8; 128];
     length: u64;
-    angle: f32;
-    flipped: bool;
     tinted: bool;
     image: SceneryImage;
 }
@@ -856,8 +856,8 @@ machine clay(
     terminates?
 {
     transition {
-        at == 4096 -> true,
-        at <= 4092 && pixels.length >= 4096 -> {
+        at == 16384 -> true,
+        at <= 16380 && pixels.length >= 16384 -> {
             pixels[at] = 0;
             pixels[at + 1] = 82;
             pixels[at + 2] = 148;
@@ -866,21 +866,6 @@ machine clay(
             }
         },
         _ -> false
-    }
-}
-
-machine mirror_scenery(
-    scene: @mutable |nodes|::NodeArena
-) -> bool {
-    let index: u64 = scene.count;
-    transition index > 0 && index < scene.nodes.length {
-        true -> {
-            scene.nodes[index].flip_x = true;
-            transition {
-                _ -> true
-            }
-        },
-        false -> false
     }
 }
 
@@ -900,15 +885,35 @@ machine scenery(
 {
     let width: f64 = dimension(@w.stream.bytes[..], at + 14);
     let height: f64 = dimension(@w.stream.bytes[..], at + 18);
-    let angle: f32 = |floats|::F32::from_f64(dimension(@w.stream.bytes[..], at + 22) - 360.0);
-    let image_angle: f32 = match w.scene.zone == |sea_zones|::CASTLE_STUDY {
-        true -> 0.0,
-        false -> angle
+    let clockwise: f64 = dimension(@w.stream.bytes[..], at + 22) - 360.0;
+    let rotation: f32 = |floats|::F32::from_f64(0.0 - clockwise);
+    let flip_x: bool = orientation >= 2;
+    let flip_y: bool = orientation % 2 == 1;
+    let image: SceneryImage = scenery_image(w, arena, pool, at + 26, end, kind == VASE_BURST);
+    let center_x: f32 = position(@w.stream.bytes[..], at + 8);
+    let center_y: f32 = position(@w.stream.bytes[..], at + 10);
+    let placement: |decor|::Placement = |decor|::placement(
+        |floats|::F64::from_f32(center_x),
+        |floats|::F64::from_f32(center_y),
+        width,
+        height,
+        |floats|::F64::from_u32(image.source_width),
+        |floats|::F64::from_u32(image.source_height),
+        clockwise
+    );
+    let anchored: bool = kind == DECORATION && height > 0.0;
+    let ratio: u64 = match anchored {
+        true -> |motion|::quantize(placement.scale * 1024.0),
+        false -> scale(kind, width, height, image.source_width, image.source_height)
     };
-    let image: SceneryImage = scenery_image(w, arena, pool, at + 26, end, image_angle, orientation % 2 == 1, kind == 88);
-    let ratio: u64 = scale(kind, width, height, image.source_width, image.source_height);
-    let x: f32 = position(@w.stream.bytes[..], at + 8);
-    let y: f32 = position(@w.stream.bytes[..], at + 10);
+    let x: f32 = match anchored {
+        true -> |floats|::F32::from_f64(placement.x),
+        false -> center_x
+    };
+    let y: f32 = match anchored {
+        true -> |floats|::F32::from_f64(placement.y),
+        false -> center_y
+    };
     let z: f32 = position(@w.stream.bytes[..], at + 12);
     transition {
         |sea_zones|::mine_tracks(w.scene.zone) && @w.stream.bytes[at + 26..end] == "Objects/Physics/MineWheel/Wheel.png" ->
@@ -920,6 +925,9 @@ machine scenery(
         (level.formation.gorgon || level.formation.desert || level.formation.endian_forest) && kind == SKY && image.sprite.index > 0 -> {
             mutable sky: |nodes|::Node;
             sky.sprite = image.sprite;
+            sky.rotation_deg = rotation;
+            sky.flip_x = flip_x;
+            sky.flip_y = flip_y;
             sky.sprite_scale = 1.0;
             sky.opacity = 255;
             sky.render_at_camera = true;
@@ -932,11 +940,11 @@ machine scenery(
             let scale: f32 = |floats|::F32::from_u64(ratio) / 1024.0;
             let tile_width: f32 = |floats|::F32::from_u16(image.width) * scale * 2.0;
             transition {
-                _ -> repeat_scenery(level, image, scale, x, y, z, |floats|::F32::from_f64(width), tile_width, 0.0)
+                _ -> repeat_scenery(level, image, scale, x, y, z, |floats|::F32::from_f64(width), tile_width, 0.0, rotation, flip_x, flip_y)
             }
         },
         _ ->
-            (image.sprite.index > 0 && ratio > 0 && ratio < 65536 && |forest|::place_image(
+            (image.sprite.index > 0 && ratio > 0 && ratio < 65536 && |forest|::place_oriented_image(
                 level,
                 kind,
                 image.width,
@@ -945,13 +953,22 @@ machine scenery(
                 x,
                 y,
                 z,
-                image.sprite
-            ) && (orientation < 2 || mirror_scenery(@mutable level.scene)) && (!|sea_zones|::mine_tracks(w.scene.zone) || level.formation.desert
-                || |ore|::bind(@mutable level.ore, @w.ground.ore, at, |nodes|::at(@level.scene, level.scene.count))) && ((w.scene.zone != |sea_zones|::CASTLE_STUDY
-                && w.scene.zone != |sea_zones|::CASTLE_DARK_STUDY) || study_scenery(level, angle, at == w.ground.bookshelf_record)) && (w.scene.zone != |sea_zones|::CRYPTS_2_0
-                && w.scene.zone != |sea_zones|::CASTLE_1_2 || at != w.ground.tower_record || bind_tower(level)) && (w.scene.zone != |sea_zones|::MINES_1_2
-                || level.formation.desert || at != w.ground.crusher_at || |crusher|::bind(@mutable level.passage.crusher, @mutable level.scene, @w.scene))
-                && ((w.scene.zone != |sea_zones|::MINES_1_0 && w.scene.zone != |sea_zones|::MINES_2_0) || level.formation.desert || at != w.ground.scream_at
+                image.sprite,
+                rotation,
+                flip_x,
+                flip_y
+            ) && (!|sea_zones|::mine_tracks(w.scene.zone) || level.formation.desert || |ore|::bind(
+                @mutable level.ore,
+                @w.ground.ore,
+                at,
+                |nodes|::at(@level.scene, level.scene.count)
+            )) && ((w.scene.zone != |sea_zones|::CASTLE_STUDY && w.scene.zone != |sea_zones|::CASTLE_DARK_STUDY) || at != w.ground.bookshelf_record
+                || bind_bookshelf(level)) && (w.scene.zone != |sea_zones|::CRYPTS_2_0 && w.scene.zone != |sea_zones|::CASTLE_1_2 || at != w.ground.tower_record
+                || bind_tower(level)) && (w.scene.zone != |sea_zones|::MINES_1_2 || level.formation.desert || at != w.ground.crusher_at || |crusher|::bind(
+                @mutable level.passage.crusher,
+                @mutable level.scene,
+                @w.scene
+            )) && ((w.scene.zone != |sea_zones|::MINES_1_0 && w.scene.zone != |sea_zones|::MINES_2_0) || level.formation.desert || at != w.ground.scream_at
                 || |screaming|::bind(@mutable level.passage.scream, @level.scene)) && (w.scene.zone != |sea_zones|::ZONE_2_0 || at != w.ground.rope_record
                 || |lower_rope|::bind(@mutable level.passage.rope, @mutable level.scene)))
     }
@@ -967,43 +984,31 @@ machine repeat_scenery(
     z: f32,
     width: f32,
     tile_width: f32,
-    offset: f32
+    offset: f32,
+    rotation: f32,
+    flip_x: bool,
+    flip_y: bool
 ) -> bool
     terminates?
 {
     transition {
         tile_width <= 0.0 -> false,
         offset * 2.0 >= width + tile_width -> true,
-        |forest|::place_image(level, DECORATION, image.width, image.height, scale, x + offset, y, z, image.sprite) && (offset == 0.0 || |forest|::place_image(level, DECORATION, image.width, image.height, scale, x - offset, y, z, image.sprite)) ->
-            repeat_scenery(level, image, scale, x, y, z, width, tile_width, offset + tile_width),
+        |forest|::place_oriented_image(level, DECORATION, image.width, image.height, scale, x + offset, y, z, image.sprite, rotation, flip_x, flip_y) && (offset == 0.0 || |forest|::place_oriented_image(level, DECORATION, image.width, image.height, scale, x - offset, y, z, image.sprite, rotation, flip_x, flip_y)) ->
+            repeat_scenery(level, image, scale, x, y, z, width, tile_width, offset + tile_width, rotation, flip_x, flip_y),
         _ -> false
     }
 }
 
-// Scale and position belong to each placement. Only rotation, reflection and tint change the pixels.
-// Rotate the node so tilted planks keep their full image bounds.
-machine study_scenery(
-    level: @mutable |forest|::Level,
-    angle: f32,
-    bookshelf: bool
+machine bind_bookshelf(
+    level: @mutable |forest|::Level
 ) -> bool {
-    let handle: |nodes|::NodeHandle = |nodes|::at(@level.scene, level.scene.count);
-    transition handle.index > 0 && handle.index < level.scene.nodes.length {
-        true -> {
-            level.scene.nodes[handle.index].rotation_deg = 0.0 - angle;
-            match bookshelf {
-                true -> {
-                    level.clock_door.bookshelf = handle;
-                },
-                false -> {}
-            };
-            transition {
-                _ -> true
-            }
-        },
-        false -> false
+    level.clock_door.bookshelf = |nodes|::at(@level.scene, level.scene.count);
+    transition {
+        _ -> level.clock_door.bookshelf.index > 0
     }
 }
+
 machine bind_tower(
     level: @mutable |forest|::Level
 ) -> bool {
@@ -1018,37 +1023,47 @@ machine scenery_image(
     pool: @mutable [u32],
     start: u64,
     end: u64,
-    angle: f32,
-    flip: bool,
     tinted: bool
 ) -> SceneryImage
-    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    reaches |drawing|::Native + |fs|::FilesystemContentRead
     terminates?
     requires start < end && end <= 65536
 {
-    let cached: SceneryImage = find_scenery(@w.scenery_cache, @w.stream.bytes[start..end], angle, flip, tinted, 0);
+    let path: @[u8] = @w.stream.bytes[start..end];
+    let cached: SceneryImage = find_scenery(@w.scenery_cache, path, tinted, 0);
     transition {
         cached.sprite.index > 0 -> cached,
         _ -> {
-            let ready: bool = match |records|::is_particle(@w.stream.bytes[start..end]) {
-                true -> |drawing|::particle_scenery(@mutable w.canvas, @w.stream.bytes[start..end], angle),
-                false -> |drawing|::scenery(@mutable w.canvas, @w.stream.bytes[start..end], angle)
+            let ready: bool = match |records|::is_particle(path) {
+                true -> |drawing|::decode_particle_file(@mutable w.canvas, path),
+                false -> |drawing|::decode_artwork(@mutable w.canvas, path)
             };
-            let painted: bool = !tinted || (w.canvas.width == 32 && w.canvas.height == 32 && clay(@mutable w.canvas.pixels[..], 0));
-            let closed: bool = |drawing|::complete(@mutable w.canvas, flip);
-            let width: u64 = w.canvas.width as u64;
-            let height: u64 = w.canvas.height as u64;
-            transition ready && painted && closed && width > 0 && height > 0 && width <= 8192 && height <= 2048 && width * height <= 4194304 {
+            let width: u64 = w.canvas.decoder.image.width;
+            let height: u64 = w.canvas.decoder.image.height;
+            transition ready && width > 0 && height > 0 && width <= 8192 && height <= 4096 && ((width + 1) / 2) * ((height + 1) / 2) <= 4194304
+                    && (!tinted || (width == 64 && height == 64 && clay(@mutable w.canvas.decoded[..], 0))) {
                 true -> {
-                    let sprite: |sprites|::SpriteHandle = texture(w, arena, pool, width as u16, height as u16);
+                    let sprite: |sprites|::SpriteHandle = |sprites|::upload_half_bgra(
+                        arena,
+                        pool,
+                        width as u16,
+                        height as u16,
+                        @w.canvas.decoded[0..width * height * 4]
+                    );
                     let image: SceneryImage = SceneryImage {
                         sprite: sprite,
-                        width: width as u16,
-                        height: height as u16,
-                        source_width: w.canvas.source_width,
-                        source_height: w.canvas.source_height
+                        width: ((width + 1) / 2) as u16,
+                        height: ((height + 1) / 2) as u16,
+                        source_width: width as u32,
+                        source_height: height as u32
                     };
-                    remember_scenery(@mutable w.scenery_cache, @w.stream.bytes[start..end], angle, flip, tinted, image);
+                    match sprite.index > 0 {
+                        true -> {
+                            share_pixels(@mutable w.spans, arena, pool, sprite, image.width, image.height);
+                            remember_scenery(@mutable w.scenery_cache, path, tinted, image);
+                        },
+                        false -> {}
+                    };
                     transition {
                         _ -> image
                     }
@@ -1069,8 +1084,6 @@ machine same_path(
 machine find_scenery(
     cache: @SceneryCache,
     path: @[u8],
-    angle: f32,
-    flip: bool,
     tinted: bool,
     index: u64
 ) -> SceneryImage
@@ -1078,29 +1091,24 @@ machine find_scenery(
 {
     mutable missing: SceneryImage;
     transition {
-        index >= cache.count || index >= 1024 || path.length > 128 -> missing,
-        cache.images[index].length == path.length && cache.images[index].angle == angle && cache.images[index].flipped == flip && cache.images[index].tinted == tinted && same_path(@cache.images[index], path) ->
-            cache.images[index].image,
-        _ -> find_scenery(cache, path, angle, flip, tinted, index + 1)
+        index >= cache.count || index >= cache.images.length || path.length > 128 -> missing,
+        cache.images[index].length == path.length && cache.images[index].tinted == tinted && same_path(@cache.images[index], path) -> cache.images[index].image,
+        _ -> find_scenery(cache, path, tinted, index + 1)
     }
 }
 
 machine remember_scenery(
     cache: @mutable SceneryCache,
     path: @[u8],
-    angle: f32,
-    flip: bool,
     tinted: bool,
     image: SceneryImage
 )
     terminates?
 {
     let slot: u64 = cache.count;
-    transition slot < 1024 && path.length <= 128 && image.sprite.index > 0 && transfer(@mutable cache.images[slot].path[..], path, 0) {
+    transition slot < cache.images.length && path.length <= 128 && image.sprite.index > 0 && transfer(@mutable cache.images[slot].path[..], path, 0) {
         true -> {
             cache.images[slot].length = path.length;
-            cache.images[slot].angle = angle;
-            cache.images[slot].flipped = flip;
             cache.images[slot].tinted = tinted;
             cache.images[slot].image = image;
             cache.count = slot + 1;
