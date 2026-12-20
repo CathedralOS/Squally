@@ -1,0 +1,106 @@
+use {squally_engine}/src/audio/Setup.omg as config;
+use {squally_engine}/src/audio/BitReader.omg as bits;
+use {squally_engine}/src/audio/FloorCurve.omg as curves;
+use {squally_engine}/src/audio/Spectrum.omg as spectral;
+
+machine expect(
+    ok: bool
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> {
+            crash Trap;
+        }
+    }
+}
+
+public machine check(
+    setup: @mutable |config|::Setup,
+    block: @|config|::Block
+)
+    terminates?
+    crashes? Trap
+{
+    mutable gains: |curves|::Gains;
+    |curves|::initialize(@mutable gains);
+    mutable spectrum: |spectral|::Spectrum;
+    // Reuse the fixture's one-bit Huffman tree as a direct lookup of +4 or -4.
+    setup.tables.books[0].lookup = 2;
+    setup.tables.books[0].minimum = -4.0;
+    setup.tables.books[0].delta = 1.0;
+    setup.tables.books[0].values = 2;
+    setup.tables.used = 2;
+    setup.tables.factors[0] = 8;
+    setup.tables.factors[1] = 0;
+    setup.residues[0].end = 8;
+    setup.residues[0].partition_size = 8;
+    setup.residues[0].classes[0].cascade = 1;
+    // Two constant unity floors, one classword, then sign pairs ++, +-, -+, --.
+    let stereo: [u8; 6] = [255, 255, 255, 255, 0xc3, 0x06];
+    mutable reader: |bits|::Reader;
+    expect(|spectral|::decode(@mutable spectrum, setup, block, @gains, @mutable reader, @stereo[..]));
+    expect(!reader.failed && reader.position == 43);
+    expect(spectrum.channels[0].bins[0] == 4.0 && spectrum.channels[1].bins[0] == 0.0);
+    expect(spectrum.channels[0].bins[1] == 0.0 && spectrum.channels[1].bins[1] == 4.0);
+    expect(spectrum.channels[0].bins[2] == -4.0 && spectrum.channels[1].bins[2] == 0.0);
+    expect(spectrum.channels[0].bins[3] == 0.0 && spectrum.channels[1].bins[3] == -4.0);
+
+    // The second floor is absent, but the coupled residue still includes both channels.
+    let coupled: [u8; 4] = [255, 255, 1, 0];
+    reader.position = 0;
+    expect(|spectral|::decode(@mutable spectrum, setup, block, @gains, @mutable reader, @coupled[..]));
+    expect(reader.position == 27 && spectrum.needed[1] && !spectrum.floors[1].present);
+    expect(spectrum.channels[0].bins[0] == 4.0 && spectrum.channels[1].bins[3] == 0.0);
+    let silent: [u8; 1] = [0];
+    reader.position = 0;
+    expect(|spectral|::decode(@mutable spectrum, setup, block, @gains, @mutable reader, @silent[..]));
+    expect(reader.position == 2 && spectrum.channels[0].bins[0] == 0.0);
+
+    // Switch to independent channels and two-component vectors [4,2] and [-4,-2].
+    setup.mappings[0].steps = 0;
+    setup.tables.books[0].dimensions = 2;
+    setup.tables.books[0].values = 4;
+    setup.tables.used = 4;
+    setup.tables.factors[1] = 6;
+    setup.tables.factors[2] = 0;
+    setup.tables.factors[3] = 2;
+    setup.residues[0].partition_size = 4;
+    setup.residues[0].end = 4;
+    setup.residues[0].kind = 0;
+    // Only the left channel is active. Class zero, vector zero, vector one.
+    let mono: [u8; 3] = [255, 255, 17];
+    reader.position = 0;
+    expect(|spectral|::decode(@mutable spectrum, setup, block, @gains, @mutable reader, @mono[..]));
+    expect(reader.position == 21 && spectrum.channels[0].bins[0] == 4.0 && spectrum.channels[0].bins[1] == -4.0);
+    expect(spectrum.channels[0].bins[2] == 2.0 && spectrum.channels[0].bins[3] == -2.0);
+
+    setup.residues[0].kind = 1;
+    reader.position = 0;
+    expect(|spectral|::decode(@mutable spectrum, setup, block, @gains, @mutable reader, @mono[..]));
+    expect(spectrum.channels[0].bins[1] == 2.0 && spectrum.channels[0].bins[2] == -4.0);
+    // Add two more copies of vector zero during the second pass.
+    setup.residues[0].pass_mask = 3;
+    setup.residues[0].classes[0].cascade = 3;
+    reader.position = 0;
+    expect(|spectral|::decode(@mutable spectrum, setup, block, @gains, @mutable reader, @mono[..]));
+    expect(reader.position == 23 && spectrum.channels[0].bins[0] == 8.0 && spectrum.channels[0].bins[1] == 4.0);
+    expect(spectrum.channels[0].bins[2] == 0.0 && spectrum.channels[0].bins[3] == 0.0);
+
+    // Pass three runs out after its first vector. Retain earlier contributions.
+    setup.residues[0].pass_mask = 7;
+    setup.residues[0].classes[0].cascade = 7;
+    reader.position = 0;
+    expect(|spectral|::decode(@mutable spectrum, setup, block, @gains, @mutable reader, @mono[..]));
+    expect(reader.failed && reader.position == 24 && spectrum.channels[0].bins[0] == 12.0 && spectrum.channels[0].bins[1] == 6.0);
+    expect(spectrum.channels[0].bins[2] == 0.0);
+    // With independent channels, a silent first channel consumes no classword.
+    setup.residues[0].pass_mask = 1;
+    setup.residues[0].classes[0].cascade = 1;
+    let right: [u8; 3] = [254, 255, 19];
+    reader.position = 0;
+    reader.failed = false;
+    expect(|spectral|::decode(@mutable spectrum, setup, block, @gains, @mutable reader, @right[..]));
+    expect(reader.position == 21 && spectrum.channels[0].bins[0] == 0.0 && spectrum.channels[1].bins[0] == 4.0);
+}
