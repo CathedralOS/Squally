@@ -209,6 +209,7 @@ use src/Objects/Platformer/Interactables/Doors/ClockDoor/ClockDoor.omg as clock_
 use src/life_stones.omg;
 use src/scrappy.omg;
 use src/Objects/Platformer/Breakables/CagedAnimals/CagedAnimal.omg as animals;
+use src/Objects/Platformer/Projectiles/PlayerProjectile.omg as projectile;
 use src/interactions.omg;
 use src/Scenes/Platformer/Quests/EndianForest/FindElriel/WindSpellbook.omg as spellbook;
 use src/Scenes/Platformer/Quests/EndianForest/FindElriel/ReturnToQueen.omg as liana;
@@ -544,6 +545,7 @@ public data Level {
     punch: bool;
     attacking: bool;
     attack_time: f32;
+    shot: |projectile|::Shot;
 }
 
 machine word(
@@ -1790,6 +1792,11 @@ public machine tick(
 )
     terminates?
 {
+    level.shot.swept = false;
+    match level.battle.active || level.formation.engaged || level.life.health == 0 {
+        true -> |projectile|::reset(@mutable level.shot),
+        false -> {}
+    };
     match level.passage.zone == |sea|::CRYPTS_3_0 && |objectives|::enter(
             @mutable level.objective_trigger,
             level.position.x,
@@ -2451,6 +2458,7 @@ machine place_party(
     level.punch = false;
     level.attacking = false;
     level.attack_time = 0.0;
+    |projectile|::reset(@mutable level.shot);
     level.left = false;
     level.right = false;
     level.rise = false;
@@ -3401,8 +3409,24 @@ machine move_player(
     level.battle.island.seed = level.seed;
     level.battle.island.helper_alive = level.encounter.joined && level.life.helper_health > 0;
     match !level.battle.warrior {
-        true ->
-            |training|::approach(@mutable level.battle, x, level.position.y, dt, level.encounter.joined && !|combat|::forest_party(@level.formation), landed),
+        true -> {
+            let ranged: bool = level.shot.swept && level.life.health > 0 && |training|::projectile_hit(@level.battle, @level.shot);
+            |training|::encounter(
+                @mutable level.battle,
+                x,
+                level.position.y,
+                dt,
+                level.encounter.joined && !|combat|::forest_party(@level.formation),
+                landed,
+                ranged
+            );
+            match level.battle.active && !level.formation.forced_strike {
+                true -> {
+                    level.formation.first_strike = ranged;
+                },
+                false -> {}
+            };
+        },
         false -> {}
     };
     |arrival|::enter(@mutable level.arrival, x, level.position.y, level.encounter.joined);
@@ -4423,7 +4447,7 @@ public machine riverbank(
             let enemy_hit: bool = |mainhand_throw|::tick(@mutable level.battle.throw_attack, origin, targets, dt);
             level.battle.facing_left = level.battle.throw_attack.facing_left;
             let player: u64 = level.player.index;
-            let first: bool = !enemy_hit && level.attacking && player > 0 && player < level.scene.nodes.length && |player_weapon|::hits(
+            let melee: bool = level.attacking && player > 0 && player < level.scene.nodes.length && |player_weapon|::hits(
                 rig,
                 level.attack_time,
                 level.scene.nodes[player].flip_x,
@@ -4432,11 +4456,19 @@ public machine riverbank(
                 origin.y + 114.0 - targets.player.y,
                 origin.z - targets.player.z
             );
+            let ranged: bool = |training|::projectile_hit(@level.battle, @level.shot);
+            let first: bool = !enemy_hit && (melee || ranged);
             match enemy_hit || first {
                 true -> {
                     level.battle.player_x = targets.player.x;
                     level.battle.player_y = targets.player.y;
-                    level.formation.first_strike = first;
+                    match !level.formation.forced_strike {
+                        true -> {
+                            level.formation.first_strike = first;
+                        },
+                        false -> {}
+                    };
+                    |projectile|::reset(@mutable level.shot);
                     level.battle.active = true;
                     level.battle.throw_attack.flying = false;
                     level.battle.throw_attack.warning = false;
@@ -4459,7 +4491,9 @@ machine interact(
 )
     terminates?
 {
-    let elapsed: f32 = level.attack_time + dt;
+    let previous: f32 = level.attack_time;
+    let swinging: bool = level.attacking;
+    let elapsed: f32 = previous + dt;
     let start: bool = level.punch && !level.attacking && !level.encounter.active;
     level.attacking = start || (level.attacking && elapsed < |overworld_attack|::duration(level.life.equipment.mainhand));
     level.attack_time = match start || !level.attacking {
@@ -4470,7 +4504,17 @@ machine interact(
     let index: u64 = level.player.index;
     transition index > 0 && index < 4096 {
         true -> {
+            let center: |nodes|::Vec3 = |nodes|::Vec3 {
+                x: level.position.x,
+                y: level.position.y,
+                z: |sea|::depth(@level.passage)
+            };
+            match level.life.health > 0 && !level.fallen {
+                true -> |projectile|::tick(@mutable level.shot, level.life.equipment.mainhand, center, level.scene.nodes[index].flip_x, swinging, previous, dt),
+                false -> |projectile|::reset(@mutable level.shot)
+            };
             let actor: |interactions|::Player = |interactions|::Player {
+                shot: level.shot,
                 x: level.position.x,
                 y: level.position.y,
                 facing_left: level.scene.nodes[index].flip_x,
@@ -4484,11 +4528,13 @@ machine interact(
             };
             level.objects.hide_totems = level.greeting.loaded == 9 && !level.greeting.completed;
             mutable impact: |interactions|::Player = actor;
-            impact.striking = actor.striking && (level.passage.zone != |sea|::CRYPTS_2_0 || level.passage.ruins.layer == |crypts|::FRONT) && (level.passage.zone != |sea|::CASTLE_2_0
+            let cage_layer: bool = (level.passage.zone != |sea|::CRYPTS_2_0 || level.passage.ruins.layer == |crypts|::FRONT) && (level.passage.zone != |sea|::CASTLE_2_0
                 || level.passage.rear) && (level.passage.zone != |sea|::MINES_TOWN || level.passage.ruins.layer == |drammol|::MINE) && (level.passage.zone != |sea|::ZONE_3_4
                 || level.passage.ruins.layer == |temple_route|::MIDDLE) && (level.passage.zone != |sea|::ZONE_3_2 || level.passage.ruins.layer == |temple_route|::REAR)
                 && (level.passage.zone != |sea|::ZONE_2_1 || level.passage.ruins.layer == |junction|::TOP) && (level.passage.zone != |sea|::ZONE_1_0
                 || level.passage.ruins.layer == |ruins|::WATER);
+            impact.striking = actor.striking && cage_layer;
+            impact.shot.swept = actor.shot.swept && cage_layer;
             |interactions|::update(@mutable level.objects, @mutable level.scene, impact, dt, false);
             let pillar_opened: bool = |gulls|::strike(@mutable level.gulls, @mutable level.passage, actor);
             |elriel|::rescue(@level.rescue, @mutable level.greeting, level.formation.loot != 0 && |interactions|::broken(@level.objects, level.rescue.cage));
