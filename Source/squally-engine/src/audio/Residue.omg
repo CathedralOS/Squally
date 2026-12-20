@@ -1,0 +1,109 @@
+use src/audio/BitReader.omg as bits;
+use src/audio/Codebooks.omg as books;
+
+public data Classification {
+    cascade: u64;
+    passes: [u8; 8];
+}
+public data Residue {
+    kind: u64;
+    begin: u64;
+    end: u64;
+    partition_size: u64;
+    count: u64;
+    classbook: u64;
+    classes: [Classification; 64];
+}
+
+public machine read(
+    residue: @mutable Residue,
+    reader: @mutable |bits|::Reader,
+    packet: @[u8],
+    tables: @|books|::Tables
+) -> bool
+    terminates?
+{
+    residue.kind = |bits|::read(reader, packet, 16);
+    residue.begin = |bits|::read(reader, packet, 24);
+    residue.end = |bits|::read(reader, packet, 24);
+    residue.partition_size = 1 + |bits|::read(reader, packet, 24) % 16777216;
+    residue.count = 1 + |bits|::read(reader, packet, 6) % 64;
+    let book: u64 = |bits|::read(reader, packet, 8);
+    residue.classbook = book;
+    transition {
+        residue.kind <= 2 && residue.begin <= residue.end && book < tables.count && book < tables.books.length && fits(residue.count, tables.books[book].dimensions, tables.books[book].entries) ->
+            masks(residue, reader, packet, 0) && passes(residue, reader, packet, tables, 0, 0),
+        _ -> false
+    }
+    // The classbook must cover every combination of partition classifications.
+    machine fits(
+        classes: u64,
+        dimensions: u64,
+        entries: u64
+    ) -> bool
+        terminates?
+    {
+        transition {
+            entries == 0 -> false,
+            classes == 1 || dimensions == 0 -> true,
+            classes > 1 -> fits(classes, dimensions - 1, entries / classes),
+            _ -> false
+        }
+    }
+}
+
+machine masks(
+    residue: @mutable Residue,
+    reader: @mutable |bits|::Reader,
+    packet: @[u8],
+    index: u64
+) -> bool
+    terminates?
+{
+    transition {
+        reader.failed -> false,
+        index == residue.count -> true,
+        index < residue.classes.length -> {
+            let low: u64 = |bits|::read(reader, packet, 3);
+            let high: u64 = match |bits|::read(reader, packet, 1) == 1 {
+                true -> |bits|::read(reader, packet, 5),
+                false -> 0
+            };
+            residue.classes[index].cascade = low | (high % 32) * 8;
+            transition {
+                _ -> masks(residue, reader, packet, index + 1)
+            }
+        },
+        _ -> false
+    }
+}
+machine passes(
+    residue: @mutable Residue,
+    reader: @mutable |bits|::Reader,
+    packet: @[u8],
+    tables: @|books|::Tables,
+    index: u64,
+    pass: u64
+) -> bool
+    terminates?
+{
+    transition {
+        reader.failed -> false,
+        index == residue.count -> true,
+        index >= residue.classes.length -> false,
+        pass >= 8 -> passes(residue, reader, packet, tables, index + 1, 0),
+        (residue.classes[index].cascade & (1 << pass)) == 0 -> passes(residue, reader, packet, tables, index, pass + 1),
+        _ -> {
+            let book: u64 = |bits|::read(reader, packet, 8);
+            transition {
+                book < tables.count && book < tables.books.length && tables.books[book].lookup > 0 -> {
+                    residue.classes[index].passes[pass] = book as u8;
+                    transition {
+                        _ -> passes(residue, reader, packet, tables, index, pass + 1)
+                    }
+                },
+                _ -> false
+            }
+        }
+    }
+}
