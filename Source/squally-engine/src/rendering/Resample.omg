@@ -1,0 +1,190 @@
+// Editable canvases store straight BGRA. Weight colors by coverage and
+// alpha before division so transparent texels cannot bleed into an edge.
+const UNIT: u64 = 128;
+
+data Axis [copy] {
+    first: u16;
+    second: u16;
+    fraction: u8;
+}
+
+// Sample at destination pixel centers. A 64-pixel particle axis has
+// exactly 128 half-steps. Half-size artwork uses a fixed two-texel step
+// and repeats the edge when a source dimension is odd.
+machine axis(
+    index: u32,
+    length: u16,
+    half: bool
+) -> Axis
+    requires length > 0
+{
+    let center: u64 = match half {
+        true -> (2 * (index as u64) + 1) * UNIT,
+        false -> (2 * (index as u64) + 1) * (length as u64)
+    };
+    let position: u64 = match center >= UNIT / 2 {
+        true -> center - UNIT / 2,
+        false -> 0
+    };
+    let first: u64 = position / UNIT;
+    let second: u64 = first + 1;
+    transition {
+        first < 65535 && second <= 65535 && second < (length as u64) -> Axis {
+                first: first as u16,
+                second: second as u16,
+                fraction: (position % UNIT) as u8
+            },
+        _ -> Axis { first: length - 1, second: length - 1, fraction: 0 }
+    }
+}
+
+public machine half_bgra(
+    source: @[u8],
+    width: u16,
+    height: u16,
+    output: @mutable [u8]
+) -> bool
+    terminates?
+{
+    let columns: u32 = ((width as u32) + 1) / 2;
+    let rows: u32 = ((height as u32) + 1) / 2;
+    resize(source, width, height, output, columns, rows, true)
+}
+
+public machine particle_bgra(
+    source: @[u8],
+    width: u16,
+    height: u16,
+    output: @mutable [u8]
+) -> bool
+    terminates?
+{
+    resize(source, width, height, output, 64, 64, false)
+}
+
+machine resize(
+    source: @[u8],
+    width: u16,
+    height: u16,
+    output: @mutable [u8],
+    columns: u32,
+    rows: u32,
+    half: bool
+) -> bool
+    terminates?
+{
+    transition {
+        width > 0 && height > 0 && (width as u64) * (height as u64) * 4 == source.length && columns <= 32768 && rows <= 32768 && (columns as u64) * (rows as u64) * 4 <= output.length ->
+            scan(source, width, height, output, columns, rows, half, 0),
+        _ -> false
+    }
+}
+
+machine scan(
+    source: @[u8],
+    width: u16,
+    height: u16,
+    output: @mutable [u8],
+    columns: u32,
+    rows: u32,
+    half: bool,
+    row: u32
+) -> bool
+    terminates?
+    requires width > 0 && height > 0
+    requires columns <= 32768 && rows <= 32768
+{
+    transition row < rows {
+        true -> {
+            let vertical: Axis = axis(row, height, half);
+            let start: u64 = (row as u64) * (columns as u64) * 4;
+            transition {
+                line(source, width, output, start, columns, half, vertical, 0) -> scan(source, width, height, output, columns, rows, half, row + 1),
+                _ -> false
+            }
+        },
+        false -> true
+    }
+}
+
+machine line(
+    source: @[u8],
+    width: u16,
+    output: @mutable [u8],
+    destination: u64,
+    columns: u32,
+    half: bool,
+    vertical: Axis,
+    column: u32
+) -> bool
+    terminates?
+    requires width > 0
+{
+    transition {
+        column >= columns -> true,
+        output.length >= 4 && destination <= output.length - 4 -> {
+            let horizontal: Axis = axis(column, width, half);
+            let top: u64 = (vertical.first as u64) * (width as u64);
+            let bottom: u64 = (vertical.second as u64) * (width as u64);
+            transition {
+                sample(source, output, destination, (top + (horizontal.first as u64)) * 4, (top + (horizontal.second as u64)) * 4, (bottom + (horizontal.first as u64)) * 4, (bottom + (horizontal.second as u64)) * 4, horizontal.fraction, vertical.fraction) ->
+                    line(source, width, output, destination + 4, columns, half, vertical, column + 1),
+                _ -> false
+            }
+        },
+        _ -> false
+    }
+}
+
+machine sample(
+    source: @[u8],
+    output: @mutable [u8],
+    destination: u64,
+    top_left: u64,
+    top_right: u64,
+    bottom_left: u64,
+    bottom_right: u64,
+    x: u8,
+    y: u8
+) -> bool
+    requires output.length >= 4 && destination <= output.length - 4
+{
+    let right: u64 = x as u64;
+    let bottom: u64 = y as u64;
+    transition source.length >= 4 && top_left <= source.length - 4 && top_right <= source.length - 4 && bottom_left <= source.length - 4 && bottom_right <= source.length - 4
+            && right <= UNIT && bottom <= UNIT {
+        true -> {
+            let left: u64 = UNIT - right;
+            let top: u64 = UNIT - bottom;
+            let weight_tl: u64 = left * top * (source[top_left + 3] as u64);
+            let weight_tr: u64 = right * top * (source[top_right + 3] as u64);
+            let weight_bl: u64 = left * bottom * (source[bottom_left + 3] as u64);
+            let weight_br: u64 = right * bottom * (source[bottom_right + 3] as u64);
+            let total: u64 = weight_tl + weight_tr + weight_bl + weight_br;
+            let alpha: u64 = (total + UNIT * UNIT / 2) / (UNIT * UNIT);
+            output[destination + 3] = (alpha % 256) as u8;
+            transition total > 0 && alpha > 0 {
+                true -> {
+                    let blue: u64 = weight_tl * (source[top_left] as u64) + weight_tr * (source[top_right] as u64) + weight_bl * (source[bottom_left] as u64) + weight_br * (source[bottom_right] as u64);
+                    output[destination] = (((blue + total / 2) / total) % 256) as u8;
+                    let green: u64 = weight_tl * (source[top_left + 1] as u64) + weight_tr * (source[top_right + 1] as u64) + weight_bl * (source[bottom_left + 1] as u64) + weight_br * (source[bottom_right + 1] as u64);
+                    output[destination + 1] = (((green + total / 2) / total) % 256) as u8;
+                    let red: u64 = weight_tl * (source[top_left + 2] as u64) + weight_tr * (source[top_right + 2] as u64) + weight_bl * (source[bottom_left + 2] as u64) + weight_br * (source[bottom_right + 2] as u64);
+                    output[destination + 2] = (((red + total / 2) / total) % 256) as u8;
+                    transition {
+                        _ -> true
+                    }
+                },
+                false -> {
+                    output[destination] = 0;
+                    output[destination + 1] = 0;
+                    output[destination + 2] = 0;
+                    transition {
+                        _ -> true
+                    }
+                }
+            }
+        },
+        false -> false
+    }
+}

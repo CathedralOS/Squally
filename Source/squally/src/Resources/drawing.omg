@@ -1,3 +1,4 @@
+use {squally_engine}/src/rendering/Resample.omg as resample;
 use {squally_engine}/src/compression/Base64.omg as base64;
 use {squally_engine}/src/rendering/Png.omg as png;
 use src/Resources/xml.omg;
@@ -175,21 +176,6 @@ public boundary trait Native {
         bounds: @mutable [f32; 4],
         fitted: u64,
         lines: u64
-    ) -> i32
-        reaches |presentation|::SurfacePresentation;
-    machine GdipCreateImageAttributes(
-        attributes: @mutable u64
-    ) -> i32
-        reaches |presentation|::SurfacePresentation;
-    machine GdipSetImageAttributesWrapMode(
-        attributes: u64,
-        wrap: i32,
-        color: u32,
-        clamp: i32
-    ) -> i32
-        reaches |presentation|::SurfacePresentation;
-    machine GdipDisposeImageAttributes(
-        attributes: u64
     ) -> i32
         reaches |presentation|::SurfacePresentation;
     machine GdipDrawImageRectRectI(
@@ -1091,53 +1077,58 @@ machine decode(
     }
 }
 
-// Mirror edge samples when reducing full-resolution art to game pixels.
 public machine decor(
-    c: @mutable Canvas,
+    canvas: @mutable Canvas,
     path: @[u8]
 ) -> bool
-    reaches Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    reaches Native + |fs|::FilesystemContentRead
     terminates?
 {
-    let image: u64 = open(c, path);
-    let ok: bool = sample_scenery(c, image);
-    let disposed: bool = image == 0 || Native::GdipDisposeImage(image) == 0;
-    ok && disposed
+    transition {
+        decode_artwork(canvas, path) -> scale_canvas(canvas, false),
+        _ -> false
+    }
 }
 
-// The caller owns the image.
-machine sample_scenery(
-    c: @mutable Canvas,
-    image: u64
+// Keep the original source dimensions for placement. Tint and mask callers
+// need straight alpha until the completed canvas is uploaded.
+machine scale_canvas(
+    canvas: @mutable Canvas,
+    particle: bool
 ) -> bool
-    reaches Native + |presentation|::SurfacePresentation
     terminates?
 {
-    mutable w: u32;
-    mutable h: u32;
-    mutable attributes: u64;
-    let ready: bool = image != 0 && Native::GdipGetImageWidth(image, @mutable w) == 0 && Native::GdipGetImageHeight(image, @mutable h) == 0 && Native::GdipCreateImageAttributes(@mutable attributes) == 0
-        && Native::GdipSetImageAttributesWrapMode(attributes, 3, 0, 0) == 0;
-    let ok: bool = ready && w <= 8192 && h <= 4096 && begin(c, (w + 1) / 2, (h + 1) / 2, 0) && Native::GdipSetInterpolationMode(c.context, 7) == 0
-        && Native::GdipSetPixelOffsetMode(c.context, 2) == 0 && reduce(c.context, image, w as i32, h as i32, attributes);
-    c.source_width = w;
-    c.source_height = h;
-    let a: bool = attributes == 0 || Native::GdipDisposeImageAttributes(attributes) == 0;
-    ok && a
-}
-
-machine reduce(
-    context: u64,
-    image: u64,
-    w: i32,
-    h: i32,
-    attributes: u64
-) -> bool
-    reaches Native + |presentation|::SurfacePresentation
-{
-    transition w > 0 && h > 0 && w <= 8192 && h <= 4096 {
-        true -> (Native::GdipDrawImageRectRectI(context, image, 0, 0, (w + 1) / 2, (h + 1) / 2, 0, 0, w, h, 2, attributes, 0, 0) == 0),
-        false -> false
+    let width: u64 = canvas.decoder.image.width;
+    let height: u64 = canvas.decoder.image.height;
+    transition {
+        canvas.context != 0 || canvas.bitmap != 0 || width == 0 || height == 0 || width > 65535 || height > 65535 -> false,
+        !particle && (width > 8192 || height > 4096) -> false,
+        width * height * 4 <= canvas.decoded.length -> {
+            let columns: u64 = match particle {
+                true -> 64,
+                false -> (width + 1) / 2
+            };
+            let rows: u64 = match particle {
+                true -> 64,
+                false -> (height + 1) / 2
+            };
+            let size: u64 = columns * rows * 4;
+            transition size <= canvas.pixels.length {
+                true -> {
+                    canvas.source_width = width as u32;
+                    canvas.source_height = height as u32;
+                    canvas.width = columns as u32;
+                    canvas.height = rows as u32;
+                    transition {
+                        particle ->
+                            |resample|::particle_bgra(@canvas.decoded[0..width * height * 4], width as u16, height as u16, @mutable canvas.pixels[0..size]),
+                        _ -> |resample|::half_bgra(@canvas.decoded[0..width * height * 4], width as u16, height as u16, @mutable canvas.pixels[0..size])
+                    }
+                },
+                false -> false
+            }
+        },
+        _ -> false
     }
 }
 
@@ -1241,7 +1232,7 @@ public machine particle(
     c: @mutable Canvas,
     path: @[u8]
 ) -> bool
-    reaches Native + |fs|::FilesystemContentRead + |presentation|::SurfacePresentation
+    reaches Native + |fs|::FilesystemContentRead
     terminates?
 {
     let end: u64 = read_particle(c, path);
@@ -1311,19 +1302,11 @@ public machine particle_image(
     c: @mutable Canvas,
     end: u64
 ) -> bool
-    reaches Native + |presentation|::SurfacePresentation
     terminates?
 {
-    transition decode_particle(c, end) {
-        true -> {
-            let image: u64 = bitmap(c, true);
-            let drawn: bool = image != 0 && begin(c, 64, 64, 0) && Native::GdipDrawImageRectI(c.context, image, 0, 0, 64, 64) == 0;
-            let disposed: bool = image == 0 || Native::GdipDisposeImage(image) == 0;
-            transition {
-                _ -> drawn && disposed
-            }
-        },
-        false -> false
+    transition {
+        decode_particle(c, end) -> scale_canvas(c, true),
+        _ -> false
     }
 }
 
