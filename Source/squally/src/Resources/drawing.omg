@@ -274,11 +274,6 @@ public boundary trait Native {
         mode: i32
     ) -> i32
         reaches |presentation|::SurfacePresentation;
-    machine GdipSetPixelOffsetMode(
-        context: u64,
-        mode: i32
-    ) -> i32
-        reaches |presentation|::SurfacePresentation;
     machine GdipDrawImageRectI(
         context: u64,
         image: u64,
@@ -590,7 +585,7 @@ public machine open(
 {
     let start: u64 = c.prefix;
     transition {
-        append(@mutable c.root, start, path, 0) && decode_file(c, false) -> bitmap(c, true),
+        append(@mutable c.root, start, path, 0) && decode_file(c, false) -> bitmap(c),
         _ -> 0
     }
 }
@@ -649,7 +644,7 @@ public machine terrain_image(
         let slot: u64 = canvas.next_terrain;
         transition {
             slot < canvas.terrain.length && decode_file(canvas, false) -> {
-                let image: u64 = bitmap(canvas, true);
+                let image: u64 = bitmap(canvas);
                 transition {
                     image == 0 -> 0,
                     _ -> {
@@ -705,8 +700,7 @@ const ARGB32: i32 = 0x26200A;
 // A composite such as the portcullis keeps several images alive across
 // decodes. Synchronous draws can borrow the scratch until disposal.
 machine bitmap(
-    canvas: @mutable Canvas,
-    retain: bool
+    canvas: @mutable Canvas
 ) -> u64
     reaches Native + |presentation|::SurfacePresentation
 {
@@ -716,16 +710,11 @@ machine bitmap(
     mutable image: u64;
     transition {
         width > 0 && height > 0 && width <= 65535 && height <= 65535 && width * height * 4 <= canvas.decoded.length && Native::bitmap_view(width as i32, height as i32, (width * 4) as i32, ARGB32, @mutable canvas.decoded, @mutable view) == 0 -> {
+            let copied: bool = Native::GdipCloneBitmapAreaI(0, 0, width as i32, height as i32, ARGB32, view, @mutable image) == 0;
+            _ = Native::GdipDisposeImage(view);
             transition {
-                !retain -> view,
-                _ -> {
-                    let copied: bool = Native::GdipCloneBitmapAreaI(0, 0, width as i32, height as i32, ARGB32, view, @mutable image) == 0;
-                    _ = Native::GdipDisposeImage(view);
-                    transition {
-                        copied -> image,
-                        _ -> 0
-                    }
-                }
+                copied -> image,
+                _ -> 0
             }
         },
         _ -> 0
@@ -864,14 +853,25 @@ public machine picture(
     reaches Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
     terminates?
 {
-    let start: u64 = c.prefix;
-    let image: u64 = match append(@mutable c.root, start, path, 0) && decode_file(c, false) {
-        true -> bitmap(c, false),
-        false -> 0
-    };
-    let ok: bool = image != 0 && Native::GdipDrawImageRectI(c.context, image, x, y, w, h) == 0;
-    let released: bool = image == 0 || Native::GdipDisposeImage(image) == 0;
-    ok && released
+    let decoded: bool = decode_artwork(c, path);
+    let width: u64 = c.decoder.image.width;
+    let height: u64 = c.decoder.image.height;
+    transition {
+        decoded && width <= 65535 && height <= 65535 && width * height * 4 <= c.decoded.length && c.width <= 65535 && c.height <= 65535 ->
+            |resample|::over_bgra(
+                @c.decoded[0..width * height * 4],
+                width as u16,
+                height as u16,
+                @mutable c.pixels[..],
+                c.width as u16,
+                c.height as u16,
+                x,
+                y,
+                w,
+                h
+            ),
+        _ -> false
+    }
 }
 
 public machine buffer_text(

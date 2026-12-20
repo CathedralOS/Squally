@@ -8,19 +8,18 @@ data Axis [copy] {
     fraction: u8;
 }
 
-// Sample at destination pixel centers. A 64-pixel particle axis has
-// exactly 128 half-steps. Half-size artwork uses a fixed two-texel step
-// and repeats the edge when a source dimension is odd.
+// Sample at destination pixel centers. A zero extent selects fixed
+// half-size steps, repeating the edge on odd source dimensions.
 machine axis(
     index: u32,
     length: u16,
-    half: bool
+    extent: u32
 ) -> Axis
     requires length > 0
 {
-    let center: u64 = match half {
+    let center: u64 = match extent == 0 {
         true -> (2 * (index as u64) + 1) * UNIT,
-        false -> (2 * (index as u64) + 1) * (length as u64)
+        false -> ((2 * (index as u64) + 1) * (length as u64) * (UNIT / 2)) / (extent as u64)
     };
     let position: u64 = match center >= UNIT / 2 {
         true -> center - UNIT / 2,
@@ -35,6 +34,122 @@ machine axis(
                 fraction: (position % UNIT) as u8
             },
         _ -> Axis { first: length - 1, second: length - 1, fraction: 0 }
+    }
+}
+
+data Placement [copy] {
+    x: i32;
+    y: i32;
+    width: i32;
+    height: i32;
+    stride: i32;
+    rows: i32;
+}
+
+// Keep coordinates relative to the full picture when clipping at a canvas edge.
+public machine over_bgra(
+    source: @[u8],
+    width: u16,
+    height: u16,
+    output: @mutable [u8],
+    columns: u16,
+    rows: u16,
+    x: i32,
+    y: i32,
+    draw_width: i32,
+    draw_height: i32
+) -> bool
+    terminates?
+{
+    transition {
+        width == 0 || height == 0 || columns == 0 || rows == 0 || draw_width <= 0 || draw_height <= 0 -> false,
+        (width as u64) * (height as u64) * 4 != source.length || (columns as u64) * (rows as u64) * 4 > output.length -> false,
+        x >= (columns as i32) || y >= (rows as i32) || x <= 0 - draw_width || y <= 0 - draw_height -> true,
+        _ -> {
+            let rect: Placement = Placement {
+                x: x,
+                y: y,
+                width: draw_width,
+                height: draw_height,
+                stride: columns as i32,
+                rows: rows as i32
+            };
+            let start: i32 = match y < 0 {
+                true -> 0,
+                false -> y
+            };
+            transition {
+                _ -> paint_rows(source, width, height, output, rect, start)
+            }
+        }
+    }
+}
+
+machine paint_rows(
+    source: @[u8],
+    width: u16,
+    height: u16,
+    output: @mutable [u8],
+    rect: Placement,
+    row: i32
+) -> bool
+    terminates?
+{
+    transition {
+        row >= rect.rows -> true,
+        row >= 0 && row < 65535 && rect.height > 0 && height > 0 -> {
+            let local: i64 = (row as i64) - (rect.y as i64);
+            transition {
+                local < 0 || local >= (rect.height as i64) -> true,
+                _ -> {
+                    let vertical: Axis = axis(local as u32, height, rect.height as u32);
+                    let start: i32 = match rect.x < 0 {
+                        true -> 0,
+                        false -> rect.x
+                    };
+                    transition {
+                        paint_line(source, width, output, rect, row, start, vertical) -> paint_rows(source, width, height, output, rect, row + 1),
+                        _ -> false
+                    }
+                }
+            }
+        },
+        _ -> false
+    }
+}
+
+machine paint_line(
+    source: @[u8],
+    width: u16,
+    output: @mutable [u8],
+    rect: Placement,
+    row: i32,
+    column: i32,
+    vertical: Axis
+) -> bool
+    terminates?
+{
+    transition {
+        column >= rect.stride -> true,
+        column >= 0 && column < 65535 && rect.width > 0 && width > 0 && row >= 0 && row < 65535 && rect.stride > 0 && rect.stride <= 65535 -> {
+            let local: i64 = (column as i64) - (rect.x as i64);
+            let destination: u64 = ((row as u64) * (rect.stride as u64) + (column as u64)) * 4;
+            transition {
+                local < 0 || local >= (rect.width as i64) -> true,
+                output.length >= 4 && destination <= output.length - 4 -> {
+                    let horizontal: Axis = axis(local as u32, width, rect.width as u32);
+                    let top: u64 = (vertical.first as u64) * (width as u64);
+                    let bottom: u64 = (vertical.second as u64) * (width as u64);
+                    transition {
+                        sample(source, output, destination, (top + (horizontal.first as u64)) * 4, (top + (horizontal.second as u64)) * 4, (bottom + (horizontal.first as u64)) * 4, (bottom + (horizontal.second as u64)) * 4, horizontal.fraction, vertical.fraction, true) ->
+                            paint_line(source, width, output, rect, row, column + 1, vertical),
+                        _ -> false
+                    }
+                },
+                _ -> false
+            }
+        },
+        _ -> false
     }
 }
 
@@ -96,7 +211,14 @@ machine scan(
 {
     transition row < rows {
         true -> {
-            let vertical: Axis = axis(row, height, half);
+            let vertical: Axis = axis(
+                row,
+                height,
+                match half {
+                    true -> 0,
+                    false -> rows
+                }
+            );
             let start: u64 = (row as u64) * (columns as u64) * 4;
             transition {
                 line(source, width, output, start, columns, half, vertical, 0) -> scan(source, width, height, output, columns, rows, half, row + 1),
@@ -123,11 +245,18 @@ machine line(
     transition {
         column >= columns -> true,
         output.length >= 4 && destination <= output.length - 4 -> {
-            let horizontal: Axis = axis(column, width, half);
+            let horizontal: Axis = axis(
+                column,
+                width,
+                match half {
+                    true -> 0,
+                    false -> columns
+                }
+            );
             let top: u64 = (vertical.first as u64) * (width as u64);
             let bottom: u64 = (vertical.second as u64) * (width as u64);
             transition {
-                sample(source, output, destination, (top + (horizontal.first as u64)) * 4, (top + (horizontal.second as u64)) * 4, (bottom + (horizontal.first as u64)) * 4, (bottom + (horizontal.second as u64)) * 4, horizontal.fraction, vertical.fraction) ->
+                sample(source, output, destination, (top + (horizontal.first as u64)) * 4, (top + (horizontal.second as u64)) * 4, (bottom + (horizontal.first as u64)) * 4, (bottom + (horizontal.second as u64)) * 4, horizontal.fraction, vertical.fraction, false) ->
                     line(source, width, output, destination + 4, columns, half, vertical, column + 1),
                 _ -> false
             }
@@ -145,7 +274,8 @@ machine sample(
     bottom_left: u64,
     bottom_right: u64,
     x: u8,
-    y: u8
+    y: u8,
+    blend: bool
 ) -> bool
     requires output.length >= 4 && destination <= output.length - 4
 {
@@ -160,16 +290,22 @@ machine sample(
             let weight_tr: u64 = right * top * (source[top_right + 3] as u64);
             let weight_bl: u64 = left * bottom * (source[bottom_left + 3] as u64);
             let weight_br: u64 = right * bottom * (source[bottom_right + 3] as u64);
-            let total: u64 = weight_tl + weight_tr + weight_bl + weight_br;
+            let coverage: u64 = weight_tl + weight_tr + weight_bl + weight_br;
+            // Source-over in the same units as the four filtered texels.
+            let background: u64 = match blend && coverage < UNIT * UNIT * 255 {
+                true -> ((UNIT * UNIT * 255 - coverage) * (output[destination + 3] as u64) + 127) / 255,
+                false -> 0
+            };
+            let total: u64 = coverage + background;
             let alpha: u64 = (total + UNIT * UNIT / 2) / (UNIT * UNIT);
             output[destination + 3] = (alpha % 256) as u8;
             transition total > 0 && alpha > 0 {
                 true -> {
-                    let blue: u64 = weight_tl * (source[top_left] as u64) + weight_tr * (source[top_right] as u64) + weight_bl * (source[bottom_left] as u64) + weight_br * (source[bottom_right] as u64);
+                    let blue: u64 = weight_tl * (source[top_left] as u64) + weight_tr * (source[top_right] as u64) + weight_bl * (source[bottom_left] as u64) + weight_br * (source[bottom_right] as u64) + background * (output[destination] as u64);
                     output[destination] = (((blue + total / 2) / total) % 256) as u8;
-                    let green: u64 = weight_tl * (source[top_left + 1] as u64) + weight_tr * (source[top_right + 1] as u64) + weight_bl * (source[bottom_left + 1] as u64) + weight_br * (source[bottom_right + 1] as u64);
+                    let green: u64 = weight_tl * (source[top_left + 1] as u64) + weight_tr * (source[top_right + 1] as u64) + weight_bl * (source[bottom_left + 1] as u64) + weight_br * (source[bottom_right + 1] as u64) + background * (output[destination + 1] as u64);
                     output[destination + 1] = (((green + total / 2) / total) % 256) as u8;
-                    let red: u64 = weight_tl * (source[top_left + 2] as u64) + weight_tr * (source[top_right + 2] as u64) + weight_bl * (source[bottom_left + 2] as u64) + weight_br * (source[bottom_right + 2] as u64);
+                    let red: u64 = weight_tl * (source[top_left + 2] as u64) + weight_tr * (source[top_right + 2] as u64) + weight_bl * (source[bottom_left + 2] as u64) + weight_br * (source[bottom_right + 2] as u64) + background * (output[destination + 2] as u64);
                     output[destination + 2] = (((red + total / 2) / total) % 256) as u8;
                     transition {
                         _ -> true
