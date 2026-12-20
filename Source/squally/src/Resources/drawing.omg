@@ -1099,29 +1099,16 @@ public machine decor(
     reaches Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
     terminates?
 {
-    scenery(c, path, 0.0)
-}
-
-public machine scenery(
-    c: @mutable Canvas,
-    path: @[u8],
-    rotation: f32
-) -> bool
-    reaches Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
-    terminates?
-{
     let image: u64 = open(c, path);
-    let ok: bool = sample_scenery(c, image, rotation);
+    let ok: bool = sample_scenery(c, image);
     let disposed: bool = image == 0 || Native::GdipDisposeImage(image) == 0;
     ok && disposed
 }
 
-// Keep the original half-resolution sampling for both file and stream images.
-// The caller owns the image and any stream that backs it.
+// The caller owns the image.
 machine sample_scenery(
     c: @mutable Canvas,
-    image: u64,
-    rotation: f32
+    image: u64
 ) -> bool
     reaches Native + |presentation|::SurfacePresentation
     terminates?
@@ -1132,8 +1119,7 @@ machine sample_scenery(
     let ready: bool = image != 0 && Native::GdipGetImageWidth(image, @mutable w) == 0 && Native::GdipGetImageHeight(image, @mutable h) == 0 && Native::GdipCreateImageAttributes(@mutable attributes) == 0
         && Native::GdipSetImageAttributesWrapMode(attributes, 3, 0, 0) == 0;
     let ok: bool = ready && w <= 8192 && h <= 4096 && begin(c, (w + 1) / 2, (h + 1) / 2, 0) && Native::GdipSetInterpolationMode(c.context, 7) == 0
-        && Native::GdipSetPixelOffsetMode(c.context, 2) == 0 && (rotation == 0.0 || Native::GdipRotateWorldTransform(c.context, rotation, 0) == 0)
-        && reduce(c.context, image, w as i32, h as i32, attributes);
+        && Native::GdipSetPixelOffsetMode(c.context, 2) == 0 && reduce(c.context, image, w as i32, h as i32, attributes);
     c.source_width = w;
     c.source_height = h;
     let a: bool = attributes == 0 || Native::GdipDisposeImageAttributes(attributes) == 0;
@@ -1258,32 +1244,33 @@ public machine particle(
     reaches Native + |fs|::FilesystemContentRead + |presentation|::SurfacePresentation
     terminates?
 {
-    embedded_texture(c, path, false, 0.0)
+    let end: u64 = read_particle(c, path);
+    transition {
+        _ -> particle_image(c, end)
+    }
 }
 
-public machine particle_scenery(
+public machine decode_artwork(
     c: @mutable Canvas,
-    path: @[u8],
-    rotation: f32
+    path: @[u8]
 ) -> bool
-    reaches Native + |fs|::FilesystemContentRead + |presentation|::SurfacePresentation
+    reaches Native + |fs|::FilesystemContentRead
     terminates?
 {
-    embedded_texture(c, path, true, rotation)
+    let start: u64 = c.prefix;
+    append(@mutable c.root, start, path, 0) && decode_file(c, false)
 }
 
-machine embedded_texture(
+public machine decode_particle_file(
     c: @mutable Canvas,
-    path: @[u8],
-    as_scenery: bool,
-    rotation: f32
+    path: @[u8]
 ) -> bool
-    reaches Native + |fs|::FilesystemContentRead + |presentation|::SurfacePresentation
+    reaches Native + |fs|::FilesystemContentRead
     terminates?
 {
     let end: u64 = read_particle(c, path);
     transition {
-        _ -> particle_image(c, end, as_scenery, rotation)
+        _ -> decode_particle(c, end)
     }
 }
 
@@ -1322,18 +1309,18 @@ public machine read_resource(
 
 public machine particle_image(
     c: @mutable Canvas,
-    end: u64,
-    as_scenery: bool,
-    rotation: f32
+    end: u64
 ) -> bool
     reaches Native + |presentation|::SurfacePresentation
     terminates?
 {
-    transition end > 0 && end <= c.json.length {
+    transition decode_particle(c, end) {
         true -> {
-            let data_span: |xml|::Span = particle_data(@c.json[0..end]);
+            let image: u64 = bitmap(c, true);
+            let drawn: bool = image != 0 && begin(c, 64, 64, 0) && Native::GdipDrawImageRectI(c.context, image, 0, 0, 64, 64) == 0;
+            let disposed: bool = image == 0 || Native::GdipDisposeImage(image) == 0;
             transition {
-                _ -> decode_particle(c, data_span, as_scenery, rotation)
+                _ -> drawn && disposed
             }
         },
         false -> false
@@ -1342,29 +1329,20 @@ public machine particle_image(
 
 machine decode_particle(
     c: @mutable Canvas,
-    span: |xml|::Span,
-    as_scenery: bool,
-    rotation: f32
+    end: u64
 ) -> bool
-    reaches Native + |presentation|::SurfacePresentation
     terminates?
 {
-    let start: u64 = span.start;
-    let stop: u64 = span.end;
-
-    transition start < stop && stop <= c.json.length {
+    transition end > 0 && end <= c.json.length {
         true -> {
-            let size: u64 = |base64|::decode(@c.json[start..stop], @mutable c.compressed[..]);
-            transition decode_png(c, size, false) {
+            let span: |xml|::Span = particle_data(@c.json[0..end]);
+            let start: u64 = span.start;
+            let stop: u64 = span.end;
+            transition start < stop && stop <= end {
                 true -> {
-                    let image: u64 = bitmap(c, true);
-                    let drawn: bool = image != 0 && match as_scenery {
-                        true -> sample_scenery(c, image, rotation),
-                        false -> begin(c, 64, 64, 0) && Native::GdipDrawImageRectI(c.context, image, 0, 0, 64, 64) == 0
-                    };
-                    let disposed: bool = image == 0 || Native::GdipDisposeImage(image) == 0;
+                    let size: u64 = |base64|::decode(@c.json[start..stop], @mutable c.compressed[..]);
                     transition {
-                        _ -> drawn && disposed
+                        _ -> decode_png(c, size, false)
                     }
                 },
                 false -> false
