@@ -278,6 +278,7 @@ use src/menus.omg;
 use src/Resources/drawing.omg;
 use src/Resources/MapLoader.omg as map_loader;
 use src/Resources/MenuResources.omg as menu_resources;
+use src/Menus/LoadingMenu/LoadingMenu.omg as loading;
 use src/Resources/HexusShrineResources.omg as shrine_resources;
 use src/Objects/Platformer/Interactables/HexusShrine/HexusShrine.omg as shrine;
 use {omega}/language/core/authority/filesystem_authority.omg as fs;
@@ -302,6 +303,11 @@ use {squally_engine}/src/rendering/camera.omg;
 // The standard Windows host takes signed pixels. Bind the same GDI
 // entry point with the renderer's fixed-size, unsigned BGRX buffer.
 public boundary trait Framebuffer {
+    machine set_window_title(
+        window: u64,
+        title: @[u8; 8]
+    ) -> i32
+        reaches |presentation|::WindowManagement;
     machine stretch_dibits(
         device: u64,
         destination_x: i32,
@@ -426,6 +432,7 @@ data Game {
     inventory_menu: |inventory_menu|::State;
     inventory_art: |inventory_art|::Art;
     equipment_art: |equipment_visuals|::Art;
+    loading: |loading|::LoadingMenu;
     projectile_art: |projectiles|::Art;
     sounds: |effects|::AttackSounds;
     swim: |water_spell|::State;
@@ -509,6 +516,9 @@ public machine entry_start()
     }
 }
 
+const LOAD_CANCELLED: i32 = -1;
+const LOAD_STEPS: u64 = |zones|::ZONE_COUNT + |actor_rigs|::COUNT + 3;
+
 machine launch(
     game: @mutable Game
 ) -> i32
@@ -516,9 +526,14 @@ machine launch(
     blocks?
     terminates?
 {
+    game.info[0] = 40;
+    game.info[1] = 960;
+    game.info[2] = -540;
+    game.info[3] = 0x00200001;
+    game.window = create_window();
     let config: [u64; 3] = [1, 0, 0];
     mutable token: u64;
-    transition |drawing|::Native::GdiplusStartup(@mutable token, @config, 0) == 0 {
+    transition game.window != 0 && |drawing|::Native::GdiplusStartup(@mutable token, @config, 0) == 0 {
         true -> {
             let status: i32 = load_resources(game);
             match status == 0 {
@@ -527,12 +542,45 @@ machine launch(
             };
             |drawing|::Native::GdiplusShutdown(token);
             transition {
-                status != 0 -> status,
-                bind_actors(game) -> blocks? open_window(game),
-                _ -> 12
+                status == LOAD_CANCELLED -> close(game, 0),
+                status != 0 -> close(game, status),
+                !progress(game, LOAD_STEPS) -> close(game, 0),
+                bind_actors(game) -> blocks? show_title(game),
+                _ -> close(game, 12)
             }
         },
-        false -> 2
+        false -> close(game, 2)
+    }
+
+    machine progress(
+        game: @mutable Game,
+        completed: u64
+    ) -> bool
+        terminates?
+    {
+        |loading|::advance(@mutable game.loading, @game.sprites, @game.pool[..], @mutable game.pixels[..], completed, LOAD_STEPS);
+        transition {
+            !loading_events(game, 64) -> false,
+            _ -> display(game)
+        }
+    }
+
+    // Drain startup clicks and key presses before enabling the title menu.
+    machine loading_events(
+        game: @mutable Game,
+        remaining: u64
+    ) -> bool
+        terminates?
+    {
+        let event: bool = |gui|::WindowsGuiHost::pump_message(@mutable game.message);
+        transition {
+            !|gui|::WindowsGuiHost::is_window(game.window) -> false,
+            !event -> true,
+            |window_messages|::close_requested(game.window, |gui|::windows_message_window(@game.message), |gui|::windows_message_kind(@game.message), |gui|::windows_message_word_parameter(@game.message), game.message.words[3]) ->
+                false,
+            remaining > 0 -> loading_events(game, remaining - 1),
+            _ -> true
+        }
     }
 
     machine load_resources(
@@ -542,10 +590,14 @@ machine launch(
     {
         transition {
             !|drawing|::initialize(@mutable game.resources.canvas) -> 3,
+            !|loading|::load(@mutable game.loading, @mutable game.resources.canvas, @mutable game.sprites, @mutable game.pool[..], @mutable game.pixels[..]) ->
+                3,
+            !progress(game, 0) -> LOAD_CANCELLED,
             !|menu_resources|::load(@mutable game.resources.canvas, @mutable game.title.menu, @mutable game.title.scene, @mutable game.sprites, @mutable game.pool[..], false) ->
                 7,
             !|menu_resources|::load(@mutable game.resources.canvas, @mutable game.selector.menu, @mutable game.selector.scene, @mutable game.sprites, @mutable game.pool[..], true) ->
                 8,
+            !progress(game, 1) -> LOAD_CANCELLED,
             !|shop_resources|::load(@mutable game.resources, @mutable game.shop_art, @mutable game.sprites, @mutable game.pool[..]) -> 9,
             !|crafting_art|::load(@mutable game.resources, @mutable game.crafting_art, @mutable game.sprites, @mutable game.pool[..]) -> 10,
             !|projectiles|::load(@mutable game.resources, @mutable game.projectile_art, @mutable game.sprites, @mutable game.pool[..]) -> 11,
@@ -635,6 +687,7 @@ machine launch(
         requires zone < |zones|::ZONE_COUNT
     {
         transition {
+            !progress(game, zone + 2) -> LOAD_CANCELLED,
             !|map_loader|::load_map(@mutable game.resources, @mutable game.zones[zone], @mutable game.sprites, @mutable game.pool[..], zone) ->
                 100 + (zone as i32),
             (zone == |zones|::EF_ALCH || zone == |zones|::EF_SMITH || zone == |zones|::EF_INN) && !load_shop(game, zone) -> 100 + (zone as i32),
@@ -920,8 +973,9 @@ machine launch(
         terminates?
         requires id < |actor_rigs|::COUNT
     {
-        transition |map_loader|::load_motion(@mutable game.resources, @mutable game.rigs[id], @mutable game.sprites, @mutable game.pool[..], id) {
-            true -> {
+        transition {
+            !progress(game, |zones|::ZONE_COUNT + id + 2) -> LOAD_CANCELLED,
+            |map_loader|::load_motion(@mutable game.resources, @mutable game.rigs[id], @mutable game.sprites, @mutable game.pool[..], id) -> {
                 transition {
                     id + 1 < |actor_rigs|::COUNT -> load_motion(game, id + 1),
                     !|rewards_art|::load(@mutable game.resources, @mutable game.rewards_art, @mutable game.sprites, @mutable game.pool[..]) -> 804,
@@ -934,7 +988,7 @@ machine launch(
                     _ -> 0
                 }
             },
-            false -> 600 + (id as i32)
+            _ -> 600 + (id as i32)
         }
     }
 
@@ -2076,7 +2130,7 @@ machine launch(
         }
     }
 
-    machine open_window(
+    machine show_title(
         game: @mutable Game
     ) -> i32
         blocks?
@@ -2085,13 +2139,9 @@ machine launch(
         blocks? load_slot(game, 0, "omega-1.sqp" as + |paths|::Path);
         blocks? load_slot(game, 1, "omega-2.sqp" as + |paths|::Path);
         blocks? load_slot(game, 2, "omega-3.sqp" as + |paths|::Path);
-        game.info[0] = 40;
-        game.info[1] = 960;
-        game.info[2] = -540;
-        game.info[3] = 0x00200001;
         game.last_ms = Clock::milliseconds();
-        game.window = create_window();
-        transition game.window != 0 {
+        let title: [u8; 8] = "Squally\0";
+        transition Framebuffer::set_window_title(game.window, @title) != 0 {
             true -> blocks? redraw(game),
             false -> 4
         }
@@ -2143,13 +2193,19 @@ machine launch(
         blocks?
         terminates?
     {
-        let dc: u64 = |gui|::WindowsGuiHost::get_dc(game.window);
-        let copied: i32 = Framebuffer::stretch_dibits(dc, 0, 0, 960, 540, 0, 0, 960, 540, @game.pixels, @game.info, 0, 0x00CC0020);
-        let released: i32 = |gui|::WindowsGuiHost::release_dc(game.window, dc);
-        transition copied > 0 && released != 0 {
+        transition display(game) {
             true -> blocks? pump(game),
             false -> blocks? finish(game, 5)
         }
+    }
+
+    machine display(
+        game: @Game
+    ) -> bool {
+        let dc: u64 = |gui|::WindowsGuiHost::get_dc(game.window);
+        let copied: i32 = Framebuffer::stretch_dibits(dc, 0, 0, 960, 540, 0, 0, 960, 540, @game.pixels, @game.info, 0, 0x00CC0020);
+        let released: i32 = |gui|::WindowsGuiHost::release_dc(game.window, dc);
+        copied > 0 && released != 0
     }
 
     machine pump(
@@ -5008,8 +5064,8 @@ machine create_window(
 ) -> u64
     reaches |native_exec|::NativeImageLoad + |trust|::ForeignCodeExecution + |presentation|::WindowManagement + |presentation|::SurfacePresentation + |presentation|::WindowEventObservation + |presentation|::WindowEventDispatch + |presentation|::GlobalInputObservation + |time|::ClockObservation + |time|::ExecutionDelay + |fs|::FilesystemContentRead + |fs|::FilesystemContentWrite + |fs|::FilesystemMetadataQuery + |fs|::FilesystemMetadataMutation + |fs|::DirectoryEnumeration + |fs|::FilesystemNamespaceMutation + |streams|::StandardInput + |streams|::StandardOutput + |process|::ProcessExit
 {
-    let class_name: [u8; 7] = [35, 51, 50, 55, 55, 48, 0];
-    let title: [u8; 8] = [83, 113, 117, 97, 108, 108, 121, 0];
+    let class_name: [u8; 7] = "#32770\0";
+    let title: [u8; 18] = "Squally - Loading\0";
     |gui|::WindowsGuiHost::window_create_client(@class_name[..], @title[..], 0x10CA0000, 120, 120, 960, 540)
 }
 
