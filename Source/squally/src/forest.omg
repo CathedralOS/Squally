@@ -492,6 +492,9 @@ public data Level {
     warps: |warps|::Arena;
     pending_warp: |warps|::Handle;
     warp_prompt: |sprites|::SpriteHandle;
+    front_layer: |nodes|::NodeHandle;
+    rear_layer: |nodes|::NodeHandle;
+    player_parts: |nodes|::HandleSpan;
     warp_cooldown: f32;
     warp_offset_y: f32;
     requested: u16;
@@ -1481,7 +1484,12 @@ public machine ground(
 {
     transition {
         |zones|::polygon_terrain(level.passage.zone) ->
-            |developer_terrain|::floor(@level.developer_terrain, x, |collision|::feet(level.position.y, level.passage.navigation.portals.crouch_progress)),
+            |developer_terrain|::floor_at(
+                @level.developer_terrain,
+                x,
+                |collision|::feet(level.position.y, level.passage.navigation.portals.crouch_progress),
+                |sea|::depth(@level.passage)
+            ),
         |zones|::castle_tunnels(level.passage.zone) ->
             |sea|::tunnel_surface(
                 @level.passage,
@@ -1931,6 +1939,10 @@ public machine tick(
     };
     |dispel|::tick(@mutable level.illusion, @mutable level.scene, @mutable level.wall, dt);
     |magic|::tick(@mutable level.wall, dt);
+    match level.front_layer.index != 0 {
+        true -> |warps|::tick(@mutable level.warps, dt),
+        false -> {}
+    };
     level.warp_cooldown = match level.warp_cooldown > dt {
         true -> level.warp_cooldown - dt,
         false -> 0.0
@@ -2397,6 +2409,7 @@ machine respawn(
 {
     let id: u64 = level.life.checkpoint;
     match {
+        level.passage.zone == |sea|::MINES_4_0 -> |sea|::restore(@mutable level.passage, false),
         id == 1 && |zones|::crypt_streets(level.passage.zone) -> {
             let restored: bool = |sea|::select_ruins(@mutable level.passage, |crypts|::FRONT);
         },
@@ -2486,18 +2499,14 @@ machine place_party(
         _ -> platform (level, target.x, 0)
     };
     let surface: f32 = match {
-        |zones|::polygon_terrain(level.passage.zone) -> |developer_terrain|::floor(@level.developer_terrain, target.x, target.y),
+        |zones|::polygon_terrain(level.passage.zone) ->
+            |developer_terrain|::floor_at(@level.developer_terrain, target.x, target.y, |sea|::depth(@level.passage)),
         |zones|::castle_tunnels(level.passage.zone) && target.y > 0.0 -> |sea|::tunnel_surface(@level.passage, target.x, target.y, |sea|::depth(@level.passage)),
         |zones|::castle_tunnels(level.passage.zone) -> |sea|::ground_at(@level.passage, target.x),
         upper && deck > 0.0 -> deck,
         !level.passage.rear && level.mine_cart.root.index > 0 -> |mine_cart|::floor(@level.mine_cart, target.x, target.y, ground(level, target.x)),
         _ -> ground(level, target.x)
     };
-    let floor: f32 = match upper && level.gauntlet_won && level.passage.zone == |sea|::ZONE_1_4 {
-        true -> |stair|::standing_height(@level.steps, target.x, surface + 176.0),
-        false -> surface + 176.0
-    };
-
     match level.viking.resident > 0 {
         true -> {
             |viking_ship|::reset(@mutable level.viking);
@@ -2506,6 +2515,12 @@ machine place_party(
             place_resident_at(level, level.viking.drak, level.viking.drak_x, level.viking.drak_y);
         },
         false -> {}
+    };
+    // A profile stores only x. Rebuild the docked deck before placing a player saved on it.
+    let floor: f32 = match {
+        upper && level.gauntlet_won && level.passage.zone == |sea|::ZONE_1_4 -> |stair|::standing_height(@level.steps, target.x, surface + 176.0),
+        level.viking.resident > 0 && !level.passage.rear -> |viking_ship|::floor(@level.viking, target.x, level.viking.y, surface) + 176.0,
+        _ -> surface + 176.0
     };
     |water|::reset(@mutable level.lake);
     match level.rising.bound {
@@ -2525,6 +2540,13 @@ machine place_party(
     };
     level.recall = false;
     level.pending_warp.generation = 0;
+    match level.front_layer.index != 0 {
+        true -> {
+            |warps|::reset(@mutable level.warps);
+            move_to_layer(level);
+        },
+        false -> {}
+    };
     level.warp_cooldown = 0.0;
     level.warp_offset_y = 0.0;
     level.requested_x = 0;
@@ -3688,6 +3710,7 @@ machine nearby(
     transition {
         level.encounter.active || level.battle.active || level.life.health == 0 || |prison|::locked(@level.warning) || level.warp_cooldown > 0.0 || (level.challenge.opponent != 0 && !level.challenge.won) ->
             none,
+        level.front_layer.index != 0 -> |warps|::near_layer(@level.warps, level.position.x, level.position.y, |sea|::depth(@level.passage)),
         _ -> |warps|::near(@level.warps, level.position.x, level.position.y)
     }
 }
@@ -4497,6 +4520,51 @@ public machine use_action(
     }
 }
 
+// Move the existing handles together. Animation still addresses the same arena slots.
+machine move_to_layer(
+    level: @mutable Level
+)
+    terminates?
+{
+    let marker: |nodes|::NodeHandle = match level.passage.rear {
+        true -> level.rear_layer,
+        false -> level.front_layer
+    };
+    let root: |nodes|::HandleSpan = |nodes|::HandleSpan { first: level.player, length: 1 };
+    let scrappy: |nodes|::HandleSpan = |nodes|::HandleSpan { first: level.encounter.actor, length: 1 };
+    |nodes|::move_span(@mutable level.scene, root, marker, true);
+    |nodes|::move_span(@mutable level.scene, level.player_parts, level.player, true);
+    |nodes|::move_span(@mutable level.scene, scrappy, level.player, false);
+    |nodes|::move_span(@mutable level.scene, level.helper.actor.span, level.player, false);
+    |nodes|::move_span(@mutable level.scene, level.grim.span, level.player, false);
+    |nodes|::move_span(@mutable level.scene, level.gecky.span, level.player, false);
+}
+
+machine cross_warp(
+    level: @mutable Level,
+    source: |warps|::Handle
+)
+    terminates?
+{
+    let destination: |warps|::Handle = |warps|::travel(@mutable level.warps, source);
+    transition |warps|::valid(@level.warps, destination) {
+        true -> {
+            let endpoint: |warps|::Endpoint = |warps|::get(@level.warps, destination);
+            let previous_y: f32 = level.position.y;
+            level.position = Point { x: endpoint.x, y: endpoint.y };
+            level.grounded = false;
+            level.velocity_y = 0.0;
+            |sea|::restore(@mutable level.passage, endpoint.z != 0.0);
+            match endpoint.relayer {
+                true -> move_to_layer(level),
+                false -> {}
+            };
+            arrive_warp(level, previous_y, endpoint.no_warp_camera, true);
+        },
+        false -> {}
+    }
+}
+
 public machine enter_door(
     level: @mutable Level
 )
@@ -4507,6 +4575,13 @@ public machine enter_door(
     level.pending_warp = match |warps|::valid(@level.warps, handle) && !locked_warp(level, handle) {
         true -> handle,
         false -> none
+    };
+    match level.front_layer.index != 0 && |warps|::valid(@level.warps, level.pending_warp) {
+        true -> {
+            level.pending_warp = none;
+            cross_warp(level, handle);
+        },
+        false -> {}
     };
     level.requested = 0;
     level.requested_x = 0;
@@ -4816,7 +4891,7 @@ machine sync(
     let eye: u64 = level.eye.index;
     transition player > 0 && player < 4096 && eye > 0 && eye < 4096 {
         true -> {
-            match |sea|::layered(@level.passage) {
+            match level.front_layer.index != 0 || |sea|::layered(@level.passage) {
                 true -> {
                     let depth: f32 = |sea|::depth(@level.passage);
                     level.scene.nodes[player].position.z = depth * 0.5;
