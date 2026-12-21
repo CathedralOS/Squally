@@ -1,0 +1,277 @@
+use src/Scenes/Platformer/Components/Entities/Combat/EntityTextOverlayBehavior.omg as overlay;
+use src/Menus/Dialogue/PlatformerDialogueBox.omg as typography;
+use src/Resources/drawing.omg;
+use {squally_engine}/src/rendering/sprites.omg;
+use {squally_engine}/src/rendering/renderer.omg;
+use {omega}/language/core/authority/presentation_authority.omg as presentation;
+use {omega}/language/core/authority/filesystem_authority.omg as fs;
+use {omega}/language/core/float/float_operations.omg as floats;
+
+// Main M3 and H3 at half resolution, with a one-pixel black outline.
+const M3: f32 = 24.0;
+const H3: f32 = 12.0;
+const ADVANCE: i32 = 12;
+const GLYPH_WIDTH: u16 = 24;
+const TEXT_WIDTH: u16 = 128;
+const HEIGHT: u16 = 36;
+const ORANGE: u32 = 0xFFFF7F00;
+
+public data Glyphs {
+    sign: |sprites|::SpriteHandle;
+    digits: [|sprites|::SpriteHandle; 10];
+    maximum: |sprites|::SpriteHandle;
+}
+
+public data Art {
+    damage: Glyphs;
+    heal: Glyphs;
+    restore: Glyphs;
+    drain: Glyphs;
+    blocked: |sprites|::SpriteHandle;
+    interrupted: |sprites|::SpriteHandle;
+}
+
+machine paint(
+    canvas: @mutable |drawing|::Canvas,
+    value: @[u8],
+    size: f32,
+    x: f32,
+    y: f32,
+    color: u32
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let width: f32 = |floats|::F32::from_u32(canvas.width);
+    let height: f32 = |floats|::F32::from_u32(canvas.height);
+    |typography|::label(canvas, value, size, x, y, width, height, |typography|::CENTER, true, color)
+}
+
+machine outlined(
+    canvas: @mutable |drawing|::Canvas,
+    value: @[u8],
+    size: f32,
+    width: u16,
+    color: u32,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32]
+) -> |sprites|::SpriteHandle
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let painted: bool = |drawing|::begin(canvas, width as u32, HEIGHT as u32, 0) && paint(canvas, value, size, -1.0, 0.0, 0xFF000000) && paint(
+        canvas,
+        value,
+        size,
+        1.0,
+        0.0,
+        0xFF000000
+    ) && paint(canvas, value, size, 0.0, -1.0, 0xFF000000) && paint(canvas, value, size, 0.0, 1.0, 0xFF000000) && paint(canvas, value, size, 0.0, 0.0, color);
+    let closed: bool = |drawing|::finish(canvas);
+    let length: u64 = (width as u64) * (HEIGHT as u64) * 4;
+    transition {
+        painted && closed && length <= canvas.pixels.length -> |sprites|::upload_bgra(arena, pool, width, HEIGHT, @canvas.pixels[0..length]),
+        _ -> |sprites|::SpriteHandle { index: 0 }
+    }
+}
+
+machine localized(
+    canvas: @mutable |drawing|::Canvas,
+    path: @[u8],
+    size: f32,
+    color: u32,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32]
+) -> |sprites|::SpriteHandle
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    mutable text: [u8; 128];
+    let length: u64 = |drawing|::english(canvas, path);
+    transition {
+        length > 0 && length <= text.length && length <= canvas.json.length && |drawing|::insert(@mutable text[..], @canvas.json[0..length], 0, 0) ->
+            outlined(canvas, @text[0..length], size, TEXT_WIDTH, color, arena, pool),
+        _ -> |sprites|::SpriteHandle { index: 0 }
+    }
+}
+
+machine load_digits(
+    canvas: @mutable |drawing|::Canvas,
+    glyphs: @mutable Glyphs,
+    color: u32,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32],
+    index: u64
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let symbols: @[u8] = "0123456789";
+    transition {
+        index == 10 -> true,
+        index < 10 && index < symbols.length -> {
+            let handle: |sprites|::SpriteHandle = outlined(canvas, @symbols[index..index + 1], M3, GLYPH_WIDTH, color, arena, pool);
+            glyphs.digits[index] = handle;
+            transition {
+                handle.index > 0 -> load_digits(canvas, glyphs, color, arena, pool, index + 1),
+                _ -> false
+            }
+        },
+        _ -> false
+    }
+}
+
+machine load_delta(
+    canvas: @mutable |drawing|::Canvas,
+    glyphs: @mutable Glyphs,
+    sign: @[u8],
+    color: u32,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32]
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    glyphs.sign = outlined(canvas, sign, M3, GLYPH_WIDTH, color, arena, pool);
+    glyphs.maximum = localized(canvas, "Combat/Max.json", M3, color, arena, pool);
+    transition {
+        _ -> glyphs.sign.index > 0 && glyphs.maximum.index > 0 && load_digits(canvas, glyphs, color, arena, pool, 0)
+    }
+}
+
+public machine load(
+    canvas: @mutable |drawing|::Canvas,
+    art: @mutable Art,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32]
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    art.blocked = localized(canvas, "Combat/Blocked.json", H3, ORANGE, arena, pool);
+    art.interrupted = localized(canvas, "Combat/Interrupted.json", H3, ORANGE, arena, pool);
+    transition {
+        _ ->
+            art.blocked.index > 0 && art.interrupted.index > 0 && load_delta(canvas, @mutable art.damage, "-", 0xFFFF0000, arena, pool) && load_delta(
+                canvas,
+                @mutable art.heal,
+                "+",
+                0xFF00FF00,
+                arena,
+                pool
+            ) && load_delta(canvas, @mutable art.restore, "+", 0xFF0000FF, arena, pool) && load_delta(canvas, @mutable art.drain, "-", 0xFF7F007F, arena, pool)
+    }
+}
+
+machine sprite(
+    handle: |sprites|::SpriteHandle,
+    x: i32,
+    y: i32,
+    opacity: u8,
+    pixels: @mutable [u32],
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32]
+)
+    terminates?
+{
+    mutable item: |renderer|::Draw;
+    item.sprite = handle;
+    item.x = x;
+    item.y = y;
+    item.opacity = opacity;
+    |renderer|::blit(pixels, |renderer|::Size { width: 960, height: 540 }, arena, pool, item);
+}
+
+machine digits(
+    value: u32
+) -> u8 {
+    match {
+        value >= 1000000000 -> 10,
+        value >= 100000000 -> 9,
+        value >= 10000000 -> 8,
+        value >= 1000000 -> 7,
+        value >= 100000 -> 6,
+        value >= 10000 -> 5,
+        value >= 1000 -> 4,
+        value >= 100 -> 3,
+        value >= 10 -> 2,
+        _ -> 1
+    }
+}
+
+machine number(
+    glyphs: @Glyphs,
+    value: u32,
+    right: i32,
+    top: i32,
+    opacity: u8,
+    pixels: @mutable [u32],
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32]
+)
+    terminates?
+{
+    sprite(glyphs.digits[(value % 10) as u64], right, top, opacity, pixels, arena, pool);
+    transition value >= 10 && right >= 0 - (GLYPH_WIDTH as i32) {
+        true -> number(glyphs, value / 10, right - ADVANCE, top, opacity, pixels, arena, pool),
+        false -> {}
+    }
+}
+
+machine delta(
+    glyphs: @Glyphs,
+    label: |overlay|::Label,
+    center: i32,
+    top: i32,
+    opacity: u8,
+    pixels: @mutable [u32],
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32]
+)
+    terminates?
+    requires center >= -256 && center <= 1216
+{
+    // Leave one space before the five characters in "(MAX)".
+    let suffix: i32 = match {
+        label.overflow -> 6 * ADVANCE,
+        _ -> 0
+    };
+    let span: i32 = (digits(label.amount) as i32) * ADVANCE;
+    let left: i32 = center - (span + suffix) / 2 - (GLYPH_WIDTH as i32) / 2;
+    sprite(glyphs.sign, left, top, opacity, pixels, arena, pool);
+    number(glyphs, label.amount, left + span, top, opacity, pixels, arena, pool);
+    transition label.overflow {
+        true -> sprite(glyphs.maximum, center + span / 2 + ADVANCE - (TEXT_WIDTH as i32) / 2, top, opacity, pixels, arena, pool),
+        false -> {}
+    }
+}
+
+public machine draw(
+    art: @Art,
+    label: |overlay|::Label,
+    center_x: i32,
+    center_y: i32,
+    opacity: u8,
+    pixels: @mutable [u32],
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32]
+)
+    terminates?
+{
+    transition center_x >= -256 && center_x <= 1216 && center_y >= -36 && center_y <= 576 && opacity > 0 {
+        true -> {
+            let top: i32 = center_y - (HEIGHT as i32) / 2;
+            let left: i32 = center_x - (TEXT_WIDTH as i32) / 2;
+            transition {
+                label.kind == |overlay|::BLOCKED -> sprite(art.blocked, left, top, opacity, pixels, arena, pool),
+                label.kind == |overlay|::INTERRUPTED -> sprite(art.interrupted, left, top, opacity, pixels, arena, pool),
+                label.kind == |overlay|::DAMAGE -> delta(@art.damage, label, center_x, top, opacity, pixels, arena, pool),
+                label.kind == |overlay|::HEAL -> delta(@art.heal, label, center_x, top, opacity, pixels, arena, pool),
+                label.kind == |overlay|::MANA_RESTORE -> delta(@art.restore, label, center_x, top, opacity, pixels, arena, pool),
+                label.kind == |overlay|::MANA_DRAIN -> delta(@art.drain, label, center_x, top, opacity, pixels, arena, pool),
+                _ -> {}
+            }
+        },
+        false -> {}
+    }
+}

@@ -11,6 +11,7 @@ use src/Scenes/Platformer/Components/Entities/Helpers/Combat/Guano/GuanoAttackBe
 use src/Scenes/Platformer/Level/Combat/Buffs/Distract/CastDistract.omg as distract;
 use src/Scenes/Platformer/Components/Entities/Enemies/Combat/EndianForest/TrollCombatBehavior.omg as troll;
 use src/Scenes/Platformer/Level/Combat/Buffs/Defend/Defend.omg as defend;
+use src/Scenes/Platformer/Components/Entities/Combat/EntityTextOverlayBehavior.omg as overlay;
 use src/Scenes/Platformer/Components/Entities/Enemies/Combat/LambdaCrypts/ZombieCombatBehavior.omg as zombie;
 use src/Scenes/Platformer/Level/Combat/Attacks/Debuffs/ZombieGrasp/ZombieGrasp.omg as zombie_grasp;
 use src/Scenes/Platformer/Components/Entities/Enemies/Combat/LambdaCrypts/UndeadCombatBehavior.omg as undead;
@@ -198,6 +199,7 @@ public data Entry [copy] {
 }
 
 public data Timeline {
+    overlays: |overlay|::Queue;
     player_first: bool;
     training_dummy: bool;
     orc_grunt: bool;
@@ -896,6 +898,8 @@ machine initialize(
     mutable fresh_bombs: |bombers|::Island;
     mutable empty_rain: |rain|::Rain;
     mutable empty_buffs: [|inversion|::Buff; 5];
+    mutable empty_overlays: |overlay|::Queue;
+    t.overlays = empty_overlays;
     t.player_first = first_strike;
     t.training_dummy = false;
     t.orc_grunt = false;
@@ -2660,6 +2664,37 @@ machine reset_player(
     |defend|::reset(@mutable t.guard);
 }
 
+// TimelineEntry reports the signed amount after buffs, before HP clipping.
+const DEFAULT_DAMAGE_LIMIT: i64 = 255;
+
+machine report_damage(
+    battle: @mutable Timeline,
+    target: u64,
+    damage: i64
+) {
+    let delta: i64 = match {
+        damage >= DEFAULT_DAMAGE_LIMIT -> -DEFAULT_DAMAGE_LIMIT,
+        damage <= -DEFAULT_DAMAGE_LIMIT -> DEFAULT_DAMAGE_LIMIT,
+        _ -> -damage
+    };
+    |overlay|::health(@mutable battle.overlays, target, delta, false, damage >= DEFAULT_DAMAGE_LIMIT || damage <= -DEFAULT_DAMAGE_LIMIT);
+}
+
+machine block(
+    battle: @mutable Timeline,
+    target: u64,
+    damage: u16
+) -> u16 {
+    match (target == 0 && battle.guard.resets_left > 0) || (target == 1 && battle.helper_guard.resets_left > 0) {
+        true -> |overlay|::blocked(@mutable battle.overlays, target),
+        false -> {}
+    };
+    match target == 1 {
+        true -> |defend|::block(@mutable battle.helper_guard, damage),
+        false -> |defend|::block(@mutable battle.guard, damage)
+    }
+}
+
 machine interrupt(
     t: @mutable Timeline,
     j: u64,
@@ -2668,6 +2703,10 @@ machine interrupt(
     requires j < 5
 {
     let e: Entry = t.entries[j];
+    match e.staged && e.action.label != DEFEND && e.action.label != DISTRACT {
+        true -> |overlay|::interrupted(@mutable t.overlays, j),
+        false -> {}
+    };
     t.entries[j].progress = match {
         health == 0 -> 0.0,
         j < 2 && e.staged && (e.action.label == DEFEND || e.action.label == DISTRACT) -> e.progress * 0.25,
@@ -2722,10 +2761,7 @@ machine forest_damage(
         true -> magnitude as u16,
         false -> 65535
     };
-    let hit: u16 = match recipient == 1 {
-        true -> |defend|::block(@mutable t.helper_guard, bounded),
-        false -> |defend|::block(@mutable t.guard, bounded)
-    };
+    let hit: u16 = block(t, recipient, bounded);
     t.distract = t.distract && t.helper_guard.resets_left > 0;
     let hp: u16 = fighters[recipient].health;
     let restored: u32 = (hp as u32) + (hit as u32);
@@ -2739,6 +2775,30 @@ machine forest_damage(
     };
     match modified > 0 && hit > 0 {
         true -> interrupt(t, recipient, fighters[recipient].health),
+        false -> {}
+    };
+    let damage: i64 = match modified < 0 {
+        true -> -(hit as i64),
+        false -> hit as i64
+    };
+    report_damage(t, recipient, damage);
+}
+
+machine report_shared_damage(
+    battle: @mutable Timeline,
+    fighters: @[|stats|::Vitals; 5],
+    amount: u16
+) {
+    match fighters[2].health > 0 && amount > 0 {
+        true -> report_damage(battle, 2, amount as i64),
+        false -> {}
+    };
+    match fighters[3].health > 0 && amount > 0 {
+        true -> report_damage(battle, 3, amount as i64),
+        false -> {}
+    };
+    match fighters[4].health > 0 && amount > 0 {
+        true -> report_damage(battle, 4, amount as i64),
         false -> {}
     };
 }
@@ -2788,6 +2848,8 @@ machine apply(
                 true -> interrupt(t, j, v[j].health),
                 false -> {}
             };
+            let damage: i32 = |fortitude|::damage(t.fortitude, a.damage);
+            report_damage(t, j, damage as i64);
         },
         (t.orc_grunt || t.troll) && t.actor == 2 && a.label == THROW_FLASK -> {
             t.spent_flask[2] = true;
@@ -2860,6 +2922,7 @@ machine apply(
                 true -> interrupt(t, j, v[j].health),
                 false -> {}
             };
+            report_damage(t, j, damage as i64);
         },
         t.krampus && t.actor == |crew|::BOSS && a.label == CAST_FURY && j == |crew|::BOSS -> {
             t.crew_effects[|crew|::BOSS] = |crew|::Effect { remaining: |fury|::DURATION, edited: false, replacement: 0 };
@@ -2895,9 +2958,19 @@ machine apply(
             t.healing[j] = |increment|::cast();
         },
         j < 2 && a.label == THROW_HEALTH -> {
+            let amount: i64 = (t.limits[j].health as i64) * 3 / 5;
+            match v[j].health > 0 && amount > 0 {
+                true -> |overlay|::health(@mutable t.overlays, j, amount, true, amount >= DEFAULT_DAMAGE_LIMIT),
+                false -> {}
+            };
             v[j].health = |potion|::combat_restore(v[j].health, t.limits[j].health, false);
         },
         j < 2 && a.label == THROW_MANA -> {
+            let amount: i64 = (t.limits[j].mana as i64) * 2 / 5;
+            match v[j].health > 0 && amount > 0 {
+                true -> |overlay|::mana(@mutable t.overlays, j, amount, true, false),
+                false -> {}
+            };
             v[j].mana = |potion|::combat_restore(v[j].mana, t.limits[j].mana, true);
         },
         t.lion_man && t.actor >= 2 && a.label == SHARPENED_BLADE && j < 5 -> {
@@ -2933,15 +3006,27 @@ machine apply(
         },
         _ -> {
             match {
-                t.necromancers && t.actor < 2 && j >= 2 && v[j].health > 0 -> |pact|::share(v, a.damage, t.pact_damage),
-                t.minotaur && t.actor < 2 && j >= 2 -> |health_link|::share(v, a.damage, t.linked_bypassed),
+                t.necromancers && t.actor < 2 && j >= 2 && v[j].health > 0 -> {
+                    let amount: u16 = |pact|::damage(a.damage, t.pact_damage);
+                    report_shared_damage(t, v, amount);
+                    |pact|::share(v, a.damage, t.pact_damage);
+                },
+                t.minotaur && t.actor < 2 && j >= 2 -> {
+                    let amount: u16 = match t.linked_bypassed {
+                        true -> a.damage,
+                        false -> a.damage / 2
+                    };
+                    report_shared_damage(t, v, amount);
+                    |health_link|::share(v, a.damage, t.linked_bypassed);
+                },
                 _ -> {}
             };
             let hp: u16 = v[j].health;
             // TimelineEntry applies stat modifiers before combat buffs.
             // Armor belongs to the recipient, never the attacker.
+            let mitigated: u16 = |equipment|::mitigate(t.equipment, a.damage);
             let base_damage: u16 = match j == 0 {
-                true -> |defend|::block(@mutable t.guard, |equipment|::mitigate(t.equipment, a.damage)),
+                true -> block(t, j, mitigated),
                 false -> a.damage
             };
             let damage: u16 = match {
@@ -2970,24 +3055,63 @@ machine apply(
                 t.gorgon && j == GORGON -> |stone_skin|::damage(a.damage, t.stone_skin, t.stone_skin_bypassed, t.multiply),
                 _ -> base_damage
             };
+            mutable dealt: i64 = damage as i64;
             match {
                 (t.undead || t.zombie_elric) && t.actor < 2 && j >= 2 && j < 5 && |dead_grasp|::reversed(t.dead_grasp[t.actor]) -> {
+                    dealt = -(damage as i64);
                     v[j].health = |dead_grasp|::heal(hp, t.limits[j].health, damage);
                 },
                 t.spirit == |spirits|::VAMPIRE_LORD && t.actor < 2 && j >= 2 && j < 4 -> {
                     let result: |vampirism|::Result = |vampirism|::edited_damage(t.spirit_effects[t.actor], damage, t.vampirism_multiplier[t.actor]);
                     let health: |vampirism|::Health = |vampirism|::apply(result, v[t.actor].health, hp, t.limits[j].health);
-                    v[t.actor].health = health.attacker;
+                    dealt = (result.damage as i64) - (result.healing as i64);
+                    let attacker: u64 = t.actor;
+                    match result.reflected > 0 {
+                        true -> report_damage(t, attacker, result.reflected as i64),
+                        false -> {}
+                    };
+                    v[attacker].health = health.attacker;
                     v[j].health = health.target;
                 },
                 t.spirit == |spirits|::REAPER && j >= 2 && j < 4 -> {
                     let spent: bool = t.immortality_spent[j];
                     |immortality|::take_hit(@mutable v[j], @mutable t.spirit_effects[j], spent, damage);
                     t.immortality_spent[j] = spent || (hp > 0 && damage >= hp);
+                    match t.spirit_effects[j].remaining > 0.0 && !t.spirit_effects[j].bypassed {
+                        true -> {
+                            dealt = (hp as i64) - (v[j].health as i64);
+                        },
+                        false -> {}
+                    };
                 },
-                (t.osiris || t.mummy) && t.actor < 2 && j >= 2 && j < 4 ->
-                    |mummy|::resolve(@mutable t.defenses[j], v, t.actor, j, damage, t.limits[t.actor].health, t.limits[j].health),
+                (t.osiris || t.mummy) && t.actor < 2 && j >= 2 && j < 4 -> {
+                    let attacker: u64 = t.actor;
+                    match t.defenses[j].reflect > 0.0 {
+                        true -> {
+                            let reflected: i64 = (damage as i64) * (t.defenses[j].values.returned as i64) / 2;
+                            dealt = (damage as i64) * (t.defenses[j].values.incoming as i64) / 2;
+                            match !t.defenses[j].no_return && reflected != 0 {
+                                true -> report_damage(t, attacker, reflected),
+                                false -> {}
+                            };
+                        },
+                        false -> {}
+                    };
+                    |mummy|::resolve(@mutable t.defenses[j], v, attacker, j, damage, t.limits[attacker].health, t.limits[j].health);
+                    match t.defenses[j].undying > 0.0 && dealt >= 0 {
+                        true -> {
+                            dealt = (hp as i64) - (v[j].health as i64);
+                        },
+                        false -> {}
+                    };
+                },
                 _ -> {
+                    match (t.osiris || t.tigress || t.anubis) && t.inversion[j].remaining > 0.0 && !t.inversion[j].bypassed {
+                        true -> {
+                            dealt = -(damage as i64);
+                        },
+                        false -> {}
+                    };
                     v[j].health = match {
                         t.osiris || t.tigress || t.anubis -> |inversion|::apply(t.inversion[j], hp, t.limits[j].health, damage),
                         hp > damage -> hp - damage,
@@ -2995,8 +3119,12 @@ machine apply(
                     };
                 }
             };
-            match (t.spirit != |spirits|::VAMPIRE_LORD && !t.reanimated_pigs && !t.zombies && !t.undead && !t.zombie_elric) || v[j].health < hp {
+            match hp > 0 && dealt > 0 {
                 true -> interrupt(t, j, v[j].health),
+                false -> {}
+            };
+            match hp > 0 {
+                true -> report_damage(t, j, dealt),
                 false -> {}
             };
         }
@@ -3116,6 +3244,10 @@ machine expire_bomb(
         false -> explosion
     };
     let health: u16 = fighters[target].health;
+    match health > 0 && damage > 0 {
+        true -> report_damage(t, target, damage as i64),
+        false -> {}
+    };
     fighters[target].health = match health > damage {
         true -> health - damage,
         false -> 0
@@ -3160,6 +3292,9 @@ machine passive_hit(
     }
 }
 
+// Leech.cpp drains and restores independently of the two MP caps.
+const LEECH_AMOUNT: i64 = 5;
+
 machine drain_leeches(
     battle: @mutable Timeline,
     fighters: @mutable [|stats|::Vitals; 5]
@@ -3170,6 +3305,14 @@ machine drain_leeches(
     transition target < 2 && battle.leeches[target].caster >= 2 && battle.leeches[target].caster < 5 {
         true -> {
             let chance: u64 = roll(battle);
+            let caster: u64 = battle.leeches[target].caster;
+            match !battle.leeches[target].bypassed && chance % 2 != 0 {
+                true -> {
+                    |overlay|::mana(@mutable battle.overlays, target, -LEECH_AMOUNT, false, false);
+                    |overlay|::mana(@mutable battle.overlays, caster, LEECH_AMOUNT, true, false);
+                },
+                false -> {}
+            };
             |leech|::tick(@mutable battle.leeches[target], fighters, @battle.limits, target, chance);
             transition {
                 _ -> drain_leeches(battle, fighters)
@@ -3200,10 +3343,11 @@ machine debuff_hits(
                 true -> |equipment|::mitigate(battle.equipment, rolled),
                 false -> rolled
             };
-            match damage > 0 {
+            match damage > 0 && fighters[target].health > 0 {
                 true -> {
                     fighters[target].health = passive_hit(fighters[target].health, damage);
                     interrupt(battle, target, fighters[target].health);
+                    report_damage(battle, target, damage as i64);
                 },
                 false -> {}
             };
@@ -3212,6 +3356,204 @@ machine debuff_hits(
             }
         },
         false -> {}
+    }
+}
+
+// A long frame can cross several event markers. Each marker owns a label.
+machine report_heals(
+    battle: @mutable Timeline,
+    target: u64,
+    health: u16,
+    amount: i64,
+    pulses: u8
+)
+    requires amount >= -2147483648 && amount <= 2147483647
+    terminates?
+{
+    transition health > 0 && pulses > 0 {
+        true -> {
+            |overlay|::health(@mutable battle.overlays, target, amount, true, amount >= DEFAULT_DAMAGE_LIMIT || amount <= -DEFAULT_DAMAGE_LIMIT);
+            let next: i64 = (health as i64) + amount;
+            let remaining: u16 = match {
+                next <= 0 -> 0,
+                next >= 65535 -> 65535,
+                _ -> next as u16
+            };
+            transition {
+                _ -> report_heals(battle, target, remaining, amount, pulses - 1)
+            }
+        },
+        false -> {}
+    }
+}
+
+machine advance_flask(
+    battle: @mutable Timeline,
+    fighters: @mutable [|stats|::Vitals; 5],
+    target: u64,
+    dt: f32
+)
+    requires target < 5
+    terminates?
+{
+    let health: u16 = fighters[target].health;
+    let maximum: u16 = battle.limits[target].health;
+    transition battle.minotaur {
+        true -> {
+            let before: u8 = battle.healing[target].ticks;
+            fighters[target].health = |increment|::advance(@mutable battle.healing[target], health, maximum, dt);
+            let after: u8 = battle.healing[target].ticks;
+            match before > after {
+                true -> {
+                    let restored: u16 = fighters[target].health;
+                    let pulses: u8 = match {
+                        !battle.healing[target].bypassed -> before - after,
+                        restored > health && restored - health < 256 -> (restored - health) as u8,
+                        _ -> 0
+                    };
+                    report_heals(battle, target, health, 1, pulses);
+                },
+                false -> {}
+            };
+        },
+        false -> {
+            let pulses: u8 = |increment|::tick(@mutable battle.healing[target], battle.entries[target].progress, dt);
+            let amount: i64 = match battle.healing[target].hack_time > 0.0 {
+                true -> -1,
+                false -> 1
+            };
+            report_heals(battle, target, health, amount, pulses);
+            fighters[target].health = |increment|::apply(battle.healing[target], health, maximum, pulses);
+        }
+    }
+}
+
+machine report_drain(
+    battle: @mutable Timeline,
+    target: u64,
+    before: u16,
+    after: u16
+)
+    terminates?
+{
+    transition before > after {
+        true -> {
+            |overlay|::mana(@mutable battle.overlays, target, -1, false, false);
+            transition {
+                _ -> report_drain(battle, target, before - 1, after)
+            }
+        },
+        false -> {}
+    }
+}
+
+machine area_hits(
+    battle: @mutable Timeline,
+    fighters: @mutable [|stats|::Vitals; 5],
+    target: u64,
+    total: u16
+)
+    requires target < 5
+    terminates?
+{
+    transition total > 0 && fighters[target].health > 0 {
+        true -> {
+            let amount: u16 = match battle.agnes {
+                true -> |bats|::DAMAGE,
+                false -> |rain|::DAMAGE
+            };
+            report_damage(battle, target, amount as i64);
+            fighters[target].health = passive_hit(fighters[target].health, amount);
+            transition {
+                total > amount -> area_hits(battle, fighters, target, total - amount),
+                _ -> {}
+            }
+        },
+        false -> {}
+    }
+}
+
+// RockSlide and Rejuvination cap each individual event at twenty.
+const GOLEM_LIMIT: i64 = 20;
+
+machine report_golem(
+    battle: @mutable Timeline,
+    target: u64,
+    health: u16,
+    pulses: u8
+)
+    requires target < 5
+    terminates?
+{
+    transition health > 0 && pulses > 0 {
+        true -> {
+            let next: u16 = match battle.rock_slide {
+                true -> |golem|::crushed(health),
+                false -> |golem|::restored(health, battle.limits[target].health, battle.regeneration)
+            };
+            let amount: i64 = match battle.rock_slide {
+                true -> (next as i64) - (health as i64),
+                false -> (|golem|::restored(health, 65535, battle.regeneration) as i64) - (health as i64)
+            };
+            let healing: bool = !battle.rock_slide;
+            match amount != 0 {
+                true -> |overlay|::health(@mutable battle.overlays, target, amount, healing, amount == GOLEM_LIMIT || amount == -GOLEM_LIMIT),
+                false -> {}
+            };
+            transition {
+                _ -> report_golem(battle, target, next, pulses - 1)
+            }
+        },
+        false -> {}
+    }
+}
+
+machine advance_spells(
+    battle: @mutable Timeline,
+    fighters: @mutable [|stats|::Vitals; 5],
+    dt: f32
+)
+    terminates?
+{
+    let player: u16 = fighters[0].health;
+    let helper: u16 = fighters[1].health;
+    transition {
+        battle.shaman -> {
+            |shadow_bomb|::advance(@mutable battle.shadow_bombs, fighters, dt, 0);
+            match player > fighters[0].health {
+                true -> report_damage(battle, 0, (player - fighters[0].health) as i64),
+                false -> {}
+            };
+            match helper > fighters[1].health {
+                true -> report_damage(battle, 1, (helper - fighters[1].health) as i64),
+                false -> {}
+            };
+        },
+        battle.golems -> {
+            let caster: u64 = battle.spell.caster;
+            let health: u16 = match caster < 5 {
+                true -> fighters[caster].health,
+                false -> 0
+            };
+            let before: u8 = battle.spell.remaining;
+            |golem|::advance(@mutable battle.spell, fighters, @battle.limits, battle.rock_slide, battle.regeneration, dt);
+            let after: u8 = battle.spell.remaining;
+            match !battle.spell.bypassed && before > after {
+                true -> {
+                    let pulses: u8 = before - after;
+                    match {
+                        battle.rock_slide -> {
+                            report_golem(battle, 0, player, pulses);
+                            report_golem(battle, 1, helper, pulses);
+                        },
+                        caster >= 2 && caster < 4 -> report_golem(battle, caster, health, pulses),
+                        _ -> {}
+                    };
+                },
+                false -> {}
+            };
+        },
+        _ -> {}
     }
 }
 
@@ -3228,9 +3570,9 @@ machine advance_desert(
     |sharpened|::advance(@mutable t.sharpened[SECOND_LION], dt);
     match t.minotaur {
         true -> {
-            fighters[2].health = |increment|::advance(@mutable t.healing[2], fighters[2].health, t.limits[2].health, dt);
-            fighters[3].health = |increment|::advance(@mutable t.healing[3], fighters[3].health, t.limits[3].health, dt);
-            fighters[4].health = |increment|::advance(@mutable t.healing[4], fighters[4].health, t.limits[4].health, dt);
+            advance_flask(t, fighters, 2, dt);
+            advance_flask(t, fighters, 3, dt);
+            advance_flask(t, fighters, 4, dt);
         },
         false -> {}
     };
@@ -3238,6 +3580,8 @@ machine advance_desert(
     let helper_mana: u16 = fighters[1].mana;
     fighters[0].mana = |mana_drain|::advance(@mutable t.drains[0], player_mana, dt);
     fighters[1].mana = |mana_drain|::advance(@mutable t.drains[1], helper_mana, dt);
+    report_drain(t, 0, player_mana, fighters[0].mana);
+    report_drain(t, 1, helper_mana, fighters[1].mana);
     match t.spirit {
         |spirits|::VAMPIRESS -> {
             |mana_life|::apply(@mutable fighters[2]);
@@ -3288,8 +3632,7 @@ machine advance_desert(
     |ancients|::advance(@mutable t.ancients[2], dt);
     |ancients|::advance(@mutable t.ancients[3], dt);
     |ancients|::advance(@mutable t.ancients[4], dt);
-    |shadow_bomb|::advance(@mutable t.shadow_bombs, fighters, dt, 0);
-    |golem|::advance(@mutable t.spell, fighters, @t.limits, t.rock_slide, t.regeneration, dt);
+    advance_spells(t, fighters, dt);
     |fear|::advance(@mutable t.fear[0], dt);
     |fear|::advance(@mutable t.fear[1], dt);
     |broken_blade|::advance(@mutable t.broken_blade[0], dt);
@@ -3312,12 +3655,12 @@ machine advance_desert(
     };
     match t.bats.redirected || t.rain.redirected {
         true -> {
-            fighters[2].health = passive_hit(fighters[2].health, damage);
-            fighters[3].health = passive_hit(fighters[3].health, damage);
+            area_hits(t, fighters, 2, damage);
+            area_hits(t, fighters, 3, damage);
         },
         false -> {
-            fighters[0].health = passive_hit(fighters[0].health, damage);
-            fighters[1].health = passive_hit(fighters[1].health, damage);
+            area_hits(t, fighters, 0, damage);
+            area_hits(t, fighters, 1, damage);
         }
     };
     t.won = fighters[2].health == 0 && fighters[3].health == 0 && fighters[4].health == 0;
@@ -3334,7 +3677,9 @@ machine advance_training_heal(
     let pulses: u8 = |training_heal|::tick(@mutable t.training_heal, t.entries[2].progress, dt);
     transition pulses > 0 && fighters[2].health > 0 {
         true -> {
-            let health: i64 = (fighters[2].health as i64) + (pulses as i64) * (|training_heal|::amount(t.training_heal) as i64);
+            let amount: i64 = |training_heal|::amount(t.training_heal) as i64;
+            report_heals(t, 2, fighters[2].health, amount, pulses);
+            let health: i64 = (fighters[2].health as i64) + (pulses as i64) * amount;
             let cap: u16 = t.limits[2].health;
             fighters[2].health = match {
                 health <= 0 -> 0,
@@ -3366,16 +3711,13 @@ public machine tick(
                         true -> |fortitude|::advance(@mutable t.fortitude, dt),
                         false -> |strength|::advance(@mutable t.strength, dt)
                     };
-                    let leader_ticks: u8 = |increment|::tick(@mutable t.healing[2], t.entries[2].progress, dt);
-                    let ally_ticks: u8 = |increment|::tick(@mutable t.healing[3], t.entries[3].progress, dt);
-                    v[2].health = |increment|::apply(t.healing[2], v[2].health, t.limits[2].health, leader_ticks);
-                    v[3].health = |increment|::apply(t.healing[3], v[3].health, t.limits[3].health, ally_ticks);
+                    advance_flask(t, v, 2, dt);
+                    advance_flask(t, v, 3, dt);
                     t.won = v[2].health == 0 && v[3].health == 0;
                 },
                 t.orc_grunt || t.troll -> {
                     |fortitude|::advance(@mutable t.fortitude, dt);
-                    let pulses: u8 = |increment|::tick(@mutable t.healing[2], t.entries[2].progress, dt);
-                    v[2].health = |increment|::apply(t.healing[2], v[2].health, t.limits[2].health, pulses);
+                    advance_flask(t, v, 2, dt);
                     t.won = v[2].health == 0;
                 },
                 t.training_dummy -> advance_training_heal(t, v, dt),
