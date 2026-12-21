@@ -253,6 +253,10 @@ use src/forest.omg;
 use src/Objects/Platformer/Interactables/Puzzles/LogicPuzzleController.omg as logic;
 use src/menus.omg;
 use src/Scenes/Developer/DeveloperScene.omg as developer;
+use src/Scenes/Developer/DeveloperNavigation.omg as developer_nav;
+use src/Scenes/Platformer/Quests/FirewallFissure/ReleasePressure/LavaEscape.omg as lava_escape;
+use src/Scenes/Platformer/Quests/FirewallFissure/ReleasePressure/LavaEscapeDialogue.omg as escape_dialogue;
+use src/Scenes/Platformer/Quests/FirewallFissure/ReleasePressure/LavaEscapeSounds.omg as escape_sounds;
 use src/Scenes/Developer/DeveloperMaps.omg as developer_maps;
 use src/Scenes/Developer/DeveloperProfile.omg as developer_profile;
 use src/Resources/drawing.omg;
@@ -323,6 +327,7 @@ const DEVELOPER_SLOT: u64 = 3;
 
 data Game {
     developer: |developer|::Scene;
+    escape_dialogue: |escape_dialogue|::Art;
     developer_open: bool;
     developer_run: bool;
     developer_sprite_count: u64;
@@ -1661,6 +1666,7 @@ machine launch(
     {
         let chapter: u64 = game.developer.chapter;
         let row: u64 = game.developer.row;
+        game.resources.pressure_released = false;
         let mapped: u64 = |developer_maps|::zone(chapter, row);
         let zone: u64 = match mapped == |developer_maps|::UNMAPPED {
             true -> |zones|::DEVELOPER,
@@ -1706,9 +1712,10 @@ machine launch(
                 path
             ) {
             true -> {
+                let ready: bool = prepare_escape(game);
                 game.developer_sprite_count = game.sprites.count;
                 game.developer_pixels = game.sprites.used;
-                transition bind_zone(game, |zones|::DEVELOPER) {
+                transition ready && bind_zone(game, |zones|::DEVELOPER) {
                     true -> {
                         game.map_ready[|zones|::DEVELOPER] = true;
                         transition {
@@ -1724,6 +1731,96 @@ machine launch(
                 }
             },
             false -> false
+        }
+    }
+
+    machine prepare_escape(
+        game: @mutable Game
+    ) -> bool
+        terminates?
+    {
+        transition game.zones[|zones|::DEVELOPER].escape.attached {
+            true -> {
+                _ = |escape_sounds|::load(@mutable game.resources.canvas, @mutable game.sounds);
+                transition {
+                    _ ->
+                        |escape_dialogue|::load(
+                            @mutable game.escape_dialogue,
+                            @mutable game.resources.canvas,
+                            @mutable game.sprites,
+                            @mutable game.pool[..],
+                            @game.rigs[|actor_rigs|::SQUALLY],
+                            @game.scrappy_rig
+                        )
+                }
+            },
+            false -> true
+        }
+    }
+
+    machine release_map(
+        game: @mutable Game
+    ) {
+        // Pause and inventory can have appended persistent sprites after this map.
+        match game.sprites.count == game.developer_sprite_count && game.sprites.used == game.developer_pixels {
+            true -> |map_loader|::release_developer(@mutable game.resources, @mutable game.sprites),
+            false -> {}
+        };
+        game.map_ready[|zones|::DEVELOPER] = false;
+    }
+
+    machine follow_edge(
+        game: @mutable Game
+    )
+        terminates?
+    {
+        let zone: u64 = |zones|::DEVELOPER;
+        let handle: |portal|::Handle = game.zones[zone].passage.navigation.departure;
+        let door: |portal|::Portal = |portal|::get(@game.zones[zone].passage.navigation.portals, handle);
+        let path: @[u8] = |developer_nav|::path(@door);
+        let health: u16 = game.zones[zone].life.health;
+        let mana: u16 = game.zones[zone].life.mana;
+        let helper_health: u16 = game.zones[zone].life.helper_health;
+        let helper_mana: u16 = game.zones[zone].life.helper_mana;
+        match |portal|::send_event(@game.zones[zone].passage.navigation.portals, handle) == "pressure-released" {
+            true -> {
+                game.resources.pressure_released = true;
+            },
+            false -> {}
+        };
+        |effects|::stop(@mutable game.sounds);
+        release_map(game);
+        transition path.length > 0 && load_developer_map(game, path) {
+            true -> {
+                let length: u64 = door.transition_length;
+                let spawn: |spawns|::Spawn = match length > 0 && length <= door.transition_name.length {
+                    true -> |platformer_map|::arrival_for_key(@game.zones[zone].passage.navigation, @door.transition_name[0..length]),
+                    false -> game.zones[zone].passage.navigation.default_spawn
+                };
+                match spawn.id != 0 {
+                    true -> {
+                        game.zones[zone].spawn.x = spawn.x;
+                        game.zones[zone].spawn.y = spawn.y;
+                    },
+                    false -> {}
+                };
+                game.zones[zone].life.rank = |entity_eq|::rank(game.experience.squally_xp);
+                game.zones[zone].life.helper_rank = |entity_eq|::rank(game.experience.guano_xp);
+                |forest|::load_profile(@mutable game.zones[zone], |developer_profile|::PROFILE, 0, true, 0, false, false, false);
+                |forest|::on_player_spawn(@mutable game.zones[zone], spawn);
+                game.zones[zone].life.health = health;
+                game.zones[zone].life.mana = mana;
+                game.zones[zone].life.helper_health = helper_health;
+                game.zones[zone].life.helper_mana = helper_mana;
+                apply_equipment(game, zone);
+                update_actor(game, 0.0);
+                game.last_ms = Clock::milliseconds();
+            },
+            false -> {
+                game.playing = false;
+                game.developer_run = false;
+                game.developer_open = true;
+            }
         }
     }
 
@@ -1898,6 +1995,28 @@ machine launch(
                 blocks? finish(game, 0),
             event && |gui|::windows_message_window(@game.message) != game.window -> blocks? pump(game),
             event && kind == 256 && key == 27 && (game.message.words[3] & 1073741824) != 0 -> blocks? pump(game),
+            event && game.playing && game.zones[zone_index(game.zone)].escape.page > 0 && (kind == 256 || kind == 257) -> {
+                let zone: u64 = zone_index(game.zone);
+                match kind == 256 && key == 32 && (game.message.words[3] & 1073741824) == 0 && |escape_dialogue|::complete(
+                        @game.escape_dialogue,
+                        game.zones[zone].escape.page
+                    ) {
+                    true -> {
+                        |lava_escape|::confirm(@mutable game.zones[zone].escape, @mutable game.zones[zone].rising);
+                        |escape_dialogue|::tick(
+                            @mutable game.escape_dialogue,
+                            game.zones[zone].escape.page,
+                            @game.rigs[|actor_rigs|::SQUALLY],
+                            @game.scrappy_rig,
+                            0.0
+                        );
+                    },
+                    false -> {}
+                };
+                transition {
+                    _ -> blocks? pump(game)
+                }
+            },
             event && game.playing && hacker_visible(@game.zones[zone_index(game.zone)]) && (kind == 256 || kind == 257 || (kind >= 512 && kind <= 522)) -> {
                 let current: u64 = zone_index(game.zone);
                 let view: |camera|::View = hack_view(@game.zones[current]);
@@ -4236,12 +4355,7 @@ machine launch(
         |effects|::stop(@mutable game.sounds);
         match game.developer_run && game.map_ready[|zones|::DEVELOPER] {
             true -> {
-                // A newly opened pause or inventory menu may own sprites after the map.
-                match game.sprites.count == game.developer_sprite_count && game.sprites.used == game.developer_pixels {
-                    true -> |map_loader|::release_developer(@mutable game.resources, @mutable game.sprites),
-                    false -> {}
-                };
-                game.map_ready[|zones|::DEVELOPER] = false;
+                release_map(game);
             },
             false -> {}
         };
@@ -4312,11 +4426,19 @@ machine launch(
                 let elapsed: u64 = now - game.last_ms;
                 game.last_ms = now;
                 animate(game, elapsed);
+                match game.playing && current == |zones|::DEVELOPER && !game.zones[current].fallen && |portal|::valid(
+                        @game.zones[current].passage.navigation.portals,
+                        game.zones[current].passage.navigation.departure
+                    ) {
+                    true -> follow_edge(game),
+                    false -> {}
+                };
                 match {
                     current != zone_index(game.zone) -> |effects|::stop(@mutable game.sounds),
                     game.playing -> {
                         |effects|::freeze(@mutable game.sounds, game.pause_menu.open || game.inventory_menu.open || game.swap.open || game.crafting.open);
                         |effects|::combat(@mutable game.sounds, @mutable game.opening_combat.cues);
+                        |escape_sounds|::update(@mutable game.sounds, game.zones[current].escape.page, game.zones[current].escape.quake.ticks_left > 0);
                         |effects|::play(@mutable game.sounds, game.zones[current].attack_sound, game.zones[current].battle.throw_attack.sound_pending);
                     },
                     _ -> {}
@@ -5698,6 +5820,14 @@ machine render_screen(
             let intro_page: u64 = |scrappy|::page(@game.zones[dialogue_zone].encounter);
             |elric_dialogue|::update(@mutable game.elric_dialogue, @game.zones[dialogue_zone], @game.rigs, @game.scrappy_rig);
             match {
+                game.zones[dialogue_zone].escape.page > 0 ->
+                    |escape_dialogue|::draw(
+                        @mutable game.escape_dialogue,
+                        game.zones[dialogue_zone].escape.page,
+                        @mutable game.pixels[..],
+                        @game.sprites,
+                        @game.pool[..]
+                    ),
                 intro_page >= 2 && intro_page <= 5 ->
                     |dialogue_events|::draw(@mutable game.intro_previews, @mutable game.pixels[..], @game.sprites, @game.pool[..]),
                 game.elric_dialogue.panel.index > 0 ->
@@ -9964,6 +10094,7 @@ machine respawn_map(
 ) -> u64 {
     let last: u64 = game.last_stone;
     match {
+        game.developer_run && last == 0 -> game.zone,
         last > 0 && last < game.zones.length && game.zones[last].life.checkpoint > 0 -> last,
         _ -> inferred_stone(game)
     }
@@ -10075,6 +10206,21 @@ machine animate(
             |overlay|::tick(@mutable game.zones[current_zone].formation.timeline.overlays, |floats|::F32::from_u64(elapsed) * 0.001);
             |rewards_menu|::advance(@mutable game.experience.victory, elapsed);
             game.elric_dialogue.pending_ms = |floats|::F32::from_u64(budget);
+            match game.zones[current_zone].escape.attached && !game.pause_menu.open && !game.inventory_menu.open {
+                true -> {
+                    let seconds: f32 = |floats|::F32::from_u64(budget) * 0.001;
+                    let hacking: bool = hacker_visible(@game.zones[current_zone]);
+                    game.zones[current_zone].escape.roll = |game_camera|::tick(@mutable game.zones[current_zone].escape.quake, seconds, hacking);
+                    |escape_dialogue|::tick(
+                        @mutable game.escape_dialogue,
+                        game.zones[current_zone].escape.page,
+                        @game.rigs[|actor_rigs|::SQUALLY],
+                        @game.scrappy_rig,
+                        seconds
+                    );
+                },
+                false -> {}
+            };
             match game.zones[zone_index(game.zone)].encounter.active {
                 true ->
                     |dialogue_events|::idle(@mutable game.intro_previews, @game.rigs[|actor_rigs|::SQUALLY], @game.scrappy_rig, |floats|::F32::from_u64(budget)),
@@ -10263,7 +10409,12 @@ machine animate(
                 |runes|::on_revive(@mutable game.runes);
                 return_to_stone(game);
             },
-            false -> travel(game)
+            false -> {
+                match active != |zones|::DEVELOPER {
+                    true -> travel(game),
+                    false -> {}
+                }
+            }
         };
         pursue(game, ms * 0.001);
         update_actor(game, ms);
@@ -10295,15 +10446,15 @@ machine potion_available(
 machine free(
     level: @|forest|::Level
 ) -> bool {
-    !level.table.offering && !|keeper|::busy(@level.shopkeeper) && !|forest|::mines_busy(level) && !|curse|::busy(@level.curse) && !|mirror|::busy(@level.mirror)
-        && level.horus.page == 0 && level.cure.page == 0 && level.raise_bridge.page == 0 && level.zeus.page == 0 && level.medusa.page == 0 && level.poseidon.page == 0
-        && level.rupert.page == 0 && level.hera.page == 0 && level.aphrodite.page == 0 && !level.garin.speaking && !level.train.moving && level.bancroft.page.index == 0
-        && !level.ship_wheel.open && level.sail.page == 0 && level.puzzle.page == 0 && !level.wind.control.editing && !level.after_fight.speaking
-        && level.return_to_queen_again.page == 0 && !level.ambush.approach.started && !level.formation.engaged && !level.addition.editing && level.life.health > 0
-        && !level.table.active && !level.battle.active && !|athens|::busy(@level.athens) && !|forest|::cinematic(level) && !level.mine_cart.editing
-        && !level.upper_cart.editing && !level.rails.editing && !level.corridor.open && !level.challenge.active && !level.encounter.active && !level.passage.navigation.business.speaking
-        && !level.guard.speaking && !level.arrival.speaking && level.greeting.page == 0 && level.pocket.page == 0 && !|guano|::busy(@level.cell)
-        && level.warning.phase != 3
+    level.escape.page == 0 && !level.table.offering && !|keeper|::busy(@level.shopkeeper) && !|forest|::mines_busy(level) && !|curse|::busy(@level.curse)
+        && !|mirror|::busy(@level.mirror) && level.horus.page == 0 && level.cure.page == 0 && level.raise_bridge.page == 0 && level.zeus.page == 0
+        && level.medusa.page == 0 && level.poseidon.page == 0 && level.rupert.page == 0 && level.hera.page == 0 && level.aphrodite.page == 0 && !level.garin.speaking
+        && !level.train.moving && level.bancroft.page.index == 0 && !level.ship_wheel.open && level.sail.page == 0 && level.puzzle.page == 0 && !level.wind.control.editing
+        && !level.after_fight.speaking && level.return_to_queen_again.page == 0 && !level.ambush.approach.started && !level.formation.engaged
+        && !level.addition.editing && level.life.health > 0 && !level.table.active && !level.battle.active && !|athens|::busy(@level.athens) && !|forest|::cinematic(level)
+        && !level.mine_cart.editing && !level.upper_cart.editing && !level.rails.editing && !level.corridor.open && !level.challenge.active && !level.encounter.active
+        && !level.passage.navigation.business.speaking && !level.guard.speaking && !level.arrival.speaking && level.greeting.page == 0 && level.pocket.page == 0
+        && !|guano|::busy(@level.cell) && level.warning.phase != 3
 }
 
 machine stock(

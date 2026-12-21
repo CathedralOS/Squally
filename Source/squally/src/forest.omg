@@ -49,6 +49,8 @@ use src/Objects/Platformer/ItemPools/DropPools/EndianForest/DropPoolEFGorgon.omg
 use src/Objects/Platformer/ItemPools/DropPools/EndianForest/DropPoolEFGrogg.omg as boss_pool;
 use src/Objects/Platformer/Liquids/Water.omg as water;
 use src/Objects/Platformer/Liquids/Lava.omg as lava;
+use src/Scenes/Platformer/Quests/FirewallFissure/ReleasePressure/LavaEscape.omg as lava_escape;
+use src/Objects/Platformer/Liquids/RisingLava.omg as rising;
 use src/Objects/Platformer/Decor/LavaFall.omg as lava_fall;
 use src/Objects/Platformer/Decor/LavaGeyser.omg as lava_geyser;
 use src/Engine/Physics/Liquid/LiquidNode.omg as liquid_node;
@@ -539,6 +541,8 @@ public data Level {
     vases: |vase|::Arena;
     lake: |water|::Lake;
     lava: |lava|::Lava;
+    rising: |rising|::State;
+    escape: |lava_escape|::Quest;
     lava_falls: |lava_fall|::State;
     lava_geysers: |lava_geyser|::State;
     waterline: f32;
@@ -2088,6 +2092,7 @@ public machine tick(
             debris_physics(level, dt);
         },
         level.horus.page != 0 || level.cure.page != 0 || level.raise_bridge.page != 0 || level.medusa.page != 0 || level.poseidon.page != 0 || level.rupert.page != 0 || level.hera.page != 0 || level.aphrodite.page != 0 || level.garin.speaking || level.bancroft.page.index > 0 || level.ship_wheel.open || level.sail.page != 0 || level.after_fight.speaking || level.return_to_queen_again.page != 0 || level.greeting.page != 0 || level.puzzle.page != 0 -> {},
+        level.escape.page != 0 -> pause_for_dialogue(level),
         level.battle.active -> tick_combat(level, dt),
         level.corridor.open -> {},
         level.fallen -> {
@@ -2248,7 +2253,7 @@ public machine pause_for_dialogue(
 public machine cinematic(
     level: @Level
 ) -> bool {
-    level.osiris.awakening || level.cleopatra.page != 0 || (!level.gauntlet_won && level.colosseum.phase != |introduction|::WAITING)
+    level.escape.page != 0 || level.osiris.awakening || level.cleopatra.page != 0 || (!level.gauntlet_won && level.colosseum.phase != |introduction|::WAITING)
 }
 
 // Keep ordinary platform physics during the escort. Squally walks off the
@@ -2360,7 +2365,11 @@ public machine load_respawn(
         },
         false -> {}
     };
-    load_profile(level, profile, spawn as - |numeric|::Saturating, joined, checkpoint, warned, won, upper);
+    let saved_x: u16 = match profile == |debug_profile|::PROFILE && checkpoint == 0 {
+        true -> 0,
+        false -> spawn as - |numeric|::Saturating
+    };
+    load_profile(level, profile, saved_x, joined, checkpoint, warned, won, upper);
     level.life.mana = mana;
     match joined {
         true -> {
@@ -2482,6 +2491,13 @@ machine place_party(
     };
 
     |water|::reset(@mutable level.lake);
+    match level.rising.bound {
+        true -> {
+            |rising|::reset(@mutable level.rising, @mutable level.lava, @mutable level.scene);
+            |lava_escape|::reset(@mutable level.escape);
+        },
+        false -> {}
+    };
     level.position = target;
     // A TMX spawn can put the hover box inside the platform. Resolve that
     // overlap before the first movement step tests the floor below the feet.
@@ -3229,6 +3245,8 @@ machine move_player(
     let next: f32 = match {
         |zones|::castle_tunnels(level.passage.zone) ->
             |terrain_object|::side(@level.passage.tunnel, |collision|::movement(level.position.x, level.position.y, depth), guarded, 0),
+        level.passage.zone == |zones|::DEVELOPER ->
+            |developer_terrain|::side(@level.developer_terrain, |collision|::movement(level.position.x, level.position.y, depth), guarded),
         level.terrain.count > 0 -> |terrain_object|::side(@level.terrain, |collision|::movement(level.position.x, level.position.y, depth), guarded, 0),
         level.passage.zone == |sea|::MINES_3_4 || level.passage.zone == |sea|::MINES_3_5 ->
             |mines|::gallery_side(@level.passage.mine, level.position.x, guarded, level.position.y),
@@ -3326,11 +3344,13 @@ machine move_player(
         true -> standing_floor,
         false -> standing_floor - (standing_height - |collision|::center_height(posture))
     };
-    let launch: bool = level.jump && level.grounded && !level.encounter.active;
+    let launch: bool = (level.jump || (level.passage.zone == |zones|::DEVELOPER && level.rise)) && level.grounded && !level.encounter.active;
     let gust: f32 = |wind|::acceleration(@level.wind, x, level.position.y, 0);
     let vy: f32 = match {
         swimming -> stroke(level, dt),
         launch -> 720.0,
+        level.passage.zone == |zones|::DEVELOPER && |developer_terrain|::hovering(@level.developer_terrain, |collision|::movement(x, level.position.y, depth), level.passage.navigation.portals.crouch_progress, feet) ->
+            clamp(|collision|::lift(level.velocity_y, dt), 0.0, 720.0),
         |zones|::castle_tunnels(level.passage.zone) && |terrain_object|::hovering(@level.passage.tunnel, |collision|::movement(x, level.position.y, depth), level.passage.navigation.portals.crouch_progress, feet) ->
             clamp(|collision|::lift(level.velocity_y, dt), 0.0, 720.0),
         _ -> clamp(level.velocity_y + (gust - level.gravity) * dt, -840.0, 720.0)
@@ -3371,6 +3391,8 @@ machine move_player(
     let roof: f32 = match {
         |zones|::castle_tunnels(level.passage.zone) ->
             |terrain_object|::roof(@level.passage.tunnel, |collision|::movement(x, level.position.y, depth), stair_roof, 0),
+        level.passage.zone == |zones|::DEVELOPER ->
+            |developer_terrain|::roof(@level.developer_terrain, |collision|::movement(x, level.position.y, depth), stair_roof),
         level.terrain.count > 0 -> |terrain_object|::roof(@level.terrain, |collision|::movement(x, level.position.y, depth), stair_roof, 0),
         _ -> stair_roof
     };
@@ -3396,6 +3418,16 @@ machine move_player(
     };
     level.grounded = landed;
     |wind|::advance(@mutable level.wind, dt);
+    match level.rising.bound {
+        true -> {
+            |rising|::tick(@mutable level.rising, @mutable level.lava, @mutable level.scene, dt);
+            match dt > 0.0 && |lava_escape|::enter(@mutable level.escape, x, level.position.y, depth) {
+                true -> pause_for_dialogue(level),
+                false -> {}
+            };
+        },
+        false -> {}
+    };
     match level.lava_falls.count > 0 {
         true -> |lava_fall|::tick(@mutable level.lava_falls, @mutable level.scene, dt),
         false -> {}
@@ -5005,6 +5037,7 @@ public machine world_camera(
     level: @Level
 ) -> |camera|::Camera {
     mutable lens: |camera|::Camera = |camera|::perspective(level.eye);
+    lens.roll_deg = level.escape.roll;
     // GameCamera scales distance, while the renderer scales projection.
     lens.zoom = match {
         |plea|::cinematic(@level.elric) && level.elric.zoom > 0.0 -> 1.0 / level.elric.zoom,

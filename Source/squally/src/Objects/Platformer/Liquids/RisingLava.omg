@@ -1,0 +1,135 @@
+use src/Objects/Platformer/Liquids/Lava.omg as lava;
+use src/Objects/Platformer/Decor/LavaFX.omg as lava_fx;
+use src/Resources/tmx.omg;
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+
+public const SPEED: f32 = 450.0;
+
+public data State {
+    bound: bool;
+    tagged: bool;
+    active: bool;
+    pool_index: u64;
+    layer: |nodes|::NodeHandle;
+    bubbles: |nodes|::HandleSpan;
+    initial_top: f32;
+    offset: f32;
+}
+
+// LavaFX appends one contiguous span per pool. Keep only that span so
+// unrelated lava layers stay in place when the escape sequence starts.
+public machine bind(
+    state: @mutable State,
+    map: @|tmx|::Map,
+    item: |tmx|::Object,
+    regions: @|lava|::Lava,
+    index: u64,
+    effects: @|lava_fx|::State,
+    first_emitter: u64
+) -> bool
+    terminates?
+{
+    transition !state.bound && index < regions.count && index < regions.pools.length && first_emitter <= effects.count && effects.count <= effects.emitters.length
+            && |tmx|::named(map, item, "rising-lava") {
+        true -> {
+            state.bound = true;
+            state.tagged = |tmx|::contains (map, item, "tag", "rising-lava");
+            state.active = false;
+            state.pool_index = index;
+            state.layer = regions.pools[index].layer;
+            state.initial_top = regions.pools[index].top;
+            state.offset = 0.0;
+            state.bubbles.length = effects.count - first_emitter;
+            state.bubbles.first = match first_emitter < effects.count && first_emitter < effects.emitters.length {
+                true -> effects.emitters[first_emitter].node,
+                false -> |nodes|::none()
+            };
+            transition {
+                _ -> true
+            }
+        },
+        false -> false
+    }
+}
+
+// LavaEscape queries the tagged object after the last Scrappy dialogue.
+public machine activate(
+    state: @mutable State
+) {
+    state.active = state.bound && state.tagged;
+}
+
+public machine reset(
+    state: @mutable State,
+    regions: @mutable |lava|::Lava,
+    scene: @mutable |nodes|::NodeArena
+)
+    terminates?
+{
+    state.active = false;
+    state.offset = 0.0;
+    transition {
+        _ -> position(state, regions, scene)
+    }
+}
+
+public machine tick(
+    state: @mutable State,
+    regions: @mutable |lava|::Lava,
+    scene: @mutable |nodes|::NodeArena,
+    dt: f32
+)
+    terminates?
+{
+    transition state.active && dt > 0.0 {
+        true -> {
+            state.offset = state.offset + SPEED * dt;
+            transition {
+                _ -> position(state, regions, scene)
+            }
+        },
+        false -> {}
+    }
+}
+
+machine position(
+    state: @State,
+    regions: @mutable |lava|::Lava,
+    scene: @mutable |nodes|::NodeArena
+)
+    terminates?
+{
+    let index: u64 = state.pool_index;
+    transition state.bound && index < regions.count && index < regions.pools.length && |nodes|::valid(scene, state.layer) && regions.pools[index].layer.index == state.layer.index
+            && regions.pools[index].layer.generation == state.layer.generation {
+        true -> {
+            // The liquid renderer and its kill plane both read the world-space top.
+            let top: f32 = state.initial_top + state.offset;
+            regions.pools[index].top = top;
+            transition {
+                |nodes|::valid_span(scene, state.bubbles) -> place_bubbles(scene, state.bubbles.first.index, state.bubbles.length, top * 0.5),
+                _ -> {}
+            }
+        },
+        false -> {}
+    }
+}
+
+machine place_bubbles(
+    scene: @mutable |nodes|::NodeArena,
+    index: u64,
+    remaining: u64,
+    height: f32
+)
+    terminates?
+{
+    transition remaining > 0 && index < scene.nodes.length {
+        true -> {
+            scene.nodes[index].position.y = height;
+            transition {
+                _ -> place_bubbles(scene, index + 1, remaining - 1, height)
+            }
+        },
+        false -> {}
+    }
+}
