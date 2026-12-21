@@ -1,0 +1,395 @@
+use src/Scenes/Developer/DeveloperMaps.omg as maps;
+use src/Resources/DeveloperResources.omg as resources;
+use src/Resources/drawing.omg;
+use {squally_engine}/src/rendering/sprites.omg;
+use {squally_engine}/src/rendering/renderer.omg;
+use {omega}/language/core/authority/filesystem_authority.omg as fs;
+use {omega}/language/core/authority/presentation_authority.omg as presentation;
+
+// Half-resolution ScrollPane coordinates, in client pixels from the top left.
+const PANE_TOP: u64 = 78;
+const PANE_HEIGHT: u64 = 384;
+const PADDING: u64 = 12;
+const FIRST_CENTER: u64 = PADDING + 64;
+const ROW_STEP: u64 = 90;
+const BANNER_HALF_HEIGHT: u64 = 49;
+const TRACK_TOP: u64 = 90;
+const TRACK_LENGTH: u64 = 360;
+const NO_TAB: u64 = |maps|::CHAPTERS;
+const NO_ROW: u64 = |resources|::MAX_ROWS;
+
+public data Scene {
+    art: |resources|::Art;
+    chapter: u64;
+    row: u64;
+    scroll: [u16; |maps|::CHAPTERS];
+    depth: u16;
+    pointer_x: u64;
+    pointer_y: u64;
+    pressed: bool;
+    pressed_tab: u64;
+    pressed_row: u64;
+    dragging_slider: bool;
+    dragging_pane: bool;
+    initial_y: u16;
+    initial_depth: u16;
+}
+
+public machine prepare(
+    scene: @mutable Scene,
+    canvas: @mutable |drawing|::Canvas,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32]
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let chapter: u64 = scene.chapter;
+    |resources|::prepare(@mutable scene.art, canvas, arena, pool, chapter, 0)
+}
+
+public machine load(
+    scene: @mutable Scene,
+    canvas: @mutable |drawing|::Canvas,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32]
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    mutable top: [u16; |maps|::CHAPTERS];
+    scene.scroll = top;
+    scene.depth = 0;
+    scene.chapter = 0;
+    scene.row = NO_ROW;
+    scene.pressed = false;
+    scene.pressed_tab = NO_TAB;
+    scene.pressed_row = NO_ROW;
+    scene.dragging_slider = false;
+    scene.dragging_pane = false;
+    transition {
+        _ -> |resources|::load(@mutable scene.art, canvas, arena, pool) && prepare(scene, canvas, arena, pool)
+    }
+}
+
+machine max_depth(
+    chapter: u64
+) -> u16 {
+    let rows: u64 = |maps|::count(chapter);
+    transition {
+        rows > 0 && rows <= |resources|::MAX_ROWS -> {
+            let bottom: u64 = FIRST_CENTER + (rows - 1) * ROW_STEP + BANNER_HALF_HEIGHT + PADDING;
+            transition {
+                bottom > PANE_HEIGHT && bottom <= 65535 -> (bottom - PANE_HEIGHT) as u16,
+                _ -> 0
+            }
+        },
+        _ -> 0
+    }
+}
+
+machine clamp_depth(
+    chapter: u64,
+    position: i32
+) -> u16 {
+    let limit: u16 = max_depth(chapter);
+    match {
+        position <= 0 -> 0,
+        position >= limit as i32 -> limit,
+        _ -> position as u16
+    }
+}
+
+machine thumb(
+    scene: @Scene
+) -> u64 {
+    let limit: u64 = max_depth(scene.chapter) as u64;
+    match limit > 0 {
+        true -> TRACK_TOP + (scene.depth as u64) * TRACK_LENGTH / limit,
+        false -> TRACK_TOP
+    }
+}
+
+machine over_slider(
+    scene: @Scene
+) -> bool {
+    let center: u64 = thumb(scene);
+    let y: u64 = scene.pointer_y;
+    scene.pointer_x >= 797 && scene.pointer_x < 811 && y < 540 && center <= 540 && y + 11 >= center && y < center + 12
+}
+
+machine in_pane(
+    x: u64,
+    y: u64
+) -> bool {
+    x >= 160 && x < 784 && y >= PANE_TOP && y < PANE_TOP + PANE_HEIGHT
+}
+
+machine tab_at(
+    x: u64,
+    y: u64
+) -> u64 {
+    match {
+        y < 20 || y >= 76 || x >= 960 -> NO_TAB,
+        x >= 848 -> |maps|::CHAPTERS - 1,
+        _ -> x / 106
+    }
+}
+
+machine row_at(
+    scene: @Scene
+) -> u64 {
+    let x: u64 = scene.pointer_x;
+    let y: u64 = scene.pointer_y;
+    let first: u64 = PANE_TOP + FIRST_CENTER - BANNER_HALF_HEIGHT;
+    transition {
+        x >= 216 && x < 728 && y >= PANE_TOP && y < PANE_TOP + PANE_HEIGHT -> {
+            let position: u64 = y + (scene.depth as u64);
+            let count: u64 = |maps|::count(scene.chapter);
+            transition {
+                position < first -> NO_ROW,
+                position >= first && (position - first) / ROW_STEP < count -> (position - first) / ROW_STEP,
+                count > 0 && count <= |resources|::MAX_ROWS && position < first + (count - 1) * ROW_STEP + BANNER_HALF_HEIGHT * 2 -> count - 1,
+                _ -> NO_ROW
+            }
+        },
+        _ -> NO_ROW
+    }
+}
+
+// The high word carries signed wheel increments of 120 per detent.
+public machine wheel(
+    scene: @mutable Scene,
+    delta: u64
+)
+    terminates?
+{
+    transition in_pane(scene.pointer_x, scene.pointer_y) && delta < 65536 {
+        true -> {
+            let wheel_delta: i32 = match delta >= 32768 {
+                true -> (delta as i32) - 65536,
+                false -> delta as i32
+            };
+            scene.depth = clamp_depth(scene.chapter, (scene.depth as i32) - wheel_delta * 32 / 120);
+            scene.pressed_row = NO_ROW;
+        },
+        false -> {}
+    }
+}
+
+machine slide(
+    chapter: u64,
+    y: u64
+) -> u16 {
+    let limit: u16 = max_depth(chapter);
+    match {
+        y <= TRACK_TOP -> 0,
+        y >= TRACK_TOP + TRACK_LENGTH -> limit,
+        _ -> ((y - TRACK_TOP) * (limit as u64) / TRACK_LENGTH) as u16
+    }
+}
+
+public machine input(
+    scene: @mutable Scene,
+    x: u64,
+    y: u64,
+    down: bool,
+    up: bool
+) -> bool
+    terminates?
+{
+    scene.pointer_x = x;
+    scene.pointer_y = y;
+    let tab: u64 = tab_at(x, y);
+    let row: u64 = row_at(scene);
+    transition {
+        down -> {
+            scene.pressed = true;
+            scene.pressed_tab = tab;
+            scene.pressed_row = row;
+            scene.dragging_pane = in_pane(x, y);
+            scene.initial_y = match y < 540 {
+                true -> y as u16,
+                false -> 0
+            };
+            scene.initial_depth = scene.depth;
+            scene.dragging_slider = over_slider(scene) || (x >= 800 && x < 808 && y >= TRACK_TOP && y <= TRACK_TOP + TRACK_LENGTH);
+            match scene.dragging_slider && !over_slider(scene) {
+                true -> {
+                    scene.depth = slide(scene.chapter, y);
+                },
+                false -> {}
+            };
+            transition {
+                _ -> false
+            }
+        },
+        up && scene.pressed -> {
+            let choose: bool = scene.pressed_tab == tab;
+            let launch: bool = row == scene.pressed_row && row < |resources|::MAX_ROWS;
+            scene.pressed = false;
+            scene.pressed_tab = NO_TAB;
+            scene.pressed_row = NO_ROW;
+            scene.dragging_pane = false;
+            scene.dragging_slider = false;
+            let current: u64 = scene.chapter;
+            match {
+                choose && tab < |maps|::CHAPTERS && current < |maps|::CHAPTERS -> {
+                    scene.scroll[current] = scene.depth;
+                    scene.chapter = tab;
+                    scene.depth = scene.scroll[tab];
+                },
+                launch -> {
+                    scene.row = row;
+                },
+                _ -> {}
+            };
+            transition {
+                _ -> launch
+            }
+        },
+        scene.dragging_slider -> {
+            scene.depth = slide(scene.chapter, y);
+            transition {
+                _ -> false
+            }
+        },
+        scene.dragging_pane && y < 540 && y != (scene.initial_y as u64) -> {
+            let drag: i32 = ((scene.initial_y as i32) - (y as i32)) * 2;
+            scene.depth = clamp_depth(scene.chapter, (scene.initial_depth as i32) + drag);
+            scene.pressed_row = NO_ROW;
+            transition {
+                _ -> false
+            }
+        },
+        _ -> false
+    }
+}
+
+machine blit(
+    pixels: @mutable [u32],
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32],
+    sprite: |sprites|::SpriteHandle,
+    height: u16,
+    x: i32,
+    y: i32
+)
+    terminates?
+{
+    mutable item: |renderer|::Draw;
+    item.sprite = sprite;
+    item.opacity = 255;
+    item.x = x;
+    item.y = y;
+    |renderer|::blit(pixels, |renderer|::Size { width: 960, height: height }, arena, pool, item)
+}
+
+machine draw_tabs(
+    scene: @Scene,
+    pixels: @mutable [u32],
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32],
+    tab: u64
+)
+    terminates?
+{
+    transition tab < |maps|::CHAPTERS {
+        true -> {
+            let left: i32 = (tab as i32) * 106;
+            let art: |sprites|::SpriteHandle = match tab == tab_at(scene.pointer_x, scene.pointer_y) {
+                true -> scene.art.tab_hover,
+                false -> scene.art.tab
+            };
+            blit(pixels, arena, pool, art, 540, left, 20);
+            blit(pixels, arena, pool, scene.art.chapters[tab].title, 540, left + 3, 35);
+            transition {
+                _ -> draw_tabs(scene, pixels, arena, pool, tab + 1)
+            }
+        },
+        false -> {}
+    }
+}
+
+machine draw_maps(
+    scene: @Scene,
+    pixels: @mutable [u32],
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32],
+    row: u64,
+    hover: u64
+)
+    terminates?
+{
+    let chapter: u64 = scene.chapter;
+    transition chapter < |maps|::CHAPTERS && row < |resources|::MAX_ROWS && row < |maps|::count(chapter) {
+        true -> {
+            let center: i32 = (FIRST_CENTER as i32) + (row as i32) * (ROW_STEP as i32) - (scene.depth as i32);
+            let art: |sprites|::SpriteHandle = match row == hover {
+                true -> scene.art.banner_hover,
+                false -> scene.art.banner
+            };
+            match center > - (BANNER_HALF_HEIGHT as i32) && center < (PANE_HEIGHT as i32) + (BANNER_HALF_HEIGHT as i32) {
+                true -> {
+                    blit(pixels, arena, pool, art, PANE_HEIGHT as u16, 216, center - (BANNER_HALF_HEIGHT as i32));
+                    blit(pixels, arena, pool, scene.art.chapters[chapter].labels[row], PANE_HEIGHT as u16, 312, center - 13);
+                },
+                false -> {}
+            };
+            transition {
+                center < (PANE_HEIGHT as i32) + (BANNER_HALF_HEIGHT as i32) -> draw_maps(scene, pixels, arena, pool, row + 1, hover),
+                _ -> {}
+            }
+        },
+        false -> {}
+    }
+}
+
+machine background(
+    pixels: @mutable [u32],
+    index: u64
+)
+    terminates?
+{
+    transition index < pixels.length && index < 518400 {
+        true -> {
+            pixels[index] = match index >= TRACK_TOP * 960 && index < (TRACK_TOP + TRACK_LENGTH) * 960 && index % 960 >= 800 && index % 960 < 808 {
+                true -> 0x0D0D0D,
+                false -> 0
+            };
+            transition {
+                _ -> background(pixels, index + 1)
+            }
+        },
+        false -> {}
+    }
+}
+
+public machine draw(
+    scene: @Scene,
+    pixels: @mutable [u32],
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32]
+)
+    terminates?
+{
+    transition pixels.length >= 518400 {
+        true -> {
+            background(pixels, 0);
+            draw_tabs(scene, pixels, arena, pool, 0);
+            // Give the renderer only the pane's scanlines so partially visible
+            // map banners clip against both edges without changing their UVs.
+            draw_maps(scene, @mutable pixels[74880..443520], arena, pool, 0, row_at(scene));
+            let top: u64 = thumb(scene);
+            let slider: |sprites|::SpriteHandle = match over_slider(scene) || scene.dragging_slider {
+                true -> scene.art.slider_hover,
+                false -> scene.art.slider
+            };
+            match top >= 11 && top < 540 {
+                true -> blit(pixels, arena, pool, slider, 540, 797, (top - 11) as i32),
+                false -> {}
+            };
+        },
+        false -> {}
+    }
+}
