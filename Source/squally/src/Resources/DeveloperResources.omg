@@ -1,0 +1,190 @@
+use src/Resources/drawing.omg;
+use src/Scenes/Developer/DeveloperMaps.omg as maps;
+use src/Menus/Dialogue/PlatformerDialogueBox.omg as typography;
+use {squally_engine}/src/rendering/sprites.omg;
+use {omega}/language/core/authority/filesystem_authority.omg as fs;
+use {omega}/language/core/authority/presentation_authority.omg as presentation;
+use {omega}/language/core/float/float_operations.omg as floats;
+
+// Share the two banner backgrounds across all maps. Text is cached per chapter.
+public const MAX_ROWS: u64 = 42;
+public const TITLE_WIDTH: u16 = 106;
+public const LABEL_WIDTH: u16 = 320;
+public const LABEL_HEIGHT: u16 = 26;
+
+public data Chapter {
+    title: |sprites|::SpriteHandle;
+    labels: [|sprites|::SpriteHandle; MAX_ROWS];
+}
+
+public data Art {
+    tab: |sprites|::SpriteHandle;
+    tab_hover: |sprites|::SpriteHandle;
+    banner: |sprites|::SpriteHandle;
+    banner_hover: |sprites|::SpriteHandle;
+    slider: |sprites|::SpriteHandle;
+    slider_hover: |sprites|::SpriteHandle;
+    chapters: [Chapter; |maps|::CHAPTERS];
+    ready: bool;
+}
+
+machine artwork(
+    canvas: @mutable |drawing|::Canvas,
+    path: @[u8],
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32]
+) -> |sprites|::SpriteHandle
+    reaches |drawing|::Native + |fs|::FilesystemContentRead
+    terminates?
+{
+    let decoded: bool = |drawing|::decode_artwork(canvas, path);
+    let width: u64 = canvas.decoder.image.width;
+    let height: u64 = canvas.decoder.image.height;
+    transition {
+        decoded && width <= 4096 && height <= 4096 ->
+            |sprites|::upload_half_bgra(arena, pool, width as u16, height as u16, @canvas.decoded[0..width * height * 4]),
+        _ -> |sprites|::SpriteHandle { index: 0 }
+    }
+}
+
+machine label(
+    canvas: @mutable |drawing|::Canvas,
+    text: @[u8],
+    title: bool,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32]
+) -> |sprites|::SpriteHandle
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    // Main P and H2 at half resolution with a one-pixel outline.
+    let columns: u16 = match title {
+        true -> TITLE_WIDTH,
+        false -> LABEL_WIDTH
+    };
+    let size: f32 = match title {
+        true -> 10.0,
+        false -> 14.0
+    };
+    let width: f32 = |floats|::F32::from_u16(columns);
+    let height: f32 = |floats|::F32::from_u16(LABEL_HEIGHT);
+    let painted: bool = |drawing|::begin(canvas, columns as u32, LABEL_HEIGHT as u32, 0) && |typography|::label(
+        canvas,
+        text,
+        size,
+        -1.0,
+        0.0,
+        width,
+        height,
+        |typography|::CENTER,
+        true,
+        0xFF000000
+    ) && |typography|::label(canvas, text, size, 1.0, 0.0, width, height, |typography|::CENTER, true, 0xFF000000) && |typography|::label(
+        canvas,
+        text,
+        size,
+        0.0,
+        -1.0,
+        width,
+        height,
+        |typography|::CENTER,
+        true,
+        0xFF000000
+    ) && |typography|::label(canvas, text, size, 0.0, 1.0, width, height, |typography|::CENTER, true, 0xFF000000) && |typography|::label(
+        canvas,
+        text,
+        size,
+        0.0,
+        0.0,
+        width,
+        height,
+        |typography|::CENTER,
+        true,
+        0xFFFFFFFF
+    );
+    let closed: bool = |drawing|::finish(canvas);
+    let length: u64 = (columns as u64) * (LABEL_HEIGHT as u64) * 4;
+    transition {
+        painted && closed && length <= canvas.pixels.length -> |sprites|::upload_bgra(arena, pool, columns, LABEL_HEIGHT, @canvas.pixels[0..length]),
+        _ -> |sprites|::SpriteHandle { index: 0 }
+    }
+}
+
+machine titles(
+    art: @mutable Art,
+    canvas: @mutable |drawing|::Canvas,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32],
+    chapter: u64
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    transition {
+        chapter < |maps|::CHAPTERS -> {
+            art.chapters[chapter].title = label(canvas, |maps|::title(chapter), true, arena, pool);
+            transition {
+                art.chapters[chapter].title.index > 0 -> titles(art, canvas, arena, pool, chapter + 1),
+                _ -> false
+            }
+        },
+        _ -> true
+    }
+}
+
+public machine load(
+    art: @mutable Art,
+    canvas: @mutable |drawing|::Canvas,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32]
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    transition art.ready {
+        true -> true,
+        false -> {
+            art.tab = artwork(canvas, "../UI/Menus/Buttons/DarkWoodButton.png", arena, pool);
+            art.tab_hover = artwork(canvas, "../UI/Menus/Buttons/DarkWoodButtonSelected.png", arena, pool);
+            art.banner = artwork(canvas, "../UI/Menus/MinigamesMenu/Banner.png", arena, pool);
+            art.banner_hover = artwork(canvas, "../UI/Menus/MinigamesMenu/BannerHover.png", arena, pool);
+            art.slider = artwork(canvas, "../UI/Menus/Buttons/SliderButton.png", arena, pool);
+            art.slider_hover = artwork(canvas, "../UI/Menus/Buttons/SliderButtonSelected.png", arena, pool);
+            art.ready = art.tab.index > 0 && art.tab_hover.index > 0 && art.banner.index > 0 && art.banner_hover.index > 0 && art.slider.index > 0
+                && art.slider_hover.index > 0 && titles(art, canvas, arena, pool, 0);
+            transition {
+                _ -> art.ready
+            }
+        }
+    }
+}
+
+public machine prepare(
+    art: @mutable Art,
+    canvas: @mutable |drawing|::Canvas,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32],
+    chapter: u64,
+    row: u64
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    transition {
+        chapter >= |maps|::CHAPTERS -> false,
+        row >= |maps|::count(chapter) -> true,
+        chapter < |maps|::CHAPTERS && row < MAX_ROWS -> {
+            match art.chapters[chapter].labels[row].index == 0 {
+                true -> {
+                    art.chapters[chapter].labels[row] = label(canvas, |maps|::label(chapter, row), false, arena, pool);
+                },
+                false -> {}
+            };
+            transition {
+                art.chapters[chapter].labels[row].index > 0 -> prepare(art, canvas, arena, pool, chapter, row + 1),
+                _ -> false
+            }
+        },
+        _ -> false
+    }
+}

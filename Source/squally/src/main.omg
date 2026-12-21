@@ -252,6 +252,9 @@ use src/Scenes/Platformer/Level/Combat/TimelineHud.omg as timeline_hud;
 use src/forest.omg;
 use src/Objects/Platformer/Interactables/Puzzles/LogicPuzzleController.omg as logic;
 use src/menus.omg;
+use src/Scenes/Developer/DeveloperScene.omg as developer;
+use src/Scenes/Developer/DeveloperMaps.omg as developer_maps;
+use src/Scenes/Developer/DeveloperProfile.omg as developer_profile;
 use src/Resources/drawing.omg;
 use src/Resources/MapLoader.omg as map_loader;
 use src/Resources/MenuResources.omg as menu_resources;
@@ -315,7 +318,15 @@ data Screen {
     scene: |nodes|::NodeArena;
 }
 
+// Only the first three slots have save files. Profile 99 is rebuilt for each debug launch.
+const DEVELOPER_SLOT: u64 = 3;
+
 data Game {
+    developer: |developer|::Scene;
+    developer_open: bool;
+    developer_run: bool;
+    developer_sprite_count: u64;
+    developer_pixels: u64;
     experience: |rewards_menu|::Progress;
     battle_camera: BattleCamera;
     rewards_art: |rewards_art|::Art;
@@ -387,7 +398,7 @@ data Game {
     zones: [|forest|::Level; |zones|::ZONE_COUNT];
     zone: u64;
     last_stone: u64;
-    slots: [|profiles|::Slot; 3];
+    slots: [|profiles|::Slot; 4];
     save_failed: bool;
     playing: bool;
     charter: |charter|::State;
@@ -983,6 +994,7 @@ machine launch(
     {
         let destination: u64 = respawn_map(game);
         transition {
+            game.developer_run -> true,
             game.zones[zone_index(game.zone)].fallen && !prepare_map(game, destination) -> false,
             _ -> blocks? write_slot(game)
         }
@@ -1601,6 +1613,117 @@ machine launch(
                     _ -> blocks? redraw(game)
                 }
             }
+        }
+    }
+
+    machine show_developer(
+        game: @mutable Game
+    ) -> i32
+        blocks?
+        terminates?
+    {
+        |menus|::reset(@mutable game.title.menu, @mutable game.title.scene);
+        game.developer_open = |developer|::load(@mutable game.developer, @mutable game.resources.canvas, @mutable game.sprites, @mutable game.pool[..]);
+        transition {
+            _ -> blocks? redraw(game)
+        }
+    }
+
+    machine developer_input(
+        game: @mutable Game,
+        kind: u64,
+        key: u64
+    ) -> i32
+        blocks?
+        terminates?
+    {
+        let packed: u64 = game.message.words[3];
+        let chapter: u64 = game.developer.chapter;
+        transition {
+            kind == 522 -> {
+                |developer|::wheel(@mutable game.developer, (key / 65536) & 65535);
+                transition {
+                    _ -> blocks? redraw(game)
+                }
+            },
+            |developer|::input(@mutable game.developer, packed & 65535, (packed / 65536) & 65535, kind == 513, kind == 514) -> blocks? start_developer(game),
+            chapter != game.developer.chapter && !|developer|::prepare(@mutable game.developer, @mutable game.resources.canvas, @mutable game.sprites, @mutable game.pool[..]) ->
+                blocks? show_developer(game),
+            _ -> blocks? redraw(game)
+        }
+    }
+
+    machine start_developer(
+        game: @mutable Game
+    ) -> i32
+        blocks?
+        terminates?
+    {
+        let chapter: u64 = game.developer.chapter;
+        let row: u64 = game.developer.row;
+        let mapped: u64 = |developer_maps|::zone(chapter, row);
+        let zone: u64 = match mapped == |developer_maps|::UNMAPPED {
+            true -> |zones|::DEVELOPER,
+            false -> mapped
+        };
+        let status: i32 = load_world(game);
+        transition {
+            status != 0 -> close(game, status),
+            !game.world_ready && !prepare_actors(game) -> close(game, 12),
+            zone == |zones|::DEVELOPER && !load_developer_map(game, |developer_maps|::path(chapter, row)) -> blocks? redraw(game),
+            zone != |zones|::DEVELOPER && !prepare_scene(game, zone) -> {
+                game.map_error = 0;
+                transition {
+                    _ -> blocks? redraw(game)
+                }
+            },
+            _ -> {
+                game.slots[DEVELOPER_SLOT] = |developer_profile|::fresh(zone);
+                game.developer_open = false;
+                game.developer_run = true;
+                transition {
+                    _ -> blocks? enter(game, DEVELOPER_SLOT)
+                }
+            }
+        }
+    }
+
+    machine load_developer_map(
+        game: @mutable Game,
+        path: @[u8]
+    ) -> bool
+        terminates?
+    {
+        mutable level: |forest|::Level;
+        mutable actor: |animation|::Playback;
+        game.zones[|zones|::DEVELOPER] = level;
+        game.actors[|zones|::DEVELOPER] = actor;
+        transition |map_loader|::load_developer(
+                @mutable game.resources,
+                @mutable game.zones[|zones|::DEVELOPER],
+                @mutable game.sprites,
+                @mutable game.pool[..],
+                path
+            ) {
+            true -> {
+                game.developer_sprite_count = game.sprites.count;
+                game.developer_pixels = game.sprites.used;
+                transition bind_zone(game, |zones|::DEVELOPER) {
+                    true -> {
+                        game.map_ready[|zones|::DEVELOPER] = true;
+                        transition {
+                            _ -> true
+                        }
+                    },
+                    false -> {
+                        |map_loader|::release_developer(@mutable game.resources, @mutable game.sprites);
+                        transition {
+                            _ -> false
+                        }
+                    }
+                }
+            },
+            false -> false
         }
     }
 
@@ -2392,8 +2515,9 @@ machine launch(
                     _ -> blocks? pump(game)
                 }
             },
+            event && game.developer_open && ((kind >= 512 && kind <= 514) || kind == 522) -> blocks? developer_input(game, kind, key),
             event && !game.playing && kind >= 512 && kind <= 514 -> blocks? pointer(game, kind),
-            event && kind == 256 && (key == 13 || key == 32) && !game.selecting -> blocks? show_selector(game),
+            event && kind == 256 && (key == 13 || key == 32) && !game.selecting && !game.developer_open -> blocks? show_selector(game),
             event && kind == 8 -> {
                 let zone: u64 = zone_index(game.zone);
                 game.zones[zone].left = false;
@@ -2426,6 +2550,7 @@ machine launch(
         let requested: |menus|::Action = pointer_event(game, packed, kind);
         transition {
             requested in |menus|::Action::Exit -> blocks? finish(game, 0),
+            requested in |menus|::Action::Developer -> blocks? show_developer(game),
             requested in |menus|::Action::SaveSelect -> blocks? show_selector(game),
             requested in |menus|::Action::Title -> blocks? navigate(game, false),
             requested in |menus|::Action::Delete -> blocks? prompt(game, requested),
@@ -2576,7 +2701,7 @@ machine launch(
     ) -> i32
         blocks?
         terminates?
-        requires profile < 3
+        requires profile <= DEVELOPER_SLOT
     {
         game.zones[1].life.checkpoint = game.slots[profile].checkpoint;
         game.zones[3].life.checkpoint = match game.slots[profile].guild {
@@ -3942,7 +4067,10 @@ machine launch(
         game.zones[|sea|::MINES_2_0].on_gallery = slot.mines_ridge;
         |forest|::load_profile(
             @mutable game.zones[zone],
-            profile,
+            match profile == DEVELOPER_SLOT {
+                true -> |developer_profile|::PROFILE,
+                false -> profile
+            },
             game.slots[profile].x,
             game.slots[profile].joined,
             checkpoint,
@@ -4089,7 +4217,7 @@ machine launch(
                 }
             },
             game.selector.menu.confirming != 0 -> blocks? cancel_delete(game),
-            game.selecting -> blocks? navigate(game, false),
+            game.selecting || game.developer_open -> blocks? navigate(game, false),
             _ -> blocks? finish(game, 0)
         }
     }
@@ -4106,6 +4234,19 @@ machine launch(
         game.requested = |menus|::Action::None;
         game.save_failed = false;
         |effects|::stop(@mutable game.sounds);
+        match game.developer_run && game.map_ready[|zones|::DEVELOPER] {
+            true -> {
+                // A newly opened pause or inventory menu may own sprites after the map.
+                match game.sprites.count == game.developer_sprite_count && game.sprites.used == game.developer_pixels {
+                    true -> |map_loader|::release_developer(@mutable game.resources, @mutable game.sprites),
+                    false -> {}
+                };
+                game.map_ready[|zones|::DEVELOPER] = false;
+            },
+            false -> {}
+        };
+        game.developer_run = false;
+        game.developer_open = false;
         game.playing = false;
         game.selecting = selecting;
         game.last_ms = Clock::milliseconds();
@@ -4161,7 +4302,7 @@ machine launch(
                     false -> blocks? finish(game, 700 + (current as i32))
                 }
             },
-            !game.playing && game.selecting -> {
+            !game.playing && (game.selecting || game.developer_open) -> {
                 Clock::sleep(16);
                 transition {
                     _ -> blocks? present(game)
@@ -6069,6 +6210,7 @@ machine render_screen(
                 _ -> {}
             }
         },
+        game.developer_open -> |developer|::draw(@game.developer, @mutable game.pixels[..], @game.sprites, @game.pool[..]),
         game.selecting -> {
             |renderer|::render(@mutable game.pixels[..], size, @game.selector.scene, @game.sprites, @game.pool[..], lens);
         },

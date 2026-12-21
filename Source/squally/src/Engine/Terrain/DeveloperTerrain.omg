@@ -1,0 +1,347 @@
+use src/Resources/motion.omg;
+use src/Engine/Terrain/TerrainObject.omg as terrain_object;
+use src/Resources/tmx.omg;
+use src/Resources/contours.omg;
+use src/Resources/terrain.omg;
+use src/Resources/drawing.omg;
+use src/Resources/records.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/authority/filesystem_authority.omg as fs;
+use {omega}/language/core/authority/presentation_authority.omg as presentation;
+
+// The test maps have disjoint islands and stacked floors. Preserve the
+// individual walkable edges instead of joining them into a single contour.
+data Edge [copy] {
+    left: f32;
+    right: f32;
+    y: f32;
+    slope: f32;
+}
+
+public data Terrain {
+    edges: [Edge; 1024];
+    count: u64;
+}
+
+public machine floor(
+    terrain: @Terrain,
+    x: f32,
+    feet: f32
+) -> f32
+    terminates?
+{
+    below(terrain, x, feet, 0, 0.0)
+}
+
+machine below(
+    terrain: @Terrain,
+    x: f32,
+    feet: f32,
+    index: u64,
+    highest: f32
+) -> f32
+    terminates?
+{
+    transition index < terrain.count && index < terrain.edges.length {
+        true -> {
+            let edge: Edge = terrain.edges[index];
+            let height: f32 = edge.y + (x - edge.left) * edge.slope;
+            transition {
+                x >= edge.left && x <= edge.right && height <= feet + 32.0 && height > highest -> below(terrain, x, feet, index + 1, height),
+                _ -> below(terrain, x, feet, index + 1, highest)
+            }
+        },
+        false -> highest
+    }
+}
+
+// A single local contour feeds collision and rasterization. Tiled stores
+// points in downward-positive coordinates, with either winding.
+public machine prepare(
+    ground: @mutable Terrain,
+    walls: @mutable |terrain_object|::Terrain,
+    map: @|tmx|::Map,
+    item: |tmx|::Object,
+    shape: @mutable |contours|::Shape,
+    poly: @mutable |terrain|::Polygon
+) -> bool
+    terminates?
+{
+    transition {
+        !|contours|::polygon(shape, map, item, true) -> false,
+        shape.count == 0 && (item.width <= 0.0 || item.height <= 0.0) -> false,
+        _ -> {
+            match shape.count == 0 {
+                true -> {
+                    shape.count = 4;
+                    shape.p[0] = |contours|::Point { x: 0.0, y: 0.0 };
+                    shape.p[1] = |contours|::Point { x: item.width, y: 0.0 };
+                    shape.p[2] = |contours|::Point { x: item.width, y: item.height };
+                    shape.p[3] = |contours|::Point { x: 0.0, y: item.height };
+                    shape.left = 0.0;
+                    shape.right = item.width;
+                    shape.bottom = 0.0;
+                    shape.top = item.height;
+                },
+                false -> {}
+            };
+            let solid: bool = item.z == 0.0 && !|tmx|::typed(map, item, "texture") && !|tmx|::has(map, item, "collision", "none");
+            let slot: u64 = walls.count;
+            match solid && item.width > 0.0 && item.height > 0.0 && slot < walls.rectangles.length {
+                true -> {
+                    walls.height = |floats|::F32::from_f64(map.height);
+                    walls.rectangles[slot] = |terrain_object|::Rectangle {
+                        left: |floats|::F32::from_f64(item.x),
+                        right: |floats|::F32::from_f64(item.x + item.width),
+                        top: |floats|::F32::from_f64(map.height - item.y),
+                        bottom: |floats|::F32::from_f64(map.height - item.y - item.height),
+                        depth: 0.0,
+                        top_only: |tmx|::named(map, item, "pass-through") || |tmx|::has(map, item, "top-only", "true") || |tmx|::has(map, item, "top-only", "1")
+                    };
+                    walls.count = slot + 1;
+                },
+                false -> {}
+            };
+            let reverse: bool = |contours|::signed_area_twice(shape, 0, 0.0) < 0.0;
+            poly.count = shape.count;
+            transition {
+                _ -> project(ground, shape, poly, item.x, map.height - item.y, solid, reverse, 0)
+            }
+        }
+    }
+}
+
+const MARGIN: f64 = 64.0;
+
+machine project(
+    ground: @mutable Terrain,
+    shape: @|contours|::Shape,
+    poly: @mutable |terrain|::Polygon,
+    origin_x: f64,
+    origin_y: f64,
+    solid: bool,
+    reverse: bool,
+    index: u64
+) -> bool
+    terminates?
+{
+    transition {
+        index == shape.count -> true,
+        index < shape.count && shape.count <= 512 -> {
+            let current: u64 = match reverse && index > 0 {
+                true -> shape.count - index,
+                false -> index
+            };
+            let next: u64 = match {
+                index + 1 == shape.count -> 0,
+                reverse && index + 1 <= shape.count -> shape.count - (index + 1),
+                _ -> index + 1
+            };
+            transition current < 512 && next < 512 {
+                true -> {
+                    let point: |contours|::Point = shape.p[current];
+                    let dx: f64 = shape.p[next].x - point.x;
+                    let dy: f64 = shape.p[next].y - point.y;
+                    let horizontal: bool = dx != 0.0 && dy * dy <= 3.0 * dx * dx;
+                    poly.points[index * 2] = |floats|::F32::from_f64(point.x - shape.left + MARGIN);
+                    poly.points[index * 2 + 1] = |floats|::F32::from_f64(point.y - shape.bottom + MARGIN);
+                    poly.trim[index] = horizontal;
+                    let count: u64 = ground.count;
+                    transition {
+                        solid && horizontal && dx > 0.0 && count < ground.edges.length -> {
+                            ground.edges[count] = Edge {
+                                left: |floats|::F32::from_f64(origin_x + point.x),
+                                right: |floats|::F32::from_f64(origin_x + shape.p[next].x),
+                                y: |floats|::F32::from_f64(origin_y - point.y),
+                                slope: |floats|::F32::from_f64(-dy / dx)
+                            };
+                            ground.count = count + 1;
+                            transition {
+                                _ -> project(ground, shape, poly, origin_x, origin_y, solid, reverse, index + 1)
+                            }
+                        },
+                        solid && horizontal && dx > 0.0 -> false,
+                        _ -> project(ground, shape, poly, origin_x, origin_y, solid, reverse, index + 1)
+                    }
+                },
+                false -> false
+            }
+        },
+        _ -> false
+    }
+}
+
+public machine scale(
+    shape: @|contours|::Shape
+) -> f64
+    terminates?
+{
+    fit(shape.right - shape.left + 2.0 * MARGIN, shape.top - shape.bottom + 2.0 * MARGIN, 1.0)
+}
+
+machine fit(
+    width: f64,
+    height: f64,
+    ratio: f64
+) -> f64
+    terminates?
+{
+    let w: f64 = |records|::ceil(width * 0.5 / ratio);
+    let h: f64 = |records|::ceil(height * 0.5 / ratio);
+    transition {
+        ratio < 32.0 && (w > 8192.0 || h > 2048.0 || w * h > 4194304.0) -> fit(width, height, ratio + 1.0),
+        _ -> ratio
+    }
+}
+
+public machine paint(
+    canvas: @mutable |drawing|::Canvas,
+    map: @|tmx|::Map,
+    item: |tmx|::Object,
+    shape: @|contours|::Shape,
+    poly: @|terrain|::Polygon,
+    ratio: f64
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let width: u64 = |motion|::quantize(|records|::ceil((shape.right - shape.left + 2.0 * MARGIN) * 0.5 / ratio));
+    let height: u64 = |motion|::quantize(|records|::ceil((shape.top - shape.bottom + 2.0 * MARGIN) * 0.5 / ratio));
+    let zoom: f32 = |floats|::F32::from_f64(0.5 / ratio);
+    transition width > 0 && width <= 8192 && height > 0 && height <= 2048 && width * height <= 4194304 && |drawing|::begin(
+            canvas,
+            width as u32,
+            height as u32,
+            0
+        ) {
+        true -> {
+            let ok: bool = |drawing|::Native::GdipScaleWorldTransform(canvas.context, zoom, zoom, 0) == 0 && material(canvas, map, item, poly);
+            let closed: bool = |drawing|::complete(canvas, false);
+            transition {
+                _ -> ok && closed
+            }
+        },
+        false -> false
+    }
+}
+
+// The terrain classes choose independent fill and border resources. For
+// example, magma uses Obsidean edges and stone-dark shares Stone's fill.
+machine material(
+    canvas: @mutable |drawing|::Canvas,
+    map: @|tmx|::Map,
+    item: |tmx|::Object,
+    poly: @|terrain|::Polygon
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let trim: bool = |tmx|::typed(map, item, "terrain");
+    transition {
+        !trim && |tmx|::named(map, item, "ship-dark") -> fill(canvas, poly, "Textures/ShipDarkTexture.png"),
+        !trim && |tmx|::named(map, item, "brick-interior") -> fill(canvas, poly, "Textures/BrickInteriorTexture.png"),
+        !trim && |tmx|::named(map, item, "scifi") -> fill(canvas, poly, "Textures/ScifiTexture.png"),
+        !trim && |tmx|::named(map, item, "stone-dark") -> fill(canvas, poly, "Textures/StoneDarkTexture.png"),
+        |tmx|::named(map, item, "blue-grass") ->
+            surface(canvas, poly, trim, "Textures/BlueGrassTexture.png", "Terrain/BlueGrass/Top.png", "Terrain/BlueGrass/Bottom.png"),
+        |tmx|::named(map, item, "castle") -> surface(canvas, poly, trim, "Textures/CastleTexture.png", "Terrain/Castle/Top.png", "Terrain/Castle/Bottom.png"),
+        |tmx|::named(map, item, "catacombs") ->
+            surface(canvas, poly, trim, "Textures/CatacombsTexture.png", "Terrain/Stone/Top.png", "Terrain/Stone/Bottom.png"),
+        |tmx|::named(map, item, "caverns") ->
+            surface(canvas, poly, trim, "Textures/CavernsTexture.png", "Terrain/Caverns/Top.png", "Terrain/Caverns/Bottom.png"),
+        |tmx|::named(map, item, "cave") -> surface(canvas, poly, trim, "Textures/CaveTexture.png", "Terrain/Cave/Top.png", "Terrain/Cave/Bottom.png"),
+        |tmx|::named(map, item, "dark-grass") ->
+            surface(canvas, poly, trim, "Textures/DarkGrassTexture.png", "Terrain/DarkGrass/Top.png", "Terrain/DarkGrass/Bottom.png"),
+        |tmx|::named(map, item, "dry-grass") ->
+            surface(canvas, poly, trim, "Textures/DryGrassTexture.png", "Terrain/DryGrass/Top.png", "Terrain/DryGrass/Bottom.png"),
+        |tmx|::named(map, item, "dry") -> surface(canvas, poly, trim, "Textures/DryTexture.png", "Terrain/Dry/Top.png", "Terrain/Dry/Bottom.png"),
+        |tmx|::named(map, item, "frost") -> surface(canvas, poly, trim, "Textures/FrostTexture.png", "Terrain/Frost/Top.png", "Terrain/Frost/Bottom.png"),
+        |tmx|::named(map, item, "grass") -> surface(canvas, poly, trim, "Textures/GrassTexture.png", "Terrain/Grass/Top.png", "Terrain/Grass/Bottom.png"),
+        |tmx|::named(map, item, "ice") -> surface(canvas, poly, trim, "Textures/IceTexture.png", "Terrain/Ice/Top.png", "Terrain/Ice/Bottom.png"),
+        |tmx|::named(map, item, "jungle") -> surface(canvas, poly, trim, "Textures/JungleTexture.png", "Terrain/Jungle/Top.png", "Terrain/Jungle/Bottom.png"),
+        |tmx|::named(map, item, "lava") -> surface(canvas, poly, trim, "Textures/LavaTexture.png", "Terrain/Lava/Top.png", "Terrain/Lava/Bottom.png"),
+        |tmx|::named(map, item, "leaf") -> surface(canvas, poly, trim, "Textures/LeafTexture.png", "Terrain/Leaf/Top.png", "Terrain/Leaf/Bottom.png"),
+        |tmx|::named(map, item, "magma") -> surface(canvas, poly, trim, "Textures/MagmaTexture.png", "Terrain/Obsidean/Top.png", "Terrain/Obsidean/Bottom.png"),
+        |tmx|::named(map, item, "marble-dark") ->
+            surface(canvas, poly, trim, "Textures/MarbleDarkTexture.png", "Terrain/MarbleDark/Top.png", "Terrain/MarbleDark/Bottom.png"),
+        |tmx|::named(map, item, "marble-grass") ->
+            surface(canvas, poly, trim, "Textures/MarbleGrassTexture.png", "Terrain/MarbleGrass/Top.png", "Terrain/MarbleGrass/Bottom.png"),
+        |tmx|::named(map, item, "marble") -> surface(canvas, poly, trim, "Textures/MarbleTexture.png", "Terrain/Marble/Top.png", "Terrain/Marble/Bottom.png"),
+        |tmx|::named(map, item, "mines") -> surface(canvas, poly, trim, "Textures/MinesTexture.png", "Terrain/Mines/Top.png", "Terrain/Mines/Bottom.png"),
+        |tmx|::named(map, item, "obsidean") ->
+            surface(canvas, poly, trim, "Textures/ObsideanTexture.png", "Terrain/Obsidean/Top.png", "Terrain/Obsidean/Bottom.png"),
+        |tmx|::named(map, item, "ruins-gray-dark") ->
+            surface(canvas, poly, trim, "Textures/RuinsGrayDarkTexture.png", "Terrain/RuinsGrayThick/Top.png", "Terrain/RuinsGrayThick/Bottom.png"),
+        |tmx|::named(map, item, "ruins-gray") ->
+            surface(canvas, poly, trim, "Textures/RuinsGrayTexture.png", "Terrain/RuinsGray/Top.png", "Terrain/RuinsGray/Bottom.png"),
+        |tmx|::named(map, item, "ruins-gray-thick") ->
+            surface(canvas, poly, trim, "Textures/RuinsGrayTexture.png", "Terrain/RuinsGrayThick/Top.png", "Terrain/RuinsGrayThick/Bottom.png"),
+        |tmx|::named(map, item, "ruins") -> surface(canvas, poly, trim, "Textures/RuinsTexture.png", "Terrain/Ruins/Top.png", "Terrain/Ruins/Bottom.png"),
+        |tmx|::named(map, item, "ruins-thick") ->
+            surface(canvas, poly, trim, "Textures/RuinsTexture.png", "Terrain/RuinsThick/Top.png", "Terrain/RuinsThick/Bottom.png"),
+        |tmx|::named(map, item, "scifi") -> surface(canvas, poly, trim, "Textures/ScifiDarkTexture.png", "Terrain/Scifi/Top.png", "Terrain/Scifi/Bottom.png"),
+        |tmx|::named(map, item, "shade-grass") ->
+            surface(canvas, poly, trim, "Textures/ShadeGrassTexture.png", "Terrain/ShadeGrass/Top.png", "Terrain/ShadeGrass/Bottom.png"),
+        |tmx|::named(map, item, "ship-alt") ->
+            surface(canvas, poly, trim, "Textures/ShipAltTexture.png", "Terrain/ShipAlt/Top.png", "Terrain/ShipAlt/Bottom.png"),
+        |tmx|::named(map, item, "ship") -> surface(canvas, poly, trim, "Textures/ShipTexture.png", "Terrain/Ship/Top.png", "Terrain/Ship/Bottom.png"),
+        |tmx|::named(map, item, "stone-dark") -> surface(canvas, poly, trim, "Textures/StoneTexture.png", "Terrain/Stone/Top.png", "Terrain/Stone/Bottom.png"),
+        |tmx|::named(map, item, "stone") -> surface(canvas, poly, trim, "Textures/StoneTexture.png", "Terrain/Stone/Top.png", "Terrain/Stone/Bottom.png"),
+        |tmx|::named(map, item, "temple-dark") ->
+            surface(canvas, poly, trim, "Textures/TempleDarkTexture.png", "Terrain/Temple/Top.png", "Terrain/Temple/Bottom.png"),
+        |tmx|::named(map, item, "temple-green") ->
+            surface(canvas, poly, trim, "Textures/TempleGreenTexture.png", "Terrain/TempleGreen/Top.png", "Terrain/TempleGreen/Bottom.png"),
+        |tmx|::named(map, item, "temple") -> surface(canvas, poly, trim, "Textures/TempleTexture.png", "Terrain/Temple/Top.png", "Terrain/Temple/Bottom.png"),
+        |tmx|::named(map, item, "trail") -> surface(canvas, poly, trim, "Textures/TrailTexture.png", "Terrain/Trail/Top.png", "Terrain/Trail/Bottom.png"),
+        |tmx|::named(map, item, "void") -> surface(canvas, poly, trim, "Textures/VoidTexture.png", "Terrain/Void/Top.png", "Terrain/Void/Bottom.png"),
+        |tmx|::named(map, item, "wood-black-fill") ->
+            surface(canvas, poly, trim, "Textures/BlackTexture.png", "Terrain/Wood/Top.png", "Terrain/Wood/Bottom.png"),
+        |tmx|::named(map, item, "wood") -> surface(canvas, poly, trim, "Textures/WoodTexture.png", "Terrain/Wood/Top.png", "Terrain/Wood/Bottom.png"),
+        _ -> false
+    }
+}
+
+machine surface(
+    canvas: @mutable |drawing|::Canvas,
+    poly: @|terrain|::Polygon,
+    trim: bool,
+    texture: @[u8],
+    top: @[u8],
+    bottom: @[u8]
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let w: u32 = canvas.width;
+    let h: u32 = canvas.height;
+    fill(canvas, poly, texture) && (!trim || (w <= 8192 && h <= 2048 && |terrain|::border(canvas, poly, top, w as i32, h as i32, 7) && |terrain|::border(
+        canvas,
+        poly,
+        bottom,
+        w as i32,
+        h as i32,
+        8
+    )))
+}
+
+machine fill(
+    canvas: @mutable |drawing|::Canvas,
+    poly: @|terrain|::Polygon,
+    texture: @[u8]
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let image: u64 = |drawing|::terrain_image(canvas, texture);
+    mutable brush: u64;
+    let count: u64 = poly.count;
+    let drawn: bool = image != 0 && count >= 3 && count <= 512 && |drawing|::Native::GdipCreateTexture(image, 0, @mutable brush) == 0 && |drawing|::Native::GdipFillPolygon(
+        canvas.context,
+        brush,
+        @poly.points,
+        count as i32,
+        0
+    ) == 0;
+    let released: bool = brush == 0 || |drawing|::Native::GdipDeleteBrush(brush) == 0;
+    drawn && released
+}

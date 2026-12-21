@@ -28,6 +28,8 @@ use src/hexus.omg as match_play;
 use src/forest.omg;
 use src/Resources/terrain.omg;
 use src/Resources/tmx.omg;
+use src/Resources/xml.omg;
+use src/Engine/Terrain/DeveloperTerrain.omg as developer_terrain;
 use src/Objects/Platformer/Decor/FireplaceFire.omg as fireplace;
 use src/Resources/combat.omg;
 use src/Resources/ForestBattlefields.omg as fields;
@@ -80,6 +82,7 @@ const GORGON_PANEL: u64 = 1;
 const DESERT_PANEL: u64 = 2;
 
 public data Workspace {
+    developer: DeveloperSprites;
     mage_frames: |mage_portal|::Animation;
     canvas: |drawing|::Canvas;
     motion: |motion|::Scratch;
@@ -622,6 +625,247 @@ machine read_field(
     }
 }
 
+// DeveloperScene can enter a map before it has a campaign route. The
+// temporary scene owns the tail of the sprite arena. Its pixel index must
+// not leave references in the campaign cache after returning to the title.
+data DeveloperSprites {
+    pixels: |spans|::Index;
+    count: u64;
+    used: u64;
+    scenery: u64;
+    active: bool;
+    loading: bool;
+}
+
+public machine release_developer(
+    w: @mutable Workspace,
+    arena: @mutable |sprites|::SpriteArena
+) {
+    match w.developer.active {
+        true -> {
+            arena.count = w.developer.count;
+            arena.used = w.developer.used;
+            w.scenery_cache.count = w.developer.scenery;
+            w.developer.active = false;
+        },
+        false -> {}
+    };
+}
+
+public machine load_developer(
+    w: @mutable Workspace,
+    level: @mutable |forest|::Level,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32],
+    path: @[u8]
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    mutable fresh: DeveloperSprites;
+    fresh.count = arena.count;
+    fresh.used = arena.used;
+    fresh.scenery = w.scenery_cache.count;
+    fresh.active = true;
+    fresh.loading = true;
+    w.developer = fresh;
+    let loaded: bool = |tmx|::load(@mutable w.scene, @mutable w.canvas, |sea_zones|::DEVELOPER, false, path) && developer_scene(w, level, arena, pool);
+    w.developer.loading = false;
+    match !loaded {
+        true -> release_developer(w, arena),
+        false -> {}
+    };
+    transition {
+        _ -> loaded
+    }
+}
+
+machine developer_scene(
+    w: @mutable Workspace,
+    level: @mutable |forest|::Level,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32]
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    level.width = |floats|::F32::from_f64(w.scene.width);
+    level.height = |floats|::F32::from_f64(w.scene.height);
+    level.gravity = |floats|::F32::from_f64(0.0 - w.scene.gravity);
+    level.passage.zone = |sea_zones|::DEVELOPER;
+    let start: u64 = w.scene.sky.start;
+    let end: u64 = w.scene.sky.end;
+    w.stream.used = 0;
+    let background: bool = match {
+        start < end && end <= w.scene.bytes.length ->
+            |records|::decor(@mutable w.stream, 1, "Backgrounds/", @w.scene.bytes[start..end], 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, false) && emit_developer(
+                w,
+                level,
+                arena,
+                pool
+            ),
+        _ -> {
+            // Some rooms explicitly omit the background. Keep its scene
+            // slot empty so foreground layers keep their normal draw order.
+            mutable empty: |nodes|::Node;
+            let handle: |nodes|::NodeHandle = |nodes|::insert(@mutable level.scene, empty);
+            handle.index > 0
+        }
+    };
+    transition {
+        !background -> false,
+        _ -> {
+            // The platformer simulation treats the player's plane as z = 0.
+            // Some maps place that whole layer at a nonzero depth.
+            let player: u64 = |tmx|::find(@w.scene, "squally", "");
+            transition player > 0 && player < w.scene.objects.length {
+                true -> {
+                    let origin: f64 = developer_depth(@w.scene, w.scene.objects[player]);
+                    transition {
+                        _ -> developer_layers(w, level, arena, pool, origin, 1) && |forest|::finish_map(level)
+                    }
+                },
+                false -> false
+            }
+        }
+    }
+}
+
+machine emit_developer(
+    w: @mutable Workspace,
+    level: @mutable |forest|::Level,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32]
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let length: u64 = w.stream.used;
+    layers(w, level, arena, pool, 0, length)
+}
+
+machine developer_depth(
+    map: @|tmx|::Map,
+    item: |tmx|::Object
+) -> f64
+    terminates?
+{
+    item.z + |xml|::value(@map.bytes[..], |tmx|::prop(map, item, "depth"), 0.0)
+}
+
+machine developer_layers(
+    w: @mutable Workspace,
+    level: @mutable |forest|::Level,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32],
+    origin: f64,
+    index: u64
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    transition {
+        index > w.scene.count -> true,
+        index < w.scene.objects.length -> {
+            mutable item: |tmx|::Object = w.scene.objects[index];
+            item.z = developer_depth(@w.scene, item) - origin;
+            w.stream.used = 0;
+            let ok: bool = match {
+                |tmx|::typed(@w.scene, item, "entity") && |tmx|::named(@w.scene, item, "squally") -> developer_player(w, level, arena, pool, item),
+                |tmx|::typed(@w.scene, item, "decor") ->
+                    |objects|::decor(@w.scene, @mutable w.stream, item, |tmx|::center(item), |tmx|::anchor(@w.scene, item)) && emit_developer(
+                        w,
+                        level,
+                        arena,
+                        pool
+                    ),
+                |tmx|::typed(@w.scene, item, "terrain") || |tmx|::typed(@w.scene, item, "texture") -> developer_surface(w, level, arena, pool, item),
+                |tmx|::typed(@w.scene, item, "collision") && (|tmx|::named(@w.scene, item, "solid") || |tmx|::named(@w.scene, item, "pass-through")) ->
+                    developer_surface(w, level, arena, pool, item),
+                _ -> true
+            };
+            transition {
+                ok -> developer_layers(w, level, arena, pool, origin, index + 1),
+                _ -> false
+            }
+        },
+        _ -> false
+    }
+}
+
+machine developer_player(
+    w: @mutable Workspace,
+    level: @mutable |forest|::Level,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32],
+    item: |tmx|::Object
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    // Dev/Terrain is 65536 units tall. Keep the actual spawn in world
+    // coordinates instead of quantizing it into a signed 16-bit record.
+    transition |objects|::player_at(@mutable w.stream, 0.0, 0.0) && emit_developer(w, level, arena, pool) {
+        true -> {
+            let x: f32 = |floats|::F32::from_f64(|tmx|::center(item));
+            let y: f32 = |floats|::F32::from_f64(|tmx|::anchor(@w.scene, item));
+            let player: u64 = level.player.index;
+            let helper: u64 = level.encounter.actor.index;
+            transition player > 0 && player < level.scene.nodes.length && helper > 0 && helper < level.scene.nodes.length {
+                true -> {
+                    level.spawn.x = x;
+                    level.spawn.y = y;
+                    level.encounter.start_x = x;
+                    level.encounter.start_y = y;
+                    level.scene.nodes[player].position = |nodes|::Vec3 { x: x * 0.5, y: y * 0.5, z: 0.0 };
+                    level.scene.nodes[helper].position = |nodes|::Vec3 { x: x * 0.5, y: y * 0.5, z: 0.0 };
+                    transition {
+                        _ -> true
+                    }
+                },
+                false -> false
+            }
+        },
+        false -> false
+    }
+}
+
+machine developer_surface(
+    w: @mutable Workspace,
+    level: @mutable |forest|::Level,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32],
+    item: |tmx|::Object
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    transition |developer_terrain|::prepare(
+            @mutable level.developer_terrain,
+            @mutable level.terrain,
+            @w.scene,
+            item,
+            @mutable w.ground.scratch,
+            @mutable w.polygon
+        ) {
+        true -> {
+            let ratio: f64 = |developer_terrain|::scale(@w.ground.scratch);
+            let x: f32 = |floats|::F32::from_f64(item.x + (w.ground.scratch.left + w.ground.scratch.right) * 0.5);
+            let y: f32 = |floats|::F32::from_f64(w.scene.height - item.y - (w.ground.scratch.top + w.ground.scratch.bottom) * 0.5);
+            let z: f32 = |floats|::F32::from_f64(item.z);
+            transition {
+                |tmx|::named(@w.scene, item, "invisible") || |tmx|::typed(@w.scene, item, "collision") -> true,
+                |developer_terrain|::paint(@mutable w.canvas, @w.scene, item, @w.ground.scratch, @w.polygon, ratio) ->
+                    place_sprite(w, level, arena, pool, DECORATION, |floats|::F32::from_f64(ratio), x, y, z),
+                _ -> false
+            }
+        },
+        // The Ballmer Peaks bridge includes a two-point decorative
+        // polygon. It has neither a fillable area nor a collider.
+        false -> w.ground.scratch.count == 2 && |tmx|::has(@w.scene, item, "collision", "none")
+    }
+}
+
 public machine load_map(
     w: @mutable Workspace,
     level: @mutable |forest|::Level,
@@ -912,6 +1156,8 @@ machine scenery(
     };
     let z: f32 = position(@w.stream.bytes[..], at + 12);
     transition {
+        // A few authored maps still refer to decor that has been removed.
+        w.developer.loading && image.sprite.index == 0 && kind == DECORATION -> true,
         |sea_zones|::mine_tracks(w.scene.zone) && @w.stream.bytes[at + 26..end] == "Objects/Physics/MineWheel/Wheel.png" ->
             |mine_wheel|::place(@mutable level.mine_wheel, @mutable level.scene, @w.scene, image.sprite),
         // Combat_Desert retains a non-repeating decorative object whose PNG
@@ -1036,7 +1282,9 @@ machine scenery_image(
             };
             let width: u64 = w.canvas.decoder.image.width;
             let height: u64 = w.canvas.decoder.image.height;
-            transition ready && width > 0 && height > 0 && width <= 8192 && height <= 4096 && ((width + 1) / 2) * ((height + 1) / 2) <= 4194304
+            // Decoded scenery uploads directly from the PNG buffer. The
+            // canvas limits for rasterized surfaces do not apply here.
+            transition ready && width > 0 && height > 0 && width <= 65535 && height <= 65535 && width * height * 4 <= w.canvas.decoded.length
                     && (!tinted || (width == 64 && height == 64 && clay(@mutable w.canvas.decoded[..], 0))) {
                 true -> {
                     let sprite: |sprites|::SpriteHandle = |sprites|::upload_half_bgra(
@@ -1055,7 +1303,10 @@ machine scenery_image(
                     };
                     match sprite.index > 0 {
                         true -> {
-                            share_pixels(@mutable w.spans, arena, pool, sprite, image.width, image.height);
+                            match w.developer.loading {
+                                true -> share_pixels(@mutable w.developer.pixels, arena, pool, sprite, image.width, image.height),
+                                false -> share_pixels(@mutable w.spans, arena, pool, sprite, image.width, image.height)
+                            };
                             remember_scenery(@mutable w.scenery_cache, path, tinted, image);
                         },
                         false -> {}
@@ -1507,10 +1758,14 @@ machine texture(
     transition size <= w.canvas.pixels.length {
         true -> {
             let previous_count: u64 = arena.count;
-            let sprite: |sprites|::SpriteHandle = |sprite_cache|::intern_bgra(@mutable w.atlas, arena, pool, width, height, @w.canvas.pixels[0..size]);
-            match sprite.index > previous_count {
-                true -> share_pixels(@mutable w.spans, arena, pool, sprite, width, height),
-                false -> {}
+            let sprite: |sprites|::SpriteHandle = match w.developer.loading {
+                true -> |sprites|::upload_bgra(arena, pool, width, height, @w.canvas.pixels[0..size]),
+                false -> |sprite_cache|::intern_bgra(@mutable w.atlas, arena, pool, width, height, @w.canvas.pixels[0..size])
+            };
+            match {
+                sprite.index > previous_count && w.developer.loading -> share_pixels(@mutable w.developer.pixels, arena, pool, sprite, width, height),
+                sprite.index > previous_count -> share_pixels(@mutable w.spans, arena, pool, sprite, width, height),
+                _ -> {}
             };
             transition {
                 _ -> sprite
