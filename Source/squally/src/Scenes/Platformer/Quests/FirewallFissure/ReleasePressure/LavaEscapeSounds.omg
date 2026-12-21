@@ -1,0 +1,108 @@
+use src/Resources/SoundResources.omg as effects;
+use src/Resources/drawing.omg;
+use {squally_engine}/src/audio/Mixer.omg as mixer;
+use {squally_engine}/src/audio/Pcm.omg as pcm;
+use {omega}/language/core/authority/filesystem_authority.omg as fs;
+
+const DO_YOU_HEAR_THAT: u64 = 1;
+const SEISMIC_ACTIVITY: u64 = 3;
+const ABILITIES: u64 = 4;
+
+// Decode only when the map needs the quest. Keep Voices::GetNextVoiceHumanMedium's
+// round-robin counter across attempts and reuse the same decoded clips.
+public machine load(
+    canvas: @mutable |drawing|::Canvas,
+    sounds: @mutable |effects|::AttackSounds
+) -> bool
+    reaches |drawing|::Native + |fs|::FilesystemContentRead
+    terminates?
+{
+    transition sounds.escape.loaded {
+        true -> true,
+        false -> decode(canvas, @mutable sounds.mixer.bank, @mutable sounds.escape)
+    }
+}
+
+machine decode(
+    canvas: @mutable |drawing|::Canvas,
+    bank: @mutable |mixer|::Bank,
+    clips: @mutable |effects|::LavaEscapeSounds
+) -> bool
+    reaches |drawing|::Native + |fs|::FilesystemContentRead
+    terminates?
+{
+    let start: u64 = bank.used;
+    mutable decoder: |pcm|::Decoder;
+    mutable packet: [u8; 65536];
+    clips.question = |effects|::load_sound(canvas, bank, @mutable decoder, @mutable packet[..], "../Sounds/Platformer/Entities/Generic/ChatterQuestion1.ogg");
+    clips.medium[0] = |effects|::load_sound(canvas, bank, @mutable decoder, @mutable packet[..], "../Sounds/Platformer/Entities/Generic/ChatterMedium1.ogg");
+    clips.medium[1] = |effects|::load_sound(canvas, bank, @mutable decoder, @mutable packet[..], "../Sounds/Platformer/Entities/Generic/ChatterMedium2.ogg");
+    clips.medium[2] = |effects|::load_sound(canvas, bank, @mutable decoder, @mutable packet[..], "../Sounds/Platformer/Entities/Generic/ChatterMedium3.ogg");
+    clips.medium[3] = |effects|::load_sound(canvas, bank, @mutable decoder, @mutable packet[..], "../Sounds/Platformer/Entities/Generic/ChatterMedium4.ogg");
+    clips.rumble = |effects|::load_sound(canvas, bank, @mutable decoder, @mutable packet[..], "../Sounds/Platformer/FX/Rumbles/RumbleLooped1.ogg");
+    clips.loaded = clips.question.frames > 0 && clips.rumble.frames > 0 && clips.medium[0].frames > 0 && clips.medium[1].frames > 0 && clips.medium[2].frames > 0
+        && clips.medium[3].frames > 0;
+    match !clips.loaded {
+        true -> {
+            bank.used = start;
+        },
+        false -> {}
+    };
+    transition {
+        _ -> clips.loaded
+    }
+}
+
+public machine update(
+    sounds: @mutable |effects|::AttackSounds,
+    page: u64,
+    rumbling: bool
+)
+    terminates?
+{
+    transition sounds.escape.loaded {
+        true -> {
+            match {
+                rumbling && !sounds.escape.rumbling -> {
+                    sounds.escape.rumbling = |mixer|::play(@mutable sounds.mixer, @sounds.escape.rumble, |effects|::VOLUME, true);
+                },
+                !rumbling && sounds.escape.rumbling -> {
+                    stop_rumble(@mutable sounds.mixer, sounds.escape.rumble.start, 0);
+                    sounds.escape.rumbling = false;
+                },
+                _ -> {}
+            };
+            let voice: u64 = sounds.escape.next_medium;
+            match {
+                page == sounds.escape.page -> {},
+                page == DO_YOU_HEAR_THAT -> {
+                    _ = |mixer|::play(@mutable sounds.mixer, @sounds.escape.question, |effects|::VOLUME, false);
+                },
+                (page == SEISMIC_ACTIVITY || page == ABILITIES) && voice < sounds.escape.medium.length -> {
+                    _ = |mixer|::play(@mutable sounds.mixer, @sounds.escape.medium[voice], |effects|::VOLUME, false);
+                    sounds.escape.next_medium = (voice + 1) % sounds.escape.medium.length;
+                },
+                _ -> {}
+            };
+            sounds.escape.page = page;
+        },
+        false -> {}
+    }
+}
+
+// A retry can stop the quake while other effects are still playing.
+machine stop_rumble(
+    mixer: @mutable |mixer|::Mixer,
+    start: u64,
+    index: u64
+)
+    terminates?
+{
+    transition {
+        index >= mixer.voices.length -> {},
+        index < mixer.voices.length && mixer.voices[index].playing && mixer.voices[index].clip.start == start -> {
+            mixer.voices[index].playing = false;
+        },
+        _ -> stop_rumble(mixer, start, index + 1)
+    }
+}

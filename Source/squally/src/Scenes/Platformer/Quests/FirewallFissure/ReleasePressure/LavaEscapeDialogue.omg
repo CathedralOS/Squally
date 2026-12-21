@@ -1,0 +1,180 @@
+use src/Events/DialogueEvents.omg as dialogue;
+use src/Menus/Dialogue/PlatformerDialogueBox.omg as box;
+use src/Engine/UI/FX/TypeWriterEffect.omg as writer;
+use src/Resources/HelperNotificationResources.omg as strings;
+use src/Resources/drawing.omg;
+use {squally_engine}/src/animation.omg;
+use {squally_engine}/src/rendering/renderer.omg;
+use {squally_engine}/src/rendering/sprites.omg;
+use {omega}/language/core/authority/filesystem_authority.omg as fs;
+use {omega}/language/core/authority/presentation_authority.omg as presentation;
+
+public data Art {
+    frame: |sprites|::SpriteHandle;
+    lines: [|writer|::Layout; 4];
+    previews: |dialogue|::Previews;
+    page: u64;
+    elapsed: f32;
+}
+
+machine finish(
+    canvas: @mutable |drawing|::Canvas,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32],
+    painted: bool
+) -> |sprites|::SpriteHandle
+    reaches |drawing|::Native + |presentation|::SurfacePresentation
+    terminates?
+{
+    let closed: bool = |drawing|::finish(canvas);
+    transition painted && closed {
+        true -> |sprites|::upload_bgra(arena, pool, |box|::WIDTH, |box|::HEIGHT, @canvas.pixels[0..928 * 160 * 4]),
+        false -> |sprites|::SpriteHandle { index: 0 }
+    }
+}
+
+machine load_lines(
+    art: @mutable Art,
+    canvas: @mutable |drawing|::Canvas,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32],
+    prompt: @[u8],
+    page: u64
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let path: @[u8] = match page {
+        1 -> "Quests/FirewallFissure/ReleasePressure/A_DoYouHearThat.json",
+        2 -> "Ellipses.json",
+        3 -> "Quests/FirewallFissure/ReleasePressure/B_SeismicActivity.json",
+        _ -> "Quests/FirewallFissure/ReleasePressure/C_Abilities.json"
+    };
+    mutable message: [u8; 512];
+    let length: u64 = |strings|::formatted(canvas, path, "", @mutable message[..]);
+    transition page > 0 && page <= art.lines.length && length > 0 && length <= message.length {
+        true -> {
+            let alignment: i32 = match page == 2 {
+                true -> |box|::LEFT,
+                false -> |box|::RIGHT
+            };
+            let size: f32 = match page == 2 {
+                true -> |box|::M1,
+                false -> |box|::H3
+            };
+            let rect: [f32; 4] = [|box|::text_left(alignment), 48.0, 460.0, 84.0];
+            let index: u64 = page - 1;
+            art.lines[index].collect = true;
+            art.lines[index].space = true;
+            let painted: bool = |drawing|::begin(canvas, |box|::WIDTH as u32, |box|::HEIGHT as u32, 0) && |box|::text_layout(
+                canvas,
+                @message[0..length],
+                size,
+                @rect,
+                alignment,
+                false,
+                |box|::INK,
+                @mutable art.lines[index]
+            ) && |box|::label(canvas, prompt, |box|::H3, 164.0, 128.0, 600.0, 32.0, |box|::CENTER, true, |box|::INK);
+            art.lines[index].image = finish(canvas, arena, pool, painted);
+            transition {
+                art.lines[index].image.index == 0 || art.lines[index].count == 0 -> false,
+                page == art.lines.length -> true,
+                _ -> load_lines(art, canvas, arena, pool, prompt, page + 1)
+            }
+        },
+        false -> false
+    }
+}
+
+public machine load(
+    art: @mutable Art,
+    canvas: @mutable |drawing|::Canvas,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32],
+    squally: @|animation|::Rig,
+    scrappy: @|animation|::Rig
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    art.page = 0;
+    art.elapsed = 0.0;
+    mutable key: [u8; 32];
+    mutable prompt: [u8; 64];
+    let length: u64 = |strings|::formatted(canvas, "../Input/Spacebar.json", "", @mutable key[..]);
+    transition length > 0 && length <= key.length && |dialogue|::meet_scrappy(@mutable art.previews, squally, scrappy) {
+        true -> {
+            let bracketed: u64 = |strings|::formatted(canvas, "../Common/Brackets.json", @key[0..length], @mutable prompt[..]);
+            let frame: bool = |box|::frame(canvas);
+            art.frame = finish(canvas, arena, pool, frame);
+            transition bracketed > 0 && bracketed <= prompt.length && art.frame.index > 0 {
+                true -> load_lines(art, canvas, arena, pool, @prompt[0..bracketed], 1),
+                false -> false
+            }
+        },
+        false -> false
+    }
+}
+
+public machine tick(
+    art: @mutable Art,
+    page: u64,
+    squally: @|animation|::Rig,
+    scrappy: @|animation|::Rig,
+    dt: f32
+)
+    terminates?
+{
+    match page != art.page {
+        true -> {
+            art.elapsed = 0.0;
+            art.page = match page > 0 && page <= art.lines.length && |dialogue|::meet_scrappy(@mutable art.previews, squally, scrappy) {
+                true -> page,
+                false -> 0
+            };
+        },
+        false -> {}
+    };
+    transition art.page > 0 {
+        true -> {
+            art.elapsed = art.elapsed + dt;
+            |dialogue|::idle(@mutable art.previews, squally, scrappy, dt * 1000.0);
+        },
+        false -> {}
+    }
+}
+
+public machine complete(
+    art: @Art,
+    page: u64
+) -> bool {
+    transition page > 0 && page <= art.lines.length && page == art.page {
+        true -> |writer|::complete(@art.lines[page - 1], art.elapsed),
+        false -> false
+    }
+}
+
+public machine draw(
+    art: @mutable Art,
+    page: u64,
+    pixels: @mutable [u32],
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32]
+)
+    terminates?
+{
+    transition page > 0 && page <= art.lines.length && page == art.page {
+        true -> {
+            mutable panel: |renderer|::Draw;
+            panel.sprite = art.frame;
+            panel.x = |box|::X;
+            panel.y = |box|::BOTTOM;
+            panel.opacity = 255;
+            |renderer|::blit(pixels, |renderer|::Size { width: 960, height: 540 }, arena, pool, panel);
+            |writer|::draw(@art.lines[page - 1], art.elapsed, panel, pixels, arena, pool);
+            |dialogue|::draw(@mutable art.previews, pixels, arena, pool);
+        },
+        false -> {}
+    }
+}

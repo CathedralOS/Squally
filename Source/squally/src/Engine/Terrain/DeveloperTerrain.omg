@@ -1,4 +1,5 @@
 use src/Resources/motion.omg;
+use src/Scenes/Platformer/Components/Entities/Collision/EntityHoverCollisionBehavior.omg as collision;
 use src/Engine/Terrain/TerrainObject.omg as terrain_object;
 use src/Resources/tmx.omg;
 use src/Resources/contours.omg;
@@ -9,18 +10,33 @@ use {omega}/language/core/float/float_operations.omg as floats;
 use {omega}/language/core/authority/filesystem_authority.omg as fs;
 use {omega}/language/core/authority/presentation_authority.omg as presentation;
 
-// The test maps have disjoint islands and stacked floors. Preserve the
-// individual walkable edges instead of joining them into a single contour.
-data Edge [copy] {
-    left: f32;
-    right: f32;
+// The largest developer fixture has 24 rings of 76 points. Share adjacent
+// endpoints and repeat the first vertex once to close each ring.
+const CAPACITY: u64 = 2048;
+const IGNORE: u8 = 0;
+const FLOOR: u8 = 1;
+const WALL: u8 = 2;
+const ROOF: u8 = 3;
+const CAPSULE_RADIUS: f32 = 8.0;
+
+data Point [copy] {
+    x: f32;
     y: f32;
-    slope: f32;
 }
 
 public data Terrain {
-    edges: [Edge; 1024];
+    points: [Point; CAPACITY];
+    faces: [u8; CAPACITY];
+    used: u64;
     count: u64;
+}
+
+machine height_at(
+    start: Point,
+    end: Point,
+    x: f32
+) -> f32 {
+    start.y + (end.y - start.y) * ((x - start.x) / (end.x - start.x))
 }
 
 public machine floor(
@@ -30,28 +46,174 @@ public machine floor(
 ) -> f32
     terminates?
 {
-    below(terrain, x, feet, 0, 0.0)
+    below(terrain, x, feet + 32.0, 0, 0.0)
 }
 
 machine below(
     terrain: @Terrain,
     x: f32,
-    feet: f32,
+    limit: f32,
     index: u64,
     highest: f32
 ) -> f32
     terminates?
 {
-    transition index < terrain.count && index < terrain.edges.length {
-        true -> {
-            let edge: Edge = terrain.edges[index];
-            let height: f32 = edge.y + (x - edge.left) * edge.slope;
+    transition {
+        index >= terrain.used || index >= CAPACITY - 1 -> highest,
+        index < CAPACITY - 1 && terrain.faces[index] == FLOOR -> {
+            let start: Point = terrain.points[index];
+            let end: Point = terrain.points[index + 1];
+            let height: f32 = match x >= start.x && x <= end.x && start.x < end.x {
+                true -> height_at(start, end, x),
+                false -> highest
+            };
             transition {
-                x >= edge.left && x <= edge.right && height <= feet + 32.0 && height > highest -> below(terrain, x, feet, index + 1, height),
-                _ -> below(terrain, x, feet, index + 1, highest)
+                height <= limit && height > highest -> below(terrain, x, limit, index + 1, height),
+                _ -> below(terrain, x, limit, index + 1, highest)
             }
         },
-        false -> highest
+        _ -> below(terrain, x, limit, index + 1, highest)
+    }
+}
+
+public machine hovering(
+    terrain: @Terrain,
+    player: |collision|::Body,
+    crouch: f32,
+    feet: f32
+) -> bool
+    terminates?
+{
+    let hover: |collision|::Body = |collision|::hover(player, crouch);
+    let top: f32 = below(terrain, player.x, player.y - player.half_height + 0.5, 0, 0.0);
+    player.z == 0.0 && top > feet + 0.5 && top >= hover.y - hover.half_height
+}
+
+machine clamp(
+    value: f32,
+    low: f32,
+    high: f32
+) -> f32 {
+    match {
+        value < low -> low,
+        value > high -> high,
+        _ -> value
+    }
+}
+
+// C++ createCapsulePolygon gives the player straight sides and two
+// triangular tips. Clip the wall against the player's vertical span.
+machine wall_limit(
+    start: Point,
+    end: Point,
+    player: |collision|::Body,
+    target: f32
+) -> f32 {
+    let to_right: bool = start.y < end.y;
+    let low: Point = match to_right {
+        true -> start,
+        false -> end
+    };
+    let high: Point = match to_right {
+        true -> end,
+        false -> start
+    };
+    let extent: f32 = player.half_height - CAPSULE_RADIUS;
+    match {
+        high.y <= low.y || high.y <= player.y - extent || low.y >= player.y + extent -> target,
+        to_right && target <= player.x || !to_right && target >= player.x -> target,
+        _ -> {
+            let nearest: f32 = match (high.x > low.x) == to_right {
+                true -> player.y - extent,
+                false -> player.y + extent
+            };
+            let y: f32 = clamp(nearest, low.y, high.y);
+            let x: f32 = low.x + (high.x - low.x) * ((y - low.y) / (high.y - low.y));
+            match {
+                to_right && player.x <= x && target > x - player.half_width -> x - player.half_width,
+                !to_right && player.x >= x && target < x + player.half_width -> x + player.half_width,
+                _ -> target
+            }
+        }
+    }
+}
+
+public machine side(
+    terrain: @Terrain,
+    player: |collision|::Body,
+    target: f32
+) -> f32
+    terminates?
+{
+    constrain(terrain, player, WALL, target, 0)
+}
+
+public machine roof(
+    terrain: @Terrain,
+    player: |collision|::Body,
+    limit: f32
+) -> f32
+    terminates?
+{
+    constrain(terrain, player, ROOF, limit, 0)
+}
+
+machine constrain(
+    terrain: @Terrain,
+    player: |collision|::Body,
+    face: u8,
+    limit: f32,
+    index: u64
+) -> f32
+    terminates?
+{
+    transition {
+        player.z != 0.0 || index >= terrain.used || index >= CAPACITY - 1 -> limit,
+        index < CAPACITY - 1 && terrain.faces[index] == face -> {
+            let start: Point = terrain.points[index];
+            let end: Point = terrain.points[index + 1];
+            let next: f32 = match face == WALL {
+                true -> wall_limit(start, end, player, limit),
+                false -> roof_limit(start, end, player, limit)
+            };
+            transition {
+                _ -> constrain(terrain, player, face, next, index + 1)
+            }
+        },
+        _ -> constrain(terrain, player, face, limit, index + 1)
+    }
+}
+
+// On a sloped ceiling, the closest point lies at a clipped endpoint
+// or at the capsule's center tip. Compare slopes to choose it directly.
+machine roof_limit(
+    right: Point,
+    left: Point,
+    player: |collision|::Body,
+    limit: f32
+) -> f32 {
+    let width: f32 = right.x - left.x;
+    let rise: f32 = right.y - left.y;
+    match {
+        width <= 0.0 || player.half_width <= 0.0 || player.x + player.half_width <= left.x || player.x - player.half_width >= right.x -> limit,
+        _ -> {
+            let projected: f32 = match {
+                rise * player.half_width > width * CAPSULE_RADIUS -> player.x - player.half_width,
+                rise * player.half_width < -(width * CAPSULE_RADIUS) -> player.x + player.half_width,
+                _ -> player.x
+            };
+            let x: f32 = clamp(projected, left.x, right.x);
+            let gap: f32 = match x < player.x {
+                true -> player.x - x,
+                false -> x - player.x
+            };
+            let surface: f32 = height_at(left, right, x);
+            let ceiling: f32 = surface - player.half_height + CAPSULE_RADIUS * gap / player.half_width;
+            match player.y <= surface && ceiling < limit {
+                true -> ceiling,
+                false -> limit
+            }
+        }
     }
 }
 
@@ -86,6 +248,7 @@ public machine prepare(
                 false -> {}
             };
             let solid: bool = item.z == 0.0 && !|tmx|::typed(map, item, "texture") && !|tmx|::has(map, item, "collision", "none");
+            let top_only: bool = |tmx|::named(map, item, "pass-through") || |tmx|::has(map, item, "top-only", "true") || |tmx|::has(map, item, "top-only", "1");
             let slot: u64 = walls.count;
             match solid && item.width > 0.0 && item.height > 0.0 && slot < walls.rectangles.length {
                 true -> {
@@ -96,7 +259,7 @@ public machine prepare(
                         top: |floats|::F32::from_f64(map.height - item.y),
                         bottom: |floats|::F32::from_f64(map.height - item.y - item.height),
                         depth: 0.0,
-                        top_only: |tmx|::named(map, item, "pass-through") || |tmx|::has(map, item, "top-only", "true") || |tmx|::has(map, item, "top-only", "1")
+                        top_only: top_only
                     };
                     walls.count = slot + 1;
                 },
@@ -104,8 +267,21 @@ public machine prepare(
             };
             let reverse: bool = |contours|::signed_area_twice(shape, 0, 0.0) < 0.0;
             poly.count = shape.count;
+            let first: u64 = ground.used;
             transition {
-                _ -> project(ground, shape, poly, item.x, map.height - item.y, solid, reverse, 0)
+                !project(ground, shape, poly, item.x, map.height - item.y, solid, reverse, 0) -> false,
+                !solid -> true,
+                first < CAPACITY && ground.used < CAPACITY -> {
+                    let last: u64 = ground.used;
+                    ground.points[last] = ground.points[first];
+                    ground.faces[last] = IGNORE;
+                    ground.used = last + 1;
+                    transition {
+                        top_only && first < last -> mask_sides(ground, first, last, first),
+                        _ -> true
+                    }
+                },
+                _ -> false
             }
         }
     }
@@ -146,28 +322,73 @@ machine project(
                     poly.points[index * 2] = |floats|::F32::from_f64(point.x - shape.left + MARGIN);
                     poly.points[index * 2 + 1] = |floats|::F32::from_f64(point.y - shape.bottom + MARGIN);
                     poly.trim[index] = horizontal;
-                    let count: u64 = ground.count;
+                    let slot: u64 = ground.used;
                     transition {
-                        solid && horizontal && dx > 0.0 && count < ground.edges.length -> {
-                            ground.edges[count] = Edge {
-                                left: |floats|::F32::from_f64(origin_x + point.x),
-                                right: |floats|::F32::from_f64(origin_x + shape.p[next].x),
-                                y: |floats|::F32::from_f64(origin_y - point.y),
-                                slope: |floats|::F32::from_f64(-dy / dx)
+                        !solid -> project(ground, shape, poly, origin_x, origin_y, solid, reverse, index + 1),
+                        slot < CAPACITY && ground.count <= slot -> {
+                            ground.points[slot] = Point {
+                                x: |floats|::F32::from_f64(origin_x + point.x),
+                                y: |floats|::F32::from_f64(origin_y - point.y)
                             };
-                            ground.count = count + 1;
+                            ground.faces[slot] = match {
+                                horizontal && dx > 0.0 -> FLOOR,
+                                horizontal -> ROOF,
+                                dy != 0.0 -> WALL,
+                                _ -> IGNORE
+                            };
+                            match ground.faces[slot] == FLOOR {
+                                true -> {
+                                    ground.count = ground.count + 1;
+                                },
+                                false -> {}
+                            };
+                            ground.used = slot + 1;
                             transition {
                                 _ -> project(ground, shape, poly, origin_x, origin_y, solid, reverse, index + 1)
                             }
                         },
-                        solid && horizontal && dx > 0.0 -> false,
-                        _ -> project(ground, shape, poly, origin_x, origin_y, solid, reverse, index + 1)
+                        _ -> false
                     }
                 },
                 false -> false
             }
         },
         _ -> false
+    }
+}
+
+// TerrainObject::isTopCollisionFriendly retains a vertical step between
+// two upward-facing segments even on a top-only contour.
+machine mask_sides(
+    ground: @mutable Terrain,
+    first: u64,
+    last: u64,
+    index: u64
+) -> bool
+    terminates?
+{
+    transition index < last && last < CAPACITY && first < last {
+        true -> {
+            let previous: u64 = match index == first || index == 0 {
+                true -> last - 1,
+                false -> index - 1
+            };
+            let next: u64 = match index + 1 == last {
+                true -> first,
+                false -> index + 1
+            };
+            match {
+                ground.faces[index] == FLOOR -> {},
+                ground.faces[index] == WALL && previous < CAPACITY && next < CAPACITY && ground.faces[previous] == FLOOR && ground.faces[next] == FLOOR -> {},
+                _ -> {
+                    ground.faces[index] = IGNORE;
+                }
+            };
+            transition {
+                _ -> mask_sides(ground, first, last, index + 1)
+            }
+        },
+        false -> true
     }
 }
 
