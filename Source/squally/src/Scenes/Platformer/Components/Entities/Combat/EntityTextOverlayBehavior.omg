@@ -1,0 +1,146 @@
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/numeric/numeric_policy.omg as numeric;
+
+public const DAMAGE: u8 = 0;
+public const HEAL: u8 = 1;
+public const MANA_RESTORE: u8 = 2;
+public const MANA_DRAIN: u8 = 3;
+public const BLOCKED: u8 = 4;
+public const INTERRUPTED: u8 = 5;
+const DURATION: f32 = 2.0;
+public const CAPACITY: u64 = 32;
+
+public data Label [copy] {
+    target: u64;
+    kind: u8;
+    amount: u32;
+    overflow: bool;
+    elapsed: f32;
+}
+
+public data Queue {
+    labels: [Label; CAPACITY];
+    count: u64;
+}
+
+machine emit(
+    queue: @mutable Queue,
+    target: u64,
+    kind: u8,
+    delta: i64,
+    overflow: bool
+) {
+    let magnitude: u32 = match {
+        delta < -4294967295 || delta > 4294967295 -> 4294967295,
+        delta < 0 -> (-delta) as u32,
+        _ -> delta as u32
+    };
+    transition queue.count < CAPACITY {
+        true -> {
+            queue.labels[queue.count] = Label {
+                target: target,
+                kind: kind,
+                amount: magnitude,
+                overflow: overflow,
+                elapsed: 0.0
+            };
+            queue.count = queue.count + 1;
+        },
+        false -> {}
+    }
+}
+
+public machine health(
+    queue: @mutable Queue,
+    target: u64,
+    delta: i64,
+    healing: bool,
+    overflow: bool
+) {
+    let kind: u8 = match delta > 0 || (delta == 0 && healing) {
+        true -> HEAL,
+        false -> DAMAGE
+    };
+    emit(queue, target, kind, delta, overflow);
+}
+
+public machine mana(
+    queue: @mutable Queue,
+    target: u64,
+    delta: i64,
+    restoring: bool,
+    overflow: bool
+) {
+    let kind: u8 = match delta > 0 || (delta == 0 && restoring) {
+        true -> MANA_RESTORE,
+        false -> MANA_DRAIN
+    };
+    emit(queue, target, kind, delta, overflow);
+}
+
+public machine blocked(
+    queue: @mutable Queue,
+    target: u64
+) {
+    emit(queue, target, BLOCKED, 0, false);
+}
+
+public machine interrupted(
+    queue: @mutable Queue,
+    target: u64
+) {
+    emit(queue, target, INTERRUPTED, 0, false);
+}
+
+public machine opacity(
+    label: Label
+) -> u8 {
+    let alpha: u8 in |numeric|::Saturating = |floats|::U8::from_f32(255.0 * (1.0 - label.elapsed / DURATION));
+    alpha as - |numeric|::Saturating
+}
+
+public machine offset(
+    label: Label,
+    height: f32
+) -> f32 {
+    let extra: f32 = match label.kind == BLOCKED || label.kind == INTERRUPTED {
+        true -> 64.0,
+        false -> 0.0
+    };
+    height + 64.0 + extra + 128.0 * label.elapsed / DURATION
+}
+
+machine advance(
+    queue: @mutable Queue,
+    seconds: f32,
+    read: u64,
+    kept: u64
+)
+    terminates?
+{
+    transition {
+        read < queue.count && read < CAPACITY && kept < CAPACITY -> {
+            mutable label: Label = queue.labels[read];
+            label.elapsed = label.elapsed + seconds;
+            transition {
+                label.elapsed < DURATION + 0.5 -> {
+                    queue.labels[kept] = label;
+                    advance(queue, seconds, read + 1, kept + 1)
+                },
+                _ -> advance(queue, seconds, read + 1, kept)
+            }
+        },
+        _ -> {
+            queue.count = kept;
+        }
+    }
+}
+
+public machine tick(
+    queue: @mutable Queue,
+    seconds: f32
+)
+    terminates?
+{
+    advance(queue, seconds, 0, 0)
+}
