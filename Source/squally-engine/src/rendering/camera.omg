@@ -1,19 +1,31 @@
+use {omega}/language/core/math/math.omg;
 use src/nodes/node_arena.omg as nodes;
 use {omega}/language/core/float/float_operations.omg as floats;
 
 public data Camera [copy] {
     node: |nodes|::NodeHandle;
+    roll_deg: f32;
     zoom: f32;
     // Zero selects orthographic projection. Otherwise store tan(vertical FOV / 2).
     half_fov_tangent: f32;
 }
 
-public machine perspective(node: |nodes|::NodeHandle) -> Camera {
-    Camera { node: node, zoom: 1.0, half_fov_tangent: 0.577350269f32 }
+public machine perspective(
+    node: |nodes|::NodeHandle
+) -> Camera {
+    Camera {
+        node: node,
+        roll_deg: 0.0,
+        zoom: 1.0,
+        half_fov_tangent: 0.577350269f32
+    }
 }
 
-public machine orthographic(node: |nodes|::NodeHandle, zoom: f32) -> Camera {
-    Camera { node: node, zoom: zoom, half_fov_tangent: 0.0 }
+public machine orthographic(
+    node: |nodes|::NodeHandle,
+    zoom: f32
+) -> Camera {
+    Camera { node: node, roll_deg: 0.0, zoom: zoom, half_fov_tangent: 0.0 }
 }
 
 // Resolve the camera node once per frame, including any parent translations.
@@ -23,19 +35,41 @@ public data View [copy] {
     position: |nodes|::Vec3;
     zoom: f32;
     focal_length: f32;
+    roll_deg: f32;
+    cosine: f32;
+    sine: f32;
 }
 
-public machine resolve(scene: @|nodes|::NodeArena, camera: Camera, width: u16, height: u16) -> View terminates? {
+public machine resolve(
+    scene: @|nodes|::NodeArena,
+    camera: Camera,
+    width: u16,
+    height: u16
+) -> View
+    terminates?
+{
     let position: |nodes|::Vec3 = |nodes|::world_position(scene, camera.node);
     let half_height: f32 = 0.5 * |floats|::F32::from_u16(height);
     let focal: f32 = match camera.half_fov_tangent > 0.0 {
         true -> half_height / camera.half_fov_tangent,
         false -> 0.0
     };
+    let radians: f64 = |floats|::F64::from_f32(camera.roll_deg) * 0.017453292519943295f64;
     View {
+        roll_deg: camera.roll_deg,
+        cosine: match camera.roll_deg == 0.0 {
+            true -> 1.0,
+            false -> |floats|::F32::from_f64(|math|::cos(radians))
+        },
+        sine: match camera.roll_deg == 0.0 {
+            true -> 0.0,
+            false -> |floats|::F32::from_f64(|math|::sin(radians))
+        },
         center_x: 0.5 * |floats|::F32::from_u16(width),
-        center_y: half_height, position: position,
-        zoom: camera.zoom, focal_length: focal
+        center_y: half_height,
+        position: position,
+        zoom: camera.zoom,
+        focal_length: focal
     }
 }
 
@@ -45,18 +79,33 @@ public data Projection [copy] {
     scale: f32;
 }
 
-public machine project(view: View, world: |nodes|::Vec3, render_at_camera: bool) -> Projection {
+public machine project(
+    view: View,
+    world: |nodes|::Vec3,
+    render_at_camera: bool
+) -> Projection {
     let depth: f32 = view.position.z - world.z;
     let scale: f32 = match view.focal_length > 0.0 && depth > 0.0 {
         true -> view.zoom * (view.focal_length / (depth + view.focal_length)),
         false -> view.zoom
     };
     transition render_at_camera {
-        true -> Projection { x: view.center_x + world.x, y_up: view.center_y + world.y, scale: 1.0 },
-        false -> Projection {
-            x: view.center_x + (world.x - view.position.x) * scale,
-            y_up: view.center_y + (world.y - view.position.y) * scale,
-            scale: scale
+        true -> Projection {
+                x: view.center_x + world.x,
+                y_up: view.center_y + world.y,
+                scale: 1.0
+            },
+        false -> {
+            let x: f32 = (world.x - view.position.x) * scale;
+            let y: f32 = (world.y - view.position.y) * scale;
+            transition view.roll_deg == 0.0 {
+                true -> Projection { x: view.center_x + x, y_up: view.center_y + y, scale: scale },
+                false -> Projection {
+                        x: view.center_x + x * view.cosine - y * view.sine,
+                        y_up: view.center_y + x * view.sine + y * view.cosine,
+                        scale: scale
+                    }
+            }
         }
     }
 }
