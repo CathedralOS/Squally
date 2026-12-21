@@ -1,0 +1,205 @@
+use {omega}/language/core/memory/unsafe.omg as trust;
+
+// PivotLauncher::updateShootTimer exposes subps, movss and ten bytes
+// of padding. Interpret this slot in the game, never as native host code.
+public const CAPACITY: u64 = 17;
+const NOP: u8 = 0x90;
+const SIMD: u8 = 0x0f;
+const SCALAR: u8 = 0xf3;
+const STORE: u8 = 0x11;
+const LOAD: u8 = 0x10;
+const SUBTRACT: u8 = 0x5c;
+const ADD: u8 = 0x58;
+const MULTIPLY: u8 = 0x59;
+const CLEAR: u8 = 0x57;
+const XMM0_XMM1: u8 = 0xc1;
+const XMM0_XMM0: u8 = 0xc0;
+
+public data Code {
+    bytes: [u8; CAPACITY];
+    remaining: f32;
+}
+
+// Only the game loop owns the writable slot. Readers finish before editing.
+public machine install(
+    slot: @Code,
+    bytes: @[u8; CAPACITY],
+    seconds: f32
+)
+    reaches |trust|::BorrowMutabilityUpgrade
+{
+    let code: @mutable Code = |trust|::upgrade_mutability::<Code>(slot);
+    code.bytes = $bytes;
+    code.remaining = seconds;
+}
+
+public machine assemble(
+    source: @[u8],
+    bytes: @mutable [u8; CAPACITY]
+) -> u64
+    terminates?
+{
+    mutable line: [u8; 32];
+    transition {
+        _ -> parse(source, bytes, @mutable line, 0, 0, 0, false)
+    }
+}
+
+machine parse(
+    source: @[u8],
+    bytes: @mutable [u8; CAPACITY],
+    line: @mutable [u8; 32],
+    at: u64,
+    length: u64,
+    used: u64,
+    comment: bool
+) -> u64
+    terminates?
+{
+    transition {
+        at > source.length -> 0,
+        at == source.length || (at < source.length && source[at] == 10) -> {
+            let next: u64 = match {
+                length == 0 -> used,
+                length <= line.length -> encode(@line[0..length], bytes, used),
+                _ -> CAPACITY + 1
+            };
+            transition {
+                next > CAPACITY -> 0,
+                at < source.length -> parse(source, bytes, line, at + 1, 0, next, false),
+                _ -> pad(bytes, next, next)
+            }
+        },
+        _ -> {
+            let ch: u8 = source[at];
+            transition {
+                comment || ch == 59 -> parse(source, bytes, line, at + 1, length, used, true),
+                ch == 32 || ch == 9 || ch == 13 -> parse(source, bytes, line, at + 1, length, used, false),
+                length < line.length -> {
+                    line[length] = match ch >= 65 && ch <= 90 {
+                        true -> ch + 32,
+                        false -> ch
+                    };
+                    transition {
+                        _ -> parse(source, bytes, line, at + 1, length + 1, used, false)
+                    }
+                },
+                _ -> 0
+            }
+        }
+    }
+}
+
+machine pad(
+    bytes: @mutable [u8; CAPACITY],
+    used: u64,
+    index: u64
+) -> u64
+    terminates?
+{
+    transition index < bytes.length {
+        true -> {
+            bytes[index] = NOP;
+            transition {
+                _ -> pad(bytes, used, index + 1)
+            }
+        },
+        false -> used
+    }
+}
+
+machine encode(
+    line: @[u8],
+    bytes: @mutable [u8; CAPACITY],
+    used: u64
+) -> u64 {
+    transition {
+        line == "nop" && used < CAPACITY -> {
+            bytes[used] = NOP;
+            transition {
+                _ -> used + 1
+            }
+        },
+        used <= CAPACITY - 4 && (line == "movss[rax],xmm0" || line == "movssxmm0,[rax]") -> {
+            bytes[used] = SCALAR;
+            bytes[used + 1] = SIMD;
+            bytes[used + 2] = match line == "movss[rax],xmm0" {
+                true -> STORE,
+                false -> LOAD
+            };
+            bytes[used + 3] = 0;
+            transition {
+                _ -> used + 4
+            }
+        },
+        used <= CAPACITY - 3 -> {
+            let operation: u8 = match {
+                line == "subpsxmm0,xmm1" -> SUBTRACT,
+                line == "addpsxmm0,xmm1" -> ADD,
+                line == "mulpsxmm0,xmm1" -> MULTIPLY,
+                line == "xorpsxmm0,xmm0" -> CLEAR,
+                _ -> 0
+            };
+            bytes[used] = SIMD;
+            bytes[used + 1] = operation;
+            bytes[used + 2] = match operation == CLEAR {
+                true -> XMM0_XMM0,
+                false -> XMM0_XMM1
+            };
+            transition {
+                operation == 0 -> CAPACITY + 1,
+                _ -> used + 3
+            }
+        },
+        _ -> CAPACITY + 1
+    }
+}
+
+// Only the low lane is stored by movss. The timer is the sole address
+// exposed to the program. Each invocation starts with xmm0=time, xmm1=dt.
+public machine run(
+    code: @Code,
+    time: f32,
+    dt: f32
+) -> f32 {
+    transition {
+        code.remaining > 0.0 -> execute(@code.bytes, 0, time, time, dt),
+        _ -> time - dt
+    }
+}
+
+machine execute(
+    bytes: @[u8; CAPACITY],
+    pc: u64,
+    time: f32,
+    xmm0: f32,
+    dt: f32
+) -> f32
+    terminates by CAPACITY - pc
+    requires pc <= CAPACITY
+{
+    transition {
+        pc >= CAPACITY -> time,
+        pc < CAPACITY && bytes[pc] == NOP -> execute(bytes, pc + 1, time, xmm0, dt),
+        pc <= CAPACITY - 4 && bytes[pc] == SCALAR && bytes[pc + 1] == SIMD && bytes[pc + 3] == 0 -> {
+            transition {
+                bytes[pc + 2] == STORE -> execute(bytes, pc + 4, xmm0, xmm0, dt),
+                bytes[pc + 2] == LOAD -> execute(bytes, pc + 4, time, time, dt),
+                _ -> time
+            }
+        },
+        pc <= CAPACITY - 3 && bytes[pc] == SIMD -> {
+            let op: u8 = bytes[pc + 1];
+            let operands: u8 = bytes[pc + 2];
+            transition {
+                op == CLEAR && operands == XMM0_XMM0 -> execute(bytes, pc + 3, time, 0.0, dt),
+                operands != XMM0_XMM1 -> time,
+                op == SUBTRACT -> execute(bytes, pc + 3, time, xmm0 - dt, dt),
+                op == ADD -> execute(bytes, pc + 3, time, xmm0 + dt, dt),
+                op == MULTIPLY -> execute(bytes, pc + 3, time, xmm0 * dt, dt),
+                _ -> time
+            }
+        },
+        _ -> time
+    }
+}

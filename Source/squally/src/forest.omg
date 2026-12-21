@@ -3480,7 +3480,6 @@ machine move_player(
             level.rise = false;
             level.dive = false;
             level.attacking = false;
-            level.corridor.paused = 0.0;
         },
         false -> {}
     }
@@ -4847,6 +4846,129 @@ public machine combat_hud(
     |training|::overlay(@level.battle, hp, level.life.mana, pixels, arena, pool);
 }
 
+// MapBase places the rain behind the hackable object and player layers.
+// Keep their draw order and fade them when the radial menu has focus.
+// Membership is keyed by arena slot, so relayering cannot detach rig parts.
+public machine render_hackables(
+    level: @Level,
+    view: |camera|::View,
+    selected: bool,
+    pixels: @mutable [u32],
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32]
+)
+    terminates?
+{
+    mutable visible: [bool; 4096];
+    include_node(@mutable visible, level.player);
+    include_node(@mutable visible, level.encounter.actor);
+    include_node(@mutable visible, level.life.effect);
+    include_node(@mutable visible, level.battle.root);
+    include_node(@mutable visible, level.battle.ally.root);
+    objects(level, @mutable visible, 0);
+    paint_layer(level, @visible, view, selected, pixels, arena, pool, 0);
+
+    machine include_node(
+        visible: @mutable [bool; 4096],
+        node: |nodes|::NodeHandle
+    ) {
+        transition node.index > 0 && node.index < visible.length {
+            true -> {
+                visible[node.index] = true;
+            },
+            false -> {}
+        }
+    }
+
+    machine objects(
+        level: @Level,
+        visible: @mutable [bool; 4096],
+        index: u64
+    )
+        terminates?
+    {
+        match index < level.corridor.count && index < level.corridor.traps.length {
+            true -> {
+                include_node(visible, level.corridor.traps[index].body);
+                include_node(visible, level.corridor.traps[index].wheel);
+                include_node(visible, level.corridor.traps[index].darts[0].sprite);
+                include_node(visible, level.corridor.traps[index].darts[1].sprite);
+            },
+            false -> {}
+        };
+        match index < level.coins.items.length {
+            true -> include_node(visible, level.coins.items[index].root),
+            false -> {}
+        };
+        match index < level.objects.count && index < level.objects.entries.length {
+            true -> include_node(visible, level.objects.entries[index].first),
+            false -> {}
+        };
+        transition {
+            index < level.corridor.count && index < level.corridor.traps.length -> objects(level, visible, index + 1),
+            index < level.coins.items.length -> objects(level, visible, index + 1),
+            index < level.objects.count && index < level.objects.entries.length -> objects(level, visible, index + 1),
+            _ -> {}
+        }
+    }
+
+    machine paint_layer(
+        level: @Level,
+        visible: @[bool; 4096],
+        view: |camera|::View,
+        selected: bool,
+        pixels: @mutable [u32],
+        arena: @|sprites|::SpriteArena,
+        pool: @[u32],
+        order: u64
+    )
+        terminates?
+    {
+        transition order < level.scene.count && order < level.scene.draw_order.length {
+            true -> {
+                let handle: |nodes|::NodeHandle = level.scene.draw_order[order];
+                match handle.index < level.scene.nodes.length && |nodes|::valid(@level.scene, handle) {
+                    true -> {
+                        mutable node: |nodes|::Node = level.scene.nodes[handle.index];
+                        let parent: u64 = node.parent.index;
+                        match visible[handle.index] || (parent < visible.length && visible[parent]) {
+                            true -> {
+                                match selected {
+                                    true -> {
+                                        node.opacity = (node.opacity / 2) + (node.opacity % 2);
+                                    },
+                                    false -> {}
+                                };
+                                |renderer|::paint(pixels, |renderer|::Size { width: 960, height: 540 }, @level.scene, arena, pool, view, handle, node);
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+                transition {
+                    _ -> paint_layer(level, visible, view, selected, pixels, arena, pool, order + 1)
+                }
+            },
+            false -> {}
+        }
+    }
+}
+
+public machine world_camera(
+    level: @Level
+) -> |camera|::Camera {
+    mutable lens: |camera|::Camera = |camera|::perspective(level.eye);
+    // GameCamera scales distance, while the renderer scales projection.
+    lens.zoom = match {
+        |plea|::cinematic(@level.elric) && level.elric.zoom > 0.0 -> 1.0 / level.elric.zoom,
+        level.camera_distance > 0.0 -> 1.0 / level.camera_distance,
+        _ -> 1.0
+    };
+
+    lens
+}
+
 public machine render(
     level: @Level,
     pixels: @mutable [u32],
@@ -4856,13 +4978,7 @@ public machine render(
     terminates?
 {
     let size: |renderer|::Size = |renderer|::Size { width: 960, height: 540 };
-    mutable lens: |camera|::Camera = |camera|::perspective(level.eye);
-    // GameCamera scales distance, while the renderer scales projection.
-    lens.zoom = match {
-        |plea|::cinematic(@level.elric) && level.elric.zoom > 0.0 -> 1.0 / level.elric.zoom,
-        level.camera_distance > 0.0 -> 1.0 / level.camera_distance,
-        _ -> 1.0
-    };
+    let lens: |camera|::Camera = world_camera(level);
     draw_scene(level, pixels, arena, pool, size, lens);
     draw_wind(level, pixels);
     |curse|::flash(@level.curse, pixels);
@@ -4871,6 +4987,47 @@ public machine render(
         true -> |magic|::draw(@level.wall, pixels, arena, pool, level.scene.nodes[wall_eye].position.x, level.scene.nodes[wall_eye].position.y),
         false -> {}
     };
+    match wall_eye > 0 && wall_eye < level.scene.nodes.length {
+        true -> {
+            let eye: |nodes|::Vec3 = level.scene.nodes[wall_eye].position;
+            |interactions|::hints(@level.objects, @level.scene, eye, lens.zoom, pixels, arena, pool, 0);
+            match level.corridor.speech_fade > 0.0 {
+                true -> {
+                    let elapsed: f32 = |hacking|::WARNING_DURATION - level.corridor.speech;
+                    let visibility: f32 = match elapsed < level.corridor.speech_fade {
+                        true -> elapsed,
+                        false -> level.corridor.speech_fade
+                    };
+                    |speech_bubble|::show(
+                        @level.corridor.warning,
+                        level.corridor.textures[3],
+                        480.0 + (level.encounter.x * 0.5 - eye.x) * lens.zoom,
+                        270.0 - (level.encounter.y * 0.5 + 80.0 - eye.y) * lens.zoom,
+                        elapsed,
+                        visibility,
+                        pixels,
+                        arena,
+                        pool
+                    );
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+}
+
+// Dialogue and notifications are children above the tracked stats in GameHud.
+public machine overlay(
+    level: @Level,
+    pixels: @mutable [u32],
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32]
+)
+    terminates?
+{
+    let size: |renderer|::Size = |renderer|::Size { width: 960, height: 540 };
+    let lens: |camera|::Camera = world_camera(level);
     |hacking|::overlay(@level.corridor, pixels, arena, pool);
     match !level.battle.active {
         true -> |training|::notice(@level.battle, level.life.health, pixels, arena, pool),

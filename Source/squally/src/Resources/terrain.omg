@@ -3,6 +3,7 @@ use src/Resources/drawing.omg as d;
 use src/Resources/effects.omg;
 use src/Resources/records.omg;
 use {omega}/language/core/float/float_operations.omg as f;
+use {omega}/language/core/numeric/numeric_policy.omg as numeric;
 use {omega}/language/core/authority/filesystem_authority.omg as fs;
 use {omega}/language/core/authority/presentation_authority.omg as presentation;
 
@@ -336,7 +337,24 @@ machine draw_border(
                 2 -> tile(g, image, 0, 0, tw, th, w, false),
                 3 -> tile(g, image, 0, h - th, tw, th, w, false),
                 4 -> tile(g, image, 0, 64 - th / 2, tw, th, w, false),
-                _ -> segments(g, poly, image, tw, th, side == 6 || side == 8, side >= 7, 0)
+                _ -> {
+                    mutable brush: u64;
+                    let drawn: bool = |d|::Native::GdipCreateTexture(image, 0, @mutable brush) == 0 && segments(
+                        g,
+                        poly,
+                        brush,
+                        tw,
+                        th,
+                        side == 6 || side == 8,
+                        side >= 7,
+                        0,
+                        0
+                    );
+                    let released: bool = brush == 0 || |d|::Native::GdipDeleteBrush(brush) == 0;
+                    transition {
+                        _ -> drawn && released
+                    }
+                }
             }
         },
         false -> false
@@ -436,19 +454,20 @@ public machine heading(
 machine segments(
     g: u64,
     poly: @Polygon,
-    image: u64,
+    brush: u64,
     tw: i32,
     th: i32,
     bottom: bool,
     both: bool,
-    i: u64
+    i: u64,
+    phase: i32
 ) -> bool
     reaches |d|::Native + |presentation|::SurfacePresentation
     terminates?
 {
     transition {
         i == poly.count -> true,
-        i < 512 && !poly.trim[i] -> segments(g, poly, image, tw, th, bottom, both, i + 1),
+        i < 512 && !poly.trim[i] -> segments(g, poly, brush, tw, th, bottom, both, i + 1, phase),
         i < 512 -> {
             let next: u64 = match i + 1 == poly.count {
                 true -> 0,
@@ -463,9 +482,22 @@ machine segments(
                 false -> next
             };
             transition {
-                both && a < 512 && b < 512 && poly.points[b * 2] < poly.points[a * 2] -> segments(g, poly, image, tw, th, bottom, both, i + 1),
-                a < 512 && b < 512 && segment(g, image, tw, th, bottom, poly.points[a * 2], poly.points[a * 2 + 1], poly.points[b * 2], poly.points[b * 2 + 1]) ->
-                    segments(g, poly, image, tw, th, bottom, both, i + 1),
+                both && a < 512 && b < 512 && poly.points[b * 2] < poly.points[a * 2] -> segments(g, poly, brush, tw, th, bottom, both, i + 1, phase),
+                a < 512 && b < 512 && tw > 0 && tw < 8192 && phase >= 0 && phase < 8192 -> {
+                    let x: f32 = poly.points[a * 2];
+                    let y: f32 = poly.points[a * 2 + 1];
+                    let dx: f64 = |f|::F64::from_f32(poly.points[b * 2]) - |f|::F64::from_f32(x);
+                    let dy: f64 = |f|::F64::from_f32(poly.points[b * 2 + 1]) - |f|::F64::from_f32(y);
+                    let length: f64 = |f|::F64::square_root(dx * dx + dy * dy);
+                    let rounded: i32 in |numeric|::Saturating = |f|::I32::from_f64(|records|::ceil(length));
+                    let span: i32 = rounded as - |numeric|::Saturating;
+                    transition {
+                        span == 0 -> segments(g, poly, brush, tw, th, bottom, both, i + 1, phase),
+                        span > 0 && span < 131072 && segment(g, brush, phase, span, th, x, y, dx, dy, length) ->
+                            segments(g, poly, brush, tw, th, bottom, both, i + 1, (phase + span) % tw),
+                        _ -> false
+                    }
+                },
                 _ -> false
             }
         },
@@ -473,52 +505,37 @@ machine segments(
     }
 }
 
+// TerrainObject::buildSegment centers the rounded length on the edge
+// and repeats at native width, continuing the previous segment's texture.
 machine segment(
     g: u64,
-    image: u64,
-    tw: i32,
+    brush: u64,
+    phase: i32,
+    span: i32,
     th: i32,
-    bottom: bool,
     x: f32,
     y: f32,
-    right: f32,
-    end: f32
+    dx: f64,
+    dy: f64,
+    length: f64
 ) -> bool
     reaches |d|::Native + |presentation|::SurfacePresentation
     terminates?
 {
-    let dx: f64 = |f|::F64::from_f32(right) - |f|::F64::from_f32(x);
-    let dy: f64 = |f|::F64::from_f32(end) - |f|::F64::from_f32(y);
-    let length: f64 = |f|::F64::square_root(dx * dx + dy * dy);
-    let margin: f64 = match bottom {
-        true -> 2.0,
-        false -> 4.0
-    };
+    let origin: f32 = |f|::F32::from_f64((length - |f|::F64::from_i32(span)) * 0.5) - |f|::F32::from_i32(phase);
     mutable state: u32;
     let saved: bool = |d|::Native::GdipSaveGraphics(g, @mutable state) == 0;
     let ok: bool = saved && |d|::Native::GdipTranslateWorldTransform(g, x, y, 0) == 0 && |d|::Native::GdipRotateWorldTransform(g, heading(dx, dy), 0) == 0
-        && fit(g, image, length, |f|::F64::from_i32(tw), |f|::F32::from_i32(th), margin, 1);
+        && |d|::Native::GdipTranslateWorldTransform(g, origin, -0.5 * |f|::F32::from_i32(th), 0) == 0 && |d|::Native::GdipFillRectangleI(
+        g,
+        brush,
+        phase,
+        0,
+        span,
+        th
+    ) == 0;
     let restored: bool = saved && |d|::Native::GdipRestoreGraphics(g, state) == 0;
     ok && restored
-}
-
-machine fit(
-    g: u64,
-    image: u64,
-    length: f64,
-    w: f64,
-    h: f32,
-    margin: f64,
-    n: u64
-) -> bool
-    reaches |d|::Native + |presentation|::SurfacePresentation
-    terminates?
-{
-    transition {
-        n > 65536 -> false,
-        |f|::F64::from_u64(n) * w < length -> fit(g, image, length, w, h, margin, n + 1),
-        _ -> strip(g, image, length / |f|::F64::from_u64(n), h, margin, 0, n)
-    }
 }
 
 machine stamp(
@@ -532,27 +549,6 @@ machine stamp(
     reaches |d|::Native + |presentation|::SurfacePresentation
 {
     |d|::Native::GdipDrawImageRect(g, image, x, y, w, h) == 0
-}
-
-machine strip(
-    g: u64,
-    image: u64,
-    span: f64,
-    h: f32,
-    margin: f64,
-    i: u64,
-    n: u64
-) -> bool
-    reaches |d|::Native + |presentation|::SurfacePresentation
-    terminates?
-{
-    let x: f32 = |f|::F32::from_f64(|f|::F64::from_u64(i) * span - margin);
-    let w: f32 = |f|::F32::from_f64(span + 2.0 * margin);
-    transition {
-        i == n -> true,
-        i < n && stamp(g, image, x, h * -0.5, w, h) -> strip(g, image, span, h, margin, i + 1, n),
-        _ -> false
-    }
 }
 
 machine stone_strip(

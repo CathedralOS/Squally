@@ -1,3 +1,4 @@
+use src/Engine/Hackables/LaunchTimerCode.omg as timer_code;
 use src/swing.omg;
 use src/Objects/Platformer/Traps/Launchers/DartLauncher/DartLauncher.omg as launcher;
 use src/Objects/Platformer/Traps/Launchers/PivotLauncher.omg as pivot;
@@ -8,13 +9,17 @@ use {squally_engine}/src/rendering/renderer.omg;
 use {omega}/language/core/float/float_operations.omg as floats;
 use {omega}/language/core/numeric/numeric_policy.omg as numeric;
 
+use src/Engine/Dialogue/SpeechBubble.omg as speech_bubble;
+public const WARNING_DURATION: f32 = 4.0;
 public data Corridor {
+    warning: |speech_bubble|::Centered;
+    speech_fade: f32;
     swings: |swing|::Field;
     logs: |logs|::Field;
     traps: [|launcher|::DartLauncher; 32];
     random: |pivot|::Random;
     count: u64;
-    textures: [|sprites|::SpriteHandle; 14];
+    textures: [|sprites|::SpriteHandle; 4];
     loaded: u64;
     left: f32;
     bottom: f32;
@@ -23,8 +28,7 @@ public data Corridor {
     warned: bool;
     speech: f32;
     open: bool;
-    typed: u64;
-    paused: f32;
+    timer_code: |timer_code|::Code;
 }
 
 public machine complete(
@@ -34,7 +38,7 @@ public machine complete(
     let empty: bool = state.swings.loaded == 0 && state.swings.count == 0;
     let shaft: bool = state.logs.loaded == 45 && state.logs.count == 6;
     let clear: bool = state.logs.loaded == 0 && state.logs.count == 0;
-    let corridor: bool = state.loaded == 14 && state.count > 0 && state.right > state.left;
+    let corridor: bool = state.loaded == state.textures.length && state.count > 0 && state.right > state.left;
     let unused: bool = state.loaded == 0 && state.count == 0 && state.right == 0.0;
     transition {
         !clear -> (shaft && empty && unused),
@@ -48,7 +52,7 @@ public machine texture(
     sprite: |sprites|::SpriteHandle
 ) -> bool {
     let i: u64 = state.loaded;
-    transition i < 14 {
+    transition i < state.textures.length {
         true -> {
             state.textures[i] = sprite;
             state.loaded = i + 1;
@@ -96,9 +100,10 @@ public machine reset(
 {
     state.open = false;
     state.speech = 0.0;
+    state.speech_fade = 0.0;
     |swing|::reset(@mutable state.swings);
     |logs|::reset(@mutable state.logs, scene, 0);
-    state.paused = 0.0;
+    state.timer_code.remaining = 0.0;
     transition {
         _ -> clear(state, scene, 0)
     }
@@ -136,21 +141,13 @@ public machine input(
             state.open = !state.open && key == 9;
             let floor: bool = state.swings.ceiling_time > 0.0 && state.swings.floor_time == 0.0;
             |swing|::select_group(@mutable state.swings, floor);
-            state.typed = 0;
-            state.speech = 0.0;
         },
         !state.open -> {},
         state.swings.count > 0 -> {
             let applied: bool = |swing|::edit(@mutable state.swings, key);
             state.open = !applied;
         },
-        key == 13 && state.typed == 3 -> {
-            state.open = false;
-            state.paused = |pivot|::HACK_SECONDS;
-        },
-        _ -> {
-            state.typed = edit(state.typed, key, 78, 79, 80);
-        }
+        _ -> {}
     }
 }
 
@@ -193,9 +190,8 @@ public machine tick(
 ) -> bool
     terminates?
 {
-    let countdown_dt: f32 = decrease(dt, state.paused);
-    state.paused = decrease(state.paused, dt);
     state.speech = decrease(state.speech, dt);
+    state.speech_fade = decrease(state.speech_fade, dt);
     transition {
         state.logs.count > 0 -> {
             let hit: bool = |logs|::tick(@mutable state.logs, scene, x, y, dt);
@@ -210,13 +206,14 @@ public machine tick(
             }
         },
         joined && !state.warned && x >= state.left && x <= state.right && y >= state.bottom && y <= state.top -> {
-            state.speech = 4.0;
+            state.speech = WARNING_DURATION;
+            state.speech_fade = WARNING_DURATION + |speech_bubble|::FADE_TIME;
             state.warned = true;
             transition {
-                _ -> visit(state, scene, x, y, dt, countdown_dt, false, 0)
+                _ -> visit(state, scene, x, y, dt, false, 0)
             }
         },
-        _ -> visit(state, scene, x, y, dt, countdown_dt, false, 0)
+        _ -> visit(state, scene, x, y, dt, false, 0)
     }
 
     machine visit(
@@ -225,7 +222,6 @@ public machine tick(
         x: f32,
         y: f32,
         dt: f32,
-        countdown_dt: f32,
         touched: bool,
         i: u64
     ) -> bool
@@ -233,12 +229,17 @@ public machine tick(
     {
         transition i < state.count && i < state.traps.length {
             true -> {
-                let hit: bool = |launcher|::tick(@mutable state.traps[i], scene, @mutable state.random, x, y, dt, countdown_dt);
+                let hit: bool = |launcher|::tick(@mutable state.traps[i], scene, @mutable state.random, x, y, dt, @state.timer_code);
                 transition {
-                    _ -> visit(state, scene, x, y, dt, countdown_dt, touched || hit, i + 1)
+                    _ -> visit(state, scene, x, y, dt, touched || hit, i + 1)
                 }
             },
-            false -> touched
+            false -> {
+                state.timer_code.remaining = decrease(state.timer_code.remaining, dt);
+                transition {
+                    _ -> touched
+                }
+            }
         }
     }
 }
@@ -254,18 +255,6 @@ public machine overlay(
     transition {
         state.logs.loaded == 45 -> shaft(@state.logs, pixels, arena, pool, state.open),
         state.swings.loaded == 26 -> ridge(@state.swings, pixels, arena, pool, state.open),
-        state.loaded == 14 -> {
-            transition {
-                state.open && state.typed < 5 -> draw(pixels, arena, pool, state.textures[4 + state.typed], 220, 161),
-                state.paused > 0.0 -> {
-                    let raw: u16 in |numeric|::Saturating = |floats|::U16::from_f32(state.paused * 1.333333 + 0.999);
-                    draw(pixels, arena, pool, state.textures[11], 18, 66);
-                    bar(pixels, arena, pool, state.textures[13], raw as - |numeric|::Saturating, 0, 90);
-                },
-                state.speech > 0.0 -> draw(pixels, arena, pool, state.textures[3], 88, 414),
-                _ -> {}
-            }
-        },
         _ -> {}
     }
 }
