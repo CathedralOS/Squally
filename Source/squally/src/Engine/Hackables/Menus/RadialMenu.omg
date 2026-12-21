@@ -1,0 +1,376 @@
+use src/Resources/drawing.omg;
+use src/Menus/Dialogue/PlatformerDialogueBox.omg as labels;
+use src/Engine/UI/FX/TypeWriterEffect.omg as writer;
+use {squally_engine}/src/rendering/sprites.omg;
+use {squally_engine}/src/rendering/renderer.omg;
+use {omega}/language/core/authority/filesystem_authority.omg as fs;
+use {omega}/language/core/authority/presentation_authority.omg as presentation;
+use {omega}/language/core/float/float_operations.omg as floats;
+
+public const NONE: u8 = 0;
+public const EXIT: u8 = 1;
+public const TIMER: u8 = 2;
+
+// Radius 372, hit radius 36 and caption offset 64 in the source viewport.
+const CENTER_X: i32 = 480;
+const CENTER_Y: i32 = 270;
+const RADIUS: i32 = 186;
+const ICON_RADIUS: i32 = 18;
+const LABEL_OFFSET: i32 = 32;
+const TIMER_Y: i32 = CENTER_Y - RADIUS;
+const EXIT_Y: i32 = CENTER_Y + RADIUS;
+
+data Button {
+    icon: |sprites|::SpriteHandle;
+    normal: |sprites|::SpriteHandle;
+    hover: |sprites|::SpriteHandle;
+}
+
+public data Art {
+    background: |sprites|::SpriteHandle;
+    cannon: |sprites|::SpriteHandle;
+    dart: |sprites|::SpriteHandle;
+    exit_button: Button;
+    timer_button: Button;
+    elapsed: f32;
+    first_launch: bool;
+}
+
+public machine hit(
+    x: u64,
+    y: u64
+) -> u8 {
+    transition {
+        x < ((CENTER_X - ICON_RADIUS) as u64) || x >= ((CENTER_X + ICON_RADIUS) as u64) -> NONE,
+        y >= ((TIMER_Y - ICON_RADIUS) as u64) && y < ((TIMER_Y + ICON_RADIUS) as u64) -> TIMER,
+        y >= ((EXIT_Y - ICON_RADIUS) as u64) && y < ((EXIT_Y + ICON_RADIUS) as u64) -> EXIT,
+        _ -> NONE
+    }
+}
+
+public machine open(
+    art: @mutable Art
+) {
+    art.elapsed = 0.0;
+    art.first_launch = true;
+}
+
+public machine update(
+    art: @mutable Art,
+    dt: f32
+) {
+    let elapsed: f32 = art.elapsed + dt;
+    transition {
+        elapsed >= 1.7 -> {
+            art.elapsed = elapsed - 1.7;
+            art.first_launch = false;
+        },
+        _ -> {
+            art.elapsed = elapsed;
+        }
+    }
+}
+
+public machine load(
+    canvas: @mutable |drawing|::Canvas,
+    art: @mutable Art,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32]
+) -> bool
+    reaches |drawing|::Native + |fs|::FilesystemContentRead + |presentation|::SurfacePresentation
+    terminates?
+{
+    art.background = image(canvas, arena, pool, "../UI/Menus/HackerModeMenu/Radial/RadialEye.png");
+    art.cannon = image(canvas, arena, pool, "Objects/Traps/DartLauncher/CANON.png");
+    art.dart = dart_image(canvas, arena, pool);
+    open(art);
+    transition {
+        _ ->
+            art.background.index > 0 && art.cannon.index > 0 && art.dart.index > 0 && button(
+                canvas,
+                @mutable art.exit_button,
+                arena,
+                pool,
+                "../UI/Menus/Icons/Cross.png",
+                "../Menus/Exit.json"
+            ) && button(
+                canvas,
+                @mutable art.timer_button,
+                arena,
+                pool,
+                "../UI/Menus/Icons/CrossHair.png",
+                "../Menus/Hacking/Objects/PivotLauncher/UpdateLaunchTimer/UpdateLaunchTimer.json"
+            )
+    }
+}
+
+machine image(
+    canvas: @mutable |drawing|::Canvas,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32],
+    path: @[u8]
+) -> |sprites|::SpriteHandle
+    reaches |drawing|::Native + |fs|::FilesystemContentRead
+    terminates?
+{
+    let ready: bool = |drawing|::decode_artwork(canvas, path);
+    let width: u64 = canvas.decoder.image.width;
+    let height: u64 = canvas.decoder.image.height;
+    transition {
+        ready && width <= 65535 && height <= 65535 && width * height * 4 <= canvas.decoded.length ->
+            |sprites|::upload_half_bgra(arena, pool, width as u16, height as u16, @canvas.decoded[0..width * height * 4]),
+        _ -> |sprites|::SpriteHandle { index: 0 }
+    }
+}
+
+// DartLauncherGenericPreview rotates the projectile clockwise before launching.
+machine dart_image(
+    canvas: @mutable |drawing|::Canvas,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32]
+) -> |sprites|::SpriteHandle
+    reaches |drawing|::Native + |fs|::FilesystemContentRead
+    terminates?
+{
+    let ready: bool = |drawing|::decor(canvas, "Objects/Traps/DartTripodLauncher/DART.png");
+    let width: u64 = canvas.width as u64;
+    let height: u64 = canvas.height as u64;
+    transition {
+        ready && width > 0 && width <= 8192 && height > 0 && height <= 2048 && width * height * 4 <= canvas.decoded.length && rotate(@canvas.pixels[..], @mutable canvas.decoded[..], width, height, 0) ->
+            |sprites|::upload_bgra(arena, pool, height as u16, width as u16, @canvas.decoded[0..width * height * 4]),
+        _ -> |sprites|::SpriteHandle { index: 0 }
+    }
+}
+
+machine rotate(
+    source: @[u8],
+    output: @mutable [u8],
+    width: u64,
+    height: u64,
+    index: u64
+) -> bool
+    terminates?
+    requires width > 0 && width <= 8192 && height > 0 && height <= 2048
+{
+    let row: u64 = index / width;
+    let column: u64 = index % width;
+    let last: u64 = height - 1;
+    transition {
+        index >= width * height -> true,
+        index < 16777216 && row <= last && column < 8192 -> {
+            let from: u64 = index * 4;
+            let to: u64 = (column * height + (last - row)) * 4;
+            transition from < source.length && from + 1 < source.length && from + 2 < source.length && from + 3 < source.length && to < output.length
+                    && to + 1 < output.length && to + 2 < output.length && to + 3 < output.length {
+                true -> {
+                    output[to] = source[from];
+                    output[to + 1] = source[from + 1];
+                    output[to + 2] = source[from + 2];
+                    output[to + 3] = source[from + 3];
+                    transition {
+                        _ -> rotate(source, output, width, height, index + 1)
+                    }
+                },
+                false -> false
+            }
+        },
+        _ -> false
+    }
+}
+
+machine button(
+    canvas: @mutable |drawing|::Canvas,
+    art: @mutable Button,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32],
+    icon: @[u8],
+    name: @[u8]
+) -> bool
+    reaches |drawing|::Native + |fs|::FilesystemContentRead + |presentation|::SurfacePresentation
+    terminates?
+{
+    art.icon = image(canvas, arena, pool, icon);
+    mutable text: [u8; 128];
+    let length: u64 = |drawing|::english(canvas, name);
+    transition art.icon.index > 0 && length > 0 && length <= 128 && |drawing|::insert(@mutable text[..], @canvas.json[0..length], 0, 0) {
+        true -> {
+            let value: @[u8] = @text[0..length];
+            let width: u32 = label_width(canvas, value);
+            art.normal = caption(canvas, arena, pool, value, width, 0xffffffff);
+            art.hover = caption(canvas, arena, pool, value, width, 0xffffff00);
+            transition {
+                _ -> art.normal.index > 0 && art.hover.index > 0
+            }
+        },
+        false -> false
+    }
+}
+
+machine label_width(
+    canvas: @mutable |drawing|::Canvas,
+    text: @[u8]
+) -> u32
+    reaches |drawing|::Native + |fs|::FilesystemContentRead + |presentation|::SurfacePresentation
+    terminates?
+{
+    mutable layout: |writer|::Layout;
+    layout.collect = true;
+    let rect: [f32; 4] = [0.0, 0.0, 512.0, 18.0];
+    let painted: bool = |drawing|::begin(canvas, 512, 18, 0) && |labels|::text_layout(
+        canvas,
+        text,
+        |labels|::H3,
+        @rect,
+        |labels|::LEFT,
+        true,
+        0xffffffff,
+        @mutable layout
+    );
+    let closed: bool = |drawing|::finish(canvas);
+    let n: u64 = layout.count;
+    transition painted && closed && n > 0 && n <= layout.letters.length {
+        true -> {
+            let left: u32 = layout.letters[0].left as u32;
+            let right: u32 = layout.letters[n - 1].right as u32;
+            transition {
+                right > left && right <= 512 -> right - left + 4,
+                _ -> 0
+            }
+        },
+        false -> 0
+    }
+}
+
+machine caption(
+    canvas: @mutable |drawing|::Canvas,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32],
+    text: @[u8],
+    width: u32,
+    color: u32
+) -> |sprites|::SpriteHandle
+    reaches |drawing|::Native + |fs|::FilesystemContentRead + |presentation|::SurfacePresentation
+    terminates?
+{
+    let painted: bool = width > 0 && width <= 516 && |drawing|::begin(canvas, width, 18, 0xc4000000) && |labels|::label(
+        canvas,
+        text,
+        |labels|::H3,
+        0.0,
+        0.0,
+        |floats|::F32::from_u32(width),
+        18.0,
+        |labels|::CENTER,
+        true,
+        color
+    );
+    let closed: bool = |drawing|::finish(canvas);
+    transition {
+        painted && closed && width <= 516 -> |sprites|::upload_bgra(arena, pool, width as u16, 18, @canvas.pixels[0..(width as u64) * 18 * 4]),
+        _ -> |sprites|::SpriteHandle { index: 0 }
+    }
+}
+
+machine centered(
+    handle: |sprites|::SpriteHandle,
+    y: i32,
+    alpha: u8,
+    pixels: @mutable [u32],
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32]
+)
+    terminates?
+{
+    let index: u64 = handle.index;
+    transition index > 0 && index <= arena.count && index < arena.sprites.length && y >= 0 {
+        true -> {
+            mutable item: |renderer|::Draw;
+            item.sprite = handle;
+            item.x = CENTER_X - (arena.sprites[index].width as i32) / 2;
+            item.y = y - (arena.sprites[index].height as i32) / 2;
+            item.opacity = alpha;
+            transition {
+                _ -> |renderer|::blit(pixels, |renderer|::Size { width: 960, height: 540 }, arena, pool, item)
+            }
+        },
+        false -> {}
+    }
+}
+
+machine dim(
+    pixels: @mutable [u32],
+    index: u64
+)
+    terminates?
+{
+    transition index < pixels.length && index < 518400 {
+        true -> {
+            pixels[index] = |renderer|::blend(0x30000000, pixels[index], 255);
+            transition {
+                _ -> dim(pixels, index + 1)
+            }
+        },
+        false -> {}
+    }
+}
+
+// First dart starts at the center. Each repeat starts at the cannon,
+// travels for one second, fades over its last half, then resets at 1.6s.
+machine preview(
+    art: @Art,
+    pixels: @mutable [u32],
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32]
+)
+    terminates?
+{
+    let seconds: f32 = art.elapsed;
+    let start: f32 = match art.first_launch {
+        true -> 270.0,
+        false -> 238.0
+    };
+    let y: f32 = match seconds >= 1.6 {
+        true -> 238.0,
+        false -> start + (334.0 - start) * seconds
+    };
+    let alpha: u16 = match {
+        seconds <= 0.5 || seconds >= 1.6 -> 255,
+        seconds >= 1.0 -> 0,
+        _ -> |writer|::pixel((1.0 - seconds) * 510.0)
+    };
+    match alpha > 0 && alpha <= 255 {
+        true -> {
+            centered(art.dart, |writer|::pixel(y) as i32, alpha as u8, pixels, arena, pool);
+        },
+        false -> {}
+    };
+    transition {
+        _ -> centered(art.cannon, CENTER_Y - 32, 255, pixels, arena, pool)
+    }
+}
+
+public machine draw(
+    art: @Art,
+    hover: u8,
+    pixels: @mutable [u32],
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32]
+)
+    terminates?
+{
+    let exit_label: |sprites|::SpriteHandle = match hover == EXIT {
+        true -> art.exit_button.hover,
+        false -> art.exit_button.normal
+    };
+    let timer_label: |sprites|::SpriteHandle = match hover == TIMER {
+        true -> art.timer_button.hover,
+        false -> art.timer_button.normal
+    };
+    dim(pixels, 0);
+    centered(art.background, CENTER_Y, 255, pixels, arena, pool);
+    preview(art, pixels, arena, pool);
+    centered(art.exit_button.icon, EXIT_Y, 255, pixels, arena, pool);
+    centered(exit_label, EXIT_Y + LABEL_OFFSET, 255, pixels, arena, pool);
+    centered(art.timer_button.icon, TIMER_Y, 255, pixels, arena, pool);
+    centered(timer_label, TIMER_Y - LABEL_OFFSET, 255, pixels, arena, pool);
+}

@@ -1,0 +1,786 @@
+use src/Engine/Hackables/Menus/CodeEditor/CodeWindow.omg as window;
+use src/Engine/Hackables/Menus/CodeEditor/CodeFont.omg as code_font;
+use src/Resources/drawing.omg;
+use src/Resources/HelperNotificationResources.omg as strings;
+use src/Menus/Dialogue/PlatformerDialogueBox.omg as typography;
+use {squally_engine}/src/rendering/renderer.omg;
+use {squally_engine}/src/rendering/sprites.omg;
+use {omega}/language/core/authority/filesystem_authority.omg as fs;
+use {omega}/language/core/authority/presentation_authority.omg as presentation;
+use {omega}/language/core/numeric/numeric_policy.omg as numeric;
+use {omega}/language/core/float/float_operations.omg as floats;
+
+const MAX_SCRIPTS: u64 = 9;
+data Script {
+    source: [u8; |window|::CAPACITY];
+    length: u64;
+    number: u64;
+}
+public data Editor {
+    source: [u8; |window|::CAPACITY];
+    length: u64;
+    selection: |window|::Selection;
+    cancel: bool;
+    apply: bool;
+    valid: bool;
+    bytes: [u8; 17];
+    byte_count: u64;
+    scripts: [Script; MAX_SCRIPTS];
+    count: u64;
+    selected: u64;
+    mouse_x: u64;
+    mouse_y: u64;
+    countdown: f32;
+}
+
+machine original(
+) -> @[u8] {
+    "subps xmm0, xmm1\nmovss [rax], xmm0"
+}
+
+public machine open(
+    editor: @mutable Editor
+)
+    terminates?
+{
+    editor.cancel = false;
+    editor.apply = false;
+    editor.countdown = 4.0;
+    match editor.count == 0 {
+        true -> {
+            let source: @[u8] = original();
+            store_script(@mutable editor.scripts[0], source);
+            editor.count = 1;
+            add_script(editor, 0);
+        },
+        false -> {}
+    };
+    editor.selection.blink = 0.0;
+}
+
+public machine tick(
+    editor: @mutable Editor,
+    dt: f32
+) {
+    let time: f32 = editor.selection.blink + dt;
+    editor.selection.blink = match time >= 1.0 {
+        true -> 0.0,
+        false -> time
+    };
+    let next: f32 = editor.countdown - dt;
+    editor.countdown = match next <= -1.6 {
+        true -> 4.0,
+        false -> next
+    };
+}
+
+machine store_script(
+    script: @mutable Script,
+    text: @[u8]
+)
+    terminates?
+{
+    |window|::copy(@mutable script.source[..], text, 0);
+    script.length = text.length;
+}
+machine read_script(
+    script: @Script,
+    output: @mutable [u8]
+)
+    terminates?
+{
+    let length: u64 = script.length;
+    transition {
+        length <= script.source.length -> |window|::copy(output, @script.source[0..length], 0),
+        _ -> {}
+    }
+}
+machine save(
+    editor: @mutable Editor
+)
+    terminates?
+{
+    let index: u64 = editor.selected;
+    let length: u64 = editor.length;
+    transition index > 0 && index < editor.scripts.length && length <= editor.source.length {
+        true -> {
+            store_script(@mutable editor.scripts[index], @editor.source[0..length]);
+        },
+        false -> {}
+    }
+}
+
+machine select_script(
+    editor: @mutable Editor,
+    index: u64
+)
+    terminates?
+{
+    transition index < editor.scripts.length && index < editor.count {
+        true -> {
+            let length: u64 = editor.scripts[index].length;
+            transition length <= editor.source.length && length <= editor.scripts[index].source.length {
+                true -> {
+                    read_script(@editor.scripts[index], @mutable editor.source[..]);
+                    editor.length = length;
+                    editor.selected = index;
+                    |window|::move (@mutable editor.selection, @editor.source[0..length], length, false);
+                },
+                false -> {}
+            }
+        },
+        false -> {}
+    }
+}
+
+machine add_script(
+    editor: @mutable Editor,
+    base: u64
+)
+    terminates?
+{
+    let index: u64 = editor.count;
+    transition index < editor.scripts.length && base < index {
+        true -> {
+            select_script(editor, base);
+            editor.count = index + 1;
+            editor.selected = index;
+            editor.scripts[index].number = index;
+            save(editor);
+        },
+        false -> {}
+    }
+}
+
+public machine key(
+    editor: @mutable Editor,
+    code: u64,
+    shift: bool,
+    control: bool
+)
+    terminates?
+{
+    transition {
+        code == 27 -> {
+            editor.cancel = true;
+        },
+        editor.selected > 0 -> {
+            let length: u64 = editor.length;
+            let size: u64 = |window|::edit(@mutable editor.selection, @mutable editor.source[..], length, code, shift, control);
+            editor.length = size;
+        },
+        _ -> {}
+    }
+}
+
+machine inside(
+    x: u64,
+    y: u64,
+    left: u64,
+    top: u64,
+    right: u64,
+    bottom: u64
+) -> bool {
+    x >= left && x < right && y >= top && y < bottom
+}
+
+public machine pointer(
+    editor: @mutable Editor,
+    x: u64,
+    y: u64,
+    clicked: bool
+)
+    terminates?
+{
+    editor.mouse_x = x;
+    editor.mouse_y = y;
+    let count: u64 = editor.count;
+    let selected: u64 = editor.selected;
+    let size: u64 = editor.length;
+    transition {
+        !clicked -> {},
+        inside(x, y, 347, 490, 453, 514) -> {
+            editor.cancel = true;
+        },
+        inside(x, y, 507, 490, 613, 514) && editor.valid -> {
+            editor.apply = true;
+        },
+        inside(x, y, 684, 46, 700, 62) -> {
+            save(editor);
+            add_script(editor, selected);
+        },
+        x < 210 && y >= 218 && y < 462 && count <= MAX_SCRIPTS -> {
+            let index: u64 = (y - 218) / 24;
+            save(editor);
+            transition {
+                index < count && x >= 185 -> add_script(editor, index),
+                index < count -> select_script(editor, index),
+                index == count && y >= 222 + count * 24 -> add_script(editor, 0),
+                _ -> {}
+            }
+        },
+        selected > 0 && size <= editor.source.length -> |window|::click(@mutable editor.selection, @editor.source[0..size], x, y),
+        _ -> {}
+    }
+}
+
+const HEADER: u32 = 0xffbcbc40;
+const REGISTER: u32 = 0xff569cd6;
+const SUBTEXT: u32 = 0xff42a6a6;
+const ERROR: u32 = 0xffc45252;
+const WHITE: u32 = 0xffffffff;
+public data Art {
+    font: |code_font|::Font;
+    panel: |sprites|::SpriteHandle;
+    cancel: [|sprites|::SpriteHandle; 2];
+    apply: [|sprites|::SpriteHandle; 3];
+    status: [|sprites|::SpriteHandle; 3];
+    script: [|sprites|::SpriteHandle; 2];
+    new_script: |sprites|::SpriteHandle;
+    names: [|sprites|::SpriteHandle; MAX_SCRIPTS];
+    readonly_title: |sprites|::SpriteHandle;
+    readonly_body: |sprites|::SpriteHandle;
+    canon: |sprites|::SpriteHandle;
+    dart: |sprites|::SpriteHandle;
+    trash: |sprites|::SpriteHandle;
+    copy: |sprites|::SpriteHandle;
+    slider: |sprites|::SpriteHandle;
+}
+
+machine finish(
+    canvas: @mutable |drawing|::Canvas,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32],
+    painted: bool
+) -> |sprites|::SpriteHandle
+    reaches |drawing|::Native + |presentation|::SurfacePresentation
+    terminates?
+{
+    let closed: bool = |drawing|::finish(canvas);
+    let width: u64 = canvas.width as u64;
+    let height: u64 = canvas.height as u64;
+    transition {
+        painted && closed && width <= 960 && height <= 540 -> {
+            let size: u64 = ((width as u16) as u64) * ((height as u16) as u64) * 4;
+            transition {
+                size <= canvas.pixels.length -> |sprites|::upload_bgra(arena, pool, width as u16, height as u16, @canvas.pixels[0..size]),
+                _ -> |sprites|::SpriteHandle { index: 0 }
+            }
+        },
+        _ -> |sprites|::SpriteHandle { index: 0 }
+    }
+}
+
+machine label(
+    canvas: @mutable |drawing|::Canvas,
+    path: @[u8],
+    value: @[u8],
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    size: f32,
+    color: u32,
+    center: bool
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    mutable line: [u8; 512];
+    let length: u64 = |strings|::formatted(canvas, path, value, @mutable line[..]);
+    let align: i32 = match center {
+        true -> |typography|::CENTER,
+        false -> |typography|::LEFT
+    };
+    transition {
+        length > 0 && length <= line.length -> |typography|::label(canvas, @line[0..length], size, x, y, width, height, align, true, color),
+        _ -> false
+    }
+}
+
+machine register_hint(
+    canvas: @mutable |drawing|::Canvas,
+    name: @[u8],
+    path: @[u8],
+    y: f32
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    |typography|::label(canvas, name, 10.0, 758.0, y, 194.0, 15.0, |typography|::LEFT, false, REGISTER) && label(
+        canvas,
+        path,
+        "",
+        758.0,
+        y + 16.0,
+        194.0,
+        32.0,
+        10.0,
+        WHITE,
+        false
+    )
+}
+
+machine background(
+    canvas: @mutable |drawing|::Canvas
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    mutable title: [u8; 128];
+    let size: u64 = |strings|::formatted(canvas, "../Menus/Hacking/Objects/PivotLauncher/UpdateLaunchTimer/UpdateLaunchTimer.json", "", @mutable title[..]);
+    transition {
+        size > 0 && size <= title.length ->
+            |drawing|::begin(canvas, 960, 540, 0) && |drawing|::box(canvas, 0xff273a3d, 252, 70, 456, 400) && |drawing|::box(
+                canvas,
+                0xff3b5c61,
+                252,
+                38,
+                456,
+                32
+            ) && |drawing|::picture(canvas, "../UI/Menus/HackerModeMenu/SideBar.png", 0, 0, 210, 540) && |drawing|::picture(
+                canvas,
+                "../UI/Menus/HackerModeMenu/SideBar.png",
+                750,
+                0,
+                210,
+                540
+            ) && |drawing|::picture(canvas, "../UI/Menus/HackerModeMenu/Radial/RadialEyePupil.png", 777, 16, 155, 156) && label(
+                canvas,
+                "../Menus/Hacking/CodeEditor/FunctionHeader.json",
+                @title[0..size],
+                252.0,
+                1.0,
+                456.0,
+                32.0,
+                16.0,
+                0xff000000,
+                true
+            ) && label(canvas, "../Menus/Hacking/CodeEditor/FunctionHeader.json", @title[0..size], 252.0, 0.0, 456.0, 32.0, 16.0, WHITE, true)
+                && label(canvas, "../Menus/Hacking/CodeEditor/YourScripts.json", "", 8.0, 194.0, 194.0, 24.0, 12.0, WHITE, false) && register_hint(
+                canvas,
+                "rax (float)",
+                "../Menus/Hacking/Objects/PivotLauncher/UpdateLaunchTimer/RegisterEax.json",
+                198.0
+            ) && register_hint(canvas, "xmm0 (float)", "../Menus/Hacking/Objects/PivotLauncher/UpdateLaunchTimer/RegisterXmm0.json", 252.0) && register_hint(
+                canvas,
+                "xmm1 (float)",
+                "../Menus/Hacking/Objects/PivotLauncher/UpdateLaunchTimer/RegisterXmm1.json",
+                306.0
+            ),
+        _ -> false
+    }
+}
+machine button(
+    canvas: @mutable |drawing|::Canvas,
+    apply: bool,
+    state: u64
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let path: @[u8] = match
+    state {
+        1 -> "../UI/Menus/Buttons/GenericHackButtonHover.png", 2 -> "../UI/Menus/Buttons/GenericHackButtonGray.png", _ -> "../UI/Menus/Buttons/GenericHackButton.png"
+    }
+    ;
+    let caption: @[u8] = match apply {
+        true -> "../Menus/Apply.json",
+        false -> "../Menus/Cancel.json"
+    };
+    let color: u32 = match
+    state {
+        1 -> 0xffffff00, 2 -> 0xff808080, _ -> WHITE
+    }
+    ;
+    |drawing|::begin(canvas, 106, 24, 0) && |drawing|::picture(canvas, path, 0, 0, 106, 24) && (state == 2 || label(
+        canvas,
+        caption,
+        "",
+        -1.0,
+        1.0,
+        106.0,
+        24.0,
+        12.0,
+        0xff000000,
+        true
+    )) && label(canvas, caption, "", 0.0, 0.0, 106.0, 24.0, 12.0, color, true)
+}
+
+machine status(
+    canvas: @mutable |drawing|::Canvas,
+    state: u64
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    |drawing|::begin(canvas, 210, 190, 0) && label(canvas, "../Menus/Hacking/CodeEditor/Status.json", "", 8.0, 1.0, 194.0, 16.0, 10.0, HEADER, false)
+        && match
+    state {
+        0 -> label(canvas, "../Menus/Hacking/CodeEditor/CompileErrors.json", "", 8.0, 17.0, 194.0, 16.0, 10.0, ERROR, false), _ -> label(
+            canvas,
+            "../Menus/Hacking/CodeEditor/CompileSuccessful.json",
+            "",
+            8.0,
+            17.0,
+            194.0,
+            16.0,
+            10.0,
+            WHITE,
+            false
+        ) && label(canvas, "../Menus/Hacking/CodeEditor/ByteCount.json", "", 8.0, 34.0, 194.0, 16.0, 10.0, HEADER, false) && (state == 2 || label(
+            canvas,
+            "../Menus/Hacking/CodeEditor/UnfilledBytes.json",
+            "",
+            8.0,
+            67.0,
+            194.0,
+            32.0,
+            10.0,
+            SUBTEXT,
+            false
+        )) && label(canvas, "../Menus/Hacking/CodeEditor/Bytes.json", "", 8.0, 100.0, 194.0, 16.0, 10.0, HEADER, false)
+    }
+}
+machine entry(
+    canvas: @mutable |drawing|::Canvas,
+    state: u64
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let path: @[u8] = match
+    state == 1 {
+        true -> "../UI/Menus/HackerModeMenu/SelectedScriptEntry.png", false -> "../UI/Menus/HackerModeMenu/ScriptEntry.png"
+    }
+    ;
+    |drawing|::begin(canvas, 210, 24, 0) && |drawing|::picture(canvas, path, 0, 0, 210, 24) && match
+    state {
+        1 -> |drawing|::picture(canvas, "../UI/Menus/HackerModeMenu/SelectedScriptArrow.png", 8, 9, 12, 6), 2 -> |drawing|::picture(
+            canvas,
+            "../UI/Menus/HackerModeMenu/Plus.png",
+            8,
+            6,
+            12,
+            12
+        ) && label(canvas, "../Menus/Hacking/CodeEditor/CreateNewScript.json", "", 24.0, 0.0, 184.0, 24.0, 10.0, WHITE, false), _ -> true
+    }
+}
+
+machine name_label(
+    canvas: @mutable |drawing|::Canvas,
+    index: u64
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    mutable name: [u8; 128];
+    let path: @[u8] = match index == 0 || index == MAX_SCRIPTS {
+        true -> "../Menus/Hacking/CodeEditor/OriginalCode.json",
+        false -> "../Menus/Hacking/CodeEditor/MyNewScript.json"
+    };
+    let length: u64 = |strings|::formatted(canvas, path, "", @mutable name[..]);
+    transition {
+        length > 0 && length <= 126 && index <= MAX_SCRIPTS && |drawing|::begin(canvas, 156, 24, 0) -> {
+            name[length] = 32;
+            name[length + 1] = (48 + index) as u8;
+            let size: u64 = match index == 0 {
+                true -> length,
+                false -> length + 2
+            };
+            transition {
+                index == MAX_SCRIPTS -> label(canvas, "../Menus/Hacking/CodeEditor/Readonly.json", @name[0..length], 0.0, 0.0, 156.0, 24.0, 12.0, WHITE, false),
+                _ -> |typography|::label(canvas, @name[0..size], 12.0, 0.0, 0.0, 156.0, 24.0, |typography|::LEFT, true, WHITE)
+            }
+        },
+        _ -> false
+    }
+}
+
+machine picture(
+    canvas: @mutable |drawing|::Canvas,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32],
+    path: @[u8]
+) -> |sprites|::SpriteHandle
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let painted: bool = |drawing|::decor(canvas, path);
+    finish(canvas, arena, pool, painted)
+}
+
+public machine load(
+    canvas: @mutable |drawing|::Canvas,
+    art: @mutable Art,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32]
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let painted: bool = background(canvas);
+    art.panel = finish(canvas, arena, pool, painted);
+    art.canon = picture(canvas, arena, pool, "Objects/Traps/DartLauncher/CANON.png");
+    art.dart = picture(canvas, arena, pool, "Objects/Traps/DartTripodLauncher/DART.png");
+    art.copy = picture(canvas, arena, pool, "../UI/Menus/HackerModeMenu/Copy.png");
+    art.trash = picture(canvas, arena, pool, "../UI/Menus/HackerModeMenu/TrashCan.png");
+    art.slider = picture(canvas, arena, pool, "../UI/Menus/Buttons/SliderButton.png");
+    let body: bool = |drawing|::begin(canvas, 456, 400, 0xff46420a);
+    art.readonly_body = finish(canvas, arena, pool, body);
+    let title: bool = name_label(canvas, MAX_SCRIPTS);
+    art.readonly_title = finish(canvas, arena, pool, title);
+    let new_entry: bool = entry(canvas, 2);
+    art.new_script = finish(canvas, arena, pool, new_entry);
+    transition {
+        _ ->
+            art.panel.index > 0 && art.canon.index > 0 && art.dart.index > 0 && art.copy.index > 0 && art.trash.index > 0 && art.slider.index > 0
+                && art.readonly_body.index > 0 && art.readonly_title.index > 0 && art.new_script.index > 0 && |code_font|::load(canvas, @mutable art.font)
+                && variants(canvas, art, arena, pool, 0)
+    }
+}
+
+machine variants(
+    canvas: @mutable |drawing|::Canvas,
+    art: @mutable Art,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32],
+    index: u64
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    transition index < art.names.length {
+        true -> {
+            let named: bool = name_label(canvas, index);
+            art.names[index] = finish(canvas, arena, pool, named);
+            match index < 2 {
+                true -> {
+                    let cancel: bool = button(canvas, false, index);
+                    art.cancel[index] = finish(canvas, arena, pool, cancel);
+                    let row: bool = entry(canvas, index);
+                    art.script[index] = finish(canvas, arena, pool, row);
+                },
+                false -> {}
+            };
+            match index < 3 {
+                true -> {
+                    let apply: bool = button(canvas, true, index);
+                    art.apply[index] = finish(canvas, arena, pool, apply);
+                    let compiled: bool = status(canvas, index);
+                    art.status[index] = finish(canvas, arena, pool, compiled);
+                },
+                false -> {}
+            };
+            transition {
+                index < 2 && (art.cancel[index].index == 0 || art.script[index].index == 0) -> false,
+                index < 3 && (art.apply[index].index == 0 || art.status[index].index == 0) -> false,
+                art.names[index].index > 0 -> variants(canvas, art, arena, pool, index + 1),
+                _ -> false
+            }
+        },
+        false -> true
+    }
+}
+
+machine blit(
+    sprite: |sprites|::SpriteHandle,
+    x: i32,
+    y: i32,
+    pixels: @mutable [u32],
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32]
+)
+    terminates?
+{
+    mutable item: |renderer|::Draw;
+    item.x = x;
+    item.y = y;
+    item.sprite = sprite;
+    item.opacity = 255;
+    |renderer|::blit(pixels, |renderer|::Size { width: 960, height: 540 }, arena, pool, item);
+}
+
+machine script_rows(
+    art: @Art,
+    editor: @Editor,
+    pixels: @mutable [u32],
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32],
+    index: u64
+)
+    terminates?
+{
+    transition {
+        index < editor.count && index < MAX_SCRIPTS -> {
+            let y: i32 = 218 + (index as i32) * 24;
+            let active: bool = index == editor.selected;
+            let row: u64 = match active {
+                true -> 1,
+                false -> 0
+            };
+            let left: i32 = match active {
+                true -> 24,
+                false -> 8
+            };
+            let name: u64 = editor.scripts[index].number;
+            blit(art.script[row % 2], 0, y, pixels, arena, pool);
+            match name < art.names.length {
+                true -> blit(art.names[name], left, y, pixels, arena, pool),
+                false -> {}
+            };
+            blit(art.copy, 190, y + 4, pixels, arena, pool);
+            transition {
+                _ -> script_rows(art, editor, pixels, arena, pool, index + 1)
+            }
+        },
+        index < MAX_SCRIPTS -> blit(art.new_script, 0, 222 + (index as i32) * 24, pixels, arena, pool),
+        _ -> {}
+    }
+}
+
+machine bytes(
+    font: @|code_font|::Font,
+    editor: @Editor,
+    pixels: @mutable [u32],
+    index: u64
+)
+    terminates?
+{
+    transition index < editor.byte_count && index < editor.bytes.length {
+        true -> {
+            let hex: @[u8] = "0123456789ABCDEF";
+            let byte: u64 = editor.bytes[index] as u64;
+            let x: u64 = 8 + index % 9 * 21;
+            let y: u64 = 118 + index / 9 * 16;
+            |code_font|::glyph(font, pixels, hex[(byte / 16) % 16], x, y, WHITE, false, false);
+            |code_font|::glyph(font, pixels, hex[byte % 16], x + 7, y, WHITE, false, false);
+            transition {
+                _ -> bytes(font, editor, pixels, index + 1)
+            }
+        },
+        false -> {}
+    }
+}
+
+// DartLauncherUpdateTimerPreview rotates the dart 90 degrees clockwise.
+machine dart(
+    image: |sprites|::Sprite,
+    pixels: @mutable [u32],
+    pool: @[u32],
+    top: u64,
+    opacity: u8,
+    index: u64
+)
+    terminates?
+{
+    let width: u64 = image.width as u64;
+    let height: u64 = image.height as u64;
+    transition index < width * height && width > 0 && width <= 64 && height > 0 && height <= 32 && top < 200 && index < 2048 && index / width < 32 {
+        true -> {
+            let source: u64 = (image.offset as u64) + index;
+            let destination: u64 = (top + index % width) * 960 + 867 + height / 2 - index / width;
+            match source < pool.length && destination < pixels.length {
+                true -> {
+                    pixels[destination] = |renderer|::blend(pool[source], pixels[destination], opacity);
+                },
+                false -> {}
+            };
+            transition {
+                _ -> dart(image, pixels, pool, top, opacity, index + 1)
+            }
+        },
+        false -> {}
+    }
+}
+
+machine preview(
+    art: @Art,
+    editor: @Editor,
+    pixels: @mutable [u32],
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32]
+)
+    terminates?
+{
+    let seconds: f32 = editor.countdown;
+    let timer: u16 in |numeric|::Saturating = |floats|::U16::from_f32(seconds * 100.0);
+    let value: u16 = timer as - |numeric|::Saturating;
+    let alpha: u8 in |numeric|::Saturating = |floats|::U8::from_f32(510.0 * (1.0 + seconds));
+    let offset: u16 in |numeric|::Saturating = |floats|::U16::from_f32(-seconds * 96.0);
+    let moved: u16 = offset as - |numeric|::Saturating;
+    let id: u64 = art.dart.index;
+    match seconds > - 1.0 && id > 0 && id < arena.sprites.length {
+        true -> dart(arena.sprites[id], pixels, pool, 43 + (moved as u64), alpha as - |numeric|::Saturating, 0),
+        false -> {}
+    };
+    blit(art.canon, 854, 24, pixels, arena, pool);
+    |code_font|::string(@art.font, pixels, "rax = ", 778, 86, REGISTER, 0);
+    |code_font|::number(@art.font, pixels, (value as u64) / 100, 820, 86, REGISTER);
+    |code_font|::string(@art.font, pixels, ".", 827, 86, REGISTER, 0);
+    |code_font|::number(@art.font, pixels, (value as u64) / 10 % 10, 834, 86, REGISTER);
+    |code_font|::number(@art.font, pixels, (value as u64) % 10, 841, 86, REGISTER);
+}
+
+public machine draw(
+    art: @Art,
+    editor: @Editor,
+    pixels: @mutable [u32],
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32]
+)
+    terminates?
+{
+    let x: u64 = editor.mouse_x;
+    let y: u64 = editor.mouse_y;
+    let cancel: u64 = match inside(x, y, 347, 490, 453, 514) {
+        true -> 1,
+        false -> 0
+    };
+    let apply: u64 = match {
+        !editor.valid -> 2,
+        inside(x, y, 507, 490, 613, 514) -> 1,
+        _ -> 0
+    };
+    let compiled: u64 = match {
+        !editor.valid -> 0,
+        editor.byte_count == editor.bytes.length -> 2,
+        _ -> 1
+    };
+    blit(art.panel, 0, 0, pixels, arena, pool);
+    blit(art.status[compiled % 3], 0, 0, pixels, arena, pool);
+    match editor.valid {
+        true -> {
+            |code_font|::number(@art.font, pixels, editor.byte_count, 15, 50, WHITE);
+            |code_font|::string(@art.font, pixels, " / ", 22, 50, WHITE, 0);
+            |code_font|::number(@art.font, pixels, editor.bytes.length, 50, 50, WHITE);
+            bytes(@art.font, editor, pixels, 0);
+        },
+        false -> {}
+    };
+    preview(art, editor, pixels, arena, pool);
+    script_rows(art, editor, pixels, arena, pool, 0);
+    let selected: u64 = editor.selected;
+    match {
+        selected == 0 -> {
+            blit(art.readonly_body, 252, 70, pixels, arena, pool);
+            blit(art.readonly_title, 256, 42, pixels, arena, pool);
+        },
+        selected < editor.scripts.length -> {
+            let name: u64 = editor.scripts[selected].number;
+            match name < art.names.length {
+                true -> blit(art.names[name], 256, 42, pixels, arena, pool),
+                false -> {}
+            };
+        },
+        _ -> {}
+    };
+    blit(art.copy, 684, 46, pixels, arena, pool);
+    blit(art.cancel[cancel % 2], 347, 490, pixels, arena, pool);
+    blit(art.apply[apply % 3], 507, 490, pixels, arena, pool);
+    let length: u64 = editor.length;
+    transition {
+        length <= editor.source.length -> |window|::draw(@art.font, pixels, @editor.source[0..length], @editor.selection, selected > 0),
+        _ -> {}
+    }
+}

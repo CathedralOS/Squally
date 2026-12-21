@@ -4,6 +4,9 @@ use {omega}/language/core/numeric/numeric_policy.omg as numeric;
 use {squally_engine}/src/nodes/node_arena.omg as nodes;
 use src/Objects/Platformer/Projectiles/PlayerProjectile.omg as projectile;
 
+use src/Engine/Dialogue/SpeechBubble.omg as speech_bubble;
+use src/Objects/Platformer/Interactables/HelpTotems/HelpTotem.omg as help_totem;
+
 const CAGE_WIDTH: f32 = 196.0;
 const CAGE_HEIGHT: f32 = 176.0;
 
@@ -35,6 +38,9 @@ public machine launch(
 data Entry {
     first: |nodes|::NodeHandle;
     totem: bool;
+    hint: u64;
+    visibility: f32;
+    speaking: bool;
     x: f32;
     y: f32;
     broken: bool;
@@ -47,6 +53,8 @@ data Entry {
 
 public data Arena {
     hide_totems: bool;
+    hints: [|speech_bubble|::Centered; 5];
+    pending_hint: u64;
     entries: [Entry; 64];
     count: u64;
     pending: u16;
@@ -102,6 +110,12 @@ public machine attach(
         arena.pending != 0 -> {
             transition kind == arena.pending {
                 true -> {
+                    match kind == |help_totem|::HINT && i > 0 && i <= arena.entries.length {
+                        true -> {
+                            arena.entries[i - 1].hint = arena.pending_hint;
+                        },
+                        false -> {}
+                    };
                     arena.pending = match {
                         kind == 8 && i > 0 && i <= 64 && arena.entries[i - 1].tall -> 133,
                         kind == 8 || kind == 133 -> 9,
@@ -125,7 +139,7 @@ public machine attach(
                 false -> 0.0
             };
             arena.pending = match kind == 5 {
-                true -> 6,
+                true -> |help_totem|::HINT,
                 false -> 8
             };
             arena.count = i + 1;
@@ -134,6 +148,51 @@ public machine attach(
             }
         },
         _ -> false
+    }
+}
+
+public machine hints(
+    objects: @Arena,
+    scene: @|nodes|::NodeArena,
+    eye: |nodes|::Vec3,
+    zoom: f32,
+    pixels: @mutable [u32],
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32],
+    index: u64
+)
+    terminates?
+{
+    transition index < objects.count && index < objects.entries.length && !objects.hide_totems {
+        true -> {
+            let first: u64 = objects.entries[index].first.index;
+            let hint: u64 = objects.entries[index].hint;
+            let visibility: f32 = objects.entries[index].visibility;
+            match objects.entries[index].totem && visibility > 0.0 && hint < objects.hints.length && first > 0 && first < 4095 && first + 1 <= scene.count {
+                true -> {
+                    let x: f32 = objects.entries[index].x;
+                    let y: f32 = objects.entries[index].y + |help_totem|::BUBBLE_OFFSET;
+                    // SpeechBubble.cpp offsets the body 32 units above the
+                    // anchor. The padding and stem extend 48 units below it.
+                    |speech_bubble|::show(
+                        @objects.hints[hint],
+                        scene.nodes[first + 1].sprite,
+                        480.0 + (x * 0.5 - eye.x) * zoom,
+                        270.0 - (y * 0.5 - eye.y) * zoom + 8.0,
+                        objects.entries[index].elapsed,
+                        visibility,
+                        pixels,
+                        arena,
+                        pool
+                    );
+                },
+                false -> {}
+            };
+            transition {
+                _ -> hints(objects, scene, eye, zoom, pixels, arena, pool, index + 1)
+            }
+        },
+        false -> {}
     }
 }
 
@@ -255,9 +314,22 @@ machine advance(
                 true -> 0,
                 false -> 255
             };
-            scene.nodes[first + 1].opacity = match !hidden && near {
-                true -> 255,
-                false -> 0
+            // The speech node is bound to the UI. Its stem tracks the totem
+            // while its text keeps the same size at every camera zoom.
+            scene.nodes[first + 1].opacity = 0;
+            let active: bool = !hidden && near;
+            entry.elapsed = match {
+                active && !entry.speaking -> 0.0,
+                active -> entry.elapsed + dt,
+                _ -> entry.elapsed
+            };
+            entry.speaking = active;
+            entry.visibility = match {
+                hidden -> 0.0,
+                active && entry.visibility + dt >= |speech_bubble|::FADE_TIME -> |speech_bubble|::FADE_TIME,
+                active -> entry.visibility + dt,
+                entry.visibility > dt -> entry.visibility - dt,
+                _ -> 0.0
             };
         },
         entry.tall && (first >= 4093 || first + 3 > scene.count) -> {},

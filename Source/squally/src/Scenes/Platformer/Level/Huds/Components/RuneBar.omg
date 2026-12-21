@@ -1,0 +1,201 @@
+use src/Scenes/Platformer/Components/Entities/Stats/EntityRuneBehavior.omg as runes;
+use src/Resources/drawing.omg;
+use {squally_engine}/src/rendering/sprites.omg;
+use {squally_engine}/src/rendering/renderer.omg;
+use {omega}/language/core/authority/filesystem_authority.omg as fs;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/math/math.omg;
+
+const SPACING: i32 = 17;
+const RADIUS: i32 = 6;
+const SMOKE_FRAME: f32 = 0.05;
+
+public data Art {
+    eye: |sprites|::SpriteHandle;
+    slot: |sprites|::SpriteHandle;
+    smoke: [|sprites|::SpriteHandle; 5];
+}
+
+machine image(
+    canvas: @mutable |drawing|::Canvas,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32],
+    path: @[u8]
+) -> |sprites|::SpriteHandle
+    reaches |drawing|::Native + |fs|::FilesystemContentRead
+    terminates?
+{
+    let opened: bool = |drawing|::decode_artwork(canvas, path);
+    let width: u64 = canvas.decoder.image.width;
+    let height: u64 = canvas.decoder.image.height;
+    transition {
+        opened && width <= 65535 && height <= 65535 && width * height * 4 <= canvas.decoded.length ->
+            |sprites|::upload_half_bgra(arena, pool, width as u16, height as u16, @canvas.decoded[0..width * height * 4]),
+        _ -> |sprites|::SpriteHandle { index: 0 }
+    }
+}
+
+public machine load(
+    canvas: @mutable |drawing|::Canvas,
+    art: @mutable Art,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32]
+) -> bool
+    reaches |drawing|::Native + |fs|::FilesystemContentRead
+    terminates?
+{
+    art.eye = image(canvas, arena, pool, "../UI/HUD/Eye.png");
+    art.slot = image(canvas, arena, pool, "../UI/HUD/EyeSlot.png");
+    art.smoke[0] = image(canvas, arena, pool, "FX/PurplePuffSmall/PurplePuff_0000.png");
+    art.smoke[1] = image(canvas, arena, pool, "FX/PurplePuffSmall/PurplePuff_0001.png");
+    art.smoke[2] = image(canvas, arena, pool, "FX/PurplePuffSmall/PurplePuff_0002.png");
+    art.smoke[3] = image(canvas, arena, pool, "FX/PurplePuffSmall/PurplePuff_0003.png");
+    art.smoke[4] = image(canvas, arena, pool, "FX/PurplePuffSmall/PurplePuff_0004.png");
+    transition {
+        _ ->
+            art.eye.index > 0 && art.slot.index > 0 && art.smoke[0].index > 0 && art.smoke[1].index > 0 && art.smoke[2].index > 0 && art.smoke[3].index > 0
+                && art.smoke[4].index > 0
+    }
+}
+
+machine sprite(
+    handle: |sprites|::SpriteHandle,
+    x: i32,
+    y: i32,
+    pixels: @mutable [u32],
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32]
+)
+    terminates?
+{
+    mutable item: |renderer|::Draw;
+    item.sprite = handle;
+    item.x = x;
+    item.y = y;
+    item.opacity = 255;
+    |renderer|::blit(pixels, |renderer|::Size { width: 960, height: 540 }, arena, pool, item);
+}
+
+public machine draw(
+    art: @Art,
+    state: @|runes|::State,
+    center_x: i32,
+    center_y: i32,
+    pixels: @mutable [u32],
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32]
+)
+    terminates?
+{
+    transition {
+        center_x >= RADIUS && center_x <= 960 - RADIUS && center_y >= RADIUS && center_y <= 540 - RADIUS - 2 * SPACING -> {
+            eye(art, state.cooldowns[0], center_x, center_y, pixels, arena, pool);
+            eye(art, state.cooldowns[1], center_x, center_y + SPACING, pixels, arena, pool);
+            eye(art, state.cooldowns[2], center_x, center_y + 2 * SPACING, pixels, arena, pool);
+            smoke(art, state.cooldowns[0], center_x, center_y, pixels, arena, pool);
+            smoke(art, state.cooldowns[1], center_x, center_y + SPACING, pixels, arena, pool);
+            smoke(art, state.cooldowns[2], center_x, center_y + 2 * SPACING, pixels, arena, pool);
+        },
+        _ -> {}
+    }
+}
+
+machine eye(
+    art: @Art,
+    cooldown: f32,
+    x: i32,
+    y: i32,
+    pixels: @mutable [u32],
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32]
+)
+    terminates?
+    requires x >= RADIUS && x <= 960 - RADIUS && y >= RADIUS && y <= 540 - RADIUS
+{
+    transition {
+        cooldown <= 0.0 -> sprite(art.eye, x - RADIUS, y - RADIUS, pixels, arena, pool),
+        _ -> {
+            sprite(art.slot, x - RADIUS, y - RADIUS, pixels, arena, pool);
+            let progress: f32 = (|runes|::RUNE_COOLDOWN - cooldown) / |runes|::RUNE_COOLDOWN;
+            let angle: f64 = |floats|::F64::from_f32(progress) * 6.283185307179586f64;
+            let left: u64 = (x - RADIUS) as u64;
+            let top: u64 = (y - RADIUS) as u64;
+            transition {
+                _ ->
+                    shade(
+                        pixels,
+                        top * 960 + left,
+                        progress >= 0.5,
+                        |floats|::F32::from_f64(|math|::cos(angle)),
+                        |floats|::F32::from_f64(|math|::sin(angle)),
+                        0
+                    )
+            }
+        }
+    }
+}
+
+// The stencil clears clockwise from twelve o'clock. Test pixel centers
+// against the circle and the rotating edge, in screen coordinates.
+machine shade(
+    pixels: @mutable [u32],
+    origin: u64,
+    second_half: bool,
+    cosine: f32,
+    sine: f32,
+    index: u64
+)
+    terminates?
+{
+    transition index < 144 && origin < 518400 {
+        true -> {
+            let column: u64 = index % 12;
+            let row: u64 = index / 12;
+            let x: f32 = |floats|::F32::from_u64(column) - 5.5;
+            let y: f32 = |floats|::F32::from_u64(row) - 5.5;
+            let covered: bool = match {
+                second_half && x > 0.0 -> false,
+                !second_half && x < 0.0 -> true,
+                _ -> cosine * x + sine * y >= 0.0
+            };
+            let destination: u64 = origin + row * 960 + column;
+            match covered && x * x + y * y <= 36.0 && destination < pixels.length {
+                true -> {
+                    pixels[destination] = |renderer|::blend(0xC4000000, pixels[destination], 255);
+                },
+                false -> {}
+            };
+            transition {
+                _ -> shade(pixels, origin, second_half, cosine, sine, index + 1)
+            }
+        },
+        false -> {}
+    }
+}
+
+machine smoke(
+    art: @Art,
+    cooldown: f32,
+    x: i32,
+    y: i32,
+    pixels: @mutable [u32],
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32]
+)
+    terminates?
+    requires x >= 0 && y >= 0
+{
+    let elapsed: f32 = |runes|::RUNE_COOLDOWN - cooldown;
+    let frame: u64 = match {
+        elapsed < SMOKE_FRAME -> 0,
+        elapsed < 2.0 * SMOKE_FRAME -> 1,
+        elapsed < 3.0 * SMOKE_FRAME -> 2,
+        elapsed < 4.0 * SMOKE_FRAME -> 3,
+        elapsed < 5.0 * SMOKE_FRAME -> 4,
+        _ -> 5
+    };
+    transition {
+        frame < art.smoke.length -> sprite(art.smoke[frame], x - 9, y - 9, pixels, arena, pool),
+        _ -> {}
+    }
+}

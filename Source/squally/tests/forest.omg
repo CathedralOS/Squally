@@ -171,6 +171,7 @@ use src/Scenes/Platformer/Components/Combat/Tutorials/TrainingHealTutorialBehavi
 use {squally_engine}/src/animation.omg;
 use src/Scenes/Platformer/Level/Combat/Attacks/Debuffs/HotPotato/HotPotato.omg as hot;
 use src/hacker_mode.omg as hacking;
+use src/Engine/Hackables/LaunchTimerCode.omg as timer_code;
 use src/Objects/Platformer/Projectiles/Dart/Dart.omg as dart;
 use src/life_stones.omg;
 use src/Resources/tmx.omg;
@@ -2772,7 +2773,7 @@ machine dart_pool()
 {
     mutable corridor: |hacking|::Corridor;
     mutable scene: |nodes|::NodeArena;
-    corridor.loaded = 14;
+    corridor.loaded = 4;
     expect(|hacking|::add(@mutable corridor, @mutable scene, 900.0, 400.0, true, 360.0));
     expect(|hacking|::add(@mutable corridor, @mutable scene, 1200.0, 1200.0, false, 360.0));
     |hacking|::reset(@mutable corridor, @mutable scene);
@@ -2781,11 +2782,12 @@ machine dart_pool()
     expect(first_delay >= 1.875 && first_delay <= 3.875 && corridor.traps[1].timer.remaining != first_delay);
     expect(scene.count == 8 && scene.nodes[3].position.y == 222.5 && scene.nodes[7].position.y == 577.5);
     expect(scene.nodes[3].opacity == 255 && scene.nodes[4].opacity == 0);
-    corridor.paused = 12.0;
+    expect(|timer_code|::assemble("nop", @mutable corridor.timer_code.bytes) == 1);
+    corridor.timer_code.remaining = 12.0;
     expect(|hacking|::tick(@mutable corridor, @mutable scene, 900.0, 1165.0, 2.0, false));
     expect(corridor.traps[0].timer.remaining == first_delay && scene.nodes[3].position.y == 582.5);
     expect(!|hacking|::tick(@mutable corridor, @mutable scene, 0.0, 0.0, 10.0, false));
-    expect(corridor.paused == 0.0 && corridor.traps[0].timer.remaining == first_delay);
+    expect(corridor.timer_code.remaining == 0.0 && corridor.traps[0].timer.remaining == first_delay);
     expect(!|hacking|::tick(@mutable corridor, @mutable scene, 0.0, 0.0, first_delay, false));
     expect(corridor.traps[0].timer.remaining == 0.0 && scene.nodes[4].opacity == 0);
     expect(!|hacking|::tick(@mutable corridor, @mutable scene, 0.0, 0.0, 0.125, false));
@@ -2818,7 +2820,7 @@ machine timer_puzzle()
     level.count = 2;
     level.surface[0] = |forest|::Point { x: 0.0, y: 400.0 };
     level.surface[1] = |forest|::Point { x: 4096.0, y: 400.0 };
-    level.corridor.loaded = 14;
+    level.corridor.loaded = 4;
     expect(|dart|::touches_squally(0.0, 84.0) && !|dart|::touches_squally(0.0, 86.0));
     expect(|dart|::touches_squally(-60.0, 76.0) && !|dart|::touches_squally(60.0, -78.0));
     expect(!|dart|::touches_squally(62.0, 0.0));
@@ -2832,22 +2834,28 @@ machine timer_puzzle()
     expect(level.corridor.warned && level.corridor.speech == 4.0);
     |hacking|::input(@mutable level.corridor, 9);
     |hacking|::input(@mutable level.corridor, 13);
-    expect(level.corridor.open && level.corridor.typed == 4);
+    expect(level.corridor.open && level.corridor.timer_code.remaining == 0.0);
     level.right = true;
     |forest|::tick(@mutable level, 0.5);
     expect(level.position.x == 900.0 && level.scene.nodes[3].opacity == 0);
     level.right = false;
     |hacking|::input(@mutable level.corridor, 27);
-    expect(!level.corridor.open && level.corridor.paused == 0.0);
+    expect(!level.corridor.open && level.corridor.timer_code.remaining == 0.0);
     |hacking|::input(@mutable level.corridor, 9);
+    // Keys outside the code editor cannot write a launcher patch.
     |hacking|::input(@mutable level.corridor, 78);
     |hacking|::input(@mutable level.corridor, 79);
     |hacking|::input(@mutable level.corridor, 80);
-    |hacking|::input(@mutable level.corridor, 8);
-    expect(level.corridor.typed == 2);
-    |hacking|::input(@mutable level.corridor, 80);
     |hacking|::input(@mutable level.corridor, 13);
-    expect(!level.corridor.open && level.corridor.paused == 12.0);
+    expect(level.corridor.open && level.corridor.timer_code.remaining == 0.0);
+    |hacking|::input(@mutable level.corridor, 27);
+    expect(|timer_code|::assemble("subps xmm0, xmm1\nmovss [rax], xmm0", @mutable level.corridor.timer_code.bytes) == 7);
+    level.corridor.timer_code.remaining = 12.0;
+    expect(|timer_code|::run(@level.corridor.timer_code, 2.0, 0.25) == 1.75);
+    expect(|timer_code|::assemble("addps xmm0, xmm1\nmovss [rax], xmm0", @mutable level.corridor.timer_code.bytes) == 7);
+    expect(|timer_code|::run(@level.corridor.timer_code, 2.0, 0.25) == 2.25);
+    expect(|timer_code|::assemble("nop\ninvalid", @mutable level.corridor.timer_code.bytes) == 0);
+    expect(|timer_code|::assemble("nop", @mutable level.corridor.timer_code.bytes) == 1);
     // The initial shot is ready before the hackable subtraction.
     simulate(@mutable level, 1);
     let timer: f32 = level.corridor.traps[0].timer.remaining;
@@ -17829,6 +17837,43 @@ machine material_shops()
     expect(|shop|::confirm(@mutable store, @mutable loot.purchases, smith.price));
     |inventory|::forest_rewards(@mutable bag, loot, 30);
     expect(bag.count == 8 && |shop|::quantity(loot.purchases, smith.item) == 1);
+}
+
+machine grass_platform_winding()
+    satisfies Platforming::check
+    terminates?
+    crashes? Trap
+{
+    mutable map: |tmx|::Map;
+    mutable end: u64 = 0;
+    end = ruins_fragment(
+        @mutable map.bytes[..],
+        end,
+        "<map width=\"20\" height=\"24\" tilewidth=\"128\" tileheight=\"128\"><objectgroup name=\"platforms\">",
+        0
+    );
+    end = ruins_fragment(
+        @mutable map.bytes[..],
+        end,
+        "<object id=\"1\" name=\"blue-grass\" type=\"terrain\" x=\"260\" y=\"1731\"><polygon points=\"0,0 505,-2 475,221 12,984 45,698\"/></object>",
+        0
+    );
+    end = ruins_fragment(
+        @mutable map.bytes[..],
+        end,
+        "<object id=\"2\" name=\"blue-grass\" type=\"terrain\" x=\"260\" y=\"1731\"><polygon points=\"0,0 45,698 12,984 475,221 505,-2\"/></object></objectgroup></map>",
+        0
+    );
+    expect(|tmx|::parse(@mutable map, 2, end, true));
+    mutable shape: |contours|::Shape;
+    mutable clockwise: |records|::Stream;
+    mutable counterclockwise: |records|::Stream;
+    expect(|contours|::textured(@mutable shape, @map, map.objects[1], @mutable clockwise));
+    expect(|contours|::textured(@mutable shape, @map, map.objects[2], @mutable counterclockwise));
+    // Both contours must expose the sloped top, without painting grass down the right wall.
+    expect(clockwise.used == 61 && counterclockwise.used == 61);
+    expect(clockwise.bytes[24] == 1 && clockwise.bytes[33] == 0);
+    expect(@clockwise.bytes[0..61] == @counterclockwise.bytes[0..61]);
 }
 
 machine inn_terrain()

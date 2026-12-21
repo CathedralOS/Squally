@@ -1,0 +1,191 @@
+use {squally_engine}/src/rendering/renderer.omg;
+use {squally_engine}/src/rendering/sprites.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/numeric/numeric_policy.omg as numeric;
+
+public const SIZE: u64 = 48;
+public const COLUMNS: u64 = 20;
+public const SHEET: u64 = SIZE * COLUMNS;
+const CELL: u64 = SIZE / 2;
+const STRIDE: u64 = SHEET / 2;
+// The atlas starts at a 32-bit sprite offset. The perspective near
+// plane keeps even the closest projected glyph under one screen width.
+const ATLAS_LIMIT: u64 = 4294967296 + STRIDE * STRIDE;
+const MAX_SPAN: i32 = 960;
+const SPAWN_TIME: f32 = 0.5;
+const CHANGE_RATE: f32 = 0.1;
+const FADE_IN: f32 = 0.1;
+
+public data Letter {
+    glyph: u64;
+    age: f32;
+    fade: f32;
+    change: f32;
+    next_change: f32;
+}
+
+public data Random {
+    seed: u64;
+}
+public machine roll(
+    random: @mutable Random
+) -> u64 {
+    random.seed = ((random.seed % 4294967296) * 1664525 + 1013904223) % 4294967296;
+    transition {
+        _ -> random.seed / 256
+    }
+}
+public machine unit(
+    random: @mutable Random
+) -> f32 {
+    |floats|::F32::from_u64(roll(random)) / 16777216.0
+}
+
+public machine spawn(
+    letter: @mutable Letter,
+    random: @mutable Random,
+    immediate: bool
+) {
+    letter.glyph = roll(random) % (COLUMNS * COLUMNS);
+    letter.age = match immediate {
+        true -> SPAWN_TIME,
+        false -> 0.0
+    };
+    letter.fade = match !immediate && unit(random) < 0.25 {
+        true -> 1.0 + 4.0 * unit(random),
+        false -> 0.0
+    };
+    letter.change = match !immediate && unit(random) < 0.25 {
+        true -> CHANGE_RATE + 0.9 * unit(random),
+        false -> 0.0
+    };
+    // Normal spawns pick two letters, at creation and after 100 ms.
+    letter.next_change = match {
+        immediate -> 0.0,
+        letter.change > 0.0 -> letter.change,
+        _ -> CHANGE_RATE
+    };
+}
+
+public machine update(
+    letter: @mutable Letter,
+    random: @mutable Random,
+    dt: f32
+) {
+    letter.age = letter.age + dt;
+    transition letter.next_change > 0.0 && letter.age >= letter.next_change {
+        true -> {
+            letter.glyph = roll(random) % (COLUMNS * COLUMNS);
+            letter.next_change = match letter.change > 0.0 {
+                true -> letter.next_change + letter.change,
+                false -> 0.0
+            };
+        },
+        false -> {}
+    }
+}
+
+machine byte(
+    value: f32
+) -> u8 {
+    let raw: u8 in |numeric|::Saturating = |floats|::U8::from_f32(value + 0.5);
+    raw as - |numeric|::Saturating
+}
+
+machine pixel(
+    value: f32
+) -> i32 {
+    let raw: i32 in |numeric|::Saturating = |floats|::I32::from_f32(value);
+    raw as - |numeric|::Saturating
+}
+
+data Tint [copy] {
+    red: u8;
+    green: u8;
+    blue: u8;
+    opacity: u8;
+}
+
+public machine draw(
+    letter: @Letter,
+    pixels: @mutable [u32],
+    pool: @[u32],
+    base: u32,
+    x: f32,
+    y: f32,
+    size: f32,
+    opacity: f32
+)
+    terminates?
+{
+    let alpha: f32 = match {
+        letter.age < FADE_IN -> letter.age / FADE_IN,
+        letter.fade > 0.0 -> 1.0 - (letter.age - FADE_IN) / letter.fade,
+        _ -> 1.0
+    };
+    let progress: f32 = match letter.age < SPAWN_TIME {
+        true -> letter.age / SPAWN_TIME,
+        false -> 1.0
+    };
+    let tint: Tint = Tint {
+        red: byte(255.0 - 230.0 * progress),
+        green: byte(255.0 - 13.0 * progress),
+        blue: byte(255.0 - 204.0 * progress),
+        opacity: byte(alpha * opacity)
+    };
+    let span: i32 = pixel(size + 0.5);
+    let left: i32 = pixel(x - size * 0.5);
+    let top: i32 = pixel(y - size * 0.5);
+    let glyph: u64 = letter.glyph % (COLUMNS * COLUMNS);
+    let source: u64 = (base as u64) + (glyph / COLUMNS) * CELL * STRIDE + (glyph % COLUMNS) * CELL;
+    transition {
+        tint.opacity > 0 && span > 0 && span <= MAX_SPAN && left > 0 - span && top > 0 - span && left < 960 && top < 540 ->
+            stamp(pixels, pool, source, left, top, span, tint, 0),
+        _ -> {}
+    }
+}
+
+machine stamp(
+    pixels: @mutable [u32],
+    pool: @[u32],
+    source: u64,
+    left: i32,
+    top: i32,
+    span: i32,
+    tint: Tint,
+    index: i32
+)
+    terminates?
+    requires span > 0 && span <= MAX_SPAN && left >= 0 - MAX_SPAN && left < 960 && top >= 0 - MAX_SPAN && top < 540 && index >= 0
+{
+    transition index < span * span && index < MAX_SPAN * MAX_SPAN && source < ATLAS_LIMIT {
+        true -> {
+            let x: i32 = left + index % span;
+            let y: i32 = top + index / span;
+            let column: u64 = (((index % span) as u64) * CELL + CELL / 2) / (span as u64);
+            let row: u64 = (((index / span) as u64) * CELL + CELL / 2) / (span as u64);
+            let src: u64 = source + row * STRIDE + column;
+            match x >= 0 && x < 960 && y >= 0 && y < 540 && src < pool.length {
+                true -> {
+                    let dest: u64 = (y as u64) * 960 + (x as u64);
+                    let color: u32 = pool[src];
+                    let red: u32 = |sprites|::scale(((color / 65536) % 256) as u8, tint.red) as u32;
+                    let green: u32 = |sprites|::scale(((color / 256) % 256) as u8, tint.green) as u32;
+                    let blue: u32 = |sprites|::scale((color % 256) as u8, tint.blue) as u32;
+                    let ink: u32 = (color & 0xff000000) | (red * 65536) | (green * 256) | blue;
+                    match dest < pixels.length {
+                        true -> {
+                            pixels[dest] = |renderer|::blend(ink, pixels[dest], tint.opacity);
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+            transition {
+                _ -> stamp(pixels, pool, source, left, top, span, tint, index + 1)
+            }
+        },
+        false -> {}
+    }
+}
