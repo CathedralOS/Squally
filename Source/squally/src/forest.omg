@@ -19,6 +19,7 @@ use src/Scenes/Platformer/Quests/EndianForest/BusinessHours/BusinessHours.omg as
 use src/Objects/Platformer/Interactables/Doors/Warp.omg as warps;
 use src/Resources/tmx.omg;
 use src/Resources/SeaZones.omg as zones;
+use src/Objects/Platformer/Transportation/VikingShip.omg as viking_ship;
 use src/Scenes/Developer/DeveloperProfile.omg as debug_profile;
 use src/Engine/Terrain/DeveloperTerrain.omg as developer_terrain;
 use src/Objects/Platformer/Interactables/Doors/LanternGate/EdgeLanternGate.omg as lantern;
@@ -457,6 +458,7 @@ public data Level {
     power: |power|::Prompts;
     mine_door: |mine_door|::State;
     drak: |drak|::Conversation;
+    viking: |viking_ship|::State;
     raka: |raka|::Conversation;
     elevators: |elevators|::Pair;
     burch: |burch|::Conversation;
@@ -1478,7 +1480,7 @@ public machine ground(
     terminates?
 {
     transition {
-        level.passage.zone == |zones|::DEVELOPER ->
+        |zones|::polygon_terrain(level.passage.zone) ->
             |developer_terrain|::floor(@level.developer_terrain, x, |collision|::feet(level.position.y, level.passage.navigation.portals.crouch_progress)),
         |zones|::castle_tunnels(level.passage.zone) ->
             |sea|::tunnel_surface(
@@ -1722,9 +1724,13 @@ public machine load_profile(
     level.air_swim = false;
     let target: Point = match saved_x == 0 {
         true -> level.spawn,
-        false -> Point {
+        false ->
+            Point {
                 x: |floats|::F32::from_u16(saved_x),
-                y: |sea|::saved_spawn_y(@level.passage, saved_x)
+                y: match level.passage.zone == |zones|::MINES_4_0 {
+                    true -> level.spawn.y,
+                    false -> |sea|::saved_spawn_y(@level.passage, saved_x)
+                }
             }
     };
     // The introduction is replayed from the approach, before the drop into the pit.
@@ -2077,6 +2083,7 @@ public machine tick(
             let speed: f32 = level.train.speed;
             sync(level, speed);
         },
+        level.viking.mounted && !level.fallen -> ride_ship(level, dt),
         (level.mine_cart.mounted || level.upper_cart.mounted) && !level.fallen -> ride(level, dt),
         mines_busy(level) -> {},
         level.osiris.awakening -> {
@@ -2254,7 +2261,7 @@ public machine pause_for_dialogue(
 public machine cinematic(
     level: @Level
 ) -> bool {
-    level.escape.page != 0 || level.osiris.awakening || level.cleopatra.page != 0 || (!level.gauntlet_won && level.colosseum.phase != |introduction|::WAITING)
+    level.viking.mounted || level.escape.page != 0 || level.osiris.awakening || level.cleopatra.page != 0 || (!level.gauntlet_won && level.colosseum.phase != |introduction|::WAITING)
 }
 
 // Keep ordinary platform physics during the escort. Squally walks off the
@@ -2479,7 +2486,7 @@ machine place_party(
         _ -> platform (level, target.x, 0)
     };
     let surface: f32 = match {
-        level.passage.zone == |zones|::DEVELOPER -> |developer_terrain|::floor(@level.developer_terrain, target.x, target.y),
+        |zones|::polygon_terrain(level.passage.zone) -> |developer_terrain|::floor(@level.developer_terrain, target.x, target.y),
         |zones|::castle_tunnels(level.passage.zone) && target.y > 0.0 -> |sea|::tunnel_surface(@level.passage, target.x, target.y, |sea|::depth(@level.passage)),
         |zones|::castle_tunnels(level.passage.zone) -> |sea|::ground_at(@level.passage, target.x),
         upper && deck > 0.0 -> deck,
@@ -2491,6 +2498,15 @@ machine place_party(
         false -> surface + 176.0
     };
 
+    match level.viking.resident > 0 {
+        true -> {
+            |viking_ship|::reset(@mutable level.viking);
+            |drak|::close(@mutable level.drak);
+            place_resident_at(level, level.viking.resident, level.viking.home, level.viking.y);
+            place_resident_at(level, level.viking.drak, level.viking.drak_x, level.viking.drak_y);
+        },
+        false -> {}
+    };
     |water|::reset(@mutable level.lake);
     match level.rising.bound {
         true -> {
@@ -2503,7 +2519,7 @@ machine place_party(
     // A TMX spawn can put the hover box inside the platform. Resolve that
     // overlap before the first movement step tests the floor below the feet.
     level.position.y = match {
-        level.passage.zone == |zones|::DEVELOPER && target.y < floor -> floor,
+        |zones|::polygon_terrain(level.passage.zone) && target.y < floor -> floor,
         upper || level.passage.zone == |sea|::ZONE_1_4 || |sea|::layered(@level.passage) -> floor,
         _ -> target.y
     };
@@ -2699,6 +2715,7 @@ public machine animate_residents(
             };
             let cinematic: bool = level.warning.actor == i + 1 && |prison|::hijacked(@level.warning);
             let flipped: bool = match {
+                level.viking.resident == i + 1 || (level.viking.mounted && level.viking.drak == i + 1) -> level.viking.left,
                 level.amelia.resident == i + 1 && level.amelia.turned -> level.amelia.left,
                 level.enter_crypts.perceptron == i + 1 || level.meet_grim.grim == i + 1 || level.meet_grim.mabel == i + 1 || level.mabel.perceptron == i + 1 || level.mabel.resident == i + 1 ->
                     level.residents[i].patrol.left,
@@ -2927,6 +2944,55 @@ public machine resume_cart(
         },
         false -> {}
     };
+}
+
+machine place_resident_at(
+    level: @mutable Level,
+    resident: u64,
+    x: f32,
+    y: f32
+) {
+    transition resident > 0 && resident <= level.resident_count && resident <= level.residents.length {
+        true -> {
+            let root: |nodes|::NodeHandle = level.residents[resident - 1].patrol.root;
+            match |nodes|::valid(@level.scene, root) && root.index < level.scene.nodes.length {
+                true -> {
+                    level.residents[resident - 1].patrol.x = x;
+                    level.scene.nodes[root.index].position.x = x * 0.5;
+                    level.scene.nodes[root.index].position.y = y * 0.5;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    }
+}
+
+machine ride_ship(
+    level: @mutable Level,
+    dt: f32
+)
+    terminates?
+{
+    |viking_ship|::move (@mutable level.viking, dt);
+    let x: f32 = level.viking.x;
+    let y: f32 = level.viking.y;
+    let deck: f32 = y + |viking_ship|::RIDER_Y;
+    let heading: f32 = match level.viking.left {
+        true -> -1.0,
+        false -> 1.0
+    };
+    place_resident_at(level, level.viking.resident, x, y);
+    place_resident_at(level, level.viking.drak, x + |viking_ship|::DRAK_X, deck);
+    level.position.x = x + |viking_ship|::SQUALLY_X;
+    level.position.y = deck + |collision|::center_height(0.0);
+    level.grounded = false;
+    level.velocity_y = 0.0;
+    level.jump = false;
+    level.punch = false;
+    sync(level, heading);
+    |platformer_map|::update(@mutable level.passage.navigation, level.position.x, level.position.y, 0.0, dt);
+    |platformer_map|::sync(@level.passage.navigation, @mutable level.scene);
 }
 
 machine ride(
@@ -3246,7 +3312,7 @@ machine move_player(
     let next: f32 = match {
         |zones|::castle_tunnels(level.passage.zone) ->
             |terrain_object|::side(@level.passage.tunnel, |collision|::movement(level.position.x, level.position.y, depth), guarded, 0),
-        level.passage.zone == |zones|::DEVELOPER ->
+        |zones|::polygon_terrain(level.passage.zone) ->
             |developer_terrain|::side(@level.developer_terrain, |collision|::movement(level.position.x, level.position.y, depth), guarded),
         level.terrain.count > 0 -> |terrain_object|::side(@level.terrain, |collision|::movement(level.position.x, level.position.y, depth), guarded, 0),
         level.passage.zone == |sea|::MINES_3_4 || level.passage.zone == |sea|::MINES_3_5 ->
@@ -3337,7 +3403,11 @@ machine move_player(
         true -> support,
         false -> |mine_cart|::floor(@level.upper_cart, x, feet, |mine_cart|::floor(@level.mine_cart, x, feet, support))
     };
-    let fixed_floor: f32 = |logs|::vertical(@level.corridor.logs, x, standing_y, cart_floor + standing_height, false, 0);
+    let deck_floor: f32 = match depth == 0.0 {
+        true -> |viking_ship|::floor(@level.viking, x, feet, cart_floor),
+        false -> cart_floor
+    };
+    let fixed_floor: f32 = |logs|::vertical(@level.corridor.logs, x, standing_y, deck_floor + standing_height, false, 0);
     let rail_floor: f32 = |rails|::vertical(@level.rails, x, standing_y, fixed_floor, false, depth);
     let standing_floor: f32 = |stair|::floor(@level.steps, x, standing_y, level.velocity_y, rail_floor);
     // Swimming disables the hover force. Down controls the swimming stroke instead.
@@ -3345,12 +3415,12 @@ machine move_player(
         true -> standing_floor,
         false -> standing_floor - (standing_height - |collision|::center_height(posture))
     };
-    let launch: bool = (level.jump || (level.passage.zone == |zones|::DEVELOPER && level.rise)) && level.grounded && !level.encounter.active;
+    let launch: bool = (level.jump || (|zones|::polygon_terrain(level.passage.zone) && level.rise)) && level.grounded && !level.encounter.active;
     let gust: f32 = |wind|::acceleration(@level.wind, x, level.position.y, 0);
     let vy: f32 = match {
         swimming -> stroke(level, dt),
         launch -> 720.0,
-        level.passage.zone == |zones|::DEVELOPER && |developer_terrain|::hovering(@level.developer_terrain, |collision|::movement(x, level.position.y, depth), level.passage.navigation.portals.crouch_progress, feet) ->
+        |zones|::polygon_terrain(level.passage.zone) && |developer_terrain|::hovering(@level.developer_terrain, |collision|::movement(x, level.position.y, depth), level.passage.navigation.portals.crouch_progress, feet) ->
             clamp(|collision|::lift(level.velocity_y, dt), 0.0, 720.0),
         |zones|::castle_tunnels(level.passage.zone) && |terrain_object|::hovering(@level.passage.tunnel, |collision|::movement(x, level.position.y, depth), level.passage.navigation.portals.crouch_progress, feet) ->
             clamp(|collision|::lift(level.velocity_y, dt), 0.0, 720.0),
@@ -3392,7 +3462,7 @@ machine move_player(
     let roof: f32 = match {
         |zones|::castle_tunnels(level.passage.zone) ->
             |terrain_object|::roof(@level.passage.tunnel, |collision|::movement(x, level.position.y, depth), stair_roof, 0),
-        level.passage.zone == |zones|::DEVELOPER ->
+        |zones|::polygon_terrain(level.passage.zone) ->
             |developer_terrain|::roof(@level.developer_terrain, |collision|::movement(x, level.position.y, depth), stair_roof),
         level.terrain.count > 0 -> |terrain_object|::roof(@level.terrain, |collision|::movement(x, level.position.y, depth), stair_roof, 0),
         _ -> stair_roof
@@ -4224,7 +4294,11 @@ public machine use_action(
     let depth: f32 = |sea|::depth(@level.passage);
     transition {
         |discovery|::hijacked(@level.discovery) || level.table.offering || |keeper|::busy(@level.shopkeeper) || cinematic(level) || level.passage.navigation.business.speaking || |curse|::busy(@level.curse) || cistern_dialogue(level) || level.horus.page != 0 || level.cure.page != 0 || level.raise_bridge.page != 0 || level.medusa.page != 0 || level.poseidon.page != 0 || level.rupert.page != 0 || level.hera.page != 0 || level.aphrodite.page != 0 || level.garin.speaking || level.bancroft.page.index > 0 || level.ship_wheel.open || level.sail.page != 0 || level.after_fight.speaking || level.return_to_queen_again.page != 0 || level.greeting.page != 0 || level.puzzle.page != 0 -> {},
-        level.train.moving -> {},
+        level.train.moving || level.drak.page.index > 0 -> {},
+        |viking_ship|::mount(@mutable level.viking, level.position.x, level.position.y, depth) -> {
+            pause_for_dialogue(level);
+            ride_ship(level, 0.0);
+        },
         near_zana(level) && |crypt_guard|::talk(@mutable level.crypt_guard) -> pause_for_dialogue(level),
         level.grounded && level.pocket.remaining <= 0.0 && near_tyracius(level) -> {
             pause_for_dialogue(level);
@@ -5141,7 +5215,7 @@ public machine overlay(
         stone == |mayan|::LEVER -> |hacking|::draw(pixels, arena, pool, level.mayan_art.lever_hint, 376, 36),
         stone < |mayan|::LEVER -> |hacking|::draw(pixels, arena, pool, level.mayan_art.register_hint, 376, 36),
         repair_help.index > 0 -> |hacking|::draw(pixels, arena, pool, repair_help, 88, 18),
-        level.train.moving -> {},
+        level.train.moving || level.viking.mounted -> {},
         |harvest|::busy(@level.harvest) -> |hacking|::draw(pixels, arena, pool, |harvest|::panel(@level.harvest), 88, 360),
         |meet_grim|::busy(@level.meet_grim) ->
             |hacking|::draw(
@@ -5193,6 +5267,8 @@ public machine overlay(
             |hacking|::draw(pixels, arena, pool, level.bancroft.hint, 376, 36),
         |train|::near(@level.train, level.position.x, level.position.y, |sea|::depth(@level.passage)) ->
             |hacking|::draw(pixels, arena, pool, level.train.hint, 376, 36),
+        level.drak.page.index == 0 && |viking_ship|::near(@level.viking, level.position.x, level.position.y, |sea|::depth(@level.passage)) ->
+            |hacking|::draw(pixels, arena, pool, level.viking.hint, 376, 36),
         level.mine_cart.mounted -> |hacking|::draw(pixels, arena, pool, |mine_cart|::hint(@level.mine_cart), 376, 36),
         level.upper_cart.mounted -> |hacking|::draw(pixels, arena, pool, |mine_cart|::hint(@level.upper_cart), 376, 36),
         !level.passage.rear && |mine_cart|::near(@level.upper_cart, level.position.x, level.position.y) ->
@@ -5651,6 +5727,7 @@ public machine companion(
                     false -> gallery(level, x, 0)
                 };
                 let y: f32 = match {
+                    level.viking.mounted -> level.viking.y + |viking_ship|::RIDER_Y,
                     level.upper_cart.mounted -> level.upper_cart.y + |mine_cart|::RIDER_OFFSET,
                     level.mine_cart.mounted -> level.mine_cart.y + |mine_cart|::RIDER_OFFSET,
                     (level.on_summit || level.on_gallery) && ledge > 0.0 -> ledge,
