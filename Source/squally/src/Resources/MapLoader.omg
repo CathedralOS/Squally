@@ -1,5 +1,12 @@
 use {squally_engine}/src/rendering/SpriteCache.omg as sprite_cache;
 use src/Objects/Platformer/PlatformerDecorObject.omg as decor;
+use src/Objects/Platformer/Liquids/Lava.omg as lava;
+use src/Objects/Platformer/Decor/LavaFall.omg as lava_fall;
+use src/Objects/Platformer/Decor/LavaGeyser.omg as lava_geyser;
+use src/Scenes/Developer/DeveloperProfile.omg as developer_profile;
+use src/Objects/Platformer/Decor/LavaFX.omg as lava_fx;
+use src/Engine/Physics/Liquid/LiquidNode.omg as liquid_node;
+use src/Resources/SeaRoute.omg as sea;
 use src/Menus/Dialogue/PlatformerDialogueBox.omg as dialogue_box;
 use src/Scenes/Platformer/Level/Combat/TimelinePanels.omg as timeline_panels;
 use src/Objects/Platformer/Transportation/Train.omg as train;
@@ -83,6 +90,10 @@ const DESERT_PANEL: u64 = 2;
 
 public data Workspace {
     developer: DeveloperSprites;
+    // Only one map is active. Keep the spring arrays out of the per-zone cache.
+    lava_waves: |liquid_node|::Waves;
+    bubbles: |lava_fx|::State;
+    submerged: [bool; |lava|::CAPACITY];
     mage_frames: |mage_portal|::Animation;
     canvas: |drawing|::Canvas;
     motion: |motion|::Scratch;
@@ -744,6 +755,85 @@ machine emit_developer(
     layers(w, level, arena, pool, 0, length)
 }
 
+machine load_lava(
+    w: @mutable Workspace,
+    level: @mutable |forest|::Level,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32],
+    item: |tmx|::Object
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let index: u64 = level.lava.count;
+    transition {
+        index == 0 && !|lava_fx|::load(@mutable w.bubbles, @mutable w.canvas, arena, pool) -> false,
+        !|lava|::add(@mutable level.lava, @w.scene, item) -> false,
+        index < level.lava.pools.length && index < w.submerged.length -> {
+            match index == 0 {
+                true -> {
+                    |liquid_node|::reset(@mutable w.lava_waves);
+                    |lava_fx|::reset(@mutable w.bubbles, level.seed);
+                },
+                false -> {}
+            };
+            w.submerged[index] = false;
+            mutable marker: |nodes|::Node;
+            let handle: |nodes|::NodeHandle = |nodes|::insert(@mutable level.scene, marker);
+            level.lava.pools[index].layer = handle;
+            let region: |lava|::Pool = level.lava.pools[index];
+            transition {
+                _ -> handle.index > 0 && |lava_fx|::bind(@mutable w.bubbles, @mutable level.scene, region.left, region.top, region.width, region.depth)
+            }
+        },
+        _ -> false
+    }
+}
+
+public machine tick_lava(
+    w: @mutable Workspace,
+    level: @mutable |forest|::Level,
+    dt: f32
+)
+    terminates?
+{
+    transition level.lava.count > 0 && dt > 0.0 {
+        true -> {
+            |lava_fx|::tick(@mutable w.bubbles, @mutable level.scene, dt);
+            |liquid_node|::tick(@mutable w.lava_waves, @level.lava, dt);
+            transition {
+                _ -> contacts(w, level, 0)
+            }
+        },
+        false -> {}
+    }
+
+    machine contacts(
+        w: @mutable Workspace,
+        level: @|forest|::Level,
+        index: u64
+    )
+        terminates?
+    {
+        transition index < level.lava.count && index < level.lava.pools.length && index < w.submerged.length {
+            true -> {
+                let touching: bool = |lava|::touching(level.lava.pools[index], level.position.x, level.position.y, |sea|::depth(@level.passage));
+                match touching != w.submerged[index] {
+                    true -> {
+                        |liquid_node|::splash(@mutable w.lava_waves, index, level.position.x, !touching);
+                        w.submerged[index] = touching;
+                    },
+                    false -> {}
+                };
+                transition {
+                    _ -> contacts(w, level, index + 1)
+                }
+            },
+            false -> {}
+        }
+    }
+}
+
 machine developer_depth(
     map: @|tmx|::Map,
     item: |tmx|::Object
@@ -771,7 +861,26 @@ machine developer_layers(
             item.z = developer_depth(@w.scene, item) - origin;
             w.stream.used = 0;
             let ok: bool = match {
+                |developer_profile|::despawned(@w.scene, item) -> true,
+                |tmx|::typed(@w.scene, item, "object") && |tmx|::named(@w.scene, item, "lava-fall") ->
+                    (level.lava_falls.count > 0 || |lava_fall|::load(@mutable level.lava_falls, @mutable w.canvas, arena, pool)) && |lava_fall|::bind(
+                        @mutable level.lava_falls,
+                        @mutable level.scene,
+                        arena,
+                        @w.scene,
+                        item,
+                        level.seed
+                    ),
+                |tmx|::typed(@w.scene, item, "object") && |tmx|::named(@w.scene, item, "lava-geyser") ->
+                    (level.lava_geysers.count > 0 || |lava_geyser|::load(@mutable level.lava_geysers, @mutable w.canvas, arena, pool)) && |lava_geyser|::bind(
+                        @mutable level.lava_geysers,
+                        @mutable level.scene,
+                        @w.scene,
+                        item,
+                        level.seed
+                    ),
                 |tmx|::typed(@w.scene, item, "entity") && |tmx|::named(@w.scene, item, "squally") -> developer_player(w, level, arena, pool, item),
+                |tmx|::typed(@w.scene, item, "object") && |tmx|::named(@w.scene, item, "lava") -> load_lava(w, level, arena, pool, item),
                 |tmx|::typed(@w.scene, item, "decor") ->
                     |objects|::decor(@w.scene, @mutable w.stream, item, |tmx|::center(item), |tmx|::anchor(@w.scene, item)) && emit_developer(
                         w,

@@ -48,6 +48,10 @@ use src/Scenes/Platformer/Quests/EndianForest/SaveTown/GorgonRebound.omg as rebo
 use src/Objects/Platformer/ItemPools/DropPools/EndianForest/DropPoolEFGorgon.omg as gorgon_pool;
 use src/Objects/Platformer/ItemPools/DropPools/EndianForest/DropPoolEFGrogg.omg as boss_pool;
 use src/Objects/Platformer/Liquids/Water.omg as water;
+use src/Objects/Platformer/Liquids/Lava.omg as lava;
+use src/Objects/Platformer/Decor/LavaFall.omg as lava_fall;
+use src/Objects/Platformer/Decor/LavaGeyser.omg as lava_geyser;
+use src/Engine/Physics/Liquid/LiquidNode.omg as liquid_node;
 use src/Objects/Platformer/Interactables/HexusShrine/HexusShrine.omg as shrine;
 use src/Resources/MinesRoute.omg as mines;
 use src/Scenes/Platformer/Quests/DataMines/RestorePower/RestorePower.omg as power;
@@ -534,6 +538,9 @@ public data Level {
     electricity: |electricity|::Field;
     vases: |vase|::Arena;
     lake: |water|::Lake;
+    lava: |lava|::Lava;
+    lava_falls: |lava_fall|::State;
+    lava_geysers: |lava_geyser|::State;
     waterline: f32;
     bank: f32;
     bank_end: f32;
@@ -3389,6 +3396,14 @@ machine move_player(
     };
     level.grounded = landed;
     |wind|::advance(@mutable level.wind, dt);
+    match level.lava_falls.count > 0 {
+        true -> |lava_fall|::tick(@mutable level.lava_falls, @mutable level.scene, dt),
+        false -> {}
+    };
+    match level.lava_geysers.count > 0 {
+        true -> |lava_geyser|::tick(@mutable level.lava_geysers, @mutable level.scene, dt),
+        false -> {}
+    };
     |water|::tick(@mutable level.lake, dt, x, wet, level.position.y <= level.waterline + 112.0);
     level.jump = false;
     briefing(level);
@@ -3435,13 +3450,23 @@ machine move_player(
             level.position.y,
             level.passage.rear,
             dt
-        ) || |electricity|::touching(@level.electricity, x, level.position.y) || |ruins|::touches_damage(@level.passage.ruins, x, level.position.y)
-            || |hug|::tick(@mutable level.heaven_hug, @mutable level.scene, x, level.position.y, depth, dt) || |rails|::touches_damage(
-            @level.rails,
+        ) || (dt > 0.0 && ((level.lava.count > 0 && |lava|::kills(@level.lava, x, level.position.y, depth)) || (level.lava_falls.count > 0 && |lava_fall|::touching(
+            @level.lava_falls,
             x,
             level.position.y,
             depth
-        ) {
+        )) || (level.lava_geysers.count > 0 && |lava_geyser|::touching(@level.lava_geysers, x, level.position.y, depth)))) || |electricity|::touching(
+            @level.electricity,
+            x,
+            level.position.y
+        ) || |ruins|::touches_damage(@level.passage.ruins, x, level.position.y) || |hug|::tick(
+            @mutable level.heaven_hug,
+            @mutable level.scene,
+            x,
+            level.position.y,
+            depth,
+            dt
+        ) || |rails|::touches_damage(@level.rails, x, level.position.y, depth) {
         true -> {
             level.life.health = 0;
             level.fallen = true;
@@ -4994,13 +5019,17 @@ public machine render(
     level: @Level,
     pixels: @mutable [u32],
     arena: @|sprites|::SpriteArena,
-    pool: @[u32]
+    pool: @[u32],
+    waves: @|liquid_node|::Waves
 )
     terminates?
 {
     let size: |renderer|::Size = |renderer|::Size { width: 960, height: 540 };
     let lens: |camera|::Camera = world_camera(level);
-    draw_scene(level, pixels, arena, pool, size, lens);
+    match level.lava.count > 0 {
+        true -> draw_lava(level, pixels, arena, pool, size, lens, waves, |camera|::resolve(@level.scene, lens, size.width, size.height), 0, 0),
+        false -> draw_scene(level, pixels, arena, pool, size, lens)
+    };
     draw_wind(level, pixels);
     |curse|::flash(@level.curse, pixels);
     let wall_eye: u64 = level.eye.index;
@@ -5636,6 +5665,41 @@ machine draw_wind(
             |wind|::draw(@level.wind, pixels, level.scene.nodes[eye].position.x, level.scene.nodes[eye].position.y, 0);
         },
         false -> {}
+    }
+}
+
+// Keep procedural surfaces in TMX order, between their surrounding sprites.
+// The draw order may change when actors move, so resolve each marker by handle.
+machine draw_lava(
+    level: @Level,
+    pixels: @mutable [u32],
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32],
+    size: |renderer|::Size,
+    lens: |camera|::Camera,
+    waves: @|liquid_node|::Waves,
+    view: |camera|::View,
+    index: u64,
+    start: u64
+)
+    terminates?
+{
+    transition index < level.lava.count && index < level.lava.pools.length {
+        true -> {
+            let region: |lava|::Pool = level.lava.pools[index];
+            let split: u64 = |water|::layer(@level.scene, region.layer.index, start);
+            |renderer|::render_range(pixels, size, @level.scene, arena, pool, lens, start, split);
+            transition split < level.scene.count && split < level.scene.draw_order.length {
+                true -> {
+                    |liquid_node|::draw(region, waves, index, view, pixels);
+                    transition {
+                        _ -> draw_lava(level, pixels, arena, pool, size, lens, waves, view, index + 1, split + 1)
+                    }
+                },
+                false -> {}
+            }
+        },
+        false -> |renderer|::render_range(pixels, size, @level.scene, arena, pool, lens, start, level.scene.count)
     }
 }
 

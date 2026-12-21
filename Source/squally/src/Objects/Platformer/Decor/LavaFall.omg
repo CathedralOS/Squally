@@ -1,0 +1,232 @@
+use src/Scenes/Platformer/Components/Entities/Squally/Collision/SquallyCollisionBehavior.omg as squally_collision;
+use src/Objects/Platformer/Decor/LavaAnimation.omg as animation;
+use src/Resources/drawing.omg;
+use src/Resources/tmx.omg;
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {squally_engine}/src/rendering/sprites.omg;
+use {omega}/language/core/authority/filesystem_authority.omg as fs;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/numeric/numeric_policy.omg as numeric;
+
+const HITBOX_WIDTH: f32 = 280.0;
+const BASE_OFFSET: f32 = 30.0;
+const BASE_DELAY: f32 = 0.10;
+const FALL_FRAMES: u64 = 10;
+
+public data Fall {
+    x: f32;
+    y: f32;
+    depth: f32;
+    height: f32;
+    speed: f32;
+    age: f32;
+    base: |nodes|::NodeHandle;
+    column: |animation|::Column;
+    last: |nodes|::NodeHandle;
+    cropped: [|sprites|::SpriteHandle; FALL_FRAMES];
+}
+
+public data State {
+    bases: [|sprites|::SpriteHandle; 8];
+    falls: [|sprites|::SpriteHandle; FALL_FRAMES];
+    instances: [Fall; 8];
+    count: u64;
+}
+
+public machine load(
+    state: @mutable State,
+    canvas: @mutable |drawing|::Canvas,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32]
+) -> bool
+    reaches |drawing|::Native + |fs|::FilesystemContentRead
+    terminates?
+{
+    state.count = 0;
+    transition {
+        _ ->
+            |animation|::load(canvas, arena, pool, @mutable state.bases[..], "Objects/Decor/LavaFall/Base_0000.png") && |animation|::load(
+                canvas,
+                arena,
+                pool,
+                @mutable state.falls[..],
+                "Objects/Decor/LavaFall/Fall_0000.png"
+            )
+    }
+}
+
+// SmartAnimationSequenceNode starts this repeat at the top of the texture.
+// The bottom tile is a prefix of each flat sprite, sharing its original pixels.
+machine crop(
+    arena: @mutable |sprites|::SpriteArena,
+    frames: @[|sprites|::SpriteHandle],
+    views: @mutable [|sprites|::SpriteHandle],
+    height: u16,
+    index: u64
+) -> bool
+    terminates?
+{
+    transition {
+        index == frames.length -> true,
+        index < frames.length && index < views.length && arena.count < arena.sprites.length - 1 -> {
+            let source: u64 = frames[index].index;
+            transition source > 0 && source <= arena.count && source < arena.sprites.length && arena.sprites[source].columns == 0 && height <= arena.sprites[source].height {
+                true -> {
+                    let dest: u64 = arena.count + 1;
+                    arena.sprites[dest] = arena.sprites[source];
+                    arena.sprites[dest].height = height;
+                    arena.count = dest;
+                    views[index] = |sprites|::SpriteHandle { index: dest };
+                    transition {
+                        _ -> crop(arena, frames, views, height, index + 1)
+                    }
+                },
+                false -> false
+            }
+        },
+        _ -> false
+    }
+}
+
+machine place_fall(
+    fall: @mutable Fall,
+    scene: @mutable |nodes|::NodeArena,
+    arena: @mutable |sprites|::SpriteArena,
+    frames: @[|sprites|::SpriteHandle; FALL_FRAMES]
+) -> bool
+    terminates?
+{
+    let source: u64 = frames[0].index;
+    let top: f32 = fall.y + fall.height * 0.5;
+    transition source > 0 && source <= arena.count && source < arena.sprites.length && arena.sprites[source].height > 0 {
+        true -> {
+            let tile: f32 = |floats|::F32::from_u16(arena.sprites[source].height) * 2.0;
+            let whole: u16 in |numeric|::Saturating = |floats|::U16::from_f32(fall.height / tile);
+            let repeated: f32 = tile * |floats|::F32::from_u16(whole as - |numeric|::Saturating);
+            let bottom: f32 = top - repeated;
+            let rows: u16 in |numeric|::Saturating = |floats|::U16::from_f32((fall.height - repeated) * 0.5 + 0.5);
+            let partial: u16 = rows as - |numeric|::Saturating;
+            fall.last = |nodes|::none();
+            transition {
+                !|animation|::repeat_y(@mutable fall.column, scene, frames[0], fall.x, bottom, repeated, fall.depth, tile) -> false,
+                partial == 0 -> true,
+                crop(arena, @frames[..], @mutable fall.cropped[..], partial, 0) -> {
+                    let center: f32 = bottom - |floats|::F32::from_u16(partial);
+                    fall.last = |animation|::place(scene, fall.cropped[0], fall.x, center, fall.depth);
+                    transition {
+                        _ -> fall.last.index > 0
+                    }
+                },
+                _ -> false
+            }
+        },
+        false -> false
+    }
+}
+
+public machine bind(
+    state: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    arena: @mutable |sprites|::SpriteArena,
+    map: @|tmx|::Map,
+    item: |tmx|::Object,
+    seed: u64
+) -> bool
+    terminates?
+{
+    let index: u64 = state.count;
+    transition index < state.instances.length && item.height > 0.0 {
+        true -> {
+            mutable fall: Fall;
+            fall.x = |floats|::F32::from_f64(|tmx|::center(item));
+            fall.y = |floats|::F32::from_f64(|tmx|::anchor(map, item));
+            fall.height = |floats|::F32::from_f64(item.height);
+            fall.depth = |floats|::F32::from_f64(item.z);
+            fall.speed = |animation|::speed(seed, index);
+            fall.base = |animation|::place(scene, state.bases[0], fall.x, fall.y - fall.height * 0.5 - BASE_OFFSET, fall.depth);
+            transition fall.base.index > 0 && place_fall(@mutable fall, scene, arena, @state.falls) {
+                true -> {
+                    state.instances[index] = fall;
+                    state.count = index + 1;
+                    transition {
+                        _ -> true
+                    }
+                },
+                false -> false
+            }
+        },
+        false -> false
+    }
+}
+
+public machine tick(
+    state: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    dt: f32
+)
+    terminates?
+{
+    advance(state, scene, dt, 0)
+}
+
+machine advance(
+    state: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    dt: f32,
+    index: u64
+)
+    terminates?
+{
+    transition dt > 0.0 && index < state.count && index < state.instances.length {
+        true -> {
+            state.instances[index].age = state.instances[index].age + dt;
+            let fall: @Fall = @state.instances[index];
+            let base: u64 = |animation|::frame(fall.age, fall.speed + BASE_DELAY, state.bases.length);
+            let frame: u64 = |animation|::frame(fall.age, fall.speed, state.falls.length);
+            match base < state.bases.length && frame < state.falls.length && frame < fall.cropped.length {
+                true -> {
+                    |animation|::show(scene, fall.base, state.bases[base]);
+                    |animation|::show_column(@fall.column, scene, state.falls[frame]);
+                    |animation|::show(scene, fall.last, fall.cropped[frame]);
+                },
+                false -> {}
+            };
+            transition {
+                _ -> advance(state, scene, dt, index + 1)
+            }
+        },
+        false -> {}
+    }
+}
+
+public machine touching(
+    state: @State,
+    x: f32,
+    y: f32,
+    depth: f32
+) -> bool
+    terminates?
+{
+    touches_any(state, x, y, depth, 0)
+}
+
+machine touches_any(
+    state: @State,
+    x: f32,
+    y: f32,
+    depth: f32,
+    index: u64
+) -> bool
+    terminates?
+{
+    transition index < state.count && index < state.instances.length {
+        true -> {
+            let fall: @Fall = @state.instances[index];
+            transition {
+                |squally_collision|::touches_box(fall.x, fall.y, HITBOX_WIDTH, fall.height, fall.depth, x, y, depth) -> true,
+                _ -> touches_any(state, x, y, depth, index + 1)
+            }
+        },
+        false -> false
+    }
+}

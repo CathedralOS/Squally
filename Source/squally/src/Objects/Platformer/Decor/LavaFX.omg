@@ -1,0 +1,225 @@
+use src/Objects/Platformer/Decor/LavaAnimation.omg as animation;
+use src/Resources/drawing.omg;
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {squally_engine}/src/rendering/sprites.omg;
+use {omega}/language/core/authority/filesystem_authority.omg as fs;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/numeric/numeric_policy.omg as numeric;
+
+const BUBBLE_SPACING: f32 = 1024.0;
+const BUCKET_INSET: f32 = 64.0;
+
+// Lava.cpp divides each pool into equal horizontal buckets. The largest
+// Firewall Fissure maps use 415 buckets across 38 pools.
+const MAX_EMITTERS: u64 = 512;
+
+public data Emitter [copy] {
+    node: |nodes|::NodeHandle;
+    left: f32;
+    width: f32;
+    delay: f32;
+    age: f32;
+    frame_time: f32;
+    whisp: bool;
+}
+
+public data State {
+    bubbles: [|sprites|::SpriteHandle; 9];
+    whisps: [|sprites|::SpriteHandle; 22];
+    emitters: [Emitter; MAX_EMITTERS];
+    count: u64;
+    seed: u64;
+}
+
+public machine load(
+    state: @mutable State,
+    canvas: @mutable |drawing|::Canvas,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32]
+) -> bool
+    reaches |drawing|::Native + |fs|::FilesystemContentRead
+    terminates?
+{
+    |animation|::load(canvas, arena, pool, @mutable state.bubbles[..], "Objects/Decor/LavaBubble/Bubble_0000.png") && |animation|::load(
+        canvas,
+        arena,
+        pool,
+        @mutable state.whisps[..],
+        "Objects/Decor/LavaWhisp/Whisp_0000.png"
+    )
+}
+
+public machine reset(
+    state: @mutable State,
+    seed: u64
+) {
+    state.count = 0;
+    state.seed = seed;
+}
+
+machine random(
+    state: @mutable State,
+    low: f32,
+    high: f32
+) -> f32 {
+    state.seed = ((state.seed % 4294967296) * 134775813 + 1) % 4294967296;
+    let sample: f32 = |floats|::F32::from_u64(state.seed / 256) / 16777216.0;
+    transition {
+        _ -> low + sample * (high - low)
+    }
+}
+
+machine truncate(
+    value: f32
+) -> u64 {
+    let raw: u16 in |numeric|::Saturating = |floats|::U16::from_f32(value);
+    let whole: u16 = raw as - |numeric|::Saturating;
+    whole as u64
+}
+
+// Positions arrive in the original map's world coordinates, with Y up.
+public machine bind(
+    state: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    left: f32,
+    top: f32,
+    width: f32,
+    depth: f32
+) -> bool
+    terminates?
+{
+    let count: u64 = truncate(width / BUBBLE_SPACING);
+    transition {
+        count == 0 -> true,
+        state.count <= state.emitters.length && count <= state.emitters.length - state.count && scene.count < scene.nodes.length && count < scene.nodes.length - scene.count ->
+            buckets(state, scene, left, top, width / |floats|::F32::from_u64(count), depth, count),
+        _ -> false
+    }
+}
+
+machine buckets(
+    state: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    left: f32,
+    top: f32,
+    width: f32,
+    depth: f32,
+    remaining: u64
+) -> bool
+    terminates?
+{
+    let index: u64 = state.count;
+    transition {
+        remaining == 0 -> true,
+        remaining > 0 && index < state.emitters.length -> {
+            mutable node: |nodes|::Node;
+            node.position.y = top * 0.5;
+            node.position.z = depth * 0.5;
+            mutable emitter: Emitter;
+            emitter.node = |nodes|::insert(scene, node);
+            emitter.left = left;
+            emitter.width = width;
+            emitter.delay = random(state, 0.0, 8.0);
+            state.emitters[index] = emitter;
+            state.count = index + 1;
+            transition {
+                emitter.node.index > 0 -> buckets(state, scene, left + width, top, width, depth, remaining - 1),
+                _ -> false
+            }
+        },
+        _ -> false
+    }
+}
+
+machine run_bubble(
+    state: @mutable State,
+    emitter: @mutable Emitter,
+    node: @mutable |nodes|::Node
+) {
+    // Each bucket is at least 1024 world pixels wide.
+    let offset: f32 = random(state, BUCKET_INSET, emitter.width);
+    node.position.x = (emitter.left + offset) * 0.5;
+    node.sprite_scale = random(state, 0.25, 1.0);
+    emitter.whisp = random(state, 0.0, 1.0) >= 0.65;
+    emitter.frame_time = match emitter.whisp {
+        true -> random(state, 0.025, 0.075),
+        false -> random(state, 0.045, 0.11)
+    };
+    emitter.age = -emitter.delay;
+    emitter.delay = random(state, 8.0, 16.0) - emitter.age;
+}
+
+machine animate(
+    state: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    index: u64,
+    dt: f32
+)
+    requires index < MAX_EMITTERS
+{
+    mutable emitter: Emitter = state.emitters[index];
+    let id: u64 = emitter.node.index;
+    transition id < scene.nodes.length && |nodes|::valid(scene, emitter.node) {
+        true -> {
+            emitter.delay = emitter.delay - dt;
+            match {
+                emitter.delay <= 0.0 -> run_bubble(state, @mutable emitter, @mutable scene.nodes[id]),
+                emitter.frame_time > 0.0 -> {
+                    emitter.age = emitter.age + dt;
+                },
+                _ -> {}
+            };
+            match emitter.frame_time > 0.0 {
+                true -> {
+                    let frame: u64 = truncate(emitter.age / emitter.frame_time);
+                    scene.nodes[id].opacity = 255;
+                    match {
+                        emitter.whisp && frame < state.whisps.length -> {
+                            scene.nodes[id].sprite = state.whisps[frame];
+                        },
+                        !emitter.whisp && frame < state.bubbles.length -> {
+                            scene.nodes[id].sprite = state.bubbles[frame];
+                        },
+                        _ -> {
+                            // SmartAnimationSequenceNode appends a blank frame.
+                            scene.nodes[id].opacity = 0;
+                            emitter.frame_time = 0.0;
+                        }
+                    };
+                },
+                false -> {}
+            };
+            state.emitters[index] = emitter;
+        },
+        false -> {}
+    }
+}
+
+public machine tick(
+    state: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    dt: f32
+)
+    terminates?
+{
+    advance(state, scene, dt, 0)
+}
+
+machine advance(
+    state: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    dt: f32,
+    index: u64
+)
+    terminates?
+{
+    transition dt > 0.0 && index < state.count && index < MAX_EMITTERS {
+        true -> {
+            animate(state, scene, index, dt);
+            transition {
+                _ -> advance(state, scene, dt, index + 1)
+            }
+        },
+        false -> {}
+    }
+}
