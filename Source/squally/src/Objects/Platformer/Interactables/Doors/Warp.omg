@@ -37,6 +37,7 @@ public data Endpoint [copy] {
     relayer: bool;
     no_warp_camera: bool;
     gated: bool;
+    cooldown: f32;
 }
 
 public data Arena {
@@ -167,13 +168,25 @@ public machine near(
 ) -> Handle
     terminates?
 {
-    nearby(arena, x, y, 0)
+    near_layer(arena, x, y, 0.0)
+}
+
+public machine near_layer(
+    arena: @Arena,
+    x: f32,
+    y: f32,
+    z: f32
+) -> Handle
+    terminates?
+{
+    nearby(arena, x, y, z, 0)
 }
 
 machine nearby(
     arena: @Arena,
     x: f32,
     y: f32,
+    z: f32,
     index: u64
 ) -> Handle
     terminates?
@@ -187,11 +200,93 @@ machine nearby(
             box.width = arena.endpoints[index].width;
             box.height = arena.endpoints[index].height;
             transition {
-                |portal|::overlaps(@box, x, y, 0.0) -> at(arena, index),
-                _ -> nearby(arena, x, y, index + 1)
+                arena.endpoints[index].cooldown <= 0.0 && |portal|::overlaps(@box, x, y, z) -> at(arena, index),
+                _ -> nearby(arena, x, y, z, index + 1)
             }
         },
         false -> missing()
+    }
+}
+
+// The caller handles the interaction lock. Warp::loadMap broadcasts to every
+// matching listener, with the last one determining Squally's final position.
+public machine travel(
+    arena: @mutable Arena,
+    source: Handle
+) -> Handle
+    terminates?
+{
+    transition valid(arena, source) && source.index < arena.endpoints.length && arena.endpoints[source.index].cooldown <= 0.0 {
+        true -> {
+            arena.endpoints[source.index].cooldown = COOLDOWN;
+            transition {
+                _ -> broadcast(arena, source, 0, missing())
+            }
+        },
+        false -> missing()
+    }
+}
+
+machine broadcast(
+    arena: @mutable Arena,
+    source: Handle,
+    index: u64,
+    arrival: Handle
+) -> Handle
+    terminates?
+{
+    transition {
+        index >= arena.count || index >= arena.endpoints.length -> arrival,
+        index < arena.endpoints.length && source_key(arena, at(arena, index)) == target_key(arena, source) -> {
+            let listener: Handle = at(arena, index);
+            arena.endpoints[index].cooldown = COOLDOWN;
+            transition {
+                _ -> broadcast(arena, source, index + 1, listener)
+            }
+        },
+        _ -> broadcast(arena, source, index + 1, arrival)
+    }
+}
+
+public machine tick(
+    arena: @mutable Arena,
+    dt: f32
+)
+    terminates?
+{
+    transition {
+        dt > 0.0 -> advance(arena, dt, 0),
+        _ -> {}
+    }
+}
+
+public machine reset(
+    arena: @mutable Arena
+)
+    terminates?
+{
+    advance(arena, COOLDOWN, 0);
+}
+
+machine advance(
+    arena: @mutable Arena,
+    dt: f32,
+    index: u64
+)
+    terminates?
+{
+    transition index < arena.count && index < arena.endpoints.length {
+        true -> {
+            let remaining: f32 = arena.endpoints[index].cooldown;
+            arena.endpoints[index].cooldown = match remaining > dt {
+                true -> remaining - dt,
+                false -> 0.0
+            };
+            transition {
+                _ -> advance(arena, dt, index + 1)
+            }
+        },
+        false -> {}
     }
 }
 
@@ -243,7 +338,8 @@ machine read_key(
 machine append(
     arena: @mutable Arena,
     map: @|tmx|::Map,
-    object: |tmx|::Object
+    object: |tmx|::Object,
+    layered: bool
 ) -> bool
     terminates?
 {
@@ -261,7 +357,10 @@ machine append(
             endpoint.group = object.group;
             endpoint.x = |floats|::F32::from_f64(|tmx|::center(object));
             endpoint.y = |floats|::F32::from_f64(|tmx|::anchor(map, object));
-            endpoint.z = 0.0;
+            endpoint.z = match layered {
+                true -> |floats|::F32::from_f64(object.z),
+                false -> 0.0
+            };
             endpoint.width = |floats|::F32::from_f64(object.width);
             endpoint.height = |floats|::F32::from_f64(object.height);
             endpoint.relayer = |tmx|::has(map, object, "relayer", "true") || |tmx|::has(map, object, "relayer", "1");
@@ -359,6 +458,7 @@ machine collect(
     arena: @mutable Arena,
     map: @|tmx|::Map,
     outline: @|contours|::Shape,
+    layered: bool,
     index: u64
 ) -> bool
     terminates?
@@ -366,15 +466,36 @@ machine collect(
     transition {
         index > map.count -> true,
         index >= map.objects.length -> false,
-        index < map.objects.length && |tmx|::typed(map, map.objects[index], "object") && |tmx|::named(map, map.objects[index], "warp") && owns (map, map.objects[index], outline) && !append(arena, map, map.objects[index]) ->
+        index < map.objects.length && |tmx|::typed(map, map.objects[index], "object") && |tmx|::named(map, map.objects[index], "warp") && (layered || owns (map, map.objects[index], outline)) && !append(arena, map, map.objects[index], layered) ->
             false,
-        _ -> collect(arena, map, outline, index + 1)
+        _ -> collect(arena, map, outline, layered, index + 1)
     }
 }
 
 public machine load(
     arena: @mutable Arena,
     map: @|tmx|::Map
+) -> bool
+    terminates?
+{
+    load_map(arena, map, false)
+}
+
+// A single scene owns both ends of the warp. Keep their TMX layer depths
+// instead of selecting and rebasing one street for a split campaign map.
+public machine load_layers(
+    arena: @mutable Arena,
+    map: @|tmx|::Map
+) -> bool
+    terminates?
+{
+    load_map(arena, map, true)
+}
+
+machine load_map(
+    arena: @mutable Arena,
+    map: @|tmx|::Map,
+    layered: bool
 ) -> bool
     terminates?
 {
@@ -385,8 +506,8 @@ public machine load(
         _ -> {
             arena.generation = arena.generation + 1;
             transition {
-                (map.zone == |zones|::FRONT_STREET || map.zone == |zones|::EAST_STREET) && !street_outline(map, @mutable outline, 1) -> false,
-                collect(arena, map, @outline, 1) -> true,
+                !layered && (map.zone == |zones|::FRONT_STREET || map.zone == |zones|::EAST_STREET) && !street_outline(map, @mutable outline, 1) -> false,
+                collect(arena, map, @outline, layered, 1) -> true,
                 _ -> {
                     arena.count = 0;
                     transition {

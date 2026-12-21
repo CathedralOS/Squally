@@ -22,6 +22,7 @@ const CAPSULE_RADIUS: f32 = 8.0;
 data Point [copy] {
     x: f32;
     y: f32;
+    z: f32;
 }
 
 public data Terrain {
@@ -46,13 +47,25 @@ public machine floor(
 ) -> f32
     terminates?
 {
-    below(terrain, x, feet + 32.0, 0, 0.0)
+    floor_at(terrain, x, feet, 0.0)
+}
+
+public machine floor_at(
+    terrain: @Terrain,
+    x: f32,
+    feet: f32,
+    depth: f32
+) -> f32
+    terminates?
+{
+    below(terrain, x, feet + 32.0, depth, 0, 0.0)
 }
 
 machine below(
     terrain: @Terrain,
     x: f32,
     limit: f32,
+    depth: f32,
     index: u64,
     highest: f32
 ) -> f32
@@ -60,7 +73,7 @@ machine below(
 {
     transition {
         index >= terrain.used || index >= CAPACITY - 1 -> highest,
-        index < CAPACITY - 1 && terrain.faces[index] == FLOOR -> {
+        index < CAPACITY - 1 && terrain.faces[index] == FLOOR && terrain.points[index].z == depth -> {
             let start: Point = terrain.points[index];
             let end: Point = terrain.points[index + 1];
             let height: f32 = match x >= start.x && x <= end.x && start.x < end.x {
@@ -68,11 +81,11 @@ machine below(
                 false -> highest
             };
             transition {
-                height <= limit && height > highest -> below(terrain, x, limit, index + 1, height),
-                _ -> below(terrain, x, limit, index + 1, highest)
+                height <= limit && height > highest -> below(terrain, x, limit, depth, index + 1, height),
+                _ -> below(terrain, x, limit, depth, index + 1, highest)
             }
         },
-        _ -> below(terrain, x, limit, index + 1, highest)
+        _ -> below(terrain, x, limit, depth, index + 1, highest)
     }
 }
 
@@ -85,8 +98,8 @@ public machine hovering(
     terminates?
 {
     let hover: |collision|::Body = |collision|::hover(player, crouch);
-    let top: f32 = below(terrain, player.x, player.y - player.half_height + 0.5, 0, 0.0);
-    player.z == 0.0 && top > feet + 0.5 && top >= hover.y - hover.half_height
+    let top: f32 = below(terrain, player.x, player.y - player.half_height + 0.5, player.z, 0, 0.0);
+    top > feet + 0.5 && top >= hover.y - hover.half_height
 }
 
 machine clamp(
@@ -168,8 +181,8 @@ machine constrain(
     terminates?
 {
     transition {
-        player.z != 0.0 || index >= terrain.used || index >= CAPACITY - 1 -> limit,
-        index < CAPACITY - 1 && terrain.faces[index] == face -> {
+        index >= terrain.used || index >= CAPACITY - 1 -> limit,
+        index < CAPACITY - 1 && terrain.faces[index] == face && terrain.points[index].z == player.z -> {
             let start: Point = terrain.points[index];
             let end: Point = terrain.points[index + 1];
             let next: f32 = match face == WALL {
@@ -247,7 +260,8 @@ public machine prepare(
                 },
                 false -> {}
             };
-            let solid: bool = item.z == 0.0 && !|tmx|::typed(map, item, "texture") && !|tmx|::has(map, item, "collision", "none");
+            let depth: f32 = |floats|::F32::from_f64(item.z);
+            let solid: bool = (walls.layered || item.z == 0.0) && !|tmx|::typed(map, item, "texture") && !|tmx|::has(map, item, "collision", "none");
             let top_only: bool = |tmx|::named(map, item, "pass-through") || |tmx|::has(map, item, "top-only", "true") || |tmx|::has(map, item, "top-only", "1");
             let slot: u64 = walls.count;
             match solid && item.width > 0.0 && item.height > 0.0 && slot < walls.rectangles.length {
@@ -258,7 +272,7 @@ public machine prepare(
                         right: |floats|::F32::from_f64(item.x + item.width),
                         top: |floats|::F32::from_f64(map.height - item.y),
                         bottom: |floats|::F32::from_f64(map.height - item.y - item.height),
-                        depth: 0.0,
+                        depth: depth,
                         top_only: top_only
                     };
                     walls.count = slot + 1;
@@ -269,7 +283,7 @@ public machine prepare(
             poly.count = shape.count;
             let first: u64 = ground.used;
             transition {
-                !project(ground, shape, poly, item.x, map.height - item.y, solid, reverse, 0) -> false,
+                !project(ground, shape, poly, item.x, map.height - item.y, depth, solid, reverse, 0) -> false,
                 !solid -> true,
                 first < CAPACITY && ground.used < CAPACITY -> {
                     let last: u64 = ground.used;
@@ -295,6 +309,7 @@ machine project(
     poly: @mutable |terrain|::Polygon,
     origin_x: f64,
     origin_y: f64,
+    depth: f32,
     solid: bool,
     reverse: bool,
     index: u64
@@ -324,11 +339,12 @@ machine project(
                     poly.trim[index] = horizontal;
                     let slot: u64 = ground.used;
                     transition {
-                        !solid -> project(ground, shape, poly, origin_x, origin_y, solid, reverse, index + 1),
+                        !solid -> project(ground, shape, poly, origin_x, origin_y, depth, solid, reverse, index + 1),
                         slot < CAPACITY && ground.count <= slot -> {
                             ground.points[slot] = Point {
                                 x: |floats|::F32::from_f64(origin_x + point.x),
-                                y: |floats|::F32::from_f64(origin_y - point.y)
+                                y: |floats|::F32::from_f64(origin_y - point.y),
+                                z: depth
                             };
                             ground.faces[slot] = match {
                                 horizontal && dx > 0.0 -> FLOOR,
@@ -344,7 +360,7 @@ machine project(
                             };
                             ground.used = slot + 1;
                             transition {
-                                _ -> project(ground, shape, poly, origin_x, origin_y, solid, reverse, index + 1)
+                                _ -> project(ground, shape, poly, origin_x, origin_y, depth, solid, reverse, index + 1)
                             }
                         },
                         _ -> false
