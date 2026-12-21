@@ -1,0 +1,383 @@
+use src/Objects/Platformer/Liquids/Lava.omg as lava;
+use {squally_engine}/src/physics/liquid/LiquidTop.omg as top;
+use {squally_engine}/src/rendering/camera.omg;
+use {squally_engine}/src/rendering/renderer.omg;
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {omega}/language/core/float/float_operations.omg as floats;
+
+const SURFACE_DEPTH: f32 = 8.0;
+const EDGE_RADIUS: f32 = 2.0;
+const SPLASH_SPACING: f32 = 192.0;
+const SPLASH_RADIUS: f32 = 64.0;
+const TENSION: f32 = 0.025;
+const DAMPENING: f32 = 0.015;
+const SPREAD: f32 = 0.15;
+const SURFACE_COLOR: u32 = 0xFFE0E000;
+// Lava::BodyColor (212, 12, 12, 240) premultiplied for renderer::blend.
+const BODY_COLOR: u32 = 0xF0C80B0B;
+
+data Surface {
+    springs: |top|::Surface;
+    delays: [f32; 86];
+    bands: u64;
+    seed: u64;
+}
+
+// The spring arrays belong to the active map, independent of cached map geometry.
+public data Waves {
+    surfaces: [Surface; |lava|::CAPACITY];
+    count: u64;
+    age: f32;
+    frames: f32;
+}
+
+public machine reset(
+    waves: @mutable Waves
+) {
+    waves.count = 0;
+    waves.age = 0.0;
+    waves.frames = 0.0;
+}
+
+machine random(
+    surface: @mutable Surface
+) -> f32 {
+    surface.seed = (1664525 * (surface.seed % 4294967296) + 1013904223) % 4294967296;
+    |floats|::F32::from_u64(surface.seed / 65536) / 65536.0
+}
+
+machine initialize(
+    surface: @mutable Surface,
+    region: |lava|::Pool,
+    index: u64
+) {
+    mutable fresh: |top|::Surface;
+    mutable delays: [f32; 86];
+    surface.springs = fresh;
+    surface.delays = delays;
+    surface.seed = index;
+    surface.springs.left = region.left;
+    surface.springs.width = region.width;
+    // LiquidTop has eight columns per 128 world pixels.
+    let columns: u64 = |top|::index(region.width / 16.0);
+    surface.springs.count = match columns <= surface.springs.height.length {
+        true -> columns,
+        false -> surface.springs.height.length
+    };
+    surface.bands = match region.disable_waves {
+        true -> 0,
+        false -> |top|::index(region.width / SPLASH_SPACING + 0.5)
+    };
+}
+
+// Each of LiquidNode's splash actions waits one to two seconds before firing.
+// The original samples a random spacing, then multiplies it by the band index.
+machine ambient(
+    surface: @mutable Surface,
+    band: u64
+)
+    terminates?
+{
+    transition band < surface.bands && band < surface.delays.length {
+        true -> {
+            let remaining: f32 = surface.delays[band];
+            match remaining > 1.0 {
+                true -> {
+                    surface.delays[band] = remaining - 1.0;
+                },
+                false -> {
+                    match remaining > 0.0 {
+                        true -> {
+                            let offset: f32 = random(surface) * SPLASH_SPACING * |floats|::F32::from_u64(band);
+                            let speed: f32 = random(surface);
+                            let x: f32 = surface.springs.left + offset;
+                            |top|::splash(@mutable surface.springs, x, speed, SPLASH_RADIUS);
+                        },
+                        false -> {}
+                    };
+                    let wait: f32 = 60.0 * (1.0 + random(surface));
+                    surface.delays[band] = wait;
+                }
+            };
+            transition {
+                _ -> ambient(surface, band + 1)
+            }
+        },
+        false -> {}
+    }
+}
+
+machine simulate(
+    surface: @mutable Surface,
+    frames: f32
+)
+    terminates?
+{
+    transition frames >= 1.0 && frames < 16.0 && surface.springs.count >= 3 {
+        true -> {
+            ambient(surface, 0);
+            |top|::step(@mutable surface.springs, TENSION, DAMPENING, SPREAD);
+            transition {
+                _ -> simulate(surface, frames - 1.0)
+            }
+        },
+        false -> {}
+    }
+}
+
+machine advance(
+    waves: @mutable Waves,
+    regions: @|lava|::Lava,
+    frames: f32,
+    index: u64
+)
+    terminates?
+{
+    transition index < regions.count && index < |lava|::CAPACITY {
+        true -> {
+            match index >= waves.count {
+                true -> {
+                    initialize(@mutable waves.surfaces[index], regions.pools[index], index);
+                    waves.count = index + 1;
+                },
+                false -> {}
+            };
+            simulate(@mutable waves.surfaces[index], frames);
+            transition {
+                _ -> advance(waves, regions, frames, index + 1)
+            }
+        },
+        false -> {}
+    }
+}
+
+public machine tick(
+    waves: @mutable Waves,
+    regions: @|lava|::Lava,
+    dt: f32
+)
+    terminates?
+{
+    transition dt > 0.0 && regions.count > 0 {
+        true -> {
+            let frames: f32 = waves.frames + match dt > 0.25 {
+                true -> 15.0,
+                false -> dt * 60.0
+            };
+            waves.age = waves.age + dt;
+            waves.frames = frames - |floats|::F32::from_u64(|top|::index(frames));
+            advance(waves, regions, frames, 0);
+        },
+        false -> {}
+    }
+}
+
+public machine splash(
+    waves: @mutable Waves,
+    index: u64,
+    x: f32,
+    exiting: bool
+)
+    terminates?
+{
+    transition waves.age > 1.0 && index < waves.count && index < |lava|::CAPACITY {
+        true -> {
+            let speed: f32 = match exiting {
+                true -> 1.5,
+                false -> 2.0
+            };
+            let radius: f32 = match exiting {
+                true -> 192.0,
+                false -> 128.0
+            };
+            |top|::splash(@mutable waves.surfaces[index].springs, x, speed, radius)
+        },
+        false -> {}
+    }
+}
+
+// Clip the original boundary so an off-screen edge never becomes a line
+// along the viewport. Projected springs remain in the unclipped coordinate space.
+machine bound(
+    position: f32,
+    limit: u64
+) -> u64 {
+    let pixel: u64 = |top|::index(position + 0.5);
+    match pixel < limit {
+        true -> pixel,
+        false -> limit
+    }
+}
+
+machine fill(
+    pixels: @mutable [u32],
+    at: u64,
+    end: u64,
+    stop: u64,
+    gap: u64,
+    color: u32
+)
+    terminates?
+{
+    transition {
+        at < end && at < pixels.length && at < 518400 -> {
+            pixels[at] = |renderer|::blend(color, pixels[at], 255);
+            transition {
+                _ -> fill(pixels, at + 1, end, stop, gap, color)
+            }
+        },
+        end < stop && end < 518400 && gap < 960 -> fill(pixels, end + gap, end + 960, stop, gap, color),
+        _ -> {}
+    }
+}
+
+machine rectangle(
+    pixels: @mutable [u32],
+    left: f32,
+    right: f32,
+    upper: f32,
+    lower: f32,
+    color: u32
+)
+    terminates?
+{
+    let start: u64 = bound(left, 960);
+    let end: u64 = bound(right, 960);
+    let first: u64 = bound(upper, 540);
+    let last: u64 = bound(lower, 540);
+    transition start < end && end <= 960 && first < last && last <= 540 {
+        true -> fill(pixels, first * 960 + start, first * 960 + end, (last - 1) * 960 + end, 960 - end + start, color),
+        false -> {}
+    }
+}
+
+// LiquidTop's strip interpolates the straight RGBA vertex colors before blending.
+machine gradient(
+    fraction: f32
+) -> u32 {
+    let depth: u32 = (|top|::index(fraction * 255.0 + 0.5) % 256) as u32;
+    let alpha: u32 = 255 - (15 * depth + 127) / 255;
+    let red: u32 = 224 - (12 * depth + 127) / 255;
+    let green: u32 = 224 - (212 * depth + 127) / 255;
+    let blue: u32 = (12 * depth + 127) / 255;
+    let r: u32 = (red * alpha + 127) / 255;
+    let g: u32 = (green * alpha + 127) / 255;
+    let b: u32 = (blue * alpha + 127) / 255;
+    match {
+        fraction <= 0.0 -> SURFACE_COLOR,
+        fraction >= 1.0 -> BODY_COLOR,
+        _ -> ((alpha % 256) * 16777216) | ((r % 256) * 65536) | ((g % 256) * 256) | b
+    }
+}
+
+machine surface_column(
+    pixels: @mutable [u32],
+    x: u64,
+    row: u64,
+    end: u64,
+    depth: f32,
+    height: f32
+)
+    terminates?
+{
+    transition row < end && row < 540 && x < 960 && row * 960 + x < pixels.length && height > 0.0 {
+        true -> {
+            let at: u64 = row * 960 + x;
+            pixels[at] = |renderer|::blend(gradient(depth / height), pixels[at], 255);
+            transition {
+                _ -> surface_column(pixels, x, row + 1, end, depth + 1.0, height)
+            }
+        },
+        false -> {}
+    }
+}
+
+data Strip [copy] {
+    left: f32;
+    top_y: f32;
+    bottom_y: f32;
+    scale: f32;
+    stride: f32;
+    end: u64;
+    bottom: u64;
+}
+
+machine surface(
+    springs: @|top|::Surface,
+    strip: Strip,
+    pixels: @mutable [u32],
+    x: u64
+)
+    terminates?
+{
+    transition strip.bottom > 0 && x < strip.end && x < 960 {
+        true -> {
+            let local_x: f32 = |floats|::F32::from_u64(x) + 0.5 - strip.left;
+            let displacement: f32 = match strip.stride > 0.0 {
+                true -> |top|::sample(springs, local_x * strip.stride),
+                false -> 0.0
+            };
+            let crest: f32 = strip.top_y - displacement * strip.scale;
+            let row: u64 = bound(crest, 540);
+            let depth: f32 = |floats|::F32::from_u64(row) + 0.5 - crest;
+            surface_column(pixels, x, row, strip.bottom, depth, strip.bottom_y - crest);
+            transition {
+                _ -> surface(springs, strip, pixels, x + 1)
+            }
+        },
+        false -> {}
+    }
+}
+
+public machine draw(
+    region: |lava|::Pool,
+    waves: @Waves,
+    index: u64,
+    view: |camera|::View,
+    pixels: @mutable [u32]
+)
+    terminates?
+{
+    let origin: |camera|::Projection = |camera|::project(view, |nodes|::Vec3 { x: region.left * 0.5, y: region.top * 0.5, z: region.depth * 0.5 }, false);
+    let scale: f32 = origin.scale * 0.5;
+    let left: f32 = origin.x;
+    let right: f32 = left + region.width * scale;
+    let upper: f32 = 540.0 - origin.y_up;
+    let lower: f32 = upper + region.height * scale;
+    let radius: f32 = EDGE_RADIUS * scale;
+    transition index < |lava|::CAPACITY && right > left && lower > upper && left - radius < 960.0 && right + radius > 0.0 && lower + radius > 0.0
+            && pixels.length >= 518400 {
+        true -> {
+            let depth: f32 = match region.height < SURFACE_DEPTH {
+                true -> region.height,
+                false -> SURFACE_DEPTH
+            };
+            let line: f32 = upper + depth * scale;
+            let count: u64 = waves.surfaces[index].springs.count;
+            let stride: f32 = match index < waves.count && count >= 3 {
+                true -> |floats|::F32::from_u64(count - 1) / (right - left),
+                false -> 0.0
+            };
+            let strip: Strip = Strip {
+                left: left,
+                top_y: upper,
+                bottom_y: line,
+                scale: scale,
+                stride: stride,
+                end: bound(right, 960),
+                bottom: bound(line, 540)
+            };
+            rectangle(pixels, left, right, line, lower, BODY_COLOR);
+            surface(@waves.surfaces[index].springs, strip, pixels, bound(left, 960));
+            match !region.disable_edges {
+                true -> {
+                    rectangle(pixels, left - radius, left + radius, upper - radius, lower + radius, SURFACE_COLOR);
+                    rectangle(pixels, left, right, lower - radius, lower + radius, SURFACE_COLOR);
+                    rectangle(pixels, right - radius, right + radius, upper - radius, lower + radius, SURFACE_COLOR);
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    }
+}

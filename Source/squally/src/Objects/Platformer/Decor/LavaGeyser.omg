@@ -1,0 +1,190 @@
+use src/Scenes/Platformer/Components/Entities/Squally/Collision/SquallyCollisionBehavior.omg as squally_collision;
+use src/Objects/Platformer/Decor/LavaAnimation.omg as animation;
+use src/Resources/drawing.omg;
+use src/Resources/tmx.omg;
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {squally_engine}/src/rendering/sprites.omg;
+use {omega}/language/core/authority/filesystem_authority.omg as fs;
+use {omega}/language/core/float/float_operations.omg as floats;
+
+const BASE_SIZE: f32 = 252.0;
+const MID_SIZE: f32 = 350.0;
+const HITBOX_WIDTH: f32 = 224.0;
+const HEAD_DELAY: f32 = 0.03;
+
+public data Geyser [copy] {
+    base: |nodes|::NodeHandle;
+    middle: |animation|::Column;
+    head: |nodes|::NodeHandle;
+    center_x: f32;
+    center_y: f32;
+    height: f32;
+    depth: f32;
+    frame_time: f32;
+    age: f32;
+}
+
+public data State {
+    bases: [|sprites|::SpriteHandle; 7];
+    middles: [|sprites|::SpriteHandle; 7];
+    heads: [|sprites|::SpriteHandle; 5];
+    // Firewall Fissure Zone_1_0 has four pressure-controlled geysers.
+    geysers: [Geyser; 4];
+    count: u64;
+}
+
+public machine load(
+    state: @mutable State,
+    canvas: @mutable |drawing|::Canvas,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32]
+) -> bool
+    reaches |drawing|::Native + |fs|::FilesystemContentRead
+    terminates?
+{
+    state.count = 0;
+    transition {
+        _ ->
+            |animation|::load(canvas, arena, pool, @mutable state.bases[..], "Objects/Decor/LavaGeyser/Base_0000.png") && |animation|::load(
+                canvas,
+                arena,
+                pool,
+                @mutable state.middles[..],
+                "Objects/Decor/LavaGeyser/Mid_0000.png"
+            ) && |animation|::load(canvas, arena, pool, @mutable state.heads[..], "Objects/Decor/LavaGeyser/Head_0000.png")
+    }
+}
+
+public machine bind(
+    state: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    map: @|tmx|::Map,
+    item: |tmx|::Object,
+    seed: u64
+) -> bool
+    terminates?
+{
+    let index: u64 = state.count;
+    let height: f32 = |floats|::F32::from_f64(item.height);
+    transition index < state.geysers.length && height > 0.0 {
+        true -> {
+            let x: f32 = |floats|::F32::from_f64(|tmx|::center(item));
+            let y: f32 = |floats|::F32::from_f64(|tmx|::anchor(map, item));
+            let depth: f32 = |floats|::F32::from_f64(item.z);
+            let bottom: f32 = y - height * 0.5;
+            let head_y: f32 = y + height * 0.5 - BASE_SIZE * 0.5 + 64.0;
+            mutable geyser: Geyser;
+            geyser.center_x = x;
+            geyser.center_y = y;
+            geyser.height = height;
+            geyser.depth = depth;
+            geyser.frame_time = |animation|::speed(seed, index);
+            geyser.base = |animation|::place(scene, state.bases[0], x, bottom + BASE_SIZE * 0.5, depth);
+            // Bottom alignment crops the first tile by MidSize - fmod(midRange, MidSize).
+            // The one-pixel overlap at the base hides the seam.
+            transition geyser.base.index > 0 && (height <= BASE_SIZE || |animation|::repeat_y(
+                    @mutable geyser.middle,
+                    scene,
+                    state.middles[0],
+                    x,
+                    bottom + BASE_SIZE - 1.0,
+                    height - BASE_SIZE,
+                    depth,
+                    MID_SIZE
+                )) {
+                true -> {
+                    geyser.head = |animation|::place(scene, state.heads[0], x, head_y, depth);
+                    transition geyser.head.index > 0 {
+                        true -> {
+                            state.geysers[index] = geyser;
+                            state.count = index + 1;
+                            transition {
+                                _ -> true
+                            }
+                        },
+                        false -> false
+                    }
+                },
+                false -> false
+            }
+        },
+        false -> false
+    }
+}
+
+public machine tick(
+    state: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    dt: f32
+)
+    terminates?
+{
+    advance(state, scene, dt, 0)
+}
+
+machine advance(
+    state: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    dt: f32,
+    index: u64
+)
+    terminates?
+{
+    transition dt > 0.0 && index < state.count && index < state.geysers.length {
+        true -> {
+            let geyser: Geyser = state.geysers[index];
+            let age: f32 = geyser.age + dt;
+            state.geysers[index].age = age;
+            // LavaGeyser::runAnimation changes the middle in the base frame callback.
+            let frame: u64 = |animation|::frame(age, geyser.frame_time, state.bases.length);
+            let head: u64 = |animation|::frame(age, geyser.frame_time + HEAD_DELAY, state.heads.length);
+            match frame < state.bases.length && frame < state.middles.length {
+                true -> {
+                    |animation|::show(scene, geyser.base, state.bases[frame]);
+                    |animation|::show_column(@geyser.middle, scene, state.middles[frame]);
+                },
+                false -> {}
+            };
+            match head < state.heads.length {
+                true -> |animation|::show(scene, geyser.head, state.heads[head]),
+                false -> {}
+            };
+            transition {
+                _ -> advance(state, scene, dt, index + 1)
+            }
+        },
+        false -> {}
+    }
+}
+
+public machine touching(
+    state: @State,
+    x: f32,
+    y: f32,
+    depth: f32
+) -> bool
+    terminates?
+{
+    touches_any(state, x, y, depth, 0)
+}
+
+machine touches_any(
+    state: @State,
+    x: f32,
+    y: f32,
+    depth: f32,
+    index: u64
+) -> bool
+    terminates?
+{
+    transition index < state.count && index < state.geysers.length {
+        true -> {
+            let geyser: Geyser = state.geysers[index];
+            transition {
+                |squally_collision|::touches_box(geyser.center_x, geyser.center_y, HITBOX_WIDTH, geyser.height, geyser.depth, x, y, depth) -> true,
+                _ -> touches_any(state, x, y, depth, index + 1)
+            }
+        },
+        false -> false
+    }
+}
