@@ -70,6 +70,7 @@ public data Game {
     turn: u64;
     moves: u64;
     swaps: u64;
+    replacement_ms: u64;
 }
 
 // With Sarude's 0.07 strength, the clamped size is 20, the best attack
@@ -855,9 +856,9 @@ public machine begin_deck(
     game.round = 1;
     game.turn = random(game) / 32768;
     game.moves = 0;
-    game.swaps = 3;
     draw(game, 0, 8);
     draw(game, 1, 8);
+    begin_replacements(game);
     transition {
         _ -> refresh(game, 0)
     }
@@ -915,12 +916,66 @@ machine start_turn(
     }
 }
 
+// StateCardReplace waits for the inserted card before reloading the row.
+// The last replacement uses a single 750 ms delay before CoinFlip.
+const INSERT_DELAY_MS: u64 = 500;
+const FINAL_REPLACEMENT_MS: u64 = 750;
+
+machine begin_replacements(
+    game: @mutable Game
+) {
+    let limit: u64 = match game.round == 1 {
+        true -> 3,
+        false -> 1
+    };
+    let available: u64 = game.sides[0].deck.count;
+    game.swaps = match available < limit {
+        true -> available,
+        false -> limit
+    };
+    game.replacement_ms = match game.swaps == 0 {
+        true -> INSERT_DELAY_MS,
+        false -> 0
+    };
+}
+
+public machine replacement_count(
+    game: @Game
+) -> u64 {
+    // CardReplaceBanner changes its count on state reload, not on click.
+    match game.replacement_ms > 0 && game.sides[0].deck.count > 0 && game.swaps < 3 {
+        true -> game.swaps + 1,
+        false -> game.swaps
+    }
+}
+
+public machine tick_replacement(
+    game: @mutable Game,
+    elapsed: u64
+)
+    terminates?
+{
+    transition {
+        game.phase != 1 || game.replacement_ms == 0 -> {},
+        elapsed < game.replacement_ms -> {
+            game.replacement_ms = game.replacement_ms - elapsed;
+        },
+        _ -> {
+            game.replacement_ms = 0;
+            transition game.swaps == 0 {
+                true -> ready(game),
+                false -> {}
+            }
+        }
+    }
+}
+
 public machine ready(
     game: @mutable Game
 )
     terminates?
 {
-    transition game.phase == 1 {
+    transition game.phase == 1 && game.replacement_ms == 0 {
         true -> {
             game.swaps = 0;
             let size: u64 = game.sides[0].deck.count;
@@ -939,8 +994,8 @@ public machine replace_card(
 )
     terminates?
 {
-    transition game.phase == 1 && game.swaps > 0 && id > 0 && id < CARD_SLOTS && game.cards[id].side == 0 && game.cards[id].zone == 2 && game.sides[0].deck.count > 0
-            && game.sides[0].deck.count < |cards|::MAX_CARDS {
+    transition game.phase == 1 && game.replacement_ms == 0 && game.swaps > 0 && id > 0 && id < CARD_SLOTS && game.cards[id].side == 0 && game.cards[id].zone == 2
+            && game.sides[0].deck.count > 0 && game.sides[0].deck.count < |cards|::MAX_CARDS {
         true -> {
             game.cards[id].zone = 1;
             push(@mutable game.sides[0].deck, id);
@@ -949,10 +1004,10 @@ public machine replace_card(
             draw(game, 0, 1);
             refresh(game, 0);
             game.swaps = game.swaps - 1;
-            transition game.swaps == 0 {
-                true -> ready(game),
-                false -> {}
-            }
+            game.replacement_ms = match game.swaps == 0 {
+                true -> FINAL_REPLACEMENT_MS,
+                false -> INSERT_DELAY_MS
+            };
         },
         false -> {}
     }
@@ -1046,14 +1101,9 @@ public machine next_round(
             game.turn = 1 - game.turn % 2;
             game.round = game.round + 1;
             game.phase = 1;
-            game.swaps = match game.sides[0].deck.count > 0 {
-                true -> 1,
-                false -> 0
-            };
-            refresh(game, 0);
-            transition game.swaps == 0 {
-                true -> ready(game),
-                false -> {}
+            begin_replacements(game);
+            transition {
+                _ -> refresh(game, 0)
             }
         },
         _ -> {}
