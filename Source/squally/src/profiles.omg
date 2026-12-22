@@ -1,3 +1,4 @@
+use src/Scenes/Platformer/Components/Entities/Stats/EntityEqBehavior.omg as entity_eq;
 use src/Scenes/Platformer/Quests/LambdaCrypts/ElricsDemise/ElricsDemiseLine.omg as quests;
 use src/Scenes/Platformer/Inventory/Items/Equipment/Gear/Necklaces/HolyNecklace.omg as holy;
 use src/Objects/Platformer/ItemPools/DropPools/LambdaCrypts/GraveyardRewards.omg as graveyard;
@@ -1110,8 +1111,8 @@ public data Slot [copy] {
     guano: bool;
     deck: |card_list|::Deck;
     experience_saved: bool;
-    squally_xp: u16;
-    guano_xp: u16;
+    squally_xp: u32;
+    guano_xp: u32;
     helper_health_missing: u16;
     helper_mana_missing: u16;
     pocket: u8;
@@ -1931,6 +1932,8 @@ const PARTY_HEADER: u64 = 12;
 // SQXP retains the SQGU deficits and flask count, followed by two checked
 // cumulative XP values and Squally's exact HP/MP with their complements.
 const EXPERIENCE_HEADER: u64 = 24;
+// SQX2 appends both checked high words before the equipment record.
+const EXTENDED_EXPERIENCE_HEADER: u64 = 32;
 // The Lioness can be challenged before any of the later Ruins quests.
 // Keep the original adventure record intact, including optional inn rewards.
 const LIONESS_HEADER: u64 = 6;
@@ -1990,7 +1993,7 @@ const KNIGHT_START: u64 = PRIESTESS_START + 6;
 const GREATER_PATROL_RECORD: u64 = KNIGHT_START + 6;
 const ADVENTURE_CAPACITY: u64 = GREATER_PATROL_RECORD + INN_HEXUS + LIONESS_HEADER;
 const EQUIPPED_CAPACITY: u64 = ADVENTURE_CAPACITY + SMITHING_HEADER + EQUIPMENT_HEADER;
-const PARTY_CAPACITY: u64 = EQUIPPED_CAPACITY + EXPERIENCE_HEADER;
+const PARTY_CAPACITY: u64 = EQUIPPED_CAPACITY + EXTENDED_EXPERIENCE_HEADER;
 const DECK_PREFIX: u64 = 6;
 public const SAVE_CAPACITY: u64 = PARTY_CAPACITY + DECK_PREFIX + 2 * |card_list|::MAX_CARDS;
 public const READ_CAPACITY: u64 = SAVE_CAPACITY + 1;
@@ -2096,7 +2099,7 @@ public machine party_rank(
     progress: Slot
 ) -> u16 {
     transition progress.experience_saved {
-        true -> |stats|::rank(progress.squally_xp),
+        true -> |entity_eq|::rank(progress.squally_xp),
         false -> |stats|::rank(legacy_xp(progress))
     }
 }
@@ -2105,15 +2108,19 @@ public machine helper_rank(
     progress: Slot
 ) -> u16 {
     transition progress.experience_saved {
-        true -> |stats|::rank(progress.guano_xp),
+        true -> |entity_eq|::rank(progress.guano_xp),
         false -> |stats|::rank(legacy_xp(progress))
     }
 }
 
 machine experience_header(
     bytes: @[u8]
-) -> bool {
-    bytes.length >= EXPERIENCE_HEADER && @bytes[0..4] == "SQXP"
+) -> u64 {
+    transition {
+        bytes.length >= EXPERIENCE_HEADER && @bytes[0..4] == "SQXP" -> EXPERIENCE_HEADER,
+        bytes.length >= EXTENDED_EXPERIENCE_HEADER && @bytes[0..4] == "SQX2" -> EXTENDED_EXPERIENCE_HEADER,
+        _ -> 0
+    }
 }
 
 machine party_header(
@@ -2370,11 +2377,12 @@ public machine decode_unchecked_position(
 machine party_size(
     bytes: @[u8]
 ) -> u64 {
+    let header: u64 = experience_header(bytes);
     transition {
-        bytes.length >= EXPERIENCE_HEADER && experience_header(bytes) -> {
-            let size: u64 = equipment_size(@bytes[EXPERIENCE_HEADER..bytes.length]);
+        header > 0 && header <= EXTENDED_EXPERIENCE_HEADER && header <= bytes.length -> {
+            let size: u64 = equipment_size(@bytes[header..bytes.length]);
             transition {
-                size >= 8 && size <= EQUIPPED_CAPACITY -> size + EXPERIENCE_HEADER,
+                size >= 8 && size <= EQUIPPED_CAPACITY -> size + header,
                 _ -> 0
             }
         },
@@ -2416,7 +2424,8 @@ machine valid_experience(
     progress: Slot
 ) -> bool {
     let limits: |stats|::Vitals = |equipment|::limits(progress.equipment, party_rank(progress));
-    (progress.guano || progress.guano_xp == 0) && progress.hp > 0 && progress.hp <= limits.health && progress.mp <= limits.mana && valid_party(progress)
+    progress.squally_xp <= |entity_eq|::maximum_xp() && progress.guano_xp <= |entity_eq|::maximum_xp() && (progress.guano || progress.guano_xp == 0)
+        && progress.hp > 0 && progress.hp <= limits.health && progress.mp <= limits.mana && valid_party(progress)
 }
 
 machine write_party(
@@ -2438,23 +2447,36 @@ machine encode_experience(
     bytes: @mutable [u8]
 ) -> u16 {
     let capacity: u64 = bytes.length;
-    transition capacity >= EXPERIENCE_HEADER + 18 && progress.hp <= 255 && progress.mp <= 255 && progress.helper_health_missing <= 255 && progress.helper_mana_missing <= 255
-            && valid_experience(progress) {
+    let header: u64 = match progress.squally_xp > 65535 || progress.guano_xp > 65535 {
+        true -> EXTENDED_EXPERIENCE_HEADER,
+        false -> EXPERIENCE_HEADER
+    };
+    transition capacity >= EXPERIENCE_HEADER + 18 && header <= capacity - 18 && progress.hp <= 255 && progress.mp <= 255 && progress.helper_health_missing <= 255
+            && progress.helper_mana_missing <= 255 && valid_experience(progress) {
         true -> {
             let projected: |stats|::Vitals = legacy_vitals(progress);
             mutable base: Slot = progress;
             base.hp = projected.health;
             base.mp = projected.mana;
-            write_tag(bytes, "SQXP");
+            match header == EXTENDED_EXPERIENCE_HEADER {
+                true -> {
+                    write_tag(bytes, "SQX2");
+                    save_quantity(bytes, 24, (progress.squally_xp / 65536) as u16);
+                    save_quantity(bytes, 28, (progress.guano_xp / 65536) as u16);
+                },
+                false -> {
+                    write_tag(bytes, "SQXP");
+                }
+            };
             write_party(bytes, progress);
-            save_quantity(bytes, 12, progress.squally_xp);
-            save_quantity(bytes, 16, progress.guano_xp);
+            save_quantity(bytes, 12, (progress.squally_xp % 65536) as u16);
+            save_quantity(bytes, 16, (progress.guano_xp % 65536) as u16);
             bytes[20] = progress.hp as u8;
             bytes[21] = 255 - bytes[20];
             bytes[22] = progress.mp as u8;
             bytes[23] = 255 - bytes[22];
             transition {
-                _ -> encode_equipment(position, base, @mutable bytes[EXPERIENCE_HEADER..capacity])
+                _ -> encode_equipment(position, base, @mutable bytes[header..capacity])
             }
         },
         false -> 0
@@ -2486,18 +2508,27 @@ machine encode_party(
 machine decode_experience(
     bytes: @[u8]
 ) -> Slot {
-    transition bytes.length >= EXPERIENCE_HEADER + 8 && party_size(bytes) == bytes.length && bytes[5] == 255 - bytes[4] && bytes[7] == 255 - bytes[6]
-            && valid_quantity(bytes, 8) && valid_quantity(bytes, 12) && valid_quantity(bytes, 16) && bytes[21] == 255 - bytes[20] && bytes[23] == 255 - bytes[22] {
+    let header: u64 = experience_header(bytes);
+    transition bytes.length >= EXPERIENCE_HEADER + 8 && header > 0 && header <= bytes.length - 8 && party_size(bytes) == bytes.length && (header == EXPERIENCE_HEADER
+            || (valid_quantity(bytes, 24) && valid_quantity(bytes, 28))) && bytes[5] == 255 - bytes[4] && bytes[7] == 255 - bytes[6] && valid_quantity(bytes, 8)
+            && valid_quantity(bytes, 12) && valid_quantity(bytes, 16) && bytes[21] == 255 - bytes[20] && bytes[23] == 255 - bytes[22] {
         true -> {
-            mutable progress: Slot = decode_equipment(@bytes[EXPERIENCE_HEADER..bytes.length]);
+            mutable progress: Slot = decode_equipment(@bytes[header..bytes.length]);
             let inner_health: u16 = progress.hp;
             let inner_mana: u16 = progress.mp;
             progress.helper_health_missing = bytes[4] as u16;
             progress.helper_mana_missing = bytes[6] as u16;
             progress.crafts.used_flasks = quantity(bytes, 8);
             progress.experience_saved = true;
-            progress.squally_xp = quantity(bytes, 12);
-            progress.guano_xp = quantity(bytes, 16);
+            progress.squally_xp = quantity(bytes, 12) as u32;
+            progress.guano_xp = quantity(bytes, 16) as u32;
+            match header == EXTENDED_EXPERIENCE_HEADER {
+                true -> {
+                    progress.squally_xp = progress.squally_xp | ((quantity(bytes, 24) as u32) * 65536);
+                    progress.guano_xp = progress.guano_xp | ((quantity(bytes, 28) as u32) * 65536);
+                },
+                false -> {}
+            };
             progress.hp = bytes[20] as u16;
             progress.mp = bytes[22] as u16;
             let projected: |stats|::Vitals = legacy_vitals(progress);
@@ -2514,7 +2545,7 @@ machine decode_party(
     bytes: @[u8]
 ) -> Slot {
     transition {
-        experience_header(bytes) -> decode_experience(bytes),
+        experience_header(bytes) > 0 -> decode_experience(bytes),
         !party_header(bytes) -> decode_equipment(bytes),
         bytes.length >= PARTY_HEADER + 16 && party_size(bytes) == bytes.length && bytes[5] == 255 - bytes[4] && bytes[7] == 255 - bytes[6] && valid_quantity(bytes, 8) -> {
             mutable progress: Slot = decode_equipment(@bytes[PARTY_HEADER..bytes.length]);
