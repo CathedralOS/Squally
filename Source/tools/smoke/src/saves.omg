@@ -1418,13 +1418,16 @@ public machine x(
 }
 
 const EXPERIENCE_HEADER: u64 = 24;
+const EXTENDED_EXPERIENCE_HEADER: u64 = 32;
+// EntityEqBehavior::maximum_xp includes the last u16 level's remainder.
+const MAXIMUM_XP: u32 = 298715 + (65536 - 20) * 59208 - 1;
 const PARTY_HEADER: u64 = 12;
 
 machine trail_won(
     s: @|win|::Suite,
     payload: u64
 ) -> bool {
-    s.expect_trail_xp && (s.length == 34 || s.length == 38) && payload <= EXPERIENCE_HEADER && s.bytes[payload + 24] == 4
+    s.expect_trail_xp && (s.length == 34 || s.length == 38) && payload <= EXTENDED_EXPERIENCE_HEADER && s.bytes[payload + 24] == 4
 }
 
 machine valid_experience(
@@ -1435,15 +1438,45 @@ machine valid_experience(
         && s.bytes[23] == 255 - s.bytes[22]
 }
 
-machine trail_experience(
-    s: @|win|::Suite
-) -> bool {
-    // Squally reached level two in prison. Guano joined afterwards at level one.
-    let squally: u16 = (s.bytes[12] as u16) + (s.bytes[13] as u16) * 256;
-    let guano: u16 = (s.bytes[16] as u16) + (s.bytes[17] as u16) * 256;
-    let rescued: bool = (s.bytes[EXPERIENCE_HEADER + 14] & 128) != 0;
-    rescued && squally == 91 && guano == 42 && s.bytes[4] <= 14 && s.bytes[6] <= 4 && s.bytes[8] == 0 && s.bytes[9] == 0 && s.bytes[20] <= 18
-        && s.bytes[22] <= 9
+machine experience_payload(
+    s: @mutable |win|::Suite,
+    header: u64
+) -> bool
+    terminates?
+    requires header == EXPERIENCE_HEADER || header == EXTENDED_EXPERIENCE_HEADER
+{
+    let extended: bool = header == EXTENDED_EXPERIENCE_HEADER;
+    transition header <= EXTENDED_EXPERIENCE_HEADER && (s.length as u64) >= header + 8 && (s.length as u64) < s.bytes.length && valid_experience(s)
+            && @s.bytes[header..header + 2] == "SQ" && (!extended || (s.bytes[26] == 255 - s.bytes[24] && s.bytes[27] == 255 - s.bytes[25] && s.bytes[30] == 255 - s.bytes[28]
+            && s.bytes[31] == 255 - s.bytes[29])) {
+        true -> {
+            let squally: u32 = experience(s, 12, 24, extended);
+            let guano: u32 = experience(s, 16, 28, extended);
+            s.length = s.length - (header as u32);
+            // Squally reached level two in prison. Guano joined afterwards at level one.
+            let trail: bool = !trail_won(s, header) || ((s.bytes[header + 14] & 128) != 0 && squally == 91 && guano == 42 && s.bytes[4] <= 14
+                && s.bytes[6] <= 4 && s.bytes[8] == 0 && s.bytes[9] == 0 && s.bytes[20] <= 18 && s.bytes[22] <= 9);
+            transition {
+                _ -> (squally <= MAXIMUM_XP && guano <= MAXIMUM_XP && trail && party_payload(s, header, 0))
+            }
+        },
+        false -> false
+    }
+}
+
+machine experience(
+    s: @|win|::Suite,
+    low: u64,
+    high: u64,
+    extended: bool
+) -> u32
+    requires low <= 16 && high <= 28
+{
+    let base: u32 = (s.bytes[low] as u32) + (s.bytes[low + 1] as u32) * 256;
+    match extended {
+        true -> base | ((s.bytes[high] as u32) * 65536) | ((s.bytes[high + 1] as u32) * 16777216),
+        false -> base
+    }
 }
 
 public machine first(
@@ -1454,17 +1487,9 @@ public machine first(
 {
     transition {
         !|win|::read(s, "omega-1.sqp") -> false,
-        s.length >= 4 && @s.bytes[0..4] == "SQXP" -> {
-            transition s.length >= 32 && (s.length as u64) < s.bytes.length && valid_experience(s) && @s.bytes[24..26] == "SQ" {
-                true -> {
-                    s.length = s.length - 24;
-                    transition {
-                        _ -> ((!trail_won(s, EXPERIENCE_HEADER) || trail_experience(s)) && party_payload(s, EXPERIENCE_HEADER, 0))
-                    }
-                },
-                false -> false
-            }
-        },
+        (s.length as u64) >= s.bytes.length -> false,
+        s.length >= 4 && @s.bytes[0..4] == "SQXP" -> experience_payload(s, EXPERIENCE_HEADER),
+        s.length >= 4 && @s.bytes[0..4] == "SQX2" -> experience_payload(s, EXTENDED_EXPERIENCE_HEADER),
         (s.length == 46 || s.length == 50) && @s.bytes[0..4] == "SQGU" && (@s.bytes[12..16] == "SQPI" || @s.bytes[12..16] == "SQPK") -> {
             // Guano can take hits in the high trail fight. Check his missing
             // HP/MP and the flask counter before comparing the inner save.
@@ -1492,7 +1517,7 @@ machine party_payload(
 {
     transition {
         index == (s.length as u64) -> true,
-        index < s.bytes.length && header <= EXPERIENCE_HEADER && index + header < s.bytes.length -> {
+        index < s.bytes.length && header <= EXTENDED_EXPERIENCE_HEADER && index + header < s.bytes.length -> {
             s.bytes[index] = s.bytes[index + header];
             transition {
                 _ -> party_payload(s, header, index + 1)
