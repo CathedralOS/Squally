@@ -1,16 +1,44 @@
+use src/Engine/Hackables/DazeCode.omg as code;
+
 public const COST: u16 = 7;
 public const DURATION: f32 = 16.0;
 const CHANCE: f32 = 0.75;
 const DAZE_DAMAGE: u16 = 2;
+const MAX_MULTIPLIER: i32 = 4;
 
 public data Debuff [copy] {
     remaining: f32;
-    bypassed: bool;
+    bytes: [u8; |code|::CAPACITY];
+    used: u64;
 }
 
 public machine cast(
 ) -> Debuff {
-    Debuff { remaining: DURATION, bypassed: false }
+    mutable spell: Debuff;
+    spell.remaining = DURATION;
+    transition {
+        _ -> spell
+    }
+}
+
+public machine commit(
+    effect: @mutable Debuff,
+    source: @[u8]
+) -> bool
+    terminates?
+{
+    mutable bytes: [u8; |code|::CAPACITY];
+    let used: u64 = |code|::assemble(source, @mutable bytes);
+    transition {
+        used == 0 || effect.remaining <= 0.0 -> false,
+        _ -> {
+            effect.bytes = bytes;
+            effect.used = used;
+            transition {
+                _ -> true
+            }
+        }
+    }
 }
 
 public machine advance(
@@ -23,16 +51,23 @@ public machine advance(
     };
 }
 
-// Daze.cpp omits the x87 status transfer between FCOMPP and FCMOVBE.
-// Use the documented comparison so unrelated CPU flags cannot decide a hit.
-// ST(0) starts at two and ST(1) holds the outgoing damage.
+// The original FCMOVBE selects outgoing damage for random <= chance.
+// The combat callback clamps even edited damage to four times the hit.
 public machine damage(
     effect: Debuff,
     outgoing: u16,
     random: f32
-) -> u16 {
-    match effect.remaining > 0.0 && !effect.bypassed && random > CHANCE {
-        true -> DAZE_DAMAGE,
-        false -> outgoing
+) -> i32 {
+    let limit: i32 = (outgoing as i32) * MAX_MULTIPLIER;
+    let adjusted: i32 = match {
+        effect.remaining <= 0.0 -> outgoing as i32,
+        effect.used > 0 -> |code|::damage(@effect.bytes, effect.used, outgoing, random, CHANCE, DAZE_DAMAGE),
+        random > CHANCE -> DAZE_DAMAGE as i32,
+        _ -> outgoing as i32
+    };
+    match {
+        adjusted > limit -> limit,
+        adjusted < 0 - limit -> 0 - limit,
+        _ -> adjusted
     }
 }

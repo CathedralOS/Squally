@@ -1,11 +1,25 @@
 use {omega}/language/core/float/float_operations.omg as floats;
 use {omega}/language/core/numeric/numeric_policy.omg as numeric;
 
-// These three combat scripts each have 18 instruction bytes and 12 NOPs.
+// Blade and Binding slots hold 18 instruction bytes and 12 NOPs.
+// Daze holds 16 instruction bytes and 16 NOPs.
 // The hex view and interpreter share this buffer. It is never executed natively.
 public const BINDING: u8 = 1;
 public const UNHOLY: u8 = 2;
 public const CURSED: u8 = 3;
+public const DAZE: u8 = 4;
+public const DAZE_CAPACITY: u64 = 32;
+const FLD_SI: u16 = 0xd906;
+const FLD_DI: u16 = 0xd907;
+const FILD_AX: u16 = 0xdb00;
+const FSTP_TOP: u16 = 0xddd8;
+const FSTP_NEXT: u16 = 0xddd9;
+const FCMOVB: u16 = 0xdac1;
+const FCMOVE: u16 = 0xdac9;
+const FCMOVBE: u16 = 0xdad1;
+const FCMOVNB: u16 = 0xdbc1;
+const FCMOVNE: u16 = 0xdbc9;
+const FCMOVNBE: u16 = 0xdbd1;
 const FILD_BX: u16 = 0xdb03;
 const FISTP_BX: u16 = 0xdb1b;
 const FILD_CX: u16 = 0xdb01;
@@ -57,7 +71,7 @@ machine branch(
         _ -> "skipspellofbindingcode"
     };
     transition {
-        label.length >= line.length -> 0,
+        script == DAZE || label.length >= line.length -> 0,
         _ -> {
             let end: u64 = line.length - label.length;
             transition {
@@ -80,19 +94,44 @@ machine branch(
     }
 }
 
+machine conditional_move(
+    op: u16
+) -> bool {
+    op == FCMOVB || op == FCMOVE || op == FCMOVBE || op == FCMOVNB || op == FCMOVNE || op == FCMOVNBE
+}
+
+machine daze_instruction(
+    line: @[u8]
+) -> u16 {
+    match {
+        line == "flddwordptr[rsi]" || line == "flddwordptr[esi]" -> FLD_SI,
+        line == "flddwordptr[rdi]" || line == "flddwordptr[edi]" -> FLD_DI,
+        line == "filddwordptr[rax]" || line == "filddwordptr[eax]" -> FILD_AX,
+        line == "fstpst0" || line == "fstpst(0)" -> FSTP_TOP,
+        line == "fstpst1" || line == "fstpst(1)" -> FSTP_NEXT,
+        line == "fcmovbst1" || line == "fcmovbst(0),st(1)" -> FCMOVB,
+        line == "fcmovest1" || line == "fcmovest(0),st(1)" -> FCMOVE,
+        line == "fcmovbest1" || line == "fcmovbest(0),st(1)" -> FCMOVBE,
+        line == "fcmovnbst1" || line == "fcmovnbst(0),st(1)" -> FCMOVNB,
+        line == "fcmovnest1" || line == "fcmovnest(0),st(1)" -> FCMOVNE,
+        line == "fcmovnbest1" || line == "fcmovnbest(0),st(1)" -> FCMOVNBE,
+        _ -> 0
+    }
+}
+
 machine floating(
     line: @[u8],
     script: u8
 ) -> u16 {
     match {
-        script == UNHOLY && (line == "filddwordptr[rbx]" || line == "filddwordptr[ebx]") -> FILD_BX,
-        script == UNHOLY && (line == "fistpdwordptr[rbx]" || line == "fistpdwordptr[ebx]") -> FISTP_BX,
+        (script == UNHOLY || script == DAZE) && (line == "filddwordptr[rbx]" || line == "filddwordptr[ebx]") -> FILD_BX,
+        (script == UNHOLY || script == DAZE) && (line == "fistpdwordptr[rbx]" || line == "fistpdwordptr[ebx]") -> FISTP_BX,
         script == CURSED && (line == "filddwordptr[rcx]" || line == "filddwordptr[ecx]") -> FILD_CX,
         script == CURSED && (line == "fistpdwordptr[rcx]" || line == "fistpdwordptr[ecx]") -> FISTP_CX,
         script == CURSED && (line == "fistdwordptr[rcx]" || line == "fistdwordptr[ecx]") -> FIST_CX,
         script == CURSED && (line == "fisubrdwordptr[rcx]" || line == "fisubrdwordptr[ecx]") -> FISUBR_CX,
         script == CURSED && (line == "fiadddwordptr[rcx]" || line == "fiadddwordptr[ecx]") -> FIADD_CX,
-        script == CURSED && (line == "fxch" || line == "fxchst1" || line == "fxchst(1)") -> FXCH,
+        (script == CURSED || script == DAZE) && (line == "fxch" || line == "fxchst1" || line == "fxchst(1)") -> FXCH,
         line == "fldz" -> FLDZ,
         line == "fld1" -> FLD1,
         script == BINDING && (line == "flddwordptr[rbx]" || line == "flddwordptr[ebx]") -> FLD,
@@ -103,6 +142,7 @@ machine floating(
         line == "faddp" || line == "faddpst(1),st(0)" || line == "faddpst1,st0" -> FADDP,
         line == "fcompp" -> FCOMPP,
         line == "fstswax" -> FSTSW,
+        script == DAZE -> daze_instruction(line),
         _ -> 0
     }
 }
@@ -113,7 +153,7 @@ machine floating(
 machine pushes(
     op: u16
 ) -> bool {
-    op == FLD || op == FLDZ || op == FLD1 || op == FILD_BX || op == FILD_CX
+    op == FLD || op == FLDZ || op == FLD1 || op == FILD_BX || op == FILD_CX || op == FLD_SI || op == FLD_DI || op == FILD_AX
 }
 machine stores_and_pops(
     op: u16
@@ -123,7 +163,7 @@ machine stores_and_pops(
 
 machine encode(
     line: @[u8],
-    bytes: @mutable [u8; CAPACITY],
+    bytes: @mutable [u8],
     state: @mutable Assembly
 ) -> bool {
     let at: u64 = state.used;
@@ -140,7 +180,7 @@ machine encode(
         (state.script == BINDING && line == "skipspellofbindingcode:") || (state.script == UNHOLY && line == "skipcode:") -> {
             state.label = true;
             let offset: u64 = state.jump;
-            match offset > 0 && offset < at && at <= CAPACITY && offset < CAPACITY {
+            match offset > 0 && offset < at && at <= DAZE_CAPACITY && offset < bytes.length {
                 true -> {
                     bytes[offset] = (at - offset - 1) as u8;
                 },
@@ -150,7 +190,7 @@ machine encode(
                 _ -> true
             }
         },
-        at >= CAPACITY -> false,
+        at >= bytes.length || at >= DAZE_CAPACITY -> false,
         line == "nop" || (line == "sahf" && state.stored) -> {
             bytes[at] = match line == "nop" {
                 true -> NOP,
@@ -162,7 +202,7 @@ machine encode(
                 _ -> true
             }
         },
-        at >= CAPACITY - 1 -> false,
+        at + 1 >= bytes.length -> false,
         jump != 0 && state.jump == 0 && state.depth == 0 && (jump == JMP || state.flags) -> {
             bytes[at] = jump;
             match state.script == CURSED {
@@ -179,7 +219,8 @@ machine encode(
         },
         op == 0 -> false,
         op == FSTSW && !state.compared -> false,
-        (op == FCOMPP || op == FADDP || op == FXCH) && state.depth < 2 -> false,
+        conditional_move(op) && (!state.compared || state.depth < 2) -> false,
+        (op == FCOMPP || op == FADDP || op == FXCH || op == FSTP_NEXT) && state.depth < 2 -> false,
         !pushes(op) && op != FSTSW && state.depth == 0 -> false,
         _ -> {
             match {
@@ -191,7 +232,7 @@ machine encode(
                     state.depth = state.depth - 2;
                     state.compared = true;
                 },
-                (stores_and_pops(op) || op == FADDP) && state.depth > 0 -> {
+                (stores_and_pops(op) || op == FADDP || op == FSTP_TOP || op == FSTP_NEXT) && state.depth > 0 -> {
                     state.depth = state.depth - 1;
                 },
                 pushes(op) -> {
@@ -204,7 +245,7 @@ machine encode(
                 false -> at
             };
             transition {
-                index >= CAPACITY - 1 -> false,
+                index >= DAZE_CAPACITY || index + 1 >= bytes.length -> false,
                 _ -> {
                     bytes[index] = (op >> 8) as u8;
                     bytes[index + 1] = (op & 255) as u8;
@@ -220,7 +261,7 @@ machine encode(
 
 machine parse(
     source: @[u8],
-    bytes: @mutable [u8; CAPACITY],
+    bytes: @mutable [u8],
     state: @mutable Assembly,
     line: @mutable [u8; 32],
     at: u64,
@@ -266,6 +307,25 @@ public machine assemble(
 ) -> u64
     terminates?
 {
+    assemble_script(script, source, @mutable bytes[..])
+}
+
+public machine assemble_daze(
+    source: @[u8],
+    bytes: @mutable [u8; DAZE_CAPACITY]
+) -> u64
+    terminates?
+{
+    assemble_script(DAZE, source, @mutable bytes[..])
+}
+
+machine assemble_script(
+    script: u8,
+    source: @[u8],
+    bytes: @mutable [u8]
+) -> u64
+    terminates?
+{
     mutable state: Assembly;
     state.script = script;
     mutable line: [u8; 32];
@@ -278,6 +338,9 @@ data Registers {
     stack: [f32; 8];
     depth: u64;
     value: f32;
+    chance: f32;
+    random: f32;
+    penalty: f32;
     status: u8;
     ax: u8;
     flags: u8;
@@ -301,11 +364,42 @@ machine taken(
     }
 }
 
+// Daze's annotated FCMOV reads the FCOMPP comparison directly.
+// Its original code omits the status transfer to the integer flags.
+machine move_if(
+    op: u16,
+    status: u8
+) -> bool {
+    match {
+        op == FCMOVB -> status == BELOW,
+        op == FCMOVE -> status == EQUAL,
+        op == FCMOVBE -> status == BELOW || status == EQUAL,
+        op == FCMOVNB -> status != BELOW,
+        op == FCMOVNE -> status != EQUAL,
+        _ -> op == FCMOVNBE && status == 0
+    }
+}
+
+// FISTP uses the x87 default rounding mode of nearest, ties to even.
+machine integer_store(
+    value: f32
+) -> f32 {
+    let truncated: i32 in |numeric|::Saturating = |floats|::I32::from_f32(value);
+    let whole: i32 = truncated as - |numeric|::Saturating;
+    let lower: f32 = |floats|::F32::from_i32(whole);
+    let fraction: f32 = value - lower;
+    match {
+        fraction > 0.5 || (fraction == 0.5 && (whole & 1) != 0) -> lower + 1.0,
+        fraction < -0.5 || (fraction == -0.5 && (whole & 1) != 0) -> lower - 1.0,
+        _ -> lower
+    }
+}
+
 // Bound the interpreter even if an edited JAE no longer makes progress.
 // An exhausted budget restores the original Cursed Blade damage of zero.
 machine run(
     budget: u64,
-    bytes: @[u8; CAPACITY],
+    bytes: @[u8],
     used: u64,
     at: u64,
     regs: @mutable Registers
@@ -314,7 +408,7 @@ machine run(
 {
     transition {
         budget == 0 -> 0.0,
-        at >= used || at >= CAPACITY -> regs.value,
+        at >= used || at >= bytes.length -> regs.value,
         bytes[at] == NOP || bytes[at] == WAIT -> run(budget - 1, bytes, used, at + 1, regs),
         bytes[at] == SAHF -> {
             regs.flags = regs.ax;
@@ -322,7 +416,7 @@ machine run(
                 _ -> run(budget - 1, bytes, used, at + 1, regs)
             }
         },
-        at + 1 >= CAPACITY -> regs.value,
+        at + 1 >= bytes.length -> regs.value,
         taken(bytes[at], regs.flags) && bytes[at + 1] >= 128 -> run(budget - 1, bytes, used, 0, regs),
         taken(bytes[at], regs.flags) -> regs.value,
         _ -> {
@@ -333,9 +427,22 @@ machine run(
                     regs.stack[depth] = match {
                         op == FLD || op == FILD_BX || op == FILD_CX -> regs.value,
                         op == FLD1 -> 1.0,
+                        op == FLD_SI -> regs.chance,
+                        op == FLD_DI -> regs.random,
+                        op == FILD_AX -> regs.penalty,
                         _ -> 0.0
                     };
                     regs.depth = depth + 1;
+                },
+                move_if(op, regs.status) && depth >= 2 && depth <= 8 -> {
+                    regs.stack[depth - 1] = regs.stack[depth - 2];
+                },
+                op == FSTP_TOP && depth > 0 -> {
+                    regs.depth = depth - 1;
+                },
+                op == FSTP_NEXT && depth >= 2 && depth <= 8 -> {
+                    regs.stack[depth - 2] = regs.stack[depth - 1];
+                    regs.depth = depth - 1;
                 },
                 op == FXCH && depth >= 2 && depth <= 8 -> {
                     let top: f32 = regs.stack[depth - 1];
@@ -372,7 +479,10 @@ machine run(
                     regs.ax = regs.status;
                 },
                 stores_and_pops(op) && depth > 0 && depth <= 8 -> {
-                    regs.value = regs.stack[depth - 1];
+                    regs.value = match op == FISTP_BX {
+                        true -> integer_store(regs.stack[depth - 1]),
+                        false -> regs.stack[depth - 1]
+                    };
                     regs.depth = depth - 1;
                 },
                 depth > 0 && depth <= 8 && (op == FCHS || (op == FABS && regs.stack[depth - 1] < 0.0)) -> {
@@ -395,7 +505,7 @@ public machine execute(
     mutable regs: Registers;
     regs.value = current;
     transition {
-        _ -> run(CAPACITY * 256, bytes, used, 0, @mutable regs)
+        _ -> run(CAPACITY * 256, @bytes[..], used, 0, @mutable regs)
     }
 }
 
@@ -414,5 +524,25 @@ public machine damage(
         amount > limit -> limit,
         amount < 0 - limit -> 0 - limit,
         _ -> amount
+    }
+}
+
+public machine daze(
+    bytes: @[u8; DAZE_CAPACITY],
+    used: u64,
+    roll: u16,
+    random: f32,
+    chance: f32,
+    penalty: u16
+) -> i32 {
+    mutable regs: Registers;
+    regs.value = |floats|::F32::from_u16(roll);
+    regs.random = random;
+    regs.chance = chance;
+    regs.penalty = |floats|::F32::from_u16(penalty);
+    let result: f32 = run(DAZE_CAPACITY + 1, @bytes[..], used, 0, @mutable regs);
+    let converted: i32 in |numeric|::Saturating = |floats|::I32::from_f32(result);
+    transition {
+        _ -> converted as - |numeric|::Saturating
     }
 }
