@@ -1,0 +1,162 @@
+use src/Scenes/Platformer/Level/Combat/Attacks/Abilities/GhostBolts/GhostBolts.omg as ghost_bolts;
+use src/Scenes/Platformer/Level/Combat/CombatMap.omg as combat;
+use src/Scenes/Platformer/Level/Combat/Timeline.omg as timeline;
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/numeric/numeric_policy.omg as numeric;
+
+const FRAMES_PER_SECOND: f32 = 20.0;
+const GRAVITY: f32 = 64.0;
+
+data Bolt {
+    breath: |nodes|::NodeHandle;
+    projectile: |nodes|::NodeHandle;
+    targeted: bool;
+}
+
+public data State {
+    squally: Bolt;
+    helper: Bolt;
+    age: f32;
+}
+
+machine bind_bolt(
+    bolt: @mutable Bolt,
+    arena: @mutable |nodes|::NodeArena
+) -> bool {
+    mutable node: |nodes|::Node;
+    node.sprite_scale = 0.5;
+    bolt.projectile = |nodes|::insert(arena, node);
+    node.flip_x = true;
+    bolt.breath = |nodes|::insert(arena, node);
+    bolt.targeted = false;
+    transition {
+        _ -> bolt.projectile.index > 0 && bolt.breath.index > 0
+    }
+}
+
+public machine bind(
+    state: @mutable State,
+    arena: @mutable |nodes|::NodeArena
+) -> bool {
+    bind_bolt(@mutable state.squally, arena) && bind_bolt(@mutable state.helper, arena)
+}
+
+machine frame(
+    age: f32
+) -> u64 {
+    let value: u16 in |numeric|::Saturating = |floats|::U16::from_f32(age * FRAMES_PER_SECOND);
+    (value as - |numeric|::Saturating) as u64
+}
+
+// Spawn above Lazarus's left hand, then follow the arc to the scaled entity center.
+machine draw(
+    bolt: @mutable Bolt,
+    arena: @mutable |nodes|::NodeArena,
+    formation: @|combat|::Formation,
+    target: u64,
+    age: f32
+)
+    requires target < 2
+{
+    let breath: u64 = bolt.breath.index;
+    let projectile: u64 = bolt.projectile.index;
+    let duration: f32 = formation.timeline.ghost_flight[target];
+    transition breath > 0 && breath < arena.nodes.length && projectile > 0 && projectile < arena.nodes.length && |nodes|::valid(arena, bolt.breath)
+            && |nodes|::valid(arena, bolt.projectile) {
+        true -> {
+            arena.nodes[breath].opacity = 0;
+            arena.nodes[projectile].opacity = 0;
+            transition bolt.targeted && age >= 0.0 && duration > 0.0 {
+                true -> {
+                    let caster: |combat|::Spawn = formation.points[|timeline|::LAZARUS];
+                    let end: |nodes|::Vec3 = |combat|::center(formation.points[target], target);
+                    let start_x: f32 = caster.x - 96.0;
+                    let start_y: f32 = caster.floor + 96.0;
+                    let current: u64 = frame(age);
+                    match current < formation.fire_breath.length {
+                        true -> {
+                            arena.nodes[breath].position = |nodes|::Vec3 {
+                                x: (start_x - 180.0) * 0.5,
+                                y: start_y * 0.5,
+                                z: caster.depth * 0.5
+                            };
+                            arena.nodes[breath].sprite = formation.fire_breath[current];
+                            arena.nodes[breath].opacity = 255;
+                        },
+                        false -> {}
+                    };
+                    transition age < duration {
+                        true -> {
+                            let progress: f32 = age / duration;
+                            let rise: f32 = 0.5 * GRAVITY * age * (duration - age);
+                            arena.nodes[projectile].position = |nodes|::Vec3 {
+                                x: (start_x + (end.x - start_x) * progress) * 0.5,
+                                y: (start_y + (end.y - start_y) * progress + rise) * 0.5,
+                                z: (caster.depth + (end.z - caster.depth) * progress) * 0.5
+                            };
+                            arena.nodes[projectile].sprite = formation.ghost_bolt[current % formation.ghost_bolt.length];
+                            arena.nodes[projectile].opacity = 255;
+                        },
+                        false -> {
+                            let impact: u64 = frame(age - duration);
+                            transition impact < formation.shadow_impact.length {
+                                true -> {
+                                    arena.nodes[projectile].position = |nodes|::Vec3 { x: end.x * 0.5, y: end.y * 0.5, z: end.z * 0.5 };
+                                    arena.nodes[projectile].sprite = formation.shadow_impact[impact];
+                                    arena.nodes[projectile].opacity = 255;
+                                },
+                                false -> {
+                                    bolt.targeted = false;
+                                }
+                            }
+                        }
+                    }
+                },
+                false -> {}
+            }
+        },
+        false -> {}
+    }
+}
+
+public machine update(
+    state: @mutable State,
+    arena: @mutable |nodes|::NodeArena,
+    formation: @|combat|::Formation,
+    ms: f32
+) {
+    let casting: bool = formation.lazarus && formation.timeline.casting && formation.timeline.actor == |timeline|::LAZARUS && formation.timeline.entries[|timeline|::LAZARUS].action.label == |timeline|::CAST_GHOST_BOLTS;
+    // Preserve the target on a killing hit and let the impact finish during recovery.
+    match casting {
+        true -> {
+            state.age = formation.timeline.elapsed - |ghost_bolts|::RELEASE;
+            match state.age < formation.timeline.ghost_flight[0] {
+                true -> {
+                    state.squally.targeted = formation.fighters[0].health > 0;
+                },
+                false -> {}
+            };
+            match state.age < formation.timeline.ghost_flight[1] {
+                true -> {
+                    state.helper.targeted = formation.helper_present && formation.fighters[1].health > 0;
+                },
+                false -> {}
+            };
+        },
+        false -> {
+            match state.age < 0.0 {
+                true -> {
+                    state.squally.targeted = false;
+                    state.helper.targeted = false;
+                },
+                false -> {
+                    state.age = state.age + ms * 0.001;
+                }
+            };
+        }
+    };
+    let age: f32 = state.age;
+    draw(@mutable state.squally, arena, formation, 0, age);
+    draw(@mutable state.helper, arena, formation, 1, age);
+}

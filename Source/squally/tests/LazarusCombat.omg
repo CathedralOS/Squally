@@ -1,0 +1,191 @@
+use src/forest.omg;
+use src/Resources/SeaZones.omg as zones;
+use src/Scenes/Platformer/Level/Combat/CombatMap.omg as combat;
+use src/Scenes/Platformer/Level/Combat/Menus/RewardsMenu.omg as rewards;
+use src/Objects/Platformer/ItemPools/DropPools/LambdaCrypts/DropPoolLCLazarus.omg as drops;
+use src/Scenes/Platformer/Level/Combat/Timeline.omg as timeline;
+use src/Entities/Platformer/StatsTables/StatsTables.omg as stats;
+use src/Scenes/Platformer/Level/Combat/Attacks/Buffs/ShieldWall/ShieldWall.omg as shield_wall;
+use src/Scenes/Platformer/Level/Combat/Attacks/Buffs/UnholyProtection/UnholyProtection.omg as unholy;
+use src/Scenes/Platformer/Level/Combat/Attacks/Abilities/GhostBolts/GhostBolts.omg as ghost_bolts;
+
+public trait LazarusCombat {
+    machine check()
+        terminates?
+        crashes? Trap;
+}
+machine expect(
+    ok: bool
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> {
+            crash Trap;
+        }
+    }
+}
+
+machine defeat_and_leave()
+    satisfies LazarusCombat::check
+    terminates?
+    crashes? Trap
+{
+    mutable level: |forest|::Level;
+    level.passage.zone = |zones|::CRYPTS_3_0;
+    level.desert.lesser_crypt = true;
+    level.desert.fighting_lazarus = true;
+    |combat|::select_lazarus(@mutable level.formation, 1480, 1481, 1482, false);
+    // Give the test party enough health to exercise every enemy turn.
+    |combat|::engage(@mutable level.formation, true, 1000, 40, true, 1000, 40, 16);
+    expect(level.formation.engaged);
+    // Allow for interrupted turns after Guano falls. Stop on the first victory or loss.
+    play(@mutable level.formation, 10000);
+    expect(level.formation.timeline.won && !level.formation.timeline.lost);
+    expect(level.formation.timeline.protection.cast && level.formation.timeline.protection.bypassed);
+    |forest|::settle_boss(@mutable level);
+    let reward: u32 = level.lazarus_loot;
+    expect(reward != 0 && |drops|::valid(reward) && level.desert.lazarus.defeated && level.formation.pending);
+    mutable party: |rewards|::Progress;
+    |rewards|::give_exp(@mutable party, @mutable level, |zones|::CRYPTS_3_0, true, 0);
+    let experience: u16 = party.squally_xp;
+    expect(experience == |stats|::with_lazarus(0, true));
+    level.formation.timeline.seed = 17;
+    |forest|::settle_boss(@mutable level);
+    |rewards|::give_exp(@mutable party, @mutable level, |zones|::CRYPTS_3_0, true, 0);
+    expect(level.lazarus_loot == reward && party.squally_xp == experience);
+    |forest|::leave_boss(@mutable level);
+    expect(!level.formation.engaged && level.lazarus_loot == reward);
+}
+
+machine play(
+    party: @mutable |combat|::Formation,
+    frames: u64
+)
+    terminates?
+{
+    transition {
+        frames == 0 || party.timeline.lost || party.timeline.won -> {},
+        _ -> {
+            match {
+                |timeline|::desert_hack(@party.timeline, @party.fighters) < 5 -> {
+                    |timeline|::input(@mutable party.timeline, @party.fighters, 9);
+                    |timeline|::input(@mutable party.timeline, @party.fighters, 78);
+                    |timeline|::input(@mutable party.timeline, @party.fighters, 79);
+                    |timeline|::input(@mutable party.timeline, @party.fighters, 80);
+                    |timeline|::input(@mutable party.timeline, @party.fighters, 13);
+                },
+                party.timeline.choosing -> |timeline|::input(@mutable party.timeline, @party.fighters, 13),
+                _ -> {}
+            };
+            |timeline|::tick(@mutable party.timeline, @mutable party.fighters, 0.05);
+            transition {
+                _ -> play(party, frames - 1)
+            }
+        }
+    }
+}
+
+machine ghost_bolts_cast()
+    satisfies LazarusCombat::check
+    terminates?
+    crashes? Trap
+{
+    mutable battle: |timeline|::Timeline;
+    |timeline|::start_lazarus(@mutable battle, 10, false);
+    mutable fighters: [|stats|::Vitals; 5] = battle.limits;
+    expect(battle.lazarus && fighters[2].health == 124 && fighters[2].mana == 38);
+    expect(fighters[3].health == 80 && fighters[4].mana == 12);
+    battle.entries[2].progress = 1.0;
+    battle.entries[3].progress = 1.0;
+    battle.entries[4].progress = 1.0;
+    battle.ghost_flight[0] = 0.6;
+    battle.ghost_flight[1] = 0.3;
+    fighters[0].health = 100;
+    fighters[1].health = 100;
+    |timeline|::tick(@mutable battle, @mutable fighters, 0.01);
+    expect(battle.entries[2].action.cost == |ghost_bolts|::COST && battle.entries[2].action.recover == 2.0);
+    expect(battle.entries[3].action.target == 3 && battle.entries[3].action.cost == |shield_wall|::COST);
+    expect(battle.entries[4].action.target == 4 && battle.entries[4].action.cost == |shield_wall|::COST);
+    |timeline|::tick(@mutable battle, @mutable fighters, 0.01);
+    expect(battle.actor == 2 && battle.casting);
+    |timeline|::tick(@mutable battle, @mutable fighters, 1.85);
+    expect(fighters[0].health == 100 && fighters[1].health >= 72 && fighters[1].health <= 75 && fighters[2].mana == 26);
+    let helper: u16 = fighters[1].health;
+    |timeline|::tick(@mutable battle, @mutable fighters, 0.3);
+    expect(fighters[0].health < 100 && fighters[1].health == helper && battle.hit);
+    |timeline|::tick(@mutable battle, @mutable fighters, 0.3);
+    expect(fighters[1].health == helper);
+}
+
+machine last_hit(
+    battle: @mutable |timeline|::Timeline,
+    fighters: @mutable [|stats|::Vitals; 5]
+)
+    terminates?
+{
+    battle.casting = true;
+    battle.actor = 0;
+    battle.hit = false;
+    battle.elapsed = 0.0;
+    battle.entries[0].action.target = 2;
+    battle.entries[0].action.label = |timeline|::SLASH;
+    battle.entries[0].action.damage = 50;
+    battle.entries[0].action.impact = 0.1;
+    |timeline|::tick(battle, fighters, 0.2);
+    battle.casting = false;
+}
+
+machine protection()
+    satisfies LazarusCombat::check
+    terminates?
+    crashes? Trap
+{
+    mutable battle: |timeline|::Timeline;
+    |timeline|::start_lazarus(@mutable battle, 10, true);
+    mutable fighters: [|stats|::Vitals; 5] = battle.limits;
+    fighters[2].health = 11;
+    last_hit(@mutable battle, @mutable fighters);
+    expect(fighters[2].health == 1 && fighters[2].mana == 0 && battle.protection.remaining == |unholy|::DURATION);
+    last_hit(@mutable battle, @mutable fighters);
+    expect(fighters[2].health == 1 && |timeline|::desert_hack(@battle, @fighters) == 2);
+    |timeline|::input(@mutable battle, @fighters, 9);
+    |timeline|::input(@mutable battle, @fighters, 78);
+    |timeline|::input(@mutable battle, @fighters, 79);
+    |timeline|::input(@mutable battle, @fighters, 80);
+    |timeline|::input(@mutable battle, @fighters, 13);
+    expect(battle.protection.bypassed && !battle.editing);
+    last_hit(@mutable battle, @mutable fighters);
+    expect(fighters[2].health == 0 && !battle.won);
+    |timeline|::start_lazarus(@mutable battle, 10, false);
+    expect(!battle.protection.cast && battle.protection.remaining == 0.0);
+    expect(|unholy|::take_damage(@mutable battle.protection, 10, 10) == 1);
+    |unholy|::advance(@mutable battle.protection, 120.0);
+    expect(|unholy|::take_damage(@mutable battle.protection, 1, 1) == 0);
+}
+
+machine knight()
+    satisfies LazarusCombat::check
+    terminates?
+    crashes? Trap
+{
+    mutable battle: |timeline|::Timeline;
+    |timeline|::start_lazarus(@mutable battle, 10, true);
+    mutable fighters: [|stats|::Vitals; 5] = battle.limits;
+    battle.entries[3].progress = 1.0;
+    |timeline|::tick(@mutable battle, @mutable fighters, 0.01);
+    |timeline|::tick(@mutable battle, @mutable fighters, 0.01);
+    |timeline|::tick(@mutable battle, @mutable fighters, 1.71);
+    expect(battle.shield_wall[3].remaining == 16.0 && fighters[3].mana == 8 && battle.shield_wall[4].remaining == 0.0);
+    expect(|shield_wall|::damage(battle.shield_wall[3], 10) == 2 && |shield_wall|::damage(battle.shield_wall[3], 14) == 4);
+    expect(|shield_wall|::damage(battle.shield_wall[4], 14) == 14);
+    |timeline|::start_lazarus(@mutable battle, 10, false);
+    fighters[2].mana = 11;
+    fighters[4].mana = 3;
+    battle.entries[2].progress = 1.0;
+    battle.entries[4].progress = 1.0;
+    |timeline|::tick(@mutable battle, @mutable fighters, 0.01);
+    expect(battle.entries[2].action.clip == 1 && battle.entries[2].action.damage >= 8 && battle.entries[2].action.damage <= 9);
+    expect(battle.entries[4].action.clip == 1 && battle.entries[4].action.damage >= 7 && battle.entries[4].action.damage <= 8);
+}
