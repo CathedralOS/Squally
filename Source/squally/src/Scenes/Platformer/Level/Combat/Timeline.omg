@@ -34,6 +34,7 @@ use src/Scenes/Platformer/Level/Combat/Attacks/Debuffs/DeadGrasp/DeadGrasp.omg a
 use {omega}/language/core/float/float_operations.omg as floats;
 use src/Scenes/Platformer/Level/Combat/Attacks/Weapons/Axes/AxeSwing.omg as axe_swing;
 use src/Scenes/Platformer/Level/Combat/Attacks/Weapons/Bows/BowShoot.omg as bow_shoot;
+use src/Scenes/Platformer/Level/Combat/Attacks/Weapons/Bows/MultiShot.omg as multi_shot;
 use src/Scenes/Platformer/Level/Combat/Attacks/Weapons/Axes/AxeCleave.omg as axe_cleave;
 use src/Scenes/Platformer/Level/Combat/Attacks/Debuffs/CursedSwings/CursedSwings.omg as swings;
 use src/Scenes/Platformer/Level/Combat/Attacks/Debuffs/Hex/Hex.omg as hex;
@@ -127,6 +128,8 @@ public const CAST_STRENGTH: u64 = 22;
 public const DISTRACT: u64 = 23;
 public const THROW_WEAPON: u64 = 24;
 public const BOW_SHOOT: u64 = 25;
+public const MULTI_SHOT: u64 = 26;
+const FIRST_ENEMY: u64 = 2;
 public const POUND_COST: u16 = 5;
 public const POUND_PERCENT: u16 = 150;
 public const PUNCH: u64 = 9;
@@ -1181,6 +1184,9 @@ machine initialize(
     t.limits[0] = |equipment|::limits(t.equipment, rank);
     let player_speed: f32 = level_speed + |equipment|::bonuses(t.equipment).speed;
     t.limits[1] = |stats|::guano(rank);
+    // A reused timeline may have fewer enemies than the previous encounter.
+    t.limits[3] = |stats|::Vitals { health: 0, mana: 0 };
+    t.limits[4] = |stats|::Vitals { health: 0, mana: 0 };
     // FightGorgon explicitly grants first strike to the player. Timeline.cpp
     // assigns starting progress and a speed bonus by position on each team.
     match first_strike {
@@ -2662,6 +2668,12 @@ public machine has_pound(
     t.actor == 0 && t.rank >= 2 && t.equipment.mainhand == 0
 }
 
+public machine has_multi_shot(
+    battle: @Timeline
+) -> bool {
+    battle.actor == 0 && |bow_shoot|::equipped(battle.equipment)
+}
+
 public machine input(
     t: @mutable Timeline,
     v: @[|stats|::Vitals; 5],
@@ -2711,14 +2723,26 @@ public machine input(
         key >= 49 && key <= 51 && v[key - 47].health > 0 -> {
             t.target = key - 47;
         },
-        i == 0 && |bow_shoot|::equipped(t.equipment) && target >= 2 && target < 5 && v[target].health > 0 -> {
-            transition key == 32 || key == 13 {
+        has_multi_shot(t) -> {
+            let multi: bool = key == 81 && v[0].mana >= |multi_shot|::COST && (v[2].health > 0 || v[3].health > 0 || v[4].health > 0);
+            transition multi || ((key == 32 || key == 13) && target >= FIRST_ENEMY && target < 5 && v[target].health > 0) {
                 true -> {
                     mutable shot: Cast;
-                    shot.target = target;
                     shot.clip = |bow_shoot|::SHOOT_CLIP;
-                    shot.label = BOW_SHOOT;
-                    shot.impact = |bow_shoot|::CAST_TIME;
+                    match multi {
+                        true -> {
+                            // AttackMenu stages the enemy team in timeline order.
+                            shot.target = FIRST_ENEMY;
+                            shot.label = MULTI_SHOT;
+                            shot.cost = |multi_shot|::COST;
+                            shot.impact = |multi_shot|::CAST_TIME;
+                        },
+                        false -> {
+                            shot.target = target;
+                            shot.label = BOW_SHOOT;
+                            shot.impact = |bow_shoot|::CAST_TIME;
+                        }
+                    };
                     shot.recover = shot.impact + 1.0;
                     t.entries[0].action = shot;
                     t.entries[0].staged = true;
@@ -2894,6 +2918,7 @@ machine ready(
         i < 5 && t.entries[i].progress >= 1.0 -> {
             let target: u64 = t.entries[i].action.target;
             t.entries[i].action.target = match {
+                i == 0 && t.entries[i].action.label == MULTI_SHOT -> FIRST_ENEMY,
                 target < 5 && v[target].health > 0 -> target,
                 i < 2 && throwing(t.entries[i].action) -> i,
                 (forest_party(t) || t.minotaur) && i >= 2 && t.entries[i].action.label == THROW_FLASK -> i,
@@ -3514,17 +3539,23 @@ machine weapon_hit(
     action: Cast,
     target: u64
 ) {
-    transition target >= 2 && target < fighters.length && fighters[target].health > 0 {
+    // Timeline::getEnemyEntities includes fallen entries. MultiShot rolls
+    // for them too, then TimelineEntry ignores damage to a dead entity.
+    transition target >= FIRST_ENEMY && target < fighters.length && (fighters[target].health > 0 || (action.label == MULTI_SHOT && battle.limits[target].health > 0)) {
         true -> {
             mutable strike: Cast = action;
             strike.target = target;
             let seed: u64 = roll(battle);
             strike.damage = match {
                 action.label == AXE_CLEAVE -> |axe_cleave|::damage(battle.equipment, seed, battle.rank),
+                action.label == MULTI_SHOT -> |multi_shot|::damage(battle.equipment, seed, battle.rank),
                 action.label == BOW_SHOOT -> |equipment|::damage(battle.equipment, seed, false, battle.rank),
                 _ -> |axe_swing|::damage(battle.equipment, seed, battle.rank)
             };
-            apply(battle, fighters, strike);
+            match fighters[target].health > 0 {
+                true -> apply(battle, fighters, strike),
+                false -> {}
+            }
         },
         false -> {}
     }
@@ -3601,7 +3632,7 @@ machine resolve(
             };
             t.hit = next >= release && (!|ghost_bolt|::flying(@t.ghosts) || next >= a.recover);
         },
-        !t.hit && arrived && i == 0 && a.label == AXE_CLEAVE -> {
+        !t.hit && arrived && i == 0 && (a.label == AXE_CLEAVE || a.label == MULTI_SHOT) -> {
             // Each hit passes through the target's buffs, armor and cast interrupt.
             t.hit = true;
             weapon_hit(t, v, a, 2);
