@@ -2,6 +2,7 @@ use src/Scenes/Platformer/Level/Combat/Attacks/Buffs/Strength/Strength.omg as st
 use {omega}/language/core/math/math.omg;
 use src/Scenes/Platformer/Level/Combat/Attacks/Buffs/Fortitude/Fortitude.omg as fortitude;
 use src/Scenes/Platformer/Level/Combat/Buffs/Defend/Defend.omg as defend;
+use src/Scenes/Platformer/Components/Entities/Combat/CombatEntitySize.omg as entity_size;
 use src/Scenes/Platformer/Level/Combat/Timeline.omg as timeline;
 use src/Resources/motion.omg;
 use {omega}/language/core/float/float_operations.omg as floats;
@@ -18,13 +19,18 @@ use {squally_engine}/src/animation.omg;
 use {squally_engine}/src/rendering/sprites.omg;
 use {squally_engine}/src/nodes/node_arena.omg as nodes;
 
+public data GuardVisual {
+    glow: |nodes|::NodeHandle;
+    shield: |nodes|::NodeHandle;
+    aura: |nodes|::NodeHandle;
+    age: f32;
+}
+
 // The battle owns turn state. Playback, effect handles and positions belong
 // to this arena, including during the transition back to the platformer map.
 public data Stage {
-    defend: |nodes|::NodeHandle;
-    helper_defend: |nodes|::NodeHandle;
-    guard_age: f32;
-    helper_guard_age: f32;
+    defend: GuardVisual;
+    helper_defend: GuardVisual;
     bell_age: f32;
     bell: |nodes|::NodeHandle;
     ally_heal: |nodes|::NodeHandle;
@@ -79,7 +85,9 @@ public machine build(
     formation: @mutable |combat|::Formation,
     battle: @|training|::Battle,
     lights: @|torch|::Lights,
-    actors: @[|animation|::Rig; |rigs|::COUNT]
+    actors: @[|animation|::Rig; |rigs|::COUNT],
+    glow: |sprites|::SpriteHandle,
+    shield_icon: |sprites|::SpriteHandle
 ) -> bool
     terminates?
 {
@@ -96,8 +104,10 @@ public machine build(
     stage.presentation = fresh;
     stage.scene.thrown = false;
     stage.scene.weapon_return = 0.0;
-    stage.guard_age = 0.0;
-    stage.helper_guard_age = 0.0;
+    mutable squally_guard: GuardVisual;
+    mutable helper_guard: GuardVisual;
+    stage.defend = squally_guard;
+    stage.helper_defend = helper_guard;
     stage.bell_age = 0.0;
     stage.scene.lights = flames;
     stage.scene.actors[0] = squally;
@@ -128,8 +138,13 @@ public machine build(
             @mutable stage.presentation,
             @mutable stage.scene.arena,
             @actors[second]
-        )) && (!(battle.orc || battle.troll || |combat|::forest_party(formation)) || bind_actions(stage, formation)) && (!(battle.troll || |combat|::forest_party(formation))
-            || bind_buff(stage, formation)) && (!|combat|::forest_party(formation) || bind_helper(stage, formation)) {
+        )) && (!(battle.orc || battle.troll || |combat|::forest_party(formation)) || bind_actions(stage, formation, glow, shield_icon)) && (!(battle.troll
+            || |combat|::forest_party(formation)) || bind_buff(stage, formation)) && (!|combat|::forest_party(formation) || bind_helper(
+            stage,
+            formation,
+            glow,
+            shield_icon
+        )) {
         true -> {
             formation.forest_leader_rig = first;
             formation.forest_ally_rig = match battle.party {
@@ -357,21 +372,47 @@ public machine animate(
     }
 }
 
+// EntityBuffBehavior places the buff at the actor's center. Buff positions
+// the icon 32 world units above the head, independently of the pulsing aura.
+machine bind_guard(
+    arena: @mutable |nodes|::NodeArena,
+    visual: @mutable GuardVisual,
+    formation: @|combat|::Formation,
+    actor: u64,
+    glow: |sprites|::SpriteHandle,
+    shield: |sprites|::SpriteHandle
+) -> bool
+    requires actor < 2
+{
+    let point: |combat|::Spawn = formation.points[actor];
+    let height: f32 = |entity_size|::height(formation, actor);
+    mutable node: |nodes|::Node;
+    node.position = |nodes|::Vec3 {
+        x: point.x * 0.5,
+        y: (point.floor + height + 32.0) * 0.5,
+        z: point.depth * 0.5
+    };
+    node.sprite = glow;
+    visual.glow = |nodes|::insert(arena, node);
+    node.sprite = shield;
+    visual.shield = |nodes|::insert(arena, node);
+    node.position.y = (point.floor + height * 0.5) * 0.5;
+    node.sprite = formation.defend_aura;
+    visual.aura = |nodes|::insert(arena, node);
+    transition {
+        _ -> visual.glow.index > 0 && visual.shield.index > 0 && visual.aura.index > 0
+    }
+}
+
 // Keep projectiles and guard effects
 // independent of the enemy's healing animation.
 machine bind_actions(
     stage: @mutable Stage,
-    formation: @|combat|::Formation
+    formation: @|combat|::Formation,
+    glow: |sprites|::SpriteHandle,
+    shield: |sprites|::SpriteHandle
 ) -> bool {
-    mutable aura: |nodes|::Node;
-    let point: |combat|::Spawn = formation.points[0];
-    aura.sprite = formation.defend_aura;
-    aura.position = |nodes|::Vec3 {
-        x: point.x * 0.5,
-        y: point.floor * 0.5 + 29.44,
-        z: point.depth * 0.5
-    };
-    stage.defend = |nodes|::insert(@mutable stage.scene.arena, aura);
+    let bound: bool = bind_guard(@mutable stage.scene.arena, @mutable stage.defend, formation, 0, glow, shield);
     mutable bottle: |nodes|::Node;
     stage.scene.bottle = |nodes|::insert(@mutable stage.scene.arena, bottle);
     match formation.warrior_party {
@@ -383,31 +424,47 @@ machine bind_actions(
         false -> {}
     };
     transition {
-        _ -> stage.defend.index > 0 && stage.scene.bottle.index > 0 && (!formation.warrior_party || stage.scene.orb.index > 0)
+        _ -> bound && stage.scene.bottle.index > 0 && (!formation.warrior_party || stage.scene.orb.index > 0)
+    }
+}
+
+machine set_opacity(
+    arena: @mutable |nodes|::NodeArena,
+    handle: |nodes|::NodeHandle,
+    opacity: u8
+) {
+    transition |nodes|::valid(arena, handle) && handle.index < arena.nodes.length {
+        true -> {
+            arena.nodes[handle.index].opacity = opacity;
+        },
+        false -> {}
     }
 }
 
 // Defend.cpp pulses the aura between full scale and 95% over two half seconds.
 machine guard(
     arena: @mutable |nodes|::NodeArena,
-    handle: |nodes|::NodeHandle,
-    previous: f32,
+    visual: @mutable GuardVisual,
     active: bool,
     ms: f32
-) -> f32 {
-    let index: u64 = handle.index;
-    let age: f32 = previous + ms * 0.001;
+) {
+    let index: u64 = visual.aura.index;
+    let age: f32 = visual.age + ms * 0.001;
     let current: f32 = match {
         !active -> 0.0,
         age >= 1.0 -> age - 1.0,
         _ -> age
     };
-    match index > 0 && index < arena.nodes.length {
+    visual.age = current;
+    let opacity: u8 = match active {
+        true -> 255,
+        false -> 0
+    };
+    set_opacity(arena, visual.glow, opacity);
+    set_opacity(arena, visual.shield, opacity);
+    transition |nodes|::valid(arena, visual.aura) && index < arena.nodes.length {
         true -> {
-            arena.nodes[index].opacity = match active {
-                true -> 255,
-                false -> 0
-            };
+            arena.nodes[index].opacity = opacity;
             let pulse: f32 = match current < 0.5 {
                 true -> 1.0 - current * 0.1,
                 false -> 0.9 + current * 0.1
@@ -416,8 +473,7 @@ machine guard(
             arena.nodes[index].sprite_scale = 0.5 * pulse;
         },
         false -> {}
-    };
-    current
+    }
 }
 
 machine self_throw(
@@ -544,7 +600,7 @@ machine solo_encounter(
     pose(@actors[|rigs|::SQUALLY], @mutable stage.scene.arena, @mutable stage.scene.actors[0], @formation.timeline, 0, formation.fighters[0].health == 0, ms);
     pose(@actors[enemy], @mutable stage.scene.arena, @mutable stage.presentation.actor, @formation.timeline, 2, formation.fighters[2].health == 0, ms);
     |prison|::fade(@mutable stage.scene.arena, stage.scene.actors[1].span.first.index, stage.scene.actors[1].span.length, 0);
-    stage.guard_age = guard(@mutable stage.scene.arena, stage.defend, stage.guard_age, formation.timeline.guard.resets_left > 0, ms);
+    guard(@mutable stage.scene.arena, @mutable stage.defend, formation.timeline.guard.resets_left > 0, ms);
     self_throw(stage, formation);
     healing(@mutable stage.scene.arena, stage.presentation.effect, formation, frames, 2);
     match formation.timeline.troll {
@@ -686,20 +742,13 @@ machine speed_effects(
 // a swinging bell above his head, independently of the shield duration.
 machine bind_helper(
     stage: @mutable Stage,
-    formation: @|combat|::Formation
+    formation: @|combat|::Formation,
+    glow: |sprites|::SpriteHandle,
+    shield: |sprites|::SpriteHandle
 ) -> bool {
     let point: |combat|::Spawn = formation.points[1];
-    mutable aura: |nodes|::Node;
-    aura.sprite = formation.defend_aura;
-    stage.helper_defend = |nodes|::insert(@mutable stage.scene.arena, aura);
-    let shield: u64 = stage.helper_defend.index;
-    transition shield > 0 && shield < stage.scene.arena.nodes.length {
+    transition bind_guard(@mutable stage.scene.arena, @mutable stage.helper_defend, formation, 1, glow, shield) {
         true -> {
-            stage.scene.arena.nodes[shield].position = |nodes|::Vec3 {
-                x: point.x * 0.5,
-                y: point.floor * 0.5 + 32.0,
-                z: point.depth * 0.5
-            };
             mutable bell: |nodes|::Node;
             bell.sprite = formation.distract_bell;
             bell.sprite_scale = 0.375;
@@ -790,8 +839,8 @@ machine party_encounter(
     };
     pose(@actors[first], @mutable stage.scene.arena, @mutable stage.presentation.actor, turns, 2, formation.fighters[2].health == 0, ms);
     pose(@actors[second], @mutable stage.scene.arena, @mutable stage.presentation.ally.actor, turns, 3, formation.fighters[3].health == 0, ms);
-    stage.guard_age = guard(@mutable stage.scene.arena, stage.defend, stage.guard_age, turns.guard.resets_left > 0, ms);
-    stage.helper_guard_age = guard(@mutable stage.scene.arena, stage.helper_defend, stage.helper_guard_age, helper && turns.helper_guard.resets_left > 0, ms);
+    guard(@mutable stage.scene.arena, @mutable stage.defend, turns.guard.resets_left > 0, ms);
+    guard(@mutable stage.scene.arena, @mutable stage.helper_defend, helper && turns.helper_guard.resets_left > 0, ms);
     distract(stage, helper && turns.distract, ms);
     |battlefield|::potion_flight(@mutable stage.scene, formation, stage.presentation.textures[14]);
     healing(@mutable stage.scene.arena, stage.presentation.effect, formation, frames, 2);
