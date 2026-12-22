@@ -1,23 +1,240 @@
 use src/Scenes/Platformer/Level/Combat/Attacks/Abilities/GhostBolts/GhostBolts.omg as ghost_bolts;
-use src/Scenes/Platformer/Level/Combat/CombatMap.omg as combat;
-use src/Scenes/Platformer/Level/Combat/Timeline.omg as timeline;
+use src/Entities/Platformer/Enemies/LambdaCrypts/Lazarus.omg as lazarus;
+use src/Entities/Platformer/Enemies/LambdaCrypts/BoneKnight.omg as knight;
+use src/Entities/Platformer/StatsTables/StatsTables.omg as stats;
+use {squally_engine}/src/physics/CollisionObject.omg as collision;
 use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {squally_engine}/src/rendering/sprites.omg;
 use {omega}/language/core/float/float_operations.omg as floats;
 use {omega}/language/core/numeric/numeric_policy.omg as numeric;
 
 const FRAMES_PER_SECOND: f32 = 20.0;
 const GRAVITY: f32 = 64.0;
+const BOLT_SIZE: f32 = 32.0;
+const COLLISION_SCALE: f32 = 0.9;
+const CASTER: u64 = 2;
+public const NO_CONTACT: u64 = 5;
+
+data Body [copy] {
+    center: |nodes|::Vec3;
+    width: f32;
+    height: f32;
+}
+
+public data Projectile [copy] {
+    launched: bool;
+    flying: bool;
+    impacted: bool;
+    impact_age: f32;
+    position: |nodes|::Vec3;
+    velocity: |nodes|::Vec3;
+}
+
+public data Volley {
+    bodies: [Body; 5];
+    origin: |nodes|::Vec3;
+    bolts: [Projectile; 2];
+    age: f32;
+    speed: f32;
+    remaining: f32;
+    left: f32;
+    right: f32;
+}
+
+// EntityCollisionBehaviorBase scales the capsule around the full entity center.
+public machine body(
+    volley: @mutable Volley,
+    slot: u64,
+    x: f32,
+    floor: f32,
+    depth: f32
+) {
+    let width: f32 = match {
+        slot == 0 -> 128.0 * 0.92,
+        slot == 1 -> 64.0,
+        slot == CASTER -> |lazarus|::WIDTH * |lazarus|::SCALE,
+        _ -> |knight|::WIDTH * |knight|::SCALE
+    };
+    let height: f32 = match {
+        slot == 0 -> 128.0 * 0.92,
+        slot == 1 -> 128.0,
+        slot == CASTER -> |lazarus|::HEIGHT * |lazarus|::SCALE,
+        _ -> |knight|::HEIGHT * |knight|::SCALE
+    };
+    transition slot < 5 {
+        true -> {
+            volley.bodies[slot] = Body {
+                center: |nodes|::Vec3 { x: x, y: floor + height * 0.5, z: depth },
+                width: width * COLLISION_SCALE,
+                height: height * COLLISION_SCALE
+            };
+            let reach: f32 = (width * COLLISION_SCALE + BOLT_SIZE) * 0.5;
+            let empty: bool = volley.left == volley.right;
+            match empty || x - reach < volley.left {
+                true -> {
+                    volley.left = x - reach;
+                },
+                false -> {}
+            };
+            match empty || x + reach > volley.right {
+                true -> {
+                    volley.right = x + reach;
+                },
+                false -> {}
+            };
+            match slot == CASTER {
+                true -> {
+                    volley.origin = |nodes|::Vec3 { x: x - 96.0, y: floor + 96.0, z: depth };
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    }
+}
+
+machine launch(
+    origin: |nodes|::Vec3,
+    target: Body,
+    duration: f32,
+    living: bool
+) -> Projectile {
+    mutable bolt: Projectile;
+    match living && target.width > 0.0 && duration > 0.0 {
+        true -> {
+            bolt.launched = true;
+            bolt.flying = true;
+            bolt.position = origin;
+            bolt.velocity = |nodes|::Vec3 {
+                x: (target.center.x - origin.x) / duration,
+                y: (target.center.y - origin.y) / duration + GRAVITY * 0.5 * duration,
+                z: (target.center.z - origin.z) / duration
+            };
+        },
+        false -> {}
+    };
+    transition {
+        _ -> bolt
+    }
+}
+
+public machine release(
+    volley: @mutable Volley,
+    fighters: @[|stats|::Vitals; 5],
+    duration: @[f32; 2]
+) {
+    volley.age = 0.0;
+    volley.speed = 1.0;
+    volley.remaining = 0.0;
+    volley.bolts[0] = launch(volley.origin, volley.bodies[0], duration[0], fighters[0].health > 0);
+    volley.bolts[1] = launch(volley.origin, volley.bodies[1], duration[1], fighters[1].health > 0);
+}
+
+public machine flying(
+    volley: @Volley
+) -> bool {
+    volley.bolts[0].flying || volley.bolts[1].flying
+}
+
+// GhostBolt::setGhostBoltSpeed negates the value stored by the shared
+// hackable instruction. Projectile clamps each component to [-1,1].
+public machine edit_speed(
+    volley: @mutable Volley,
+    stored: f32
+) {
+    transition flying(volley) {
+        true -> {
+            volley.speed = match {
+                stored <= -1.0 -> 1.0,
+                stored >= 1.0 -> -1.0,
+                _ -> -stored
+            };
+            volley.remaining = 3.0;
+        },
+        false -> {}
+    }
+}
+
+machine touches(
+    body: Body,
+    position: |nodes|::Vec3
+) -> bool {
+    |collision|::overlaps(
+        body.center.x - position.x,
+        body.center.y - position.y,
+        body.center.z - position.z,
+        0.0,
+        BOLT_SIZE,
+        BOLT_SIZE,
+        body.width,
+        body.height
+    )
+}
+
+// whenCollidesWith is a contact-start callback. An overlap suppressed
+// during the owner's grace period must end before it can trigger again.
+machine contact(
+    volley: @Volley,
+    fighters: @[|stats|::Vitals; 5],
+    previous: |nodes|::Vec3,
+    position: |nodes|::Vec3,
+    slot: u64
+) -> u64
+    terminates?
+{
+    transition {
+        slot < 5 -> {
+            let body: Body = volley.bodies[slot];
+            transition {
+                fighters[slot].health > 0 && body.width > 0.0 && touches(body, position) && (slot != CASTER || (volley.age >= |ghost_bolts|::FLIGHT && !touches(body, previous))) ->
+                    slot,
+                _ -> contact(volley, fighters, previous, position, slot + 1)
+            }
+        },
+        _ -> NO_CONTACT
+    }
+}
+
+// Projectile::update applies acceleration even while the speed hack stops
+// or reverses the displacement. The returning arc need not retrace the cast.
+public machine advance(
+    volley: @mutable Volley,
+    fighters: @[|stats|::Vitals; 5],
+    slot: u64,
+    dt: f32,
+    speed: f32
+) -> u64
+    terminates?
+{
+    transition {
+        slot < 2 && volley.bolts[slot].flying -> {
+            mutable bolt: Projectile = volley.bolts[slot];
+            bolt.velocity.y = bolt.velocity.y - GRAVITY * dt;
+            let step: f32 = dt * speed;
+            bolt.position.x = bolt.position.x + bolt.velocity.x * step;
+            bolt.position.y = bolt.position.y + bolt.velocity.y * step;
+            bolt.position.z = bolt.position.z + bolt.velocity.z * step;
+            let recipient: u64 = contact(volley, fighters, volley.bolts[slot].position, bolt.position, 0);
+            bolt.impacted = recipient < NO_CONTACT;
+            bolt.flying = !bolt.impacted && bolt.position.x >= volley.left && bolt.position.x <= volley.right;
+            bolt.impact_age = volley.age;
+            volley.bolts[slot] = bolt;
+            transition {
+                _ -> recipient
+            }
+        },
+        _ -> NO_CONTACT
+    }
+}
 
 data Bolt {
     breath: |nodes|::NodeHandle;
     projectile: |nodes|::NodeHandle;
-    targeted: bool;
 }
 
 public data State {
     squally: Bolt;
     helper: Bolt;
-    age: f32;
 }
 
 machine bind_bolt(
@@ -29,7 +246,6 @@ machine bind_bolt(
     bolt.projectile = |nodes|::insert(arena, node);
     node.flip_x = true;
     bolt.breath = |nodes|::insert(arena, node);
-    bolt.targeted = false;
     transition {
         _ -> bolt.projectile.index > 0 && bolt.breath.index > 0
     }
@@ -49,72 +265,52 @@ machine frame(
     (value as - |numeric|::Saturating) as u64
 }
 
-// Spawn above Lazarus's left hand, then follow the arc to the scaled entity center.
 machine draw(
-    bolt: @mutable Bolt,
+    handles: @Bolt,
     arena: @mutable |nodes|::NodeArena,
-    formation: @|combat|::Formation,
-    target: u64,
-    age: f32
-)
-    requires target < 2
-{
-    let breath: u64 = bolt.breath.index;
-    let projectile: u64 = bolt.projectile.index;
-    let duration: f32 = formation.timeline.ghost_flight[target];
-    transition breath > 0 && breath < arena.nodes.length && projectile > 0 && projectile < arena.nodes.length && |nodes|::valid(arena, bolt.breath)
-            && |nodes|::valid(arena, bolt.projectile) {
+    volley: @Volley,
+    bolt: Projectile,
+    fire_breath: @[|sprites|::SpriteHandle; 5],
+    ghost_bolt: @[|sprites|::SpriteHandle; 8],
+    shadow_impact: @[|sprites|::SpriteHandle; 16]
+) {
+    let breath: u64 = handles.breath.index;
+    let projectile: u64 = handles.projectile.index;
+    transition breath > 0 && breath < arena.nodes.length && projectile > 0 && projectile < arena.nodes.length && |nodes|::valid(arena, handles.breath)
+            && |nodes|::valid(arena, handles.projectile) {
         true -> {
             arena.nodes[breath].opacity = 0;
             arena.nodes[projectile].opacity = 0;
-            transition bolt.targeted && age >= 0.0 && duration > 0.0 {
+            let current: u64 = frame(volley.age);
+            match bolt.launched && current < fire_breath.length {
                 true -> {
-                    let caster: |combat|::Spawn = formation.points[|timeline|::LAZARUS];
-                    let end: |nodes|::Vec3 = |combat|::center(formation.points[target], target);
-                    let start_x: f32 = caster.x - 96.0;
-                    let start_y: f32 = caster.floor + 96.0;
-                    let current: u64 = frame(age);
-                    match current < formation.fire_breath.length {
-                        true -> {
-                            arena.nodes[breath].position = |nodes|::Vec3 {
-                                x: (start_x - 180.0) * 0.5,
-                                y: start_y * 0.5,
-                                z: caster.depth * 0.5
-                            };
-                            arena.nodes[breath].sprite = formation.fire_breath[current];
-                            arena.nodes[breath].opacity = 255;
-                        },
-                        false -> {}
+                    arena.nodes[breath].position = |nodes|::Vec3 {
+                        x: (volley.origin.x - 180.0) * 0.5,
+                        y: volley.origin.y * 0.5,
+                        z: volley.origin.z * 0.5
                     };
-                    transition age < duration {
-                        true -> {
-                            let progress: f32 = age / duration;
-                            let rise: f32 = 0.5 * GRAVITY * age * (duration - age);
-                            arena.nodes[projectile].position = |nodes|::Vec3 {
-                                x: (start_x + (end.x - start_x) * progress) * 0.5,
-                                y: (start_y + (end.y - start_y) * progress + rise) * 0.5,
-                                z: (caster.depth + (end.z - caster.depth) * progress) * 0.5
-                            };
-                            arena.nodes[projectile].sprite = formation.ghost_bolt[current % formation.ghost_bolt.length];
-                            arena.nodes[projectile].opacity = 255;
-                        },
-                        false -> {
-                            let impact: u64 = frame(age - duration);
-                            transition impact < formation.shadow_impact.length {
-                                true -> {
-                                    arena.nodes[projectile].position = |nodes|::Vec3 { x: end.x * 0.5, y: end.y * 0.5, z: end.z * 0.5 };
-                                    arena.nodes[projectile].sprite = formation.shadow_impact[impact];
-                                    arena.nodes[projectile].opacity = 255;
-                                },
-                                false -> {
-                                    bolt.targeted = false;
-                                }
-                            }
-                        }
-                    }
+                    arena.nodes[breath].sprite = fire_breath[current];
+                    arena.nodes[breath].opacity = 255;
                 },
                 false -> {}
-            }
+            };
+            arena.nodes[projectile].position = |nodes|::Vec3 {
+                x: bolt.position.x * 0.5,
+                y: bolt.position.y * 0.5,
+                z: bolt.position.z * 0.5
+            };
+            let impact: u64 = frame(volley.age - bolt.impact_age);
+            match {
+                bolt.flying -> {
+                    arena.nodes[projectile].sprite = ghost_bolt[current % ghost_bolt.length];
+                    arena.nodes[projectile].opacity = 255;
+                },
+                bolt.impacted && impact < shadow_impact.length -> {
+                    arena.nodes[projectile].sprite = shadow_impact[impact];
+                    arena.nodes[projectile].opacity = 255;
+                },
+                _ -> {}
+            };
         },
         false -> {}
     }
@@ -123,40 +319,11 @@ machine draw(
 public machine update(
     state: @mutable State,
     arena: @mutable |nodes|::NodeArena,
-    formation: @|combat|::Formation,
-    ms: f32
+    volley: @Volley,
+    fire_breath: @[|sprites|::SpriteHandle; 5],
+    ghost_bolt: @[|sprites|::SpriteHandle; 8],
+    shadow_impact: @[|sprites|::SpriteHandle; 16]
 ) {
-    let casting: bool = formation.lazarus && formation.timeline.casting && formation.timeline.actor == |timeline|::LAZARUS && formation.timeline.entries[|timeline|::LAZARUS].action.label == |timeline|::CAST_GHOST_BOLTS;
-    // Preserve the target on a killing hit and let the impact finish during recovery.
-    match casting {
-        true -> {
-            state.age = formation.timeline.elapsed - |ghost_bolts|::RELEASE;
-            match state.age < formation.timeline.ghost_flight[0] {
-                true -> {
-                    state.squally.targeted = formation.fighters[0].health > 0;
-                },
-                false -> {}
-            };
-            match state.age < formation.timeline.ghost_flight[1] {
-                true -> {
-                    state.helper.targeted = formation.helper_present && formation.fighters[1].health > 0;
-                },
-                false -> {}
-            };
-        },
-        false -> {
-            match state.age < 0.0 {
-                true -> {
-                    state.squally.targeted = false;
-                    state.helper.targeted = false;
-                },
-                false -> {
-                    state.age = state.age + ms * 0.001;
-                }
-            };
-        }
-    };
-    let age: f32 = state.age;
-    draw(@mutable state.squally, arena, formation, 0, age);
-    draw(@mutable state.helper, arena, formation, 1, age);
+    draw(@state.squally, arena, volley, volley.bolts[0], fire_breath, ghost_bolt, shadow_impact);
+    draw(@state.helper, arena, volley, volley.bolts[1], fire_breath, ghost_bolt, shadow_impact);
 }
