@@ -21,9 +21,10 @@ public data Hud {
     radial: |radial|::Art;
     window: |code_hud|::Art;
     editor: |code_hud|::Editor;
-    binding_editor: |code_hud|::Editor;
-    binding_open: bool;
-    binding_loaded: bool;
+    combat_editors: [|code_hud|::Editor; |code_hud|::SPELL_COUNT];
+    combat_open: bool;
+    combat_loaded: [bool; |code_hud|::SPELL_COUNT];
+    spell: u64;
     target: u64;
     loaded: bool;
     selected: bool;
@@ -86,7 +87,7 @@ public machine update(
 {
     |rain|::update(@mutable hud.rain, seconds);
     transition {
-        hud.editing && hud.binding_open -> |code_hud|::tick(@mutable hud.binding_editor, seconds),
+        hud.editing && hud.combat_open && hud.spell < |code_hud|::SPELL_COUNT -> |code_hud|::tick(@mutable hud.combat_editors[hud.spell], seconds),
         hud.editing -> |code_hud|::tick(@mutable hud.editor, seconds),
         hud.selected -> |radial|::update(@mutable hud.radial, seconds),
         _ -> {}
@@ -163,7 +164,7 @@ machine close(
 machine dismiss(
     hud: @mutable Hud
 ) {
-    hud.binding_open = false;
+    hud.combat_open = false;
     hud.selected = false;
     hud.editing = false;
     hud.item = |radial|::NONE;
@@ -307,7 +308,18 @@ use src/Scenes/Platformer/Level/Combat/CombatMap.omg as combat;
 use src/Scenes/Platformer/Components/Entities/Combat/CombatEntitySize.omg as entity_size;
 use src/Scenes/Platformer/Level/Combat/Menus/ChoicesMenu/ChoicesMenu.omg as choices;
 
-public machine prepare_binding(
+use src/Engine/Hackables/UnholyBladeCode.omg as unholy_code;
+use src/Engine/Hackables/CursedBladeCode.omg as cursed_code;
+use src/Scenes/Platformer/Level/Combat/Attacks/Debuffs/UnholyBlade/UnholyBlade.omg as unholy;
+use src/Scenes/Platformer/Level/Combat/Attacks/Debuffs/CursedBlade/CursedBlade.omg as cursed;
+
+public machine ready(
+    hud: @Hud
+) -> bool {
+    hud.spell < hud.combat_loaded.length && hud.combat_loaded[hud.spell]
+}
+
+public machine prepare_combat(
     hud: @mutable Hud,
     canvas: @mutable |drawing|::Canvas,
     arena: @mutable |sprites|::SpriteArena,
@@ -316,33 +328,60 @@ public machine prepare_binding(
     reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
     terminates?
 {
-    transition hud.binding_loaded {
-        true -> true,
-        false -> {
-            hud.binding_loaded = prepare(hud, canvas, arena, pool) && |radial|::load_binding(canvas, @mutable hud.radial, arena, pool) && |code_hud|::load_binding(
+    let spell: u64 = hud.spell;
+    transition {
+        spell >= |code_hud|::SPELL_COUNT -> false,
+        ready(hud) -> true,
+        !prepare(hud, canvas, arena, pool) -> false,
+        _ -> {
+            let loaded: bool = |radial|::load_spell(canvas, @mutable hud.radial, arena, pool, spell) && |code_hud|::load_spell(
                 canvas,
                 @mutable hud.window,
                 arena,
-                pool
+                pool,
+                spell
             );
+            hud.combat_loaded[spell] = loaded;
             transition {
-                _ -> hud.binding_loaded
+                _ -> loaded
             }
         }
     }
 }
 
-machine bound(
+machine affected(
     party: @|combat|::Formation,
     target: u64
 ) -> bool {
-    target < 2 && party.fighters[target].health > 0 && party.timeline.binding[target].remaining > 0.0
+    match {
+        target >= 2 -> false,
+        party.fighters[target].health == 0 -> false,
+        party.skeletal_cleavers -> party.timeline.unholy_blade[target].remaining > 0.0,
+        party.skeletal_knights -> party.timeline.cursed_blade[target].remaining > 0.0,
+        party.king_zul || party.skeletal_priestesses -> party.timeline.binding[target].remaining > 0.0,
+        _ -> false
+    }
 }
 
-public machine can_edit_binding(
+public machine can_edit_combat(
     party: @|combat|::Formation
 ) -> bool {
-    party.king_zul && |combat|::visible(party) && !party.timeline.won && !party.timeline.lost && (bound(party, 0) || bound(party, 1))
+    |combat|::visible(party) && !party.timeline.won && !party.timeline.lost && (affected(party, 0) || affected(party, 1))
+}
+
+machine apply_edit(
+    party: @mutable |combat|::Formation,
+    target: u64,
+    source: @[u8]
+) -> bool
+    terminates?
+{
+    transition {
+        target >= 2 || !affected(party, target) -> false,
+        party.skeletal_cleavers -> |unholy|::commit(@mutable party.timeline.unholy_blade[target], source),
+        party.skeletal_knights -> |cursed|::commit(@mutable party.timeline.cursed_blade[target], source),
+        _ -> |binding|::commit(@mutable party.timeline.binding[target], source)
+    }
 }
 
 machine entity_button(
@@ -357,29 +396,35 @@ machine entity_button(
     |choices|::project(view, point)
 }
 
-machine validate_binding(
+machine validate_spell(
+    spell: u64,
     editor: @mutable |code_hud|::Editor
 )
     terminates?
 {
     let length: u64 = editor.length;
     editor.byte_count = match length <= editor.source.length {
-        true -> |binding_code|::assemble(@editor.source[0..length], @mutable editor.binding_bytes),
+        true ->
+            match spell {
+                |code_hud|::UNHOLY_BLADE -> |unholy_code|::assemble(@editor.source[0..length], @mutable editor.spell_bytes),
+                |code_hud|::CURSED_BLADE -> |cursed_code|::assemble(@editor.source[0..length], @mutable editor.spell_bytes),
+                _ -> |binding_code|::assemble(@editor.source[0..length], @mutable editor.spell_bytes)
+            },
         false -> 0
     };
     editor.valid = editor.byte_count > 0;
 }
 
-machine select_binding(
+machine select_target(
     hud: @mutable Hud,
     target: u64
 ) {
     hud.selected = true;
     hud.target = target;
-    |radial|::open_binding(@mutable hud.radial);
+    |radial|::open_spell(@mutable hud.radial, hud.spell);
 }
 
-public machine binding_event(
+public machine combat_event(
     hud: @mutable Hud,
     party: @mutable |combat|::Formation,
     view: |camera|::View,
@@ -389,6 +434,7 @@ public machine binding_event(
 )
     terminates?
 {
+    let spell: u64 = hud.spell;
     let mouse: bool = kind == 512 || kind == 514;
     let click: bool = kind == 514;
     let down: bool = kind == 256;
@@ -400,9 +446,15 @@ public machine binding_event(
         false -> {}
     };
     transition {
-        !hud.binding_open -> {
-            hud.binding_open = can_edit_binding(party);
+        !hud.combat_open -> {
+            hud.spell = match {
+                party.skeletal_cleavers -> |code_hud|::UNHOLY_BLADE,
+                party.skeletal_knights -> |code_hud|::CURSED_BLADE,
+                _ -> |code_hud|::BINDING
+            };
+            hud.combat_open = can_edit_combat(party);
         },
+        spell >= |code_hud|::SPELL_COUNT -> dismiss(hud),
         !mouse && key == 16 -> {
             hud.shift = down;
         },
@@ -411,41 +463,41 @@ public machine binding_event(
         },
         hud.editing -> {
             match {
-                mouse -> |code_hud|::pointer(@mutable hud.binding_editor, hud.mouse_x, hud.mouse_y, click),
-                down -> |code_hud|::key(@mutable hud.binding_editor, key, hud.shift, hud.control),
+                mouse -> |code_hud|::pointer(@mutable hud.combat_editors[spell], hud.mouse_x, hud.mouse_y, click),
+                down -> |code_hud|::key(@mutable hud.combat_editors[spell], key, hud.shift, hud.control),
                 _ -> {}
             };
-            validate_binding(@mutable hud.binding_editor);
-            let length: u64 = hud.binding_editor.length;
+            validate_spell(spell, @mutable hud.combat_editors[spell]);
+            let length: u64 = hud.combat_editors[spell].length;
             let target: u64 = hud.target;
             transition {
-                hud.binding_editor.cancel -> dismiss(hud),
-                hud.binding_editor.apply && hud.binding_editor.valid && length <= hud.binding_editor.source.length && target < 2 && |binding|::commit(@mutable party.timeline.binding[target], @hud.binding_editor.source[0..length]) ->
+                hud.combat_editors[spell].cancel -> dismiss(hud),
+                hud.combat_editors[spell].apply && hud.combat_editors[spell].valid && length <= hud.combat_editors[spell].source.length && target < 2 && apply_edit(party, target, @hud.combat_editors[spell].source[0..length]) ->
                     dismiss(hud),
                 _ -> {}
             }
         },
         down && (key == 27 || (key == 9 && (point & 1073741824) == 0)) -> dismiss(hud),
-        !hud.binding_loaded -> {},
+        !hud.combat_loaded[spell] -> {},
         mouse && hud.selected -> {
             hud.item = |radial|::hit(hud.mouse_x, hud.mouse_y);
             transition {
                 click && hud.item == |radial|::EXIT -> dismiss(hud),
                 click && hud.item == |radial|::ABILITY -> {
                     hud.editing = true;
-                    |code_hud|::open_binding(@mutable hud.binding_editor, @hud.window);
-                    validate_binding(@mutable hud.binding_editor);
+                    |code_hud|::open_spell(@mutable hud.combat_editors[spell], @hud.window, spell);
+                    validate_spell(spell, @mutable hud.combat_editors[spell]);
                 },
                 _ -> {}
             }
         },
-        click && bound(party, 0) && hit(hud, entity_button(party, view, 0)) -> select_binding(hud, 0),
-        click && bound(party, 1) && hit(hud, entity_button(party, view, 1)) -> select_binding(hud, 1),
+        click && affected(party, 0) && hit(hud, entity_button(party, view, 0)) -> select_target(hud, 0),
+        click && affected(party, 1) && hit(hud, entity_button(party, view, 1)) -> select_target(hud, 1),
         _ -> {}
     }
 }
 
-public machine draw_binding(
+public machine draw_combat(
     hud: @Hud,
     party: @|combat|::Formation,
     view: |camera|::View,
@@ -455,16 +507,17 @@ public machine draw_binding(
 )
     terminates?
 {
+    let spell: u64 = hud.spell;
     |hacking|::draw(pixels, arena, pool, hud.background, 0, 0);
     transition {
-        hud.editing -> |code_hud|::draw(@hud.window, @hud.binding_editor, pixels, arena, pool),
+        hud.editing && spell < |code_hud|::SPELL_COUNT -> |code_hud|::draw(@hud.window, @hud.combat_editors[spell], pixels, arena, pool),
         hud.selected -> |radial|::draw(@hud.radial, hud.item, pixels, arena, pool),
         _ -> {
-            match bound(party, 0) {
+            match affected(party, 0) {
                 true -> draw_button(hud, entity_button(party, view, 0), pixels, arena, pool),
                 false -> {}
             };
-            transition bound(party, 1) {
+            transition affected(party, 1) {
                 true -> draw_button(hud, entity_button(party, view, 1), pixels, arena, pool),
                 false -> {}
             }
