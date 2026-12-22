@@ -1,3 +1,4 @@
+use src/Objects/Platformer/ItemPools/ChestPools/LambdaCrypts/MayanGems.omg as gems;
 use {squally_engine}/src/nodes/node_arena.omg as nodes;
 use {squally_engine}/src/rendering/sprites.omg;
 use {omega}/language/core/float/float_operations.omg as floats;
@@ -9,10 +10,23 @@ const POSE_SECONDS: f32 = 1.5;
 const ROTATION_SECONDS: f32 = 2.0;
 const ENTITY_HEIGHT: f32 = 128.0;
 const ICON_OFFSET: f32 = 96.0;
+const ICON_SPACING: f32 = 88.0 * 0.5;
+const EXTRA_SECONDS: f32 = 0.5;
+
+public data Slot [copy] {
+    glow: |nodes|::NodeHandle;
+    icon: |nodes|::NodeHandle;
+}
 
 public data State {
     glow: |nodes|::NodeHandle;
     icon: |nodes|::NodeHandle;
+    second: Slot;
+    third: Slot;
+    red: |sprites|::SpriteHandle;
+    blue: |sprites|::SpriteHandle;
+    purple: |sprites|::SpriteHandle;
+    extra_delay: f32;
     elapsed: f32;
     active: bool;
     cinematic: bool;
@@ -24,7 +38,30 @@ public machine bind(
     player: |nodes|::NodeHandle,
     shine: |sprites|::SpriteHandle
 ) -> bool {
-    transition |nodes|::valid(scene, player) && shine.index != 0 && !|nodes|::valid(scene, state.icon) && scene.count < scene.nodes.length - 2 {
+    bind_slots(state, scene, player, shine, false)
+}
+
+public machine bind_gems(
+    state: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    player: |nodes|::NodeHandle,
+    shine: |sprites|::SpriteHandle
+) -> bool {
+    state.red.index > 0 && state.blue.index > 0 && state.purple.index > 0 && bind_slots(state, scene, player, shine, true)
+}
+
+machine bind_slots(
+    state: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    player: |nodes|::NodeHandle,
+    shine: |sprites|::SpriteHandle,
+    multiple: bool
+) -> bool {
+    let required: u64 = match multiple {
+        true -> 6,
+        false -> 2
+    };
+    transition |nodes|::valid(scene, player) && shine.index != 0 && !|nodes|::valid(scene, state.icon) && scene.count < scene.nodes.length - required {
         true -> {
             mutable node: |nodes|::Node;
             node.parent = player;
@@ -32,8 +69,23 @@ public machine bind(
             node.position.y = (ENTITY_HEIGHT * 0.5 + ICON_OFFSET) * 0.5;
             node.sprite = shine;
             state.glow = |nodes|::insert(scene, node);
+            // All glows are behind all icons, like glowNode and iconsNode in C++.
+            match multiple {
+                true -> {
+                    state.second.glow = |nodes|::insert(scene, node);
+                    state.third.glow = |nodes|::insert(scene, node);
+                },
+                false -> {}
+            };
             node.sprite.index = 0;
             state.icon = |nodes|::insert(scene, node);
+            match multiple {
+                true -> {
+                    state.second.icon = |nodes|::insert(scene, node);
+                    state.third.icon = |nodes|::insert(scene, node);
+                },
+                false -> {}
+            };
             state.active = false;
             transition {
                 _ -> state.glow.index != 0 && state.icon.index != 0
@@ -46,7 +98,7 @@ public machine bind(
 public machine posing(
     state: @State
 ) -> bool {
-    state.active && state.elapsed < POSE_SECONDS
+    state.active && state.elapsed < POSE_SECONDS + state.extra_delay
 }
 
 public machine hijacked(
@@ -56,9 +108,10 @@ public machine hijacked(
 }
 
 machine opacity(
-    elapsed: f32
+    elapsed: f32,
+    extra_delay: f32
 ) -> u8 {
-    let remaining: f32 = POSE_SECONDS + FADE_SECONDS - elapsed;
+    let remaining: f32 = POSE_SECONDS + extra_delay + FADE_SECONDS - elapsed;
     let fade: f32 = match {
         remaining <= 0.0 -> 0.0,
         elapsed < FADE_SECONDS -> elapsed,
@@ -78,14 +131,30 @@ public machine reset(
     scene: @mutable |nodes|::NodeArena
 ) {
     state.elapsed = 0.0;
+    state.extra_delay = 0.0;
     state.active = false;
     state.cinematic = false;
-    let glow: u64 = state.glow.index;
-    let icon: u64 = state.icon.index;
-    match |nodes|::valid(scene, state.glow) && glow < scene.nodes.length && |nodes|::valid(scene, state.icon) && icon < scene.nodes.length {
+    mutable empty: |sprites|::SpriteHandle;
+    place(scene, Slot { glow: state.glow, icon: state.icon }, empty, 0.0);
+    place(scene, state.second, empty, 0.0);
+    place(scene, state.third, empty, 0.0);
+}
+
+machine place(
+    scene: @mutable |nodes|::NodeArena,
+    slot: Slot,
+    sprite: |sprites|::SpriteHandle,
+    x: f32
+) {
+    let glow: u64 = slot.glow.index;
+    let icon: u64 = slot.icon.index;
+    match |nodes|::valid(scene, slot.glow) && glow < scene.nodes.length && |nodes|::valid(scene, slot.icon) && icon < scene.nodes.length {
         true -> {
+            scene.nodes[glow].position.x = x;
             scene.nodes[glow].opacity = 0;
             scene.nodes[glow].rotation_deg = 0.0;
+            scene.nodes[icon].position.x = x;
+            scene.nodes[icon].sprite = sprite;
             scene.nodes[icon].opacity = 0;
         },
         false -> {}
@@ -98,16 +167,87 @@ public machine discover_item(
     sprite: |sprites|::SpriteHandle,
     cinematic: bool
 ) {
-    let icon: u64 = state.icon.index;
-    match sprite.index > 0 && |nodes|::valid(scene, state.glow) && |nodes|::valid(scene, state.icon) && icon < scene.nodes.length {
+    mutable empty: |sprites|::SpriteHandle;
+    transition sprite.index > 0 {
+        true -> discover_items(state, scene, sprite, empty, empty, cinematic),
+        false -> {}
+    }
+}
+
+public machine discover_gems(
+    state: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    offered: u8
+) {
+    // RezLazarus hands over red, then blue, then purple, skipping missing keys.
+    let red: bool = (offered & |gems|::RED) != 0;
+    let blue: bool = (offered & |gems|::BLUE) != 0;
+    let purple: bool = (offered & |gems|::PURPLE) != 0;
+    mutable empty: |sprites|::SpriteHandle;
+    let first: |sprites|::SpriteHandle = match {
+        red -> state.red,
+        blue -> state.blue,
+        purple -> state.purple,
+        _ -> empty
+    };
+    let second: |sprites|::SpriteHandle = match {
+        red && blue -> state.blue,
+        (red || blue) && purple -> state.purple,
+        _ -> empty
+    };
+    let third: |sprites|::SpriteHandle = match red && blue && purple {
+        true -> state.purple,
+        false -> empty
+    };
+    discover_items(state, scene, first, second, third, true);
+}
+
+machine discover_items(
+    state: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    first: |sprites|::SpriteHandle,
+    second: |sprites|::SpriteHandle,
+    third: |sprites|::SpriteHandle,
+    cinematic: bool
+) {
+    match |nodes|::valid(scene, state.glow) && |nodes|::valid(scene, state.icon) {
         true -> {
-            reset(state, scene);
-            scene.nodes[icon].sprite = sprite;
+            let additional: f32 = match {
+                third.index > 0 -> 2.0,
+                second.index > 0 -> 1.0,
+                first.index > 0 -> 0.0,
+                _ -> -1.0
+            };
+            let start: f32 = -additional * ICON_SPACING * 0.5;
+            place(scene, Slot { glow: state.glow, icon: state.icon }, first, start);
+            place(scene, state.second, second, start + ICON_SPACING);
+            place(scene, state.third, third, start + 2.0 * ICON_SPACING);
+            state.elapsed = 0.0;
+            state.extra_delay = EXTRA_SECONDS * additional;
             state.active = true;
             state.cinematic = cinematic;
         },
         false -> {}
     };
+}
+
+machine animate(
+    scene: @mutable |nodes|::NodeArena,
+    slot: Slot,
+    alpha: u8,
+    rotation: f32
+) {
+    let glow: u64 = slot.glow.index;
+    let icon: u64 = slot.icon.index;
+    transition |nodes|::valid(scene, slot.glow) && glow < scene.nodes.length && |nodes|::valid(scene, slot.icon) && icon < scene.nodes.length
+            && scene.nodes[icon].sprite.index > 0 {
+        true -> {
+            scene.nodes[glow].opacity = alpha;
+            scene.nodes[icon].opacity = alpha;
+            scene.nodes[glow].rotation_deg = rotation;
+        },
+        false -> {}
+    }
 }
 
 public machine tick(
@@ -121,16 +261,18 @@ public machine tick(
         !state.active || dt <= 0.0 -> {},
         |nodes|::valid(scene, state.glow) && glow < scene.nodes.length && |nodes|::valid(scene, state.icon) && icon < scene.nodes.length -> {
             let elapsed: f32 = state.elapsed + dt;
-            state.elapsed = match elapsed < ROTATION_SECONDS {
+            let duration: f32 = ROTATION_SECONDS + state.extra_delay;
+            state.elapsed = match elapsed < duration {
                 true -> elapsed,
-                false -> ROTATION_SECONDS
+                false -> duration
             };
-            state.active = state.elapsed < ROTATION_SECONDS;
-            let alpha: u8 = opacity(state.elapsed);
-            scene.nodes[glow].opacity = alpha;
-            scene.nodes[icon].opacity = alpha;
+            state.active = state.elapsed < duration;
+            let alpha: u8 = opacity(state.elapsed, state.extra_delay);
             // RotateBy is clockwise in Cocos, positive angles here are counterclockwise.
-            scene.nodes[glow].rotation_deg = -360.0 * state.elapsed / ROTATION_SECONDS;
+            let rotation: f32 = -(360.0 + 90.0 * state.extra_delay) * state.elapsed / duration;
+            animate(scene, Slot { glow: state.glow, icon: state.icon }, alpha, rotation);
+            animate(scene, state.second, alpha, rotation);
+            animate(scene, state.third, alpha, rotation);
         },
         _ -> reset(state, scene)
     }

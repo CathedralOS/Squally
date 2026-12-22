@@ -1,9 +1,115 @@
+use src/Scenes/Platformer/Components/Entities/Collision/EntityHoverCollisionBehavior.omg as collision;
 use src/Resources/RuinsRoute.omg as routes;
 use src/Resources/tmx.omg;
+use src/Objects/Platformer/ItemPools/ChestPools/LambdaCrypts/MayanGems.omg as gems;
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {squally_engine}/src/rendering/sprites.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/numeric/numeric_policy.omg as numeric;
+
+const GEM_FADE: f32 = 0.5;
+const LAZARUS_FADE: f32 = 1.0;
+
+public data Display {
+    node: |nodes|::NodeHandle;
+    elapsed: f32;
+}
 
 public data State {
+    altar_x: f32;
+    altar_y: f32;
+    altar_z: f32;
+    bound: bool;
+    collected: u8;
+    turned_in: u8;
+    find_gems: bool;
+    speaking: bool;
+    red: Display;
+    blue: Display;
+    purple: Display;
+    resident: u64;
+    fade: f32;
+    hint: |sprites|::SpriteHandle;
+    missing_three: |sprites|::SpriteHandle;
+    missing_two: |sprites|::SpriteHandle;
+    missing_one: |sprites|::SpriteHandle;
     portal_a: u64;
     portal_b: u64;
+}
+
+public machine bind_altar(
+    state: @mutable State,
+    map: @|tmx|::Map
+) -> bool
+    terminates?
+{
+    let marker: u64 = |tmx|::find(map, "cinematic-marker", "");
+    transition marker > 0 && marker < map.objects.length && |tmx|::has(map, map.objects[marker], "quest", "rez-lazarus") {
+        true -> {
+            let altar: |tmx|::Object = map.objects[marker];
+            state.altar_x = |floats|::F32::from_f64(|tmx|::center(altar));
+            state.altar_y = |floats|::F32::from_f64(|tmx|::anchor(map, altar));
+            state.altar_z = |floats|::F32::from_f64(altar.z);
+            state.bound = true;
+            transition {
+                _ -> true
+            }
+        },
+        false -> false
+    }
+}
+
+public machine near(
+    state: @State,
+    x: f32,
+    y: f32,
+    z: f32
+) -> bool {
+    let player: |collision|::Body = |collision|::movement(x, y, z);
+    state.bound && state.turned_in != |gems|::ALL && z == state.altar_z && x + player.half_width >= state.altar_x - 256.0 && x - player.half_width <= state.altar_x + 256.0
+        && y + player.half_height >= state.altar_y - 144.0 && y - player.half_height <= state.altar_y + 144.0
+}
+
+public machine interact(
+    state: @mutable State,
+    path: @mutable |routes|::Path
+) -> u8 {
+    let offered: u8 = |gems|::remaining(state.collected, state.turned_in);
+    match state.turned_in != |gems|::ALL {
+        true -> {
+            state.find_gems = true;
+            state.speaking = offered == 0;
+            state.turned_in = state.collected;
+            match state.turned_in == |gems|::ALL {
+                true -> on_complete(state, path),
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition {
+        _ -> offered
+    }
+}
+
+public machine restore(
+    state: @mutable State,
+    path: @mutable |routes|::Path,
+    scene: @mutable |nodes|::NodeArena
+) {
+    state.speaking = false;
+    let turned_in: u8 = state.turned_in;
+    let locked: bool = turned_in != |gems|::ALL;
+    let first: u64 = state.portal_a;
+    let second: u64 = state.portal_b;
+    match first != second && first < path.bridges.length && second < path.bridges.length {
+        true -> {
+            path.bridges[first].disabled = locked;
+            path.bridges[second].disabled = locked;
+        },
+        false -> {}
+    };
+    restore_art(state, scene, turned_in, !locked);
 }
 
 // Only the two entrances are disabled. The matching return warps are
@@ -73,4 +179,84 @@ public machine gem_display(
     terminates?
 {
     |tmx|::has(map, object, "tag", "gem-red") || |tmx|::has(map, object, "tag", "gem-purple") || |tmx|::has(map, object, "tag", "gem-blue")
+}
+
+public machine missing_card(
+    state: @State,
+    turned_in: u8
+) -> |sprites|::SpriteHandle {
+    let missing: u8 = |gems|::remaining(|gems|::ALL, turned_in);
+    mutable none: |sprites|::SpriteHandle;
+    transition {
+        missing == 0 -> none,
+        missing == |gems|::ALL -> state.missing_three,
+        missing == |gems|::RED || missing == |gems|::BLUE || missing == |gems|::PURPLE -> state.missing_one,
+        _ -> state.missing_two
+    }
+}
+
+machine elapsed(
+    previous: f32,
+    visible: bool,
+    seconds: f32,
+    duration: f32
+) -> f32 {
+    transition {
+        !visible -> 0.0,
+        seconds <= 0.0 -> previous,
+        previous + seconds >= duration -> duration,
+        _ -> previous + seconds
+    }
+}
+
+machine alpha(
+    time: f32,
+    duration: f32
+) -> u8 {
+    let value: u8 in |numeric|::Saturating = |floats|::U8::from_f32(time * 255.0 / duration + 0.5);
+    value as - |numeric|::Saturating
+}
+
+public machine opacity(
+    state: @State
+) -> u8 {
+    alpha(state.fade, LAZARUS_FADE)
+}
+
+machine refresh_gem(
+    display: @mutable Display,
+    scene: @mutable |nodes|::NodeArena,
+    visible: bool,
+    seconds: f32
+) {
+    display.elapsed = elapsed(display.elapsed, visible, seconds, GEM_FADE);
+    let index: u64 = display.node.index;
+    transition index < scene.nodes.length && |nodes|::valid(scene, display.node) {
+        true -> {
+            scene.nodes[index].opacity = alpha(display.elapsed, GEM_FADE);
+        },
+        false -> {}
+    }
+}
+
+public machine refresh_art(
+    state: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    turned_in: u8,
+    complete: bool,
+    seconds: f32
+) {
+    refresh_gem(@mutable state.red, scene, (turned_in & |gems|::RED) != 0, seconds);
+    refresh_gem(@mutable state.blue, scene, (turned_in & |gems|::BLUE) != 0, seconds);
+    refresh_gem(@mutable state.purple, scene, (turned_in & |gems|::PURPLE) != 0, seconds);
+    state.fade = elapsed(state.fade, complete, seconds, LAZARUS_FADE);
+}
+
+public machine restore_art(
+    state: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    turned_in: u8,
+    complete: bool
+) {
+    refresh_art(state, scene, turned_in, complete, LAZARUS_FADE);
 }
