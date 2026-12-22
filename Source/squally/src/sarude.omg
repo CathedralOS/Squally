@@ -9,6 +9,7 @@ use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/LambdaCrypts/LCHexu
 use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/CastleValgrind/Tier6CVHexusBehavior.omg as tyracius_duel;
 use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/CastleValgrind/CVHexusConfig.omg as cv_duel;
 use src/duel.omg;
+use src/hexus.omg;
 use src/hacker_mode.omg as ui;
 use {squally_engine}/src/rendering/sprites.omg;
 
@@ -411,7 +412,6 @@ public machine input(
     let cursor: u64 = t.cursor;
     let focus: u64 = t.focus;
     let start: u64 = offset(t);
-    t.preview.id = 0;
     transition {
         !t.active -> {},
         t.peeking && (key == 27 || confirm) -> {
@@ -495,21 +495,78 @@ public machine input(
     }
 }
 
-machine field_x(
-    count: u64,
-    i: u64
-) -> u64 {
-    let n: u64 = count % (|cards|::MAX_CARDS + 1);
-    let gap: u64 = match {
-        n <= 8 -> 39,
-        n == 9 -> 36,
-        _ -> 315 / (n + 1)
-    };
-    let span: u64 = match n > 0 {
-        true -> (n - 1) * (gap % 40),
+public machine row_y(
+    row: u64
+) -> u64
+    ensures result >= 36 && result <= 426
+{
+    |hexus|::row_y((row % 6 + 3) % 6)
+}
+
+// Regular battles can exceed the eight cards that fit without overlap.
+public machine card_x(
+    t: @Table,
+    row: u64,
+    column: u64
+) -> u64
+    ensures result >= 250 && result <= 900
+{
+    let count: u64 = match row < 6 {
+        true -> t.game.rows[row].count,
         false -> 0
     };
-    475 + (i % |cards|::MAX_CARDS) * (gap % 40) - (span % 320) / 2
+    transition {
+        count <= 8 -> |hexus|::centered_card(column, count),
+        column < count && count <= |cards|::MAX_CARDS -> {
+            let delta: u64 = (column * 2 + 1) * |hexus|::ROW_WIDTH / (count * 2);
+            transition {
+                delta <= |hexus|::ROW_WIDTH -> |hexus|::ROW_LEFT + delta,
+                _ -> |hexus|::ROW_LEFT
+            }
+        },
+        _ -> |hexus|::ROW_LEFT
+    }
+}
+
+machine visible_count(
+    t: @Table
+) -> u64
+    ensures result <= 8
+{
+    let count: u64 = match t.peeking {
+        true -> t.game.sides[1].hand.count,
+        false -> t.game.sides[0].hand.count
+    };
+    let first: u64 = offset(t);
+    match {
+        count <= first -> 0,
+        count - first < 8 -> count - first,
+        _ -> 8
+    }
+}
+
+public machine hand_x(
+    t: @Table,
+    slot: u64
+) -> u64
+    ensures result >= 300 && result <= 900
+{
+    |hexus|::centered_card(slot, visible_count(t))
+}
+
+machine hand_hit(
+    t: @Table,
+    x: u64,
+    y: u64,
+    slot: u64
+) -> u64
+    terminates?
+{
+    transition {
+        slot >= visible_count(t) || slot >= 8 -> 8,
+        |hexus|::on_card(x, y, hand_x(t, slot), |hexus|::HAND_Y) -> slot,
+        _ -> hand_hit(t, x, y, slot + 1)
+    }
 }
 
 machine field_hit(
@@ -523,9 +580,9 @@ machine field_hit(
 {
     transition n > 0 && n <= |cards|::MAX_CARDS {
         true -> {
-            let pos: u64 = field_x(t.game.rows[row].count, n - 1);
+            let pos: u64 = card_x(t, row, n - 1) - |hexus|::CARD_WIDTH / 2;
             let id: u64 = t.game.rows[row].ids[n - 1];
-            transition x >= pos && x - pos < 36 {
+            transition x >= pos && x - pos < |hexus|::CARD_WIDTH {
                 true -> id,
                 false -> field_hit(t, row, x, n - 1)
             }
@@ -545,21 +602,19 @@ machine hovered(
         true -> 1,
         false -> 0
     };
+    let slot: u64 = hand_hit(t, x, y, 0);
+    let visual: u64 = |hexus|::row_at(y);
+    let row: u64 = (visual % 6 + 3) % 6;
     transition {
         !t.active || t.first_win || t.dialogue != 0 || t.game.phase > 2 -> 0,
-        x >= 266 && x < 694 && y >= 441 && y < 499 && (x - 266) % 56 < 36 -> {
-            let index: u64 = offset(t) % |cards|::MAX_CARDS + (x - 266) / 56;
+        slot < 8 -> {
+            let index: u64 = offset(t) % |cards|::MAX_CARDS + slot;
             transition {
                 side < 2 && index < t.game.sides[side].hand.count && index < t.game.sides[side].hand.ids.length -> t.game.sides[side].hand.ids[index],
                 _ -> 0
             }
         },
-        y >= 7 && y < 421 && (y - 7) % 69 < 58 -> {
-            let row: u64 = ((y - 7) / 69 + 3) % 6;
-            transition {
-                _ -> field_hit(t, row, x, t.game.rows[row].count)
-            }
-        },
+        visual < 6 && row < 6 && y >= row_y(row) - 33 && y < row_y(row) + 34 -> field_hit(t, row, x, t.game.rows[row].count),
         _ -> 0
     }
 }
@@ -594,11 +649,13 @@ public machine click(
     terminates?
 {
     let start: u64 = offset(t);
+    let slot: u64 = hand_hit(t, x, y, 0);
+    let visual: u64 = |hexus|::row_at(y);
     t.preview.id = 0;
     transition {
         !t.active -> {},
-        t.peeking && y >= 437 && y < 504 && x >= 239 && x < 264 -> input(t, 37),
-        t.peeking && y >= 437 && y < 504 && x >= 696 && x < 721 -> input(t, 39),
+        t.peeking && y >= 474 && y < 538 && x >= 266 && x < 291 -> input(t, 37),
+        t.peeking && y >= 474 && y < 538 && x >= 741 && x < 766 -> input(t, 39),
         t.peeking -> input(t, 13),
         t.dialogue != 0 -> advance(t),
         x >= 744 && x < 934 && y >= 416 && y < 470 -> {
@@ -608,14 +665,14 @@ public machine click(
                 _ -> advance(t)
             }
         },
-        t.operation != 0 && y >= 7 && y < 421 -> {
-            let row: u64 = ((y - 7) / 69 + 3) % 6;
+        t.operation != 0 && visual < 6 -> {
+            let row: u64 = (visual + 3) % 6;
             let row_mode: bool = |duel|::row_operation(operation_suit(t));
-            transition row < 6 && (y - 7) % 69 < 58 {
+            transition row < 6 && (row_mode || (y >= row_y(row) - 33 && y < row_y(row) + 34)) {
                 true -> {
                     let n: u64 = t.game.rows[row].count;
                     transition {
-                        row_mode && x >= 256 && x < 704 -> pick_row(t, row),
+                        row_mode && x >= |hexus|::ROW_LEFT && x < |hexus|::ROW_LEFT + |hexus|::ROW_WIDTH -> pick_row(t, row),
                         !row_mode -> {
                             let id: u64 = field_hit(t, row, x, n);
                             transition {
@@ -629,13 +686,13 @@ public machine click(
                 false -> {}
             }
         },
-        t.operation == 0 && y >= 437 && y < 504 && x >= 239 && x < 264 && start >= 8 -> {
+        t.operation == 0 && y >= 474 && y < 538 && x >= 266 && x < 291 && start >= 8 -> {
             t.cursor = start - 8;
         },
-        t.operation == 0 && y >= 437 && y < 504 && x >= 696 && x < 721 && start < 56 && start + 8 < t.game.sides[0].hand.count -> {
+        t.operation == 0 && y >= 474 && y < 538 && x >= 741 && x < 766 && start < 56 && start + 8 < t.game.sides[0].hand.count -> {
             t.cursor = start + 8;
         },
-        t.operation == 0 && y >= 430 && y < 530 && x >= 256 && x < 704 && start <= 56 -> choose(t, start + (x - 256) / 56),
+        t.operation == 0 && slot < 8 && start <= 56 -> choose(t, start + slot),
         _ -> {}
     }
 }
@@ -785,7 +842,7 @@ machine card(
         requires x <= 800 && y <= 480
     {
         transition c.suit < 3 {
-            true -> draw(t, pixels, arena, pool, 19 + c.suit * 16 + c.value % 16, x + 1, y + 41),
+            true -> draw(t, pixels, arena, pool, 19 + c.suit * 16 + c.value % 16, x + 5, y + 50),
             false -> {}
         }
     }
@@ -804,24 +861,18 @@ machine field(
     transition {
         row >= 6 -> {},
         i < t.game.rows[row].count && i < |cards|::MAX_CARDS -> {
-            let y: u64 = (
-                match row < 3 {
-                    true -> row + 3,
-                    false -> row - 3
-                }
-            ) * 69 + 7;
-            card(t, pixels, arena, pool, t.game.rows[row].ids[i], field_x(t.game.rows[row].count, i), y, false);
+            card(t, pixels, arena, pool, t.game.rows[row].ids[i], card_x(t, row, i) - |hexus|::CARD_WIDTH / 2, row_y(row) - |hexus|::CARD_HEIGHT / 2, false);
             transition {
                 _ -> field(t, pixels, arena, pool, row, i + 1)
             }
         },
         _ -> {
-            let screen: u64 = (row + 3) % 6;
+            let center: u64 = row_y(row);
             match |duel|::row_operation(operation_suit(t)) && row == t.selected_row {
-                true -> draw(t, pixels, arena, pool, 90, 659, screen * 69 + 5),
+                true -> draw(t, pixels, arena, pool, 90, |hexus|::SOCKET_X - 24, center - 35),
                 false -> {}
             };
-            number(t, pixels, arena, pool, t.game.rows[row].total, 686, screen * 69 + 26, false);
+            number(t, pixels, arena, pool, t.game.rows[row].total, |hexus|::SOCKET_X, center - 11, false);
             transition {
                 _ -> field(t, pixels, arena, pool, row + 1, 0)
             }
@@ -845,8 +896,17 @@ machine hand(
     };
     transition !t.first_win && i < 8 && index < t.game.sides[side].hand.count && index < |cards|::MAX_CARDS {
         true -> {
-            card(t, pixels, arena, pool, t.game.sides[side].hand.ids[index], 266 + 56 * i, 441, !t.peeking && index == t.cursor);
-            number(t, pixels, arena, pool, i + 1, 284 + 56 * i, 503, false);
+            card(
+                t,
+                pixels,
+                arena,
+                pool,
+                t.game.sides[side].hand.ids[index],
+                hand_x(t, i) - |hexus|::CARD_WIDTH / 2,
+                |hexus|::HAND_Y - |hexus|::CARD_HEIGHT / 2,
+                !t.peeking && index == t.cursor
+            );
+            number(t, pixels, arena, pool, i + 1, hand_x(t, i) - 14, |hexus|::HAND_Y - 33, false);
             transition {
                 _ -> hand(t, pixels, arena, pool, i + 1)
             }
@@ -904,15 +964,15 @@ machine stats(
     terminates?
     requires side < 2
 {
-    let y: u64 = (1 - side) * 193;
+    let y: u64 = (1 - side) * 78;
     let line: u64 = 322 + (1 - side) * 24;
-    number(t, pixels, arena, pool, |duel|::score(@t.game, side), 156, 174 + y, true);
+    number(t, pixels, arena, pool, |duel|::score(@t.game, side), 182, 210 + y, true);
     number(t, pixels, arena, pool, t.game.sides[side].hand.count, 837, line, false);
     number(t, pixels, arena, pool, t.game.sides[side].deck.count, 902, line, false);
-    draw(t, pixels, arena, pool, 87 + t.game.sides[side].lives % 3, 121, 222 + y);
+    draw(t, pixels, arena, pool, 87 + t.game.sides[side].lives % 3, 38, 213 + y);
     transition {
-        t.game.sides[side].passed -> draw(t, pixels, arena, pool, 92, 101, 133 + y),
-        t.game.turn == side && t.game.phase == 2 -> draw(t, pixels, arena, pool, 93, 101, 133 + y),
+        t.game.sides[side].passed -> draw(t, pixels, arena, pool, 92, 34, 181 + y * 2),
+        t.game.turn == side && t.game.phase == 2 -> draw(t, pixels, arena, pool, 93, 34, 181 + y * 2),
         _ -> {}
     }
 }
@@ -933,13 +993,13 @@ machine pages(
     transition {
         t.first_win || t.operation != 0 -> {},
         start > 0 -> {
-            draw(t, pixels, arena, pool, 121, 239, 438);
+            draw(t, pixels, arena, pool, 121, 266, 474);
             transition start + 8 < count {
-                true -> draw(t, pixels, arena, pool, 122, 696, 438),
+                true -> draw(t, pixels, arena, pool, 122, 741, 474),
                 false -> {}
             }
         },
-        count > 8 -> draw(t, pixels, arena, pool, 122, 696, 438),
+        count > 8 -> draw(t, pixels, arena, pool, 122, 741, 474),
         _ -> {}
     }
 }
