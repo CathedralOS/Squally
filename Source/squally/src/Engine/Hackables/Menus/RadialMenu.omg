@@ -11,6 +11,7 @@ use {omega}/language/core/float/float_operations.omg as floats;
 public const NONE: u8 = 0;
 public const EXIT: u8 = 1;
 public const ABILITY: u8 = 2;
+public const SECOND_ABILITY: u8 = 3;
 public const TIMER: u8 = ABILITY;
 
 // Radius 372, hit radius 36 and caption offset 64 in the source viewport.
@@ -19,6 +20,12 @@ const CENTER_Y: i32 = 270;
 const RADIUS: i32 = 186;
 const ICON_RADIUS: i32 = 18;
 const LABEL_OFFSET: i32 = 32;
+// With two spells the exit stays at 270 degrees and the spells sit at
+// 30 and 150 degrees. Radius * cos(30 degrees) rounds to 161 pixels.
+const PAIR_Y: i32 = CENTER_Y - RADIUS / 2;
+const PAIR_X: i32 = 161;
+const LEFT_X: i32 = CENTER_X - PAIR_X;
+const RIGHT_X: i32 = CENTER_X + PAIR_X;
 const TIMER_Y: i32 = CENTER_Y - RADIUS;
 const EXIT_Y: i32 = CENTER_Y + RADIUS;
 
@@ -36,9 +43,21 @@ public data Art {
     timer_button: Button;
     spell_buttons: [Button; |code_hud|::SPELL_COUNT];
     spell: u64;
+    second_spell: u64;
+    paired: bool;
     combat: bool;
     elapsed: f32;
     first_launch: bool;
+}
+
+machine inside(
+    x: u64,
+    y: u64,
+    center_x: i32,
+    center_y: i32
+) -> bool {
+    center_x >= ICON_RADIUS && center_x <= 960 - ICON_RADIUS && center_y >= ICON_RADIUS && center_y <= 540 - ICON_RADIUS && x >= ((center_x - ICON_RADIUS) as u64)
+        && x < ((center_x + ICON_RADIUS) as u64) && y >= ((center_y - ICON_RADIUS) as u64) && y < ((center_y + ICON_RADIUS) as u64)
 }
 
 public machine hit(
@@ -46,9 +65,22 @@ public machine hit(
     y: u64
 ) -> u8 {
     transition {
-        x < ((CENTER_X - ICON_RADIUS) as u64) || x >= ((CENTER_X + ICON_RADIUS) as u64) -> NONE,
-        y >= ((TIMER_Y - ICON_RADIUS) as u64) && y < ((TIMER_Y + ICON_RADIUS) as u64) -> TIMER,
-        y >= ((EXIT_Y - ICON_RADIUS) as u64) && y < ((EXIT_Y + ICON_RADIUS) as u64) -> EXIT,
+        inside(x, y, CENTER_X, TIMER_Y) -> TIMER,
+        inside(x, y, CENTER_X, EXIT_Y) -> EXIT,
+        _ -> NONE
+    }
+}
+
+public machine hit_spell(
+    art: @Art,
+    x: u64,
+    y: u64
+) -> u8 {
+    transition {
+        !art.paired -> hit(x, y),
+        inside(x, y, LEFT_X, PAIR_Y) -> ABILITY,
+        inside(x, y, RIGHT_X, PAIR_Y) -> SECOND_ABILITY,
+        inside(x, y, CENTER_X, EXIT_Y) -> EXIT,
         _ -> NONE
     }
 }
@@ -57,6 +89,7 @@ public machine open(
     art: @mutable Art
 ) {
     art.combat = false;
+    art.paired = false;
     art.elapsed = 0.0;
     art.first_launch = true;
 }
@@ -68,6 +101,16 @@ public machine open_spell(
     open(art);
     art.combat = true;
     art.spell = spell;
+}
+
+public machine open_pair(
+    art: @mutable Art,
+    first: u64,
+    second: u64
+) {
+    open_spell(art, first);
+    art.paired = first != second && first < art.spell_buttons.length && second < art.spell_buttons.length;
+    art.second_spell = second;
 }
 
 public machine update(
@@ -136,6 +179,7 @@ public machine load_spell(
         pool,
         match spell {
             |code_hud|::UNHOLY_BLADE -> "../UI/Menus/Icons/SwordGlowYellow.png",
+            |code_hud|::DAZE -> "../UI/Menus/Icons/Daze.png",
             |code_hud|::CURSED_BLADE -> "../UI/Menus/Icons/SwordGlowPurple.png",
             _ -> "../UI/Menus/Icons/Book.png"
         },
@@ -320,12 +364,26 @@ machine centered(
 )
     terminates?
 {
+    positioned(handle, CENTER_X, y, alpha, pixels, arena, pool);
+}
+
+machine positioned(
+    handle: |sprites|::SpriteHandle,
+    x: i32,
+    y: i32,
+    alpha: u8,
+    pixels: @mutable [u32],
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32]
+)
+    terminates?
+{
     let index: u64 = handle.index;
-    transition index > 0 && index <= arena.count && index < arena.sprites.length && y >= 0 {
+    transition index > 0 && index <= arena.count && index < arena.sprites.length && y >= 0 && x >= 0 && x <= 960 {
         true -> {
             mutable item: |renderer|::Draw;
             item.sprite = handle;
-            item.x = CENTER_X - (arena.sprites[index].width as i32) / 2;
+            item.x = x - (arena.sprites[index].width as i32) / 2;
             item.y = y - (arena.sprites[index].height as i32) / 2;
             item.opacity = alpha;
             transition {
@@ -420,6 +478,45 @@ public machine draw(
     };
     centered(art.exit_button.icon, EXIT_Y, 255, pixels, arena, pool);
     centered(exit_label, EXIT_Y + LABEL_OFFSET, 255, pixels, arena, pool);
-    centered(icon, TIMER_Y, 255, pixels, arena, pool);
-    centered(ability_label, TIMER_Y - LABEL_OFFSET, 255, pixels, arena, pool);
+    match art.paired && art.second_spell < art.spell_buttons.length {
+        true -> {
+            let second: @Button = @art.spell_buttons[art.second_spell];
+            let caption: |sprites|::SpriteHandle = match hover == SECOND_ABILITY {
+                true -> second.hover,
+                false -> second.normal
+            };
+            positioned(icon, LEFT_X, PAIR_Y, 255, pixels, arena, pool);
+            positioned(second.icon, RIGHT_X, PAIR_Y, 255, pixels, arena, pool);
+            pair_caption(ability_label, LEFT_X + LABEL_OFFSET, true, pixels, arena, pool);
+            pair_caption(caption, RIGHT_X - LABEL_OFFSET, false, pixels, arena, pool);
+        },
+        false -> {
+            centered(icon, TIMER_Y, 255, pixels, arena, pool);
+            centered(ability_label, TIMER_Y - LABEL_OFFSET, 255, pixels, arena, pool);
+        }
+    };
+}
+
+machine pair_caption(
+    handle: |sprites|::SpriteHandle,
+    anchor: i32,
+    left_aligned: bool,
+    pixels: @mutable [u32],
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32]
+)
+    terminates?
+{
+    let index: u64 = handle.index;
+    match anchor >= 0 && anchor <= 960 && index > 0 && index <= arena.count && index < arena.sprites.length {
+        true -> {
+            let width: i32 = arena.sprites[index].width as i32;
+            let x: i32 = match left_aligned {
+                true -> anchor + width / 2,
+                false -> anchor - width + width / 2
+            };
+            positioned(handle, x, PAIR_Y, 255, pixels, arena, pool);
+        },
+        false -> {}
+    };
 }
