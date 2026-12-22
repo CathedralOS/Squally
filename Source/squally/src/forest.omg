@@ -2136,10 +2136,8 @@ public machine tick(
         level.passage.rez_lazarus.speaking || level.escape.page != 0 -> pause_for_dialogue(level),
         level.battle.active -> tick_combat(level, dt),
         level.corridor.open -> {},
-        level.fallen -> {
-            level.defeated = level.defeated + dt;
-        },
-        level.life.health == 0 && level.defeated + dt < 1.5 -> {
+        level.fallen || (level.life.health == 0 && level.defeated + dt < 1.5) -> {
+            settle_after_death(level, dt);
             level.defeated = level.defeated + dt;
         },
         level.life.health == 0 || level.recall -> respawn(level),
@@ -3240,17 +3238,18 @@ machine immersed(
 
 machine stroke(
     level: @Level,
+    alive: bool,
     dt: f32
 ) -> f32 {
     // A held upward stroke at the surface carries Squally over the bank.
     transition {
-        level.air_swim && (level.rise || level.dive) ->
+        alive && level.air_swim && (level.rise || level.dive) ->
             match level.rise {
                 true -> 720.0,
                 false -> -720.0
             },
-        level.rise && level.position.y + 420.0 * dt >= level.waterline + 112.0 -> 720.0,
-        level.rise || level.dive -> {
+        alive && level.rise && level.position.y + 420.0 * dt >= level.waterline + 112.0 -> 720.0,
+        alive && (level.rise || level.dive) -> {
             let thrust: f32 = match level.rise {
                 true -> 420.0,
                 false -> -420.0
@@ -3260,6 +3259,41 @@ machine stroke(
             }
         },
         _ -> (clamp(level.velocity_y, -420.0, 420.0) * clamp(1.0 - 6.0 * dt, 0.0, 1.0))
+    }
+}
+
+machine movement_feet(
+    level: @Level,
+    swimming: bool
+) -> f32 {
+    let posture: f32 = match swimming {
+        true -> 0.0,
+        false -> level.passage.navigation.portals.crouch_progress
+    };
+    |collision|::feet(level.position.y, posture)
+}
+
+// EntityCollisionBehaviorBase::setIsAlivePhysics keeps gravity active until
+// the body lands. Movement input and overworld interactions stay disabled.
+machine settle_after_death(
+    level: @mutable Level,
+    dt: f32
+)
+    terminates?
+{
+    transition !level.grounded && dt > 0.0 {
+        true -> {
+            let x: f32 = level.position.x;
+            let depth: f32 = |sea|::depth(@level.passage);
+            let progress: f32 = level.passage.navigation.portals.crouch_progress;
+            let posture: f32 = |collision|::update(progress, false, dt);
+            let swimming: bool = immersed(level);
+            let feet: f32 = movement_feet(level, swimming);
+            resolve_vertical(level, x, depth, feet, posture, swimming, dt);
+            level.passage.navigation.portals.crouch_progress = posture;
+            sync(level, 0.0);
+        },
+        false -> {}
     }
 }
 
@@ -3335,15 +3369,7 @@ machine move_player(
     let progress: f32 = level.passage.navigation.portals.crouch_progress;
     let crouching: bool = level.life.health > 0 && level.dive && !level.rise && !level.jump;
     let posture: f32 = |collision|::update(progress, crouching, dt);
-    let standing_height: f32 = |collision|::center_height(0.0);
-    let feet: f32 = match swimming {
-        true -> level.position.y - standing_height,
-        false -> |collision|::feet(level.position.y, progress)
-    };
-    let standing_y: f32 = match swimming || progress == 0.0 {
-        true -> level.position.y,
-        false -> feet + standing_height
-    };
+    let feet: f32 = movement_feet(level, swimming);
     let gate: f32 = |logic|::side(@level.puzzle, level.position.x, target, feet, 0);
     let depth: f32 = |sea|::depth(@level.passage);
     |rails|::tick(@mutable level.rails, @mutable level.scene, dx, dt);
@@ -3369,6 +3395,27 @@ machine move_player(
         level.passage.zone == |sea|::MINES_3_0 -> |mines|::shaft_side(@level.passage.mine, level.position.x, guarded, level.position.y),
         level.passage.zone == |sea|::MINES_2_3 -> |cavern|::tunnel_side(@level.passage.mine.cave, level.position.x, guarded, level.position.y),
         _ -> |sea|::mine_side(@level.passage, level.position.x, guarded)
+    };
+    let wet: bool = level.position.y <= level.waterline + 112.0;
+    resolve_vertical(level, next, depth, feet, posture, swimming, dt);
+    finish_move(level, dx, depth, posture, wet, dt);
+}
+
+machine resolve_vertical(
+    level: @mutable Level,
+    next: f32,
+    depth: f32,
+    feet: f32,
+    posture: f32,
+    swimming: bool,
+    dt: f32
+)
+    terminates?
+{
+    let standing_height: f32 = |collision|::center_height(0.0);
+    let standing_y: f32 = match swimming || level.passage.navigation.portals.crouch_progress == 0.0 {
+        true -> level.position.y,
+        false -> feet + standing_height
     };
     // A walker can step up 48 units. A rising jump must clear the lip
     // before a one-way tread can become its floor and cancel its velocity.
@@ -3462,10 +3509,12 @@ machine move_player(
         true -> standing_floor,
         false -> standing_floor - (standing_height - |collision|::center_height(posture))
     };
-    let launch: bool = (level.jump || (|zones|::polygon_terrain(level.passage.zone) && level.rise)) && level.grounded && !level.encounter.active;
+    let alive: bool = level.life.health > 0 && !level.fallen;
+    let launch: bool = alive && (level.jump || (|zones|::polygon_terrain(level.passage.zone) && level.rise)) && level.grounded && !level.encounter.active;
     let gust: f32 = |wind|::acceleration(@level.wind, x, level.position.y, 0);
     let vy: f32 = match {
-        swimming -> stroke(level, dt),
+        swimming -> stroke(level, alive, dt),
+        !alive -> clamp(level.velocity_y - level.gravity * dt, -840.0, 720.0),
         launch -> 720.0,
         |zones|::polygon_terrain(level.passage.zone) && |developer_terrain|::hovering(@level.developer_terrain, |collision|::movement(x, level.position.y, depth), level.passage.navigation.portals.crouch_progress, feet) ->
             clamp(|collision|::lift(level.velocity_y, dt), 0.0, 720.0),
@@ -3515,7 +3564,6 @@ machine move_player(
         _ -> stair_roof
     };
     let landed: bool = y <= floor || (level.grounded && !launch && vy <= 0.0 && standing_y <= standing_floor + 48.0);
-    let wet: bool = level.position.y <= level.waterline + 112.0;
     level.on_summit = match blocked {
         true -> level.on_summit,
         false -> highest
@@ -3535,6 +3583,20 @@ machine move_player(
         false -> vy
     };
     level.grounded = landed;
+}
+
+machine finish_move(
+    level: @mutable Level,
+    dx: f32,
+    depth: f32,
+    posture: f32,
+    wet: bool,
+    dt: f32
+)
+    terminates?
+{
+    let x: f32 = level.position.x;
+    let landed: bool = level.grounded;
     |wind|::advance(@mutable level.wind, dt);
     match level.rising.bound {
         true -> {
