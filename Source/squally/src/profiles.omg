@@ -261,10 +261,58 @@ machine elric_reward(
     }
 }
 
+// SQKF originally used only the low bit of this checked byte. Keep the
+// exploration flag there so earlier saves have no collected or offered gems.
+const EXPLORE_LESSER_CRYPT: u8 = 1;
+const FIND_GEMS: u8 = 2;
+const GEM_MASK: u8 = 7;
+const COLLECTED_GEMS: u8 = 4;
+const OFFERED_GEMS: u8 = 32;
+
+machine gem_room(
+    active: u8
+) -> bool {
+    active == BLUE_GEM_ROOM || active == PURPLE_GEM_ROOM || active == RED_GEM_ROOM
+}
+
+machine valid_gems(
+    collected: u8,
+    offered: u8
+) -> bool {
+    collected <= GEM_MASK && (offered & collected) == offered
+}
+
+machine lesser_flags(
+    progress: Slot
+) -> u8 {
+    let explored: u8 = match progress.explore_lesser_crypt {
+        true -> EXPLORE_LESSER_CRYPT,
+        false -> 0
+    };
+    let objective: u8 = match progress.find_gems {
+        true -> FIND_GEMS,
+        false -> 0
+    };
+    explored | objective | ((progress.crypt_gems & GEM_MASK) * COLLECTED_GEMS) | ((progress.turned_in_gems & GEM_MASK) * OFFERED_GEMS)
+}
+
+machine collected_gems(
+    flags: u8
+) -> u8 {
+    (flags / COLLECTED_GEMS) & GEM_MASK
+}
+
+machine offered_gems(
+    flags: u8
+) -> u8 {
+    flags / OFFERED_GEMS
+}
+
 machine lesser_hexus(
     progress: Slot
 ) -> bool {
-    progress.explore_lesser_crypt || progress.zelina_pocket != 0 || progress.crypt_puzzle_e != 0 || |lc_duel|::played(progress.zelina_match)
+    gem_room(mines_map(progress.zone)) || progress.find_gems || progress.crypt_gems != 0 || progress.explore_lesser_crypt || progress.zelina_pocket != 0
+        || progress.crypt_puzzle_e != 0 || |lc_duel|::played(progress.zelina_match)
 }
 
 machine lesser_hexus_record(
@@ -274,8 +322,10 @@ machine lesser_hexus_record(
         @bytes[LESSER_CRYPT_RECORD..LESSER_HEXUS_RECORD],
         0
     ) == 0 || |crypt_prize|::valid(quantity(@bytes[LESSER_CRYPT_RECORD..LESSER_HEXUS_RECORD], 0))) && valid_crypt_pocket(bytes[LESSER_CRYPT_RECORD + 4])
-        && bytes[LESSER_CRYPT_RECORD + 5] == 255 - bytes[LESSER_CRYPT_RECORD + 4] && bytes[LESSER_CRYPT_RECORD + 6] <= 1 && bytes[LESSER_CRYPT_RECORD + 7] == 255 - bytes[LESSER_CRYPT_RECORD + 6]
-        && |lc_duel|::intact(@bytes[ZELINA_MATCH_START..LESSER_HEXUS_RECORD])
+        && bytes[LESSER_CRYPT_RECORD + 5] == 255 - bytes[LESSER_CRYPT_RECORD + 4] && valid_gems(
+        collected_gems(bytes[LESSER_CRYPT_RECORD + 6]),
+        offered_gems(bytes[LESSER_CRYPT_RECORD + 6])
+    ) && bytes[LESSER_CRYPT_RECORD + 7] == 255 - bytes[LESSER_CRYPT_RECORD + 6] && |lc_duel|::intact(@bytes[ZELINA_MATCH_START..LESSER_HEXUS_RECORD])
 }
 
 machine elric_record(
@@ -328,10 +378,11 @@ machine graveyard_record(
 ) -> bool {
     bytes.length >= GRAVEYARD_RECORD && ((bytes.length == GRAVEYARD_RECORD && @bytes[0..4] == "SQJX") || graveyard_combat_record(bytes)) && (active <= GRAVEYARD_ROOM
         || (bytes.length >= CRYPT_TOWN_RECORD && active <= CRYPT_CHURCH_ROOM) || (bytes.length >= UPSTAIRS_RECORD && active == CHURCH_UPSTAIRS_ROOM)
-        || (bytes.length >= LESSER_CRYPT_RECORD && active == LESSER_CRYPT_ROOM)) && bytes[848] <= 1 && bytes[849] == 255 - bytes[848] && (bytes[850] <= |quests|::TALK_TO_AMELIA
-        || (bytes.length >= CRYPT_TOWN_RECORD && bytes[850] == |quests|::TALK_TO_NEBEA) || (bytes.length >= UPSTAIRS_RECORD && bytes[850] == |quests|::DEMISE)
-        || (bytes.length >= ELRIC_RECORD && bytes[850] == |quests|::DEFEATED)) && bytes[851] == 255 - bytes[850] && valid_crypt_pocket(bytes[852])
-        && bytes[853] == 255 - bytes[852] && bytes[854] <= 1 && bytes[855] == 255 - bytes[854] && bytes[856] <= 1 && bytes[857] == 255 - bytes[856]
+        || (bytes.length >= LESSER_CRYPT_RECORD && active == LESSER_CRYPT_ROOM) || (bytes.length >= LESSER_HEXUS_RECORD && gem_room(active)))
+        && bytes[848] <= 1 && bytes[849] == 255 - bytes[848] && (bytes[850] <= |quests|::TALK_TO_AMELIA || (bytes.length >= CRYPT_TOWN_RECORD
+        && bytes[850] == |quests|::TALK_TO_NEBEA) || (bytes.length >= UPSTAIRS_RECORD && bytes[850] == |quests|::DEMISE) || (bytes.length >= ELRIC_RECORD
+        && bytes[850] == |quests|::DEFEATED)) && bytes[851] == 255 - bytes[850] && valid_crypt_pocket(bytes[852]) && bytes[853] == 255 - bytes[852]
+        && bytes[854] <= 1 && bytes[855] == 255 - bytes[854] && bytes[856] <= 1 && bytes[857] == 255 - bytes[856]
 }
 
 machine crypts_1_1_a_progress(
@@ -1025,6 +1076,9 @@ public data Slot [copy] {
     elric_loot: u32;
     lesser_crypt_presented: bool;
     explore_lesser_crypt: bool;
+    crypt_gems: u8;
+    turned_in_gems: u8;
+    find_gems: bool;
     second_encounter: bool;
     crypt_portcullus: bool;
     crypt_puzzle_a: u16;
@@ -1560,6 +1614,7 @@ machine valid_ruins_layer(
         zone == |sea|::ZONE_2_1 -> layer == 0 || layer == 2,
         zone == |sea|::ZONE_2_2 || zone == |sea|::ZONE_3_2 || wing(zone) || crypt(zone) || zone == |sea|::ZONE_3_8 -> layer <= 2,
         zone == |sea|::CRYPTS_3_0 -> layer <= PYRAMID_LAYER_MASK,
+        gem_room(mines_map(zone)) -> layer == 0,
         zone == |sea|::CRYPTS_TOWN || zone == |sea|::CRYPTS_2_0 || zone == |sea|::MINES_2_0 -> layer <= 2,
         |sea_zones|::charter_interior(zone) || |sea_zones|::charter_deck(zone) -> layer == 0,
         zone == |sea|::MINES_3_6 || zone == |sea|::MINES_3_5 || zone == |sea|::MINES_3_4 || zone == |sea|::MINES_3_2 || zone == |sea|::MINES_3_0 || zone == |sea|::MINES_HOME_DAWN || zone == |sea|::MINES_1_1_A || zone == |sea|::MINES_2_2 || zone == |sea|::MINES_HOME_BURCH || zone == |sea|::MINES_2_3 || zone == |sea|::MINES_2_4 ->
@@ -1924,7 +1979,7 @@ public machine encode(
     let count: u64 = progress.deck.count;
     let starter: |card_list|::Deck = |card_list|::starter();
     transition {
-        !valid_drammol_flags(drammol_flags(progress)) -> 0,
+        !valid_drammol_flags(drammol_flags(progress)) || !valid_gems(progress.crypt_gems, progress.turned_in_gems) -> 0,
         count == 0 || (count == starter.count && count <= starter.ids.length && count <= progress.deck.ids.length && @progress.deck.ids[0..count] == @starter.ids[0..count]) ->
             encode_party(position, progress, bytes),
         count >= |card_list|::MIN_CARDS && count <= |card_list|::MAX_CARDS && deck_owned(progress) -> {
@@ -4093,10 +4148,7 @@ machine write_pyramid(
             save_quantity(@mutable bytes[LESSER_CRYPT_RECORD..LESSER_HEXUS_RECORD], 0, progress.crypt_puzzle_e);
             bytes[LESSER_CRYPT_RECORD + 4] = progress.zelina_pocket;
             bytes[LESSER_CRYPT_RECORD + 5] = 255 - progress.zelina_pocket;
-            bytes[LESSER_CRYPT_RECORD + 6] = match progress.explore_lesser_crypt {
-                true -> 1,
-                false -> 0
-            };
+            bytes[LESSER_CRYPT_RECORD + 6] = lesser_flags(progress);
             bytes[LESSER_CRYPT_RECORD + 7] = 255 - bytes[LESSER_CRYPT_RECORD + 6];
         },
         false -> {}
@@ -5608,6 +5660,9 @@ const CHURCH_UPSTAIRS_ROOM: u8 = 53;
 const LESSER_CRYPT_ROOM: u8 = 54;
 const MINES_HELL_GATE: u8 = 55;
 const FIREWALL_ENTRANCE: u8 = 56;
+const BLUE_GEM_ROOM: u8 = 57;
+const PURPLE_GEM_ROOM: u8 = 58;
+const RED_GEM_ROOM: u8 = 59;
 const CASTLE_TUNNEL_SIDE: u8 = 41;
 const CASTLE_SECRET_TUNNEL: u8 = 40;
 const CASTLE_DARK_INN: u8 = 39;
@@ -5950,13 +6005,12 @@ machine valid_charter(
     transition {
         // The town entrance is usable before the player discovers a charter port.
         port == 0 ->
-            docks && !discovered && (active < MINES_COVE || active == MINES_DOCKS || (active >= CASTLE_APPROACH && active <= FIREWALL_ENTRANCE)
-                || station_room(active)),
+            docks && !discovered && (active < MINES_COVE || active == MINES_DOCKS || (active >= CASTLE_APPROACH && active <= RED_GEM_ROOM) || station_room(active)),
         active == MINES_DOCKS -> docks && port as u64 == |sea|::MINES_3_8,
         active == MINES_COVE -> port as u64 == |sea|::MINES_3_7,
         active == CHARTER_FOREST -> port as u64 == |sea|::ELBRIDGE,
         _ ->
-            (active <= CHARTER_CAPTAIN || (active >= CASTLE_APPROACH && active <= FIREWALL_ENTRANCE) || station_room(active)) && (port as u64 == |sea|::MINES_3_7
+            (active <= CHARTER_CAPTAIN || (active >= CASTLE_APPROACH && active <= RED_GEM_ROOM) || station_room(active)) && (port as u64 == |sea|::MINES_3_7
                 || port as u64 == |sea|::ELBRIDGE || (docks && port as u64 == |sea|::MINES_3_8))
     }
 }
@@ -6443,7 +6497,8 @@ machine depth_location(
     match {
         active == LESSER_CRYPT_ROOM -> layer <= PYRAMID_LAYER_MASK && !upper && !ridge,
         active == GRAVEYARD_ROOM || active == CRYPT_TOWN_ROOM -> layer <= 2 && !upper && !ridge,
-        active == CRYPT_CHURCH_ROOM || active == CHURCH_UPSTAIRS_ROOM || active == FIREWALL_ENTRANCE -> layer == 0 && !upper && !ridge,
+        active == CRYPT_CHURCH_ROOM || active == CHURCH_UPSTAIRS_ROOM || active == FIREWALL_ENTRANCE || gem_room(active) -> layer == 0 && !upper
+                && !ridge,
         active == MINES_TUNNEL || active == MINES_WHEEL || active == CHARTER_DECK || active == CHARTER_FOREST || active == CHARTER_HULL || active == CHARTER_CAPTAIN ->
             layer == 0 && !upper && !ridge,
         active == MINES_GALLERY || active == MINES_SWITCHBACK -> layer == 0 && !ridge,
@@ -6534,6 +6589,9 @@ machine mines_map(
         |sea|::CRYPTS_TOWN -> CRYPT_TOWN_ROOM,
         |sea|::CRYPTS_CHURCH -> CRYPT_CHURCH_ROOM,
         |sea|::CRYPTS_3_0 -> LESSER_CRYPT_ROOM,
+        |sea|::CRYPTS_3_1 -> BLUE_GEM_ROOM,
+        |sea|::CRYPTS_3_2 -> PURPLE_GEM_ROOM,
+        |sea|::CRYPTS_3_3 -> RED_GEM_ROOM,
         |sea|::CRYPTS_CHURCH_UPSTAIRS -> CHURCH_UPSTAIRS_ROOM,
         |sea|::CRYPTS_2_0 -> GRAVEYARD_ROOM,
         |sea|::CRYPTS_1_1_A -> CRYPTS_1_1_A_ROOM,
@@ -7851,6 +7909,9 @@ machine decode_profile(
                 sailing && room == PYRAMID_ROOM && mines_active(bytes) == CRYPT_TOWN_ROOM -> |sea|::CRYPTS_TOWN,
                 sailing && room == PYRAMID_ROOM && mines_active(bytes) == CRYPT_CHURCH_ROOM -> |sea|::CRYPTS_CHURCH,
                 sailing && room == PYRAMID_ROOM && mines_active(bytes) == LESSER_CRYPT_ROOM -> |sea|::CRYPTS_3_0,
+                sailing && room == PYRAMID_ROOM && mines_active(bytes) == BLUE_GEM_ROOM -> |sea|::CRYPTS_3_1,
+                sailing && room == PYRAMID_ROOM && mines_active(bytes) == PURPLE_GEM_ROOM -> |sea|::CRYPTS_3_2,
+                sailing && room == PYRAMID_ROOM && mines_active(bytes) == RED_GEM_ROOM -> |sea|::CRYPTS_3_3,
                 sailing && room == PYRAMID_ROOM && mines_active(bytes) == CHURCH_UPSTAIRS_ROOM -> |sea|::CRYPTS_CHURCH_UPSTAIRS,
                 sailing && room == PYRAMID_ROOM && mines_active(bytes) == GRAVEYARD_ROOM -> |sea|::CRYPTS_2_0,
                 sailing && room == PYRAMID_ROOM && mines_active(bytes) == CRYPTS_1_1_A_ROOM -> |sea|::CRYPTS_1_1_A,
@@ -8117,7 +8178,10 @@ machine decode_profile(
                         graveyard_loot: graveyard_rewards(bytes),
                         elric_loot: elric_reward(bytes),
                         lesser_crypt_presented: saved_byte(bytes, ELRIC_RECORD, LESSER_CRYPT_RECORD) != 0,
-                        explore_lesser_crypt: saved_byte(bytes, LESSER_CRYPT_RECORD + 6, LESSER_HEXUS_RECORD) != 0,
+                        explore_lesser_crypt: (saved_byte(bytes, LESSER_CRYPT_RECORD + 6, LESSER_HEXUS_RECORD) & EXPLORE_LESSER_CRYPT) != 0,
+                        crypt_gems: collected_gems(saved_byte(bytes, LESSER_CRYPT_RECORD + 6, LESSER_HEXUS_RECORD)),
+                        turned_in_gems: offered_gems(saved_byte(bytes, LESSER_CRYPT_RECORD + 6, LESSER_HEXUS_RECORD)),
+                        find_gems: (saved_byte(bytes, LESSER_CRYPT_RECORD + 6, LESSER_HEXUS_RECORD) & FIND_GEMS) != 0,
                         zelina_pocket: saved_byte(bytes, LESSER_CRYPT_RECORD + 4, LESSER_HEXUS_RECORD),
                         crypt_puzzle_e: match bytes.length >= LESSER_HEXUS_RECORD {
                             true -> quantity(@bytes[LESSER_CRYPT_RECORD..LESSER_HEXUS_RECORD], 0),
@@ -8680,6 +8744,9 @@ machine decode_profile(
                         elric_loot: 0,
                         lesser_crypt_presented: false,
                         explore_lesser_crypt: false,
+                        crypt_gems: 0,
+                        turned_in_gems: 0,
+                        find_gems: false,
                         second_encounter: false,
                         crypt_portcullus: false,
                         crypt_puzzle_a: 0,
@@ -9062,6 +9129,9 @@ machine decode_profile(
                 elric_loot: 0,
                 lesser_crypt_presented: false,
                 explore_lesser_crypt: false,
+                crypt_gems: 0,
+                turned_in_gems: 0,
+                find_gems: false,
                 second_encounter: false,
                 crypt_portcullus: false,
                 crypt_puzzle_a: 0,
