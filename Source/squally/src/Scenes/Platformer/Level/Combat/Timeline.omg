@@ -4,6 +4,7 @@ use src/Scenes/Platformer/Components/Entities/Enemies/Combat/LambdaCrypts/BoneKn
 use src/Scenes/Platformer/Level/Combat/Attacks/Buffs/ShieldWall/ShieldWall.omg as shield_wall;
 use src/Scenes/Platformer/Level/Combat/Attacks/Buffs/UnholyProtection/UnholyProtection.omg as unholy;
 use src/Scenes/Platformer/Level/Combat/Attacks/Abilities/GhostBolts/GhostBolts.omg as ghost_bolts;
+use src/Scenes/Platformer/Level/Combat/Attacks/Abilities/GhostBolts/GhostBolt.omg as ghost_bolt;
 
 use src/Scenes/Platformer/Components/Entities/Enemies/Combat/LambdaCrypts/ZombieElricCombatBehavior.omg as zombie_elric;
 use src/Scenes/Platformer/Level/Combat/Attacks/Buffs/ThickHide/ThickHide.omg as thick_hide;
@@ -260,6 +261,7 @@ public data Timeline {
     zombies: bool;
     lazarus: bool;
     ghost_flight: [f32; 2];
+    ghosts: |ghost_bolt|::Volley;
     protection: |unholy|::Buff;
     shield_wall: [|shield_wall|::Buff; 5];
     zombie_elric: bool;
@@ -621,6 +623,16 @@ public machine start_reanimated_pigs(
     t.desert = true;
     t.reanimated_pigs = true;
     start_pair(t, first_strike, |reanimated_pig|::SPEED, |stats|::reanimated_pig());
+}
+
+public machine ghost_body(
+    t: @mutable Timeline,
+    slot: u64,
+    x: f32,
+    floor: f32,
+    depth: f32
+) {
+    |ghost_bolt|::body(@mutable t.ghosts, slot, x, floor, depth)
 }
 
 public machine start_lazarus(
@@ -1000,6 +1012,8 @@ machine initialize(
     t.thick_hide = clear_thick_hide;
     t.zombies = false;
     t.lazarus = false;
+    mutable ghosts: |ghost_bolt|::Volley;
+    t.ghosts = ghosts;
     mutable protection: |unholy|::Buff;
     mutable walls: [|shield_wall|::Buff; 5];
     t.protection = protection;
@@ -2502,7 +2516,7 @@ public machine input(
         false -> gorgon_hack(t, v)
     };
     transition {
-        |fireball|::active(@t.fire) -> |fireball|::input(@mutable t.fire, key),
+        !t.lazarus && |fireball|::active(@t.fire) -> |fireball|::input(@mutable t.fire, key),
         t.desert && t.editing -> edit_desert(t, key),
         t.gorgon && t.editing -> edit_gorgon(t, key),
         key == 9 && effect < NO_EDIT -> {
@@ -3228,19 +3242,66 @@ machine apply(
 machine ghost_hit(
     t: @mutable Timeline,
     v: @mutable [|stats|::Vitals; 5],
-    action: Cast,
     target: u64
-)
-    requires target < 2
-{
-    transition v[target].health > 0 {
+) {
+    transition target < 5 && v[target].health > 0 {
         true -> {
-            mutable bolt: Cast = action;
+            // Reversed or stalled bolts can outlive the caster's recovery.
+            let actor: u64 = t.actor;
+            let hit: bool = t.hit;
+            t.actor = LAZARUS;
+            mutable bolt: Cast;
+            bolt.label = CAST_GHOST_BOLTS;
             bolt.target = target;
             bolt.damage = |ghost_bolts|::damage(roll(t));
             apply(t, v, bolt);
+            t.actor = actor;
+            t.hit = hit;
         },
         false -> {}
+    }
+}
+
+// Both projectiles execute the same speed instruction. Step them together
+// so a fatal contact immediately removes that fighter for the next bolt.
+machine advance_ghosts(
+    t: @mutable Timeline,
+    fighters: @mutable [|stats|::Vitals; 5],
+    dt: f32
+)
+    terminates?
+{
+    transition dt > 0.0 && |ghost_bolt|::flying(@t.ghosts) {
+        true -> {
+            let interval: f32 = match dt < 1.0 / 120.0 {
+                true -> dt,
+                false -> 1.0 / 120.0
+            };
+            let remaining: f32 = t.ghosts.remaining;
+            let step: f32 = match remaining > 0.0 && remaining < interval {
+                true -> remaining,
+                false -> interval
+            };
+            let speed: f32 = t.ghosts.speed;
+            t.ghosts.age = t.ghosts.age + step;
+            let first: u64 = |ghost_bolt|::advance(@mutable t.ghosts, fighters, 0, step, speed);
+            ghost_hit(t, fighters, first);
+            let second: u64 = |ghost_bolt|::advance(@mutable t.ghosts, fighters, 1, step, speed);
+            ghost_hit(t, fighters, second);
+            match remaining > step {
+                true -> {
+                    t.ghosts.remaining = remaining - step;
+                },
+                false -> {
+                    t.ghosts.remaining = 0.0;
+                    t.ghosts.speed = 1.0;
+                }
+            };
+            advance_ghosts(t, fighters, dt - step)
+        },
+        false -> {
+            t.ghosts.age = t.ghosts.age + dt;
+        }
     }
 }
 
@@ -3272,6 +3333,7 @@ machine resolve(
     dt: f32
 )
     requires i < 5
+    terminates?
 {
     let a: Cast = t.entries[i].action;
     let dragon: bool = i == 2 && a.launch > 0.0 && a.label != THROW_WEAPON;
@@ -3326,17 +3388,14 @@ machine resolve(
     };
     transition {
         !t.hit && t.lazarus && i == LAZARUS && a.label == CAST_GHOST_BOLTS -> {
-            let first: f32 = |ghost_bolts|::RELEASE + t.ghost_flight[0];
-            let second: f32 = |ghost_bolts|::RELEASE + t.ghost_flight[1];
-            match previous < first && next >= first {
-                true -> ghost_hit(t, v, a, 0),
+            match previous < release && next >= release {
+                true -> {
+                    |ghost_bolt|::release(@mutable t.ghosts, v, @t.ghost_flight);
+                    advance_ghosts(t, v, next - release);
+                },
                 false -> {}
             };
-            match previous < second && next >= second {
-                true -> ghost_hit(t, v, a, 1),
-                false -> {}
-            };
-            t.hit = (v[0].health == 0 || next >= first) && (v[1].health == 0 || next >= second);
+            t.hit = next >= release && (!|ghost_bolt|::flying(@t.ghosts) || next >= a.recover);
         },
         !t.hit && arrived && i == 0 && a.label == AXE_CLEAVE -> {
             // Each hit passes through the target's buffs, armor and cast interrupt.
@@ -3859,6 +3918,10 @@ public machine tick(
     terminates?
 {
     let i: u64 = t.actor;
+    match t.lazarus && (t.ghosts.bolts[0].launched || t.ghosts.bolts[1].launched) && !t.editing && !t.choosing && !t.won && !t.lost && dt > 0.0 {
+        true -> advance_ghosts(t, v, dt),
+        false -> {}
+    };
     transition {
         t.editing || |fireball|::paused(@t.fire) || t.choosing || t.won || t.lost || dt <= 0.0 -> {},
         t.casting && i < 5 -> resolve(t, v, i, dt),

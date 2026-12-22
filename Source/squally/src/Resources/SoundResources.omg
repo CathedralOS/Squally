@@ -1,4 +1,5 @@
 use src/Scenes/Platformer/Level/Combat/Attacks/PhysicalImpact.omg as physical;
+use src/Scenes/Platformer/Level/Combat/CombatMap.omg as combat_map;
 use {squally_engine}/src/audio/Mixer.omg as mixer;
 use {squally_engine}/src/audio/Pcm.omg as pcm;
 use src/Engine/Sound/Sound.omg as sound;
@@ -16,8 +17,18 @@ public data LavaEscapeSounds {
     rumbling: bool;
 }
 
+public data GhostBoltSounds {
+    breath: |mixer|::Clip;
+    impact: |mixer|::Clip;
+    loaded: bool;
+    age: f32;
+    launched: [bool; 2];
+    impacted: [bool; 2];
+}
+
 public data AttackSounds {
     escape: LavaEscapeSounds;
+    bolts: GhostBoltSounds;
     rune: |mixer|::Clip;
     punch: |mixer|::Clip;
     punch_impact: |mixer|::Clip;
@@ -136,6 +147,47 @@ public machine load(
     |sound|::open(@mutable sounds.device);
 }
 
+public machine load_ghost_bolts(
+    canvas: @mutable |drawing|::Canvas,
+    sounds: @mutable AttackSounds
+) -> bool
+    reaches |drawing|::Native + |fs|::FilesystemContentRead
+    terminates?
+{
+    transition sounds.bolts.loaded {
+        true -> true,
+        false -> {
+            mutable decoder: |pcm|::Decoder;
+            mutable packet: [u8; 65536];
+            let start: u64 = sounds.mixer.bank.used;
+            sounds.bolts.breath = load_sound(
+                canvas,
+                @mutable sounds.mixer.bank,
+                @mutable decoder,
+                @mutable packet[..],
+                "../Sounds/Platformer/Spells/Fireball2.ogg"
+            );
+            sounds.bolts.impact = load_sound(
+                canvas,
+                @mutable sounds.mixer.bank,
+                @mutable decoder,
+                @mutable packet[..],
+                "../Sounds/Platformer/Spells/FireHit1.ogg"
+            );
+            sounds.bolts.loaded = sounds.bolts.breath.frames > 0 && sounds.bolts.impact.frames > 0;
+            match !sounds.bolts.loaded {
+                true -> {
+                    sounds.mixer.bank.used = start;
+                },
+                false -> {}
+            };
+            transition {
+                _ -> sounds.bolts.loaded
+            }
+        }
+    }
+}
+
 public machine release(
     sounds: @mutable AttackSounds
 )
@@ -155,6 +207,7 @@ public machine stop(
     |mixer|::stop(@mutable sounds.mixer);
     sounds.escape.page = 0;
     sounds.escape.rumbling = false;
+    reset_bolts(@mutable sounds.bolts);
 }
 
 public machine freeze(
@@ -182,6 +235,65 @@ machine play_effect(
     terminates?
 {
     _ = |mixer|::play(mixer, clip, VOLUME, false);
+}
+
+machine reset_bolts(
+    bolts: @mutable GhostBoltSounds
+) {
+    bolts.age = 0.0;
+    bolts.launched[0] = false;
+    bolts.launched[1] = false;
+    bolts.impacted[0] = false;
+    bolts.impacted[1] = false;
+}
+
+// Each projectile owns a separate pair of WorldSounds. Use the collision
+// flags rather than an estimated travel time, including for a killing hit.
+machine bolt_sound(
+    sounds: @mutable AttackSounds,
+    index: u64,
+    launched: bool,
+    impacted: bool
+)
+    terminates?
+    requires index < 2
+{
+    match launched && !sounds.bolts.launched[index] {
+        true -> {
+            _ = |mixer|::play_overlapping(@mutable sounds.mixer, @sounds.bolts.breath, VOLUME);
+        },
+        false -> {}
+    };
+    match impacted && !sounds.bolts.impacted[index] {
+        true -> {
+            _ = |mixer|::play_overlapping(@mutable sounds.mixer, @sounds.bolts.impact, VOLUME);
+        },
+        false -> {}
+    };
+    sounds.bolts.launched[index] = launched;
+    sounds.bolts.impacted[index] = impacted;
+}
+
+public machine ghost_bolts(
+    sounds: @mutable AttackSounds,
+    formation: @|combat_map|::Formation
+)
+    terminates?
+{
+    transition {
+        !sounds.bolts.loaded || !formation.lazarus -> {},
+        !formation.engaged -> reset_bolts(@mutable sounds.bolts),
+        _ -> {
+            let age: f32 = formation.timeline.ghosts.age;
+            match age < sounds.bolts.age {
+                true -> reset_bolts(@mutable sounds.bolts),
+                false -> {}
+            };
+            sounds.bolts.age = age;
+            bolt_sound(sounds, 0, formation.timeline.ghosts.bolts[0].launched, formation.timeline.ghosts.bolts[0].impacted);
+            bolt_sound(sounds, 1, formation.timeline.ghosts.bolts[1].launched, formation.timeline.ghosts.bolts[1].impacted);
+        }
+    }
 }
 
 public machine combat(
