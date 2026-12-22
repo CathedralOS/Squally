@@ -343,6 +343,7 @@ machine draw(
             transition id > 0 && id < CARD_SLOTS && game.cards[id].zone == 1 {
                 true -> {
                     game.cards[id].zone = 2;
+                    push(@mutable game.sides[side].hand, id);
                     transition {
                         _ -> draw(game, side, amount - 1)
                     }
@@ -354,8 +355,36 @@ machine draw(
     }
 }
 
-// Rebuild lists in stable handle order after transfers. A zone is the
-// single source of ownership, including when Hex 1 pulls in its copies.
+// CardRow::insertCard appends. Remove departing cards without sorting
+// the remaining hand by handle.
+machine compact_hand(
+    game: @mutable Game,
+    side: u64,
+    index: u64,
+    kept: u64
+)
+    terminates?
+    requires side < 2
+{
+    transition index < game.sides[side].hand.count && index < |cards|::MAX_CARDS && kept <= index {
+        true -> {
+            let id: u64 = game.sides[side].hand.ids[index];
+            transition id > 0 && id < CARD_SLOTS && game.cards[id].zone == 2 && game.cards[id].side == side {
+                true -> {
+                    game.sides[side].hand.ids[kept] = id;
+                    transition {
+                        _ -> compact_hand(game, side, index + 1, kept + 1)
+                    }
+                },
+                false -> compact_hand(game, side, index + 1, kept)
+            }
+        },
+        false -> {
+            game.sides[side].hand.count = kept;
+        }
+    }
+}
+
 machine index_cards(
     game: @mutable Game,
     id: u64
@@ -367,12 +396,6 @@ machine index_cards(
             let card: Card = game.cards[id];
             let row: u64 = lane(card);
             transition {
-                card.zone == 2 && card.side < 2 -> {
-                    push(@mutable game.sides[card.side].hand, id);
-                    transition {
-                        _ -> index_cards(game, id + 1)
-                    }
-                },
                 card.zone == 3 && row < 6 && game.rows[row].total <= 885 && card.value < 16 -> {
                     game.rows[row].total = game.rows[row].total + card.value;
                     push(@mutable game.rows[row], id);
@@ -402,8 +425,8 @@ machine refresh(
             }
         },
         false -> {
-            game.sides[0].hand.count = 0;
-            game.sides[1].hand.count = 0;
+            compact_hand(game, 0, 0, 0);
+            compact_hand(game, 1, 0, 0);
             transition {
                 _ -> index_cards(game, 1)
             }
@@ -719,16 +742,26 @@ machine revive(
             game.cards[id].zone = 4;
             transition restored > 0 && restored < CARD_SLOTS {
                 true -> {
-                    game.cards[restored].zone = match game.cards[restored].suit < 3 {
-                        true -> 3,
-                        false -> 2
+                    match game.cards[restored].suit < 3 {
+                        true -> {
+                            game.cards[restored].zone = 3;
+                        },
+                        false -> {
+                            game.cards[restored].zone = 2;
+                            push(@mutable game.sides[side].hand, restored);
+                        }
                     };
                 },
                 false -> {}
             }
         },
-        // With no previous discard POP itself returns to hand.
-        false -> {}
+        // With no previous discard POP itself returns at the end of the hand.
+        false -> {
+            game.cards[id].zone = 4;
+            compact_hand(game, side, 0, 0);
+            game.cards[id].zone = 2;
+            push(@mutable game.sides[side].hand, id);
+        }
     }
 }
 
@@ -834,6 +867,8 @@ public machine begin_deck(
         false -> |cards|::starter()
     };
     game.seed = seed;
+    game.sides[0].hand.count = 0;
+    game.sides[1].hand.count = 0;
     game.sides[0].deck.count = 0;
     game.sides[1].deck.count = 0;
     clear_cards(game, 1);
@@ -874,34 +909,31 @@ public machine score(
     (game.rows[start].total % 901 + game.rows[start + 1].total % 901 + game.rows[start + 2].total % 901)
 }
 
-// Remove the selected copy and put all matching draw cards at the
-// bottom. Replacement never redraws the same type if another is available.
-machine bury(
+// StateCardReplace inserts the selected card at the bottom, then each
+// matching copy in deck order. Only the prefix through this copy moves.
+machine bury_copies(
     game: @mutable Game,
-    id: u64,
-    n: u64,
-    top: u64
+    selected: u64,
+    index: u64
 )
     terminates?
-    requires id < CARD_SLOTS
+    requires selected < CARD_SLOTS
 {
-    transition n > 0 && n <= top && top <= |cards|::MAX_CARDS {
+    transition index < game.sides[0].deck.count && index < |cards|::MAX_CARDS {
         true -> {
-            let other: u64 = game.sides[0].deck.ids[n - 1];
-            transition other < CARD_SLOTS && game.cards[id].base == game.cards[other].base && game.cards[id].suit == game.cards[other].suit {
-                true -> bury(game, id, n - 1, top),
-                false -> {
-                    game.sides[0].deck.ids[n - 1] = game.sides[0].deck.ids[top - 1];
-                    game.sides[0].deck.ids[top - 1] = other;
-                    transition {
-                        _ -> bury(game, id, n - 1, top - 1)
-                    }
-                }
+            let other: u64 = game.sides[0].deck.ids[index];
+            match other < CARD_SLOTS && game.cards[selected].base == game.cards[other].base && game.cards[selected].suit == game.cards[other].suit {
+                true -> insert_bottom(@mutable game.sides[0].deck, other, index),
+                false -> {}
+            };
+            transition {
+                _ -> bury_copies(game, selected, index + 1)
             }
         },
         false -> {}
     }
 }
+
 machine start_turn(
     game: @mutable Game
 ) {
@@ -997,10 +1029,12 @@ public machine replace_card(
     transition game.phase == 1 && game.replacement_ms == 0 && game.swaps > 0 && id > 0 && id < CARD_SLOTS && game.cards[id].side == 0 && game.cards[id].zone == 2
             && game.sides[0].deck.count > 0 && game.sides[0].deck.count < |cards|::MAX_CARDS {
         true -> {
-            game.cards[id].zone = 1;
-            push(@mutable game.sides[0].deck, id);
             let count: u64 = game.sides[0].deck.count;
-            bury(game, id, count, count);
+            game.cards[id].zone = 1;
+            compact_hand(game, 0, 0, 0);
+            insert_bottom(@mutable game.sides[0].deck, id, count);
+            game.sides[0].deck.count = count + 1;
+            bury_copies(game, id, 1);
             draw(game, 0, 1);
             refresh(game, 0);
             game.swaps = game.swaps - 1;
@@ -1044,6 +1078,8 @@ machine release_row(
                     match !game_over && game.cards[id].suit == 1 && game.cards[id].base == 1 {
                         true -> {
                             game.cards[id].zone = 2;
+                            let recipient: u64 = game.cards[id].side % 2;
+                            push(@mutable game.sides[recipient].hand, id);
                             game.cards[id].value = game.cards[id].base;
                         },
                         false -> discard(game, id)
@@ -1373,6 +1409,8 @@ public machine play(
                     // Both hands clear operations on insert, including a stolen card's buffs.
                     game.cards[target].side = owner(target);
                     game.cards[target].zone = 2;
+                    let recipient: u64 = game.cards[target].side % 2;
+                    push(@mutable game.sides[recipient].hand, target);
                     game.cards[target].value = game.cards[target].base;
                 },
                 false -> {}
