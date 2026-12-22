@@ -2684,6 +2684,42 @@ public machine has_execute(
     battle.actor == 0 && |sword_slash|::equipped(battle.equipment)
 }
 
+public machine has_cleave(
+    battle: @Timeline
+) -> bool {
+    battle.actor == 0 && |axe_swing|::equipped(battle.equipment)
+}
+
+machine targets_enemy_team(
+    label: u64
+) -> bool {
+    label == AXE_CLEAVE || label == MULTI_SHOT
+}
+
+machine stage_weapon(
+    battle: @mutable Timeline,
+    label: u64,
+    clip: u64,
+    cost: u16,
+    impact: f32
+) {
+    mutable strike: Cast;
+    // AttackMenu stages the entire enemy team in timeline order. The first
+    // entry sets camera focus independently of the previous target selection.
+    strike.target = match targets_enemy_team(label) {
+        true -> FIRST_ENEMY,
+        false -> battle.target
+    };
+    strike.label = label;
+    strike.clip = clip;
+    strike.cost = cost;
+    strike.impact = impact;
+    strike.recover = impact + 1.0;
+    battle.entries[0].action = strike;
+    battle.entries[0].staged = true;
+    battle.choosing = false;
+}
+
 public machine input(
     t: @mutable Timeline,
     v: @[|stats|::Vitals; 5],
@@ -2691,7 +2727,8 @@ public machine input(
 ) {
     let i: u64 = t.actor;
     let target: u64 = t.target;
-    let wielding_axe: bool = i == 0 && |axe_swing|::equipped(t.equipment);
+    let wielding_axe: bool = has_cleave(t);
+    let wielding_bow: bool = has_multi_shot(t);
     let wielding_sword: bool = has_execute(t);
     let pound: bool = key == 81 && i == 0;
     let index: u64 = cursed(t, v);
@@ -2734,70 +2771,21 @@ public machine input(
         key >= 49 && key <= 51 && v[key - 47].health > 0 -> {
             t.target = key - 47;
         },
-        has_multi_shot(t) -> {
-            let multi: bool = key == 81 && v[0].mana >= |multi_shot|::COST && (v[2].health > 0 || v[3].health > 0 || v[4].health > 0);
-            transition multi || ((key == 32 || key == 13) && target >= FIRST_ENEMY && target < 5 && v[target].health > 0) {
-                true -> {
-                    mutable shot: Cast;
-                    shot.clip = |bow_shoot|::SHOOT_CLIP;
-                    match multi {
-                        true -> {
-                            // AttackMenu stages the enemy team in timeline order.
-                            shot.target = FIRST_ENEMY;
-                            shot.label = MULTI_SHOT;
-                            shot.cost = |multi_shot|::COST;
-                            shot.impact = |multi_shot|::CAST_TIME;
-                        },
-                        false -> {
-                            shot.target = target;
-                            shot.label = BOW_SHOOT;
-                            shot.impact = |bow_shoot|::CAST_TIME;
-                        }
-                    };
-                    shot.recover = shot.impact + 1.0;
-                    t.entries[0].action = shot;
-                    t.entries[0].staged = true;
-                    t.choosing = false;
-                },
-                false -> {}
-            }
-        },
-        (wielding_sword || wielding_axe) && target >= FIRST_ENEMY && target < 5 && v[target].health > 0 -> {
-            let special_cost: u16 = match wielding_sword {
-                true -> |sword_execute|::COST,
-                false -> |axe_cleave|::COST
-            };
-            transition key == 32 || key == 13 || (key == 81 && v[0].mana >= special_cost) {
-                true -> {
-                    mutable strike: Cast;
-                    strike.target = target;
-                    strike.clip = |axe_swing|::SLASH_CLIP;
-                    match {
-                        wielding_sword && key == 81 -> {
-                            strike.cost = special_cost;
-                            strike.label = SWORD_EXECUTE;
-                            strike.impact = |sword_execute|::CAST_TIME;
-                        },
-                        wielding_sword -> {
-                            strike.label = SWORD_SLASH;
-                            strike.impact = |sword_slash|::CAST_TIME;
-                        },
-                        key == 81 -> {
-                            strike.cost = special_cost;
-                            strike.label = AXE_CLEAVE;
-                            strike.impact = |axe_cleave|::CAST_TIME;
-                        },
-                        _ -> {
-                            strike.label = AXE_SWING;
-                            strike.impact = |axe_swing|::CAST_TIME;
-                        }
-                    };
-                    strike.recover = strike.impact + 1.0;
-                    t.entries[0].action = strike;
-                    t.entries[0].staged = true;
-                    t.choosing = false;
-                },
-                false -> {}
+        wielding_bow || wielding_axe || wielding_sword -> {
+            let selected: bool = target >= FIRST_ENEMY && target < 5 && v[target].health > 0;
+            let enemy_alive: bool = v[2].health > 0 || v[3].health > 0 || v[4].health > 0;
+            let basic: bool = selected && (key == 32 || key == 13);
+            transition {
+                key == 81 && wielding_axe && enemy_alive && v[0].mana >= |axe_cleave|::COST ->
+                    stage_weapon(t, AXE_CLEAVE, |axe_swing|::SLASH_CLIP, |axe_cleave|::COST, |axe_cleave|::CAST_TIME),
+                key == 81 && wielding_bow && enemy_alive && v[0].mana >= |multi_shot|::COST ->
+                    stage_weapon(t, MULTI_SHOT, |bow_shoot|::SHOOT_CLIP, |multi_shot|::COST, |multi_shot|::CAST_TIME),
+                key == 81 && wielding_sword && selected && v[0].mana >= |sword_execute|::COST ->
+                    stage_weapon(t, SWORD_EXECUTE, |axe_swing|::SLASH_CLIP, |sword_execute|::COST, |sword_execute|::CAST_TIME),
+                basic && wielding_axe -> stage_weapon(t, AXE_SWING, |axe_swing|::SLASH_CLIP, 0, |axe_swing|::CAST_TIME),
+                basic && wielding_bow -> stage_weapon(t, BOW_SHOOT, |bow_shoot|::SHOOT_CLIP, 0, |bow_shoot|::CAST_TIME),
+                basic && wielding_sword -> stage_weapon(t, SWORD_SLASH, |axe_swing|::SLASH_CLIP, 0, |sword_slash|::CAST_TIME),
+                _ -> {}
             }
         },
         i < 2 && target >= 2 && target < 5 && v[target].health > 0 && (key == 32 || key == 13 || (pound && v[i].mana >= POUND_COST)) -> {
@@ -2942,7 +2930,7 @@ machine ready(
         i < 5 && t.entries[i].progress >= 1.0 -> {
             let target: u64 = t.entries[i].action.target;
             t.entries[i].action.target = match {
-                i == 0 && t.entries[i].action.label == MULTI_SHOT -> FIRST_ENEMY,
+                i == 0 && targets_enemy_team(t.entries[i].action.label) -> FIRST_ENEMY,
                 target < 5 && v[target].health > 0 -> target,
                 i < 2 && throwing(t.entries[i].action) -> i,
                 (forest_party(t) || t.minotaur) && i >= 2 && t.entries[i].action.label == THROW_FLASK -> i,
@@ -3563,9 +3551,9 @@ machine weapon_hit(
     action: Cast,
     target: u64
 ) {
-    // Timeline::getEnemyEntities includes fallen entries. MultiShot rolls
-    // for them too, then TimelineEntry ignores damage to a dead entity.
-    transition target >= FIRST_ENEMY && target < fighters.length && (fighters[target].health > 0 || (action.label == MULTI_SHOT && battle.limits[target].health > 0)) {
+    // Timeline::getEnemyEntities includes fallen entries. MultiShot and Cleave
+    // roll for them too, then TimelineEntry ignores damage to a dead entity.
+    transition target >= FIRST_ENEMY && target < fighters.length && (fighters[target].health > 0 || (targets_enemy_team(action.label) && battle.limits[target].health > 0)) {
         true -> {
             mutable strike: Cast = action;
             strike.target = target;
@@ -3658,7 +3646,7 @@ machine resolve(
             };
             t.hit = next >= release && (!|ghost_bolt|::flying(@t.ghosts) || next >= a.recover);
         },
-        !t.hit && arrived && i == 0 && (a.label == AXE_CLEAVE || a.label == MULTI_SHOT) -> {
+        !t.hit && arrived && i == 0 && targets_enemy_team(a.label) -> {
             // Each hit passes through the target's buffs, armor and cast interrupt.
             t.hit = true;
             weapon_hit(t, v, a, 2);

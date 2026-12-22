@@ -1,5 +1,7 @@
 use src/Scenes/Platformer/Level/Combat/Attacks/Weapons/Axes/AxeSwing.omg as axe_swing;
 use src/Scenes/Platformer/Level/Combat/Attacks/Weapons/Axes/AxeCleave.omg as axe_cleave;
+use src/Scenes/Platformer/Level/Combat/Attacks/PhysicalImpact.omg as physical;
+use src/Objects/Platformer/ItemPools/Tiered/Tier1/Tier1.omg as random;
 use src/Scenes/Platformer/Level/Combat/Timeline.omg as timeline;
 use src/Scenes/Platformer/Level/Combat/Attacks/Debuffs/Hex/Hex.omg as hex;
 use src/Entities/Platformer/StatsTables/StatsTables.omg as stats;
@@ -8,6 +10,7 @@ use src/Scenes/Platformer/Inventory/EquipmentInventory.omg as equipment;
 use src/Scenes/Platformer/Inventory/Items/Equipment/Gear/Necklaces/TopazPendant.omg as pendant;
 
 const KEY_CLEAVE: u64 = 81;
+const LEGACY_WOODEN_AXE: u8 = 17;
 const KEY_FIRST_TARGET: u64 = 49;
 const KEY_SECOND_TARGET: u64 = 50;
 const KEY_THIRD_TARGET: u64 = 51;
@@ -39,6 +42,24 @@ machine expect(
     }
 }
 
+machine axe_sounds(
+    action: |timeline|::Cast,
+    cleave: bool
+)
+    crashes? Trap
+{
+    mutable cues: |physical|::Cues;
+    expect(action.impact == 0.35 && action.recover == 1.35);
+    |physical|::advance(@mutable cues, action, 0.0, 0.174, false);
+    expect(!cues.axe_swing && !cues.heavy_hit && !cues.soft_hit);
+    |physical|::advance(@mutable cues, action, 0.174, 0.175, false);
+    expect(cues.axe_swing && !cues.swing && !cues.execute_swing && !cues.bow_release);
+    expect(!cues.heavy_hit && !cues.soft_hit);
+    cues.axe_swing = false;
+    |physical|::advance(@mutable cues, action, 0.175, action.impact, true);
+    expect(!cues.axe_swing && cues.heavy_hit == cleave && cues.soft_hit != cleave && cues.shake.ticks_left == 18);
+}
+
 machine cleave_trio()
     satisfies AxeAttacks::check
     terminates?
@@ -50,13 +71,18 @@ machine cleave_trio()
     mutable fighters: [|stats|::Vitals; 5] = battle.limits;
     battle.entries[0].progress = 1.0;
     |timeline|::tick(@mutable battle, @mutable fighters, 0.01);
+    expect(|timeline|::has_cleave(@battle));
+    |timeline|::input(@mutable battle, @fighters, KEY_THIRD_TARGET);
+    expect(battle.target == 4);
     fighters[0].mana = 7;
-    |timeline|::input(@mutable battle, @fighters, 81);
+    |timeline|::input(@mutable battle, @fighters, KEY_CLEAVE);
     expect(battle.choosing && !battle.entries[0].staged);
     fighters[0].mana = 8;
-    |timeline|::input(@mutable battle, @fighters, 81);
+    |timeline|::input(@mutable battle, @fighters, KEY_CLEAVE);
     expect(!battle.choosing && battle.entries[0].action.cost == |axe_cleave|::COST);
     expect(battle.entries[0].action.label == |timeline|::AXE_CLEAVE && battle.entries[0].action.clip == |axe_swing|::SLASH_CLIP);
+    expect(battle.entries[0].action.target == 2);
+    axe_sounds(battle.entries[0].action, true);
     expect(fighters[0].mana == 8);
     |timeline|::tick(@mutable battle, @mutable fighters, 0.01);
     expect(battle.casting && fighters[0].mana == 8);
@@ -72,9 +98,53 @@ machine cleave_trio()
     expect(!battle.hit && fighters[2].health == 70 && fighters[0].mana == 0);
     |timeline|::tick(@mutable battle, @mutable fighters, 0.02);
     expect(battle.hit && fighters[2].health == 61 && fighters[3].health == 59 && fighters[4].health == 61);
+    expect(battle.camera_target == 2 && fighters[0].health == battle.limits[0].health && fighters[1].health == battle.limits[1].health);
     expect(!battle.entries[2].staged && !battle.entries[3].staged && battle.entries[2].progress == 0.4 && battle.entries[3].progress == 0.45);
     |timeline|::tick(@mutable battle, @mutable fighters, 1.0);
     expect(!battle.casting && fighters[2].health == 61 && fighters[3].health == 59 && fighters[4].health == 61);
+}
+
+machine cleave_fallen_leader()
+    satisfies AxeAttacks::check
+    terminates?
+    crashes? Trap
+{
+    mutable battle: |timeline|::Timeline;
+    battle.equipment.mainhand = |smith|::COPPER_AXE;
+    |timeline|::start_mystics(@mutable battle, 7, true);
+    mutable fighters: [|stats|::Vitals; 5] = battle.limits;
+    fighters[2].health = 0;
+    fighters[0].mana = |axe_cleave|::COST;
+    battle.entries[0].progress = 1.0;
+    |timeline|::tick(@mutable battle, @mutable fighters, 0.01);
+    expect(battle.target == 3);
+    let seed: u64 = battle.seed;
+    |timeline|::input(@mutable battle, @fighters, KEY_CLEAVE);
+    expect(battle.entries[0].staged && battle.entries[0].action.target == 2);
+    |timeline|::tick(@mutable battle, @mutable fighters, 0.01);
+    |timeline|::tick(@mutable battle, @mutable fighters, 1.36);
+    // The fallen mystic consumes the first roll. The second takes 11 damage,
+    // and the empty third slot consumes no roll.
+    expect(battle.hit && battle.camera_target == 2 && fighters[2].health == 0 && fighters[3].health == 61 && fighters[4].health == 0);
+    expect(battle.seed == |random|::next(|random|::next(seed)));
+}
+
+machine cleave_availability()
+    satisfies AxeAttacks::check
+    terminates?
+    crashes? Trap
+{
+    mutable battle: |timeline|::Timeline;
+    battle.equipment.mainhand = LEGACY_WOODEN_AXE;
+    expect(|timeline|::has_cleave(@battle));
+    let damage: u16 = |axe_cleave|::damage(battle.equipment, 1, 7);
+    battle.equipment.mainhand = |smith|::WOODEN_AXE;
+    expect(|timeline|::has_cleave(@battle) && |axe_cleave|::damage(battle.equipment, 1, 7) == damage);
+    battle.actor = 1;
+    expect(!|timeline|::has_cleave(@battle));
+    battle.actor = 0;
+    battle.equipment.mainhand = |smith|::WOODEN_SWORD;
+    expect(!|timeline|::has_cleave(@battle));
 }
 
 machine swing_one()
@@ -88,9 +158,11 @@ machine swing_one()
     mutable fighters: [|stats|::Vitals; 5] = battle.limits;
     battle.entries[0].progress = 1.0;
     |timeline|::tick(@mutable battle, @mutable fighters, 0.01);
-    |timeline|::input(@mutable battle, @fighters, 50);
-    |timeline|::input(@mutable battle, @fighters, 32);
+    |timeline|::input(@mutable battle, @fighters, KEY_SECOND_TARGET);
+    |timeline|::input(@mutable battle, @fighters, KEY_SWING);
     expect(battle.entries[0].action.label == |timeline|::AXE_SWING && battle.entries[0].action.cost == 0);
+    expect(battle.entries[0].action.target == 3);
+    axe_sounds(battle.entries[0].action, false);
     |timeline|::tick(@mutable battle, @mutable fighters, 0.01);
     |timeline|::tick(@mutable battle, @mutable fighters, 1.36);
     expect(battle.hit && fighters[2].health == 72 && fighters[3].health == 64);
