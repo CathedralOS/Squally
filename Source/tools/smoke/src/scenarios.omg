@@ -713,6 +713,80 @@ machine guild_save(
     }
 }
 
+// StatePass and RoundEnd each consume a banner interval. Leave a few
+// frames for the window thread to process the input and publish the save.
+const HEXUS_BANNER_MS: u32 = 1250;
+const HEXUS_RESULT_MS: u32 = 2 * HEXUS_BANNER_MS + 350;
+
+machine click_pass(
+    s: @|win|::Suite
+) -> bool
+    reaches |win|::Win
+{
+    |win|::click(s, 193, 486) && |win|::pause(s, HEXUS_RESULT_MS)
+}
+
+machine puzzle_keys(
+    s: @|win|::Suite,
+    keys: @[u8],
+    interval: u32
+) -> bool
+    reaches |win|::Win
+    terminates?
+{
+    transition {
+        keys.length == 0 -> true,
+        keys.length > 0 && |win|::key(s, keys[0]) && |win|::pause(s, match keys[0] == 80 { true -> HEXUS_RESULT_MS, false -> interval }) ->
+            puzzle_keys(s, @keys[1..keys.length], interval),
+        _ -> false
+    }
+}
+
+// Spending the only card in round one forces a pass. Retry after
+// the second-round draw or defeat, this time saving the card.
+machine two_round_lesson(
+    s: @mutable |win|::Suite,
+    n: u32
+) -> bool
+    reaches |win|::Win
+    terminates?
+{
+    let aster: bool = n == 50 || n == 51;
+    let lesson: [u8; 3] = [13, 13, 13];
+    let started: bool = match n == 51 {
+        true -> |win|::hold(s, 83, 60),
+        false -> |win|::keys(s, @lesson[..], 60)
+    };
+    let card: u8 = match aster {
+        true -> 50,
+        false -> 49
+    };
+    let lost: bool = started && |win|::hold(s, card, 60) && |win|::key(s, 13) && |win|::pause(s, HEXUS_RESULT_MS) && |win|::key(s, 80) && |win|::pause(
+        s,
+        HEXUS_RESULT_MS
+    );
+    // Aster replies with Hex 7 and then passes. Necron has already passed.
+    let retry_wait: u32 = match aster {
+        true -> HEXUS_RESULT_MS + HEXUS_BANNER_MS,
+        false -> HEXUS_RESULT_MS
+    };
+    let row: u16 = match aster {
+        true -> 348,
+        false -> 270
+    };
+    let wins: u8 = match aster {
+        true -> 7,
+        false -> 29
+    };
+    transition {
+        !lost -> false,
+        n == 50 || n == 54 -> true,
+        _ ->
+            |win|::hold(s, 13, 60) && |win|::key(s, 80) && |win|::pause(s, retry_wait) && |win|::click(s, 515, 506) && |win|::click(s, 515, row)
+                && click_pass(s) && victory(s, wins)
+    }
+}
+
 // Trips 45–61
 machine lessons(
     s: @mutable |win|::Suite,
@@ -725,34 +799,26 @@ machine lessons(
     let sequence2: [u8; 4] = [83, 50, 13, 80];
     let sequence3: [u8; 3] = [83, 80, 13];
     let sequence4: [u8; 5] = [51, 13, 50, 13, 80];
-    let sequence5: [u8; 7] = [13, 13, 13, 50, 13, 13, 80];
-    let sequence6: [u8; 8] = [83, 50, 13, 13, 80, 13, 80, 13];
-    let sequence7: [u8; 7] = [13, 13, 13, 49, 13, 13, 80];
-    let sequence8: [u8; 3] = [13, 80, 13];
     let sequence9: [u8; 5] = [13, 50, 50, 52, 80];
     transition {
         n == 45 -> (|win|::keys(s, @sequence1[..], 45)),
-        n == 46 -> (|win|::keys(s, @sequence2[..], 60)),
+        n == 46 -> (puzzle_keys(s, @sequence2[..], 60)),
         n == 47 ->
-            (|win|::keys(s, @sequence3[..], 60) && |win|::click(s, 462, 506) && |win|::click(s, 515, 270) && |win|::keys(s, @sequence4[..], 65)
+            (puzzle_keys(s, @sequence3[..], 60) && |win|::click(s, 462, 506) && |win|::click(s, 515, 270) && puzzle_keys(s, @sequence4[..], 65)
                 && victory(s, 1)),
         n == 48 -> (|win|::hold(s, 68, 1160) && |win|::key(s, 86)),
-        n == 50 -> (|win|::keys(s, @sequence5[..], 60)),
-        n == 51 -> (|win|::keys(s, @sequence6[..], 60) && |win|::click(s, 515, 506) && |win|::click(s, 515, 348) && |win|::click(s, 193, 486) && victory(s, 7)),
+        n == 50 || n == 51 || n == 54 || n == 55 -> two_round_lesson(s, n),
         n == 61 -> (|win|::hold(s, 68, 1040) && |win|::key(s, 86)),
         n == 49 || n == 53 || n == 57 -> (|win|::key(s, 82)),
         n == 52 || n == 56 -> (|win|::hold(s, 68, 1120) && |win|::key(s, 86)),
-        n == 54 || n == 55 ->
-            (|win|::keys(s, @sequence7[..], 60) && (n == 54 || (|win|::keys(s, @sequence8[..], 60) && |win|::click(s, 515, 506) && |win|::click(s, 515, 270)
-                && |win|::click(s, 193, 486) && victory(s, 29)))),
         // At the edge of the room, V must leave the challenge untouched.
         n == 58 -> true,
         n == 59 || n == 60 ->
-            (|win|::keys(s, @sequence9[..], 65) && (n == 59 || (|win|::key(s, 13) && |win|::click(s, 515, 506) && |win|::click(s, 489, 348) && |win|::click(
+            (puzzle_keys(s, @sequence9[..], 65) && (n == 59 || (|win|::key(s, 13) && |win|::click(s, 515, 506) && |win|::click(s, 489, 348) && |win|::click(
                 s,
                 542,
                 114
-            ) && |win|::click(s, 193, 486) && victory(s, 117)))),
+            ) && click_pass(s) && victory(s, 117)))),
         _ -> false
     }
 }
@@ -862,7 +928,8 @@ machine sarude(
         && |win|::click(s, 515, 258) && wait_for(s, 14, result, 64, true) && (result == 1 || |win|::keys(s, @pages[..], 75))
 }
 
-// The hand and round durations vary. Keep passing until the result is saved.
+// Passes and automatic round transitions can span several seconds.
+// Space completes the next replacement, and the save confirms the result.
 machine wait_for(
     s: @mutable |win|::Suite,
     index: u32,
@@ -874,7 +941,7 @@ machine wait_for(
     terminates?
 {
     let next: bool = match pass {
-        true -> |win|::key(s, 80) && |win|::pause(s, 110) && |win|::key(s, 32) && |win|::pause(s, 110),
+        true -> |win|::key(s, 80) && |win|::pause(s, 200) && |win|::key(s, 32) && |win|::pause(s, 200),
         false -> |win|::pause(s, 100)
     };
     transition {
@@ -1218,7 +1285,7 @@ machine town(
         n == 282 -> {
             let blocked: [u8; 8] = [86, 50, 49, 52, 50, 50, 53, 80];
             let copy_moves: [u8; 8] = [13, 50, 50, 51, 50, 49, 50, 80];
-            let ok: bool = |win|::keys(s, @blocked[..], 120) && |saves|::first(s) && s.length == 80 && |win|::keys(s, @copy_moves[..], 130) && |win|::pause(
+            let ok: bool = puzzle_keys(s, @blocked[..], 120) && |saves|::first(s) && s.length == 80 && puzzle_keys(s, @copy_moves[..], 130) && |win|::pause(
                 s,
                 350
             ) && |saves|::first(s);
@@ -1229,7 +1296,7 @@ machine town(
         },
         n == 283 ->
             (|win|::hold(s, 86, 180) && |win|::click(s, 542, 506) && |win|::click(s, 542, 348) && |win|::click(s, 515, 114) && |win|::click(s, 515, 506)
-                && |win|::click(s, 489, 348) && |win|::click(s, 542, 348) && |win|::click(s, 193, 486) && |win|::pause(s, 300) && |win|::hold(s, 13, 180)
+                && |win|::click(s, 489, 348) && |win|::click(s, 542, 348) && click_pass(s) && |win|::pause(s, 300) && |win|::hold(s, 13, 180)
                 && |win|::hold(s, 68, 200)),
         n == 284 -> |win|::hold(s, 82, 450),
         n == 285 || n == 286 || n == 287 -> (|win|::hold(s, 32, 800) && |saves|::first(s) && town_save(s, n)),
@@ -1253,12 +1320,12 @@ machine town(
         n == 324 -> {
             let lose: [u8; 8] = [86, 32, 50, 49, 50, 49, 80, 27];
             transition {
-                _ -> |win|::keys(s, @lose[..], 150)
+                _ -> puzzle_keys(s, @lose[..], 150)
             }
         },
         n == 325 -> {
             let summit_moves: [u8; 7] = [86, 32, 50, 50, 50, 53, 80];
-            let ok: bool = |win|::keys(s, @summit_moves[..], 150) && |win|::pause(s, 400) && |saves|::first(s);
+            let ok: bool = puzzle_keys(s, @summit_moves[..], 150) && |win|::pause(s, 400) && |saves|::first(s);
             s.summit_prize = s.bytes[128];
             transition {
                 _ -> (ok && town_save(s, n) && |win|::hold(s, 13, 180))
@@ -1266,7 +1333,7 @@ machine town(
         },
         n == 326 ->
             (|win|::hold(s, 86, 180) && |win|::key(s, 13) && |win|::click(s, 542, 506) && |win|::click(s, 489, 348) && |win|::click(s, 515, 506)
-                && |win|::click(s, 462, 114) && |win|::click(s, 193, 486) && |win|::hold(s, 13, 180)),
+                && |win|::click(s, 462, 114) && click_pass(s) && |win|::hold(s, 13, 180)),
         n >= 327 && n <= 329 -> |win|::hold(s, 86, 450),
         n == 330 -> {
             let grogg_lines: [u8; 4] = [32, 13, 32, 13];
@@ -1525,8 +1592,8 @@ machine town(
             let ogre_moves: [u8; 8] = [86, 32, 50, 49, 53, 50, 50, 80];
             let cyclops_moves: [u8; 7] = [86, 32, 50, 50, 50, 50, 80];
             let solved: bool = match n == 461 {
-                true -> |win|::keys(s, @ogre_moves[..], 200),
-                false -> |win|::keys(s, @cyclops_moves[..], 200)
+                true -> puzzle_keys(s, @ogre_moves[..], 200),
+                false -> puzzle_keys(s, @cyclops_moves[..], 200)
             };
             transition {
                 _ -> (solved && |win|::pause(s, 500) && |win|::hold(s, 13, 200) && |win|::pause(s, 500))
@@ -1761,7 +1828,7 @@ machine town(
             }
         },
         n == 239 -> {
-            let won: bool = |win|::keys(s, @tie[..], 140) && |saves|::first(s) && s.length == 50 && |win|::keys(s, @overflow[..], 140) && |win|::pause(s, 350)
+            let won: bool = puzzle_keys(s, @tie[..], 140) && |saves|::first(s) && s.length == 50 && puzzle_keys(s, @overflow[..], 140) && |win|::pause(s, 350)
                 && |saves|::first(s);
             s.falls_prize = s.bytes[50];
             transition {
@@ -1769,8 +1836,10 @@ machine town(
             }
         },
         n == 240 ->
-            (|win|::hold(s, 86, 180) && |win|::click(s, 515, 506) && |win|::click(s, 515, 348) && |win|::click(s, 515, 114) && |win|::click(s, 193, 486)
-                && |win|::pause(s, 300) && |win|::hold(s, 13, 180) && |win|::hold(s, 68, 200)),
+            (|win|::hold(s, 86, 180) && |win|::click(s, 515, 506) && |win|::click(s, 515, 348) && |win|::click(s, 515, 114) && click_pass(s) && |win|::pause(
+                s,
+                300
+            ) && |win|::hold(s, 13, 180) && |win|::hold(s, 68, 200)),
         n == 241 -> |win|::hold(s, 82, 450),
         n == 236 -> (|win|::keys(s, @climb[..], 75) && |win|::hold(s, 87, 1200) && |win|::pause(s, 1950)),
         n == 237 -> (|win|::hold(s, 32, 750) && |saves|::first(s) && town_save(s, n)),
@@ -1784,11 +1853,13 @@ machine town(
         n == 233 -> |win|::hold(s, 83, 1000),
         n == 234 -> (|win|::hold(s, 68, 360) && |win|::keys(s, @blessing[..], 150) && |win|::pause(s, 350) && |saves|::first(s) && @s.bytes[0..4] == "SQPS"),
         n == 235 -> (|win|::keys(s, @swim[..], 90) && |win|::hold(s, 87, 1300)),
-        n == 225 -> (|win|::keys(s, @solve[..], 120) && |win|::pause(s, 350) && |saves|::first(s) && town_save(s, n)),
+        n == 225 -> (puzzle_keys(s, @solve[..], 120) && |win|::pause(s, 350) && |saves|::first(s) && town_save(s, n)),
         n == 226 -> (|win|::hold(s, 86, 180) && |win|::hold(s, 27, 200) && |win|::hold(s, 68, 350)),
         n == 227 ->
-            (|win|::hold(s, 86, 180) && |win|::click(s, 515, 506) && |win|::click(s, 568, 348) && |win|::click(s, 515, 348) && |win|::click(s, 193, 486)
-                && |win|::pause(s, 350) && |saves|::first(s) && town_save(s, n)),
+            (|win|::hold(s, 86, 180) && |win|::click(s, 515, 506) && |win|::click(s, 568, 348) && |win|::click(s, 515, 348) && click_pass(s) && |win|::pause(
+                s,
+                350
+            ) && |saves|::first(s) && town_save(s, n)),
         n == 221 || n == 222 || n == 224 -> (|win|::hold(s, 32, 750) && |saves|::first(s) && town_save(s, n)),
         n == 223 -> (|win|::hold(s, 65, 2490) && |win|::hold(s, 86, 400)),
         n == 216 -> (|win|::hold(s, 65, 950) && |win|::hold(s, 86, 400)),
@@ -4158,7 +4229,7 @@ machine win_ruins_puzzle(
     terminates?
 {
     let moves: [u8; 5] = [50, 52, 50, 52, 80];
-    |win|::keys(s, @moves[..], 200) && |win|::pause(s, 500) && |win|::hold(s, 13, 200) && |win|::pause(s, 500) && |saves|::first(s)
+    puzzle_keys(s, @moves[..], 200) && |win|::pause(s, 500) && |win|::hold(s, 13, 200) && |win|::pause(s, 500) && |saves|::first(s)
 }
 
 machine solve_ruins_puzzle(
@@ -4170,7 +4241,7 @@ machine solve_ruins_puzzle(
     // Playing Flip 2 first zeroes the row. A loss leaves the reward unclaimed.
     let reversed: [u8; 5] = [51, 52, 50, 52, 80];
     let started: bool = treasure_spawn(s) && |win|::hold(s, 65, 1085) && interact(s);
-    let retried: bool = started && |win|::keys(s, @reversed[..], 200) && |win|::pause(s, 500) && |saves|::first(s) && treasure_record(s) && s.length == 224
+    let retried: bool = started && puzzle_keys(s, @reversed[..], 200) && |win|::pause(s, 500) && |saves|::first(s) && treasure_record(s) && s.length == 224
         && |win|::hold(s, 13, 200) && |win|::pause(s, 400);
     let won: bool = retried && win_ruins_puzzle(s);
     s.ruins_puzzle_prize = s.bytes[224];
