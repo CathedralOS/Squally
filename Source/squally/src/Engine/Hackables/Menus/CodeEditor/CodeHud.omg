@@ -1,3 +1,4 @@
+use src/Engine/Hackables/SpellOfBindingCode.omg as binding_code;
 use src/Engine/Hackables/Menus/CodeEditor/CodeWindow.omg as window;
 use src/Engine/Hackables/Menus/CodeEditor/CodeFont.omg as code_font;
 use src/Resources/drawing.omg;
@@ -23,6 +24,8 @@ public data Editor {
     cancel: bool;
     apply: bool;
     valid: bool;
+    binding: bool;
+    binding_bytes: [u8; |binding_code|::CAPACITY];
     bytes: [u8; 17];
     byte_count: u64;
     scripts: [Script; MAX_SCRIPTS];
@@ -45,6 +48,7 @@ public machine open(
 {
     editor.cancel = false;
     editor.apply = false;
+    editor.binding = false;
     editor.countdown = 4.0;
     match editor.count == 0 {
         true -> {
@@ -164,7 +168,7 @@ public machine key(
         code == 27 -> {
             editor.cancel = true;
         },
-        editor.selected > 0 -> {
+        editor.selected > 0 || (editor.binding && code >= 35 && code <= 40) -> {
             let length: u64 = editor.length;
             let size: u64 = |window|::edit(@mutable editor.selection, @mutable editor.source[..], length, code, shift, control);
             editor.length = size;
@@ -232,6 +236,8 @@ const WHITE: u32 = 0xffffffff;
 public data Art {
     font: |code_font|::Font;
     panel: |sprites|::SpriteHandle;
+    binding_panel: |sprites|::SpriteHandle;
+    binding_original: Script;
     cancel: [|sprites|::SpriteHandle; 2];
     apply: [|sprites|::SpriteHandle; 3];
     status: [|sprites|::SpriteHandle; 3];
@@ -322,13 +328,22 @@ machine register_hint(
 }
 
 machine background(
-    canvas: @mutable |drawing|::Canvas
+    canvas: @mutable |drawing|::Canvas,
+    binding: bool
 ) -> bool
     reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
     terminates?
 {
     mutable title: [u8; 128];
-    let size: u64 = |strings|::formatted(canvas, "../Menus/Hacking/Objects/PivotLauncher/UpdateLaunchTimer/UpdateLaunchTimer.json", "", @mutable title[..]);
+    let size: u64 = |strings|::formatted(
+        canvas,
+        match binding {
+            true -> "../Menus/Hacking/Abilities/Debuffs/SpellOfBinding/SpellOfBinding.json",
+            false -> "../Menus/Hacking/Objects/PivotLauncher/UpdateLaunchTimer/UpdateLaunchTimer.json"
+        },
+        "",
+        @mutable title[..]
+    );
     transition {
         size > 0 && size <= title.length ->
             |drawing|::begin(canvas, 960, 540, 0) && |drawing|::box(canvas, 0xff273a3d, 252, 70, 456, 400) && |drawing|::box(
@@ -357,17 +372,16 @@ machine background(
                 0xff000000,
                 true
             ) && label(canvas, "../Menus/Hacking/CodeEditor/FunctionHeader.json", @title[0..size], 252.0, 0.0, 456.0, 32.0, 16.0, WHITE, true)
-                && label(canvas, "../Menus/Hacking/CodeEditor/YourScripts.json", "", 8.0, 194.0, 194.0, 24.0, 12.0, WHITE, false) && register_hint(
-                canvas,
-                "rax (float)",
-                "../Menus/Hacking/Objects/PivotLauncher/UpdateLaunchTimer/RegisterEax.json",
-                198.0
-            ) && register_hint(canvas, "xmm0 (float)", "../Menus/Hacking/Objects/PivotLauncher/UpdateLaunchTimer/RegisterXmm0.json", 252.0) && register_hint(
-                canvas,
-                "xmm1 (float)",
-                "../Menus/Hacking/Objects/PivotLauncher/UpdateLaunchTimer/RegisterXmm1.json",
-                306.0
-            ),
+                && label(canvas, "../Menus/Hacking/CodeEditor/YourScripts.json", "", 8.0, 194.0, 194.0, 24.0, 12.0, WHITE, false) && match binding {
+                true -> register_hint(canvas, "[rbx] (integer)", "../Menus/Hacking/Abilities/Debuffs/SpellOfBinding/RegisterEbx.json", 198.0),
+                false ->
+                    register_hint(canvas, "rax (float)", "../Menus/Hacking/Objects/PivotLauncher/UpdateLaunchTimer/RegisterEax.json", 198.0) && register_hint(
+                        canvas,
+                        "xmm0 (float)",
+                        "../Menus/Hacking/Objects/PivotLauncher/UpdateLaunchTimer/RegisterXmm0.json",
+                        252.0
+                    ) && register_hint(canvas, "xmm1 (float)", "../Menus/Hacking/Objects/PivotLauncher/UpdateLaunchTimer/RegisterXmm1.json", 306.0)
+            },
         _ -> false
     }
 }
@@ -519,7 +533,7 @@ public machine load(
     reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
     terminates?
 {
-    let painted: bool = background(canvas);
+    let painted: bool = background(canvas, false);
     art.panel = finish(canvas, arena, pool, painted);
     art.canon = picture(canvas, arena, pool, "Objects/Traps/DartLauncher/CANON.png");
     art.dart = picture(canvas, arena, pool, "Objects/Traps/DartTripodLauncher/DART.png");
@@ -538,6 +552,109 @@ public machine load(
                 && art.readonly_body.index > 0 && art.readonly_title.index > 0 && art.new_script.index > 0 && |code_font|::load(canvas, @mutable art.font)
                 && variants(canvas, art, arena, pool, 0)
     }
+}
+
+machine append_text(
+    script: @mutable Script,
+    text: @[u8]
+) -> bool
+    terminates?
+{
+    let offset: u64 = script.length;
+    transition offset <= script.source.length && text.length <= script.source.length - offset && |drawing|::insert(@mutable script.source[..], text, offset, 0) {
+        true -> {
+            script.length = offset + text.length;
+            transition {
+                _ -> true
+            }
+        },
+        false -> false
+    }
+}
+
+machine annotation(
+    canvas: @mutable |drawing|::Canvas,
+    script: @mutable Script,
+    path: @[u8]
+) -> bool
+    reaches |drawing|::Native + |fs|::FilesystemContentRead
+    terminates?
+{
+    mutable comment: [u8; 256];
+    let size: u64 = |strings|::formatted(canvas, path, "", @mutable comment[..]);
+    size > 0 && size <= comment.length && append_text(script, "; ") && append_text(script, @comment[0..size]) && append_text(script, "\n")
+}
+
+// SpellOfBinding::registerHackables supplies the annotated x64 script for
+// both the read-only original and its first editable copy.
+machine binding_script(
+    canvas: @mutable |drawing|::Canvas,
+    script: @mutable Script
+) -> bool
+    reaches |drawing|::Native + |fs|::FilesystemContentRead
+    terminates?
+{
+    script.length = 0;
+    annotation(canvas, script, "../Menus/Hacking/Abilities/Generic/FPU/CommentFldz.json") && append_text(script, "fldz\n") && annotation(
+        canvas,
+        script,
+        "../Menus/Hacking/Abilities/Debuffs/SpellOfBinding/CommentPushSpeed.json"
+    ) && append_text(script, "fld dword ptr [rbx]\n") && annotation(canvas, script, "../Menus/Hacking/Abilities/Debuffs/SpellOfBinding/CommentCompare.json")
+        && append_text(script, "fcompp\n\n") && annotation(canvas, script, "../Menus/Hacking/Abilities/Generic/FPU/CommentConvert.json") && append_text(
+        script,
+        "fstsw ax\nsahf\n"
+    ) && annotation(canvas, script, "../Menus/Hacking/Abilities/Generic/Conditional/CommentJ.json") && annotation(
+        canvas,
+        script,
+        "../Menus/Hacking/Abilities/Generic/Conditional/CommentB.json"
+    ) && annotation(canvas, script, "../Menus/Hacking/Abilities/Generic/Conditional/CommentE.json") && append_text(script, "jbe skipSpellOfBindingCode\n")
+        && annotation(canvas, script, "../Menus/Hacking/Abilities/Debuffs/SpellOfBinding/CommentNegateSpeed.json") && append_text(
+        script,
+        "fld dword ptr [rbx]\nfchs\nfstp dword ptr [rbx]\nskipSpellOfBindingCode:\n\n"
+    ) && annotation(canvas, script, "../Menus/Hacking/Abilities/Debuffs/SpellOfBinding/CommentHint1.json") && annotation(
+        canvas,
+        script,
+        "../Menus/Hacking/Abilities/Debuffs/SpellOfBinding/CommentHint2.json"
+    ) && append_text(script, "\n\n") && annotation(canvas, script, "../Menus/Hacking/Abilities/Generic/Stack/CommentStackBalance.json") && annotation(
+        canvas,
+        script,
+        "../Menus/Hacking/Abilities/Generic/Stack/CommentStackBalanceFPUPush.json"
+    ) && annotation(canvas, script, "../Menus/Hacking/Abilities/Generic/Stack/CommentStackBalanceFPUPop.json")
+}
+
+public machine load_binding(
+    canvas: @mutable |drawing|::Canvas,
+    art: @mutable Art,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32]
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let painted: bool = background(canvas, true);
+    art.binding_panel = finish(canvas, arena, pool, painted);
+    art.binding_panel.index > 0 && binding_script(canvas, @mutable art.binding_original)
+}
+
+public machine open_binding(
+    editor: @mutable Editor,
+    art: @Art
+)
+    terminates?
+{
+    editor.binding = true;
+    editor.cancel = false;
+    editor.apply = false;
+    let length: u64 = art.binding_original.length;
+    match editor.count == 0 && length > 0 && length <= art.binding_original.source.length {
+        true -> {
+            store_script(@mutable editor.scripts[0], @art.binding_original.source[0..length]);
+            editor.count = 1;
+            add_script(editor, 0);
+        },
+        false -> {}
+    };
+    editor.selection.blink = 0.0;
 }
 
 machine variants(
@@ -641,22 +758,23 @@ machine script_rows(
 
 machine bytes(
     font: @|code_font|::Font,
-    editor: @Editor,
+    encoded: @[u8],
+    count: u64,
     pixels: @mutable [u32],
     index: u64
 )
     terminates?
 {
-    transition index < editor.byte_count && index < editor.bytes.length {
+    transition index < count && index < encoded.length && index < 36 {
         true -> {
             let hex: @[u8] = "0123456789ABCDEF";
-            let byte: u64 = editor.bytes[index] as u64;
+            let byte: u64 = encoded[index] as u64;
             let x: u64 = 8 + index % 9 * 21;
             let y: u64 = 118 + index / 9 * 16;
             |code_font|::glyph(font, pixels, hex[(byte / 16) % 16], x, y, WHITE, false, false);
             |code_font|::glyph(font, pixels, hex[byte % 16], x + 7, y, WHITE, false, false);
             transition {
-                _ -> bytes(font, editor, pixels, index + 1)
+                _ -> bytes(font, encoded, count, pixels, index + 1)
             }
         },
         false -> {}
@@ -742,23 +860,37 @@ public machine draw(
         inside(x, y, 507, 490, 613, 514) -> 1,
         _ -> 0
     };
+    let capacity: u64 = match editor.binding {
+        true -> editor.binding_bytes.length,
+        false -> editor.bytes.length
+    };
     let compiled: u64 = match {
         !editor.valid -> 0,
-        editor.byte_count == editor.bytes.length -> 2,
+        editor.byte_count == capacity -> 2,
         _ -> 1
     };
-    blit(art.panel, 0, 0, pixels, arena, pool);
+    let panel: |sprites|::SpriteHandle = match editor.binding {
+        true -> art.binding_panel,
+        false -> art.panel
+    };
+    blit(panel, 0, 0, pixels, arena, pool);
     blit(art.status[compiled % 3], 0, 0, pixels, arena, pool);
     match editor.valid {
         true -> {
             |code_font|::number(@art.font, pixels, editor.byte_count, 15, 50, WHITE);
             |code_font|::string(@art.font, pixels, " / ", 22, 50, WHITE, 0);
-            |code_font|::number(@art.font, pixels, editor.bytes.length, 50, 50, WHITE);
-            bytes(@art.font, editor, pixels, 0);
+            |code_font|::number(@art.font, pixels, capacity, 50, 50, WHITE);
+            match editor.binding {
+                true -> bytes(@art.font, @editor.binding_bytes[..], editor.byte_count, pixels, 0),
+                false -> bytes(@art.font, @editor.bytes[..], editor.byte_count, pixels, 0)
+            };
         },
         false -> {}
     };
-    preview(art, editor, pixels, arena, pool);
+    match editor.binding {
+        true -> {},
+        false -> preview(art, editor, pixels, arena, pool)
+    };
     script_rows(art, editor, pixels, arena, pool, 0);
     let selected: u64 = editor.selected;
     match {

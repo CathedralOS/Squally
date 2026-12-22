@@ -21,6 +21,10 @@ public data Hud {
     radial: |radial|::Art;
     window: |code_hud|::Art;
     editor: |code_hud|::Editor;
+    binding_editor: |code_hud|::Editor;
+    binding_open: bool;
+    binding_loaded: bool;
+    target: u64;
     loaded: bool;
     selected: bool;
     editing: bool;
@@ -82,6 +86,7 @@ public machine update(
 {
     |rain|::update(@mutable hud.rain, seconds);
     transition {
+        hud.editing && hud.binding_open -> |code_hud|::tick(@mutable hud.binding_editor, seconds),
         hud.editing -> |code_hud|::tick(@mutable hud.editor, seconds),
         hud.selected -> |radial|::update(@mutable hud.radial, seconds),
         _ -> {}
@@ -152,6 +157,13 @@ machine close(
     field: @mutable |hacking|::Corridor
 ) {
     field.open = false;
+    dismiss(hud)
+}
+
+machine dismiss(
+    hud: @mutable Hud
+) {
+    hud.binding_open = false;
     hud.selected = false;
     hud.editing = false;
     hud.item = |radial|::NONE;
@@ -271,6 +283,195 @@ public machine draw(
     }
 }
 
+machine draw_button(
+    hud: @Hud,
+    point: |camera|::Projection,
+    pixels: @mutable [u32],
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32]
+)
+    terminates?
+{
+    let icon: |sprites|::SpriteHandle = match hit(hud, point) {
+        true -> hud.hover,
+        false -> hud.button
+    };
+    let x: i32 in |numeric|::Saturating = |floats|::I32::from_f32(point.x - 18.0);
+    let y: i32 in |numeric|::Saturating = |floats|::I32::from_f32(522.0 - point.y_up);
+    |hacking|::draw(pixels, arena, pool, icon, x as - |numeric|::Saturating, y as - |numeric|::Saturating)
+}
+
+use src/Engine/Hackables/SpellOfBindingCode.omg as binding_code;
+use src/Scenes/Platformer/Level/Combat/Attacks/Debuffs/SpellOfBinding/SpellOfBinding.omg as binding;
+use src/Scenes/Platformer/Level/Combat/CombatMap.omg as combat;
+use src/Scenes/Platformer/Components/Entities/Combat/CombatEntitySize.omg as entity_size;
+use src/Scenes/Platformer/Level/Combat/Menus/ChoicesMenu/ChoicesMenu.omg as choices;
+
+public machine prepare_binding(
+    hud: @mutable Hud,
+    canvas: @mutable |drawing|::Canvas,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32]
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    transition hud.binding_loaded {
+        true -> true,
+        false -> {
+            hud.binding_loaded = prepare(hud, canvas, arena, pool) && |radial|::load_binding(canvas, @mutable hud.radial, arena, pool) && |code_hud|::load_binding(
+                canvas,
+                @mutable hud.window,
+                arena,
+                pool
+            );
+            transition {
+                _ -> hud.binding_loaded
+            }
+        }
+    }
+}
+
+machine bound(
+    party: @|combat|::Formation,
+    target: u64
+) -> bool {
+    target < 2 && party.fighters[target].health > 0 && party.timeline.binding[target].remaining > 0.0
+}
+
+public machine can_edit_binding(
+    party: @|combat|::Formation
+) -> bool {
+    party.king_zul && |combat|::visible(party) && !party.timeline.won && !party.timeline.lost && (bound(party, 0) || bound(party, 1))
+}
+
+machine entity_button(
+    party: @|combat|::Formation,
+    view: |camera|::View,
+    target: u64
+) -> |camera|::Projection
+    requires target < 2
+{
+    mutable point: |combat|::Spawn = party.points[target];
+    point.floor = point.floor + |entity_size|::height(party, target);
+    |choices|::project(view, point)
+}
+
+machine validate_binding(
+    editor: @mutable |code_hud|::Editor
+)
+    terminates?
+{
+    let length: u64 = editor.length;
+    editor.byte_count = match length <= editor.source.length {
+        true -> |binding_code|::assemble(@editor.source[0..length], @mutable editor.binding_bytes),
+        false -> 0
+    };
+    editor.valid = editor.byte_count > 0;
+}
+
+machine select_binding(
+    hud: @mutable Hud,
+    target: u64
+) {
+    hud.selected = true;
+    hud.target = target;
+    |radial|::open_binding(@mutable hud.radial);
+}
+
+public machine binding_event(
+    hud: @mutable Hud,
+    party: @mutable |combat|::Formation,
+    view: |camera|::View,
+    kind: u64,
+    key: u64,
+    point: u64
+)
+    terminates?
+{
+    let mouse: bool = kind == 512 || kind == 514;
+    let click: bool = kind == 514;
+    let down: bool = kind == 256;
+    match mouse {
+        true -> {
+            hud.mouse_x = point & 65535;
+            hud.mouse_y = (point / 65536) & 65535;
+        },
+        false -> {}
+    };
+    transition {
+        !hud.binding_open -> {
+            hud.binding_open = can_edit_binding(party);
+        },
+        !mouse && key == 16 -> {
+            hud.shift = down;
+        },
+        !mouse && key == 17 -> {
+            hud.control = down;
+        },
+        hud.editing -> {
+            match {
+                mouse -> |code_hud|::pointer(@mutable hud.binding_editor, hud.mouse_x, hud.mouse_y, click),
+                down -> |code_hud|::key(@mutable hud.binding_editor, key, hud.shift, hud.control),
+                _ -> {}
+            };
+            validate_binding(@mutable hud.binding_editor);
+            let length: u64 = hud.binding_editor.length;
+            let target: u64 = hud.target;
+            transition {
+                hud.binding_editor.cancel -> dismiss(hud),
+                hud.binding_editor.apply && hud.binding_editor.valid && length <= hud.binding_editor.source.length && target < 2 && |binding|::commit(@mutable party.timeline.binding[target], @hud.binding_editor.source[0..length]) ->
+                    dismiss(hud),
+                _ -> {}
+            }
+        },
+        down && (key == 27 || (key == 9 && (point & 1073741824) == 0)) -> dismiss(hud),
+        !hud.binding_loaded -> {},
+        mouse && hud.selected -> {
+            hud.item = |radial|::hit(hud.mouse_x, hud.mouse_y);
+            transition {
+                click && hud.item == |radial|::EXIT -> dismiss(hud),
+                click && hud.item == |radial|::ABILITY -> {
+                    hud.editing = true;
+                    |code_hud|::open_binding(@mutable hud.binding_editor, @hud.window);
+                    validate_binding(@mutable hud.binding_editor);
+                },
+                _ -> {}
+            }
+        },
+        click && bound(party, 0) && hit(hud, entity_button(party, view, 0)) -> select_binding(hud, 0),
+        click && bound(party, 1) && hit(hud, entity_button(party, view, 1)) -> select_binding(hud, 1),
+        _ -> {}
+    }
+}
+
+public machine draw_binding(
+    hud: @Hud,
+    party: @|combat|::Formation,
+    view: |camera|::View,
+    pixels: @mutable [u32],
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32]
+)
+    terminates?
+{
+    |hacking|::draw(pixels, arena, pool, hud.background, 0, 0);
+    transition {
+        hud.editing -> |code_hud|::draw(@hud.window, @hud.binding_editor, pixels, arena, pool),
+        hud.selected -> |radial|::draw(@hud.radial, hud.item, pixels, arena, pool),
+        _ -> {
+            match bound(party, 0) {
+                true -> draw_button(hud, entity_button(party, view, 0), pixels, arena, pool),
+                false -> {}
+            };
+            transition bound(party, 1) {
+                true -> draw_button(hud, entity_button(party, view, 1), pixels, arena, pool),
+                false -> {}
+            }
+        }
+    }
+}
+
 machine buttons(
     hud: @Hud,
     field: @|hacking|::Corridor,
@@ -285,13 +486,7 @@ machine buttons(
     transition index < field.count && index < field.traps.length {
         true -> {
             let point: |camera|::Projection = button(view, field.traps[index].x, field.traps[index].y, field.traps[index].velocity > 0.0);
-            let icon: |sprites|::SpriteHandle = match hit(hud, point) {
-                true -> hud.hover,
-                false -> hud.button
-            };
-            let x: i32 in |numeric|::Saturating = |floats|::I32::from_f32(point.x - 18.0);
-            let y: i32 in |numeric|::Saturating = |floats|::I32::from_f32(522.0 - point.y_up);
-            |hacking|::draw(pixels, arena, pool, icon, x as - |numeric|::Saturating, y as - |numeric|::Saturating);
+            draw_button(hud, point, pixels, arena, pool);
             transition {
                 _ -> buttons(hud, field, view, pixels, arena, pool, index + 1)
             }

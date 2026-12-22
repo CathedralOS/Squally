@@ -1,5 +1,9 @@
 use src/Scenes/Platformer/Components/Entities/Enemies/Combat/LambdaCrypts/ReanimatedPigCombatBehavior.omg as reanimated_pig;
 use src/Scenes/Platformer/Components/Entities/Enemies/Combat/LambdaCrypts/LazarusCombatBehavior.omg as lazarus;
+use src/Scenes/Platformer/Components/Entities/Enemies/Combat/LambdaCrypts/KingZulCombatBehavior.omg as king_zul;
+use src/Scenes/Platformer/Components/Entities/Enemies/Combat/LambdaCrypts/SkeletalPriestessCombatBehavior.omg as priestess;
+use src/Scenes/Platformer/Level/Combat/Attacks/Debuffs/Daze/Daze.omg as daze;
+use src/Scenes/Platformer/Level/Combat/Attacks/Debuffs/SpellOfBinding/SpellOfBinding.omg as binding;
 use src/Scenes/Platformer/Components/Entities/Enemies/Combat/LambdaCrypts/BoneKnightCombatBehavior.omg as bone_knight;
 use src/Scenes/Platformer/Level/Combat/Attacks/Buffs/ShieldWall/ShieldWall.omg as shield_wall;
 use src/Scenes/Platformer/Level/Combat/Attacks/Buffs/UnholyProtection/UnholyProtection.omg as unholy;
@@ -157,6 +161,11 @@ public const FIRST_KNIGHT: u64 = 3;
 public const SECOND_KNIGHT: u64 = 4;
 public const CAST_GHOST_BOLTS: u64 = 14;
 public const CAST_SHIELD_WALL: u64 = 14;
+public const KING_ZUL: u64 = 2;
+public const FIRST_PRIESTESS: u64 = 3;
+public const SECOND_PRIESTESS: u64 = 4;
+public const CAST_DAZE: u64 = 14;
+public const CAST_SPELL_OF_BINDING: u64 = 14;
 public const ZOMBIE_ELRIC: u64 = 2;
 public const ELRIC_UNDEAD: u64 = 3;
 public const ELRIC_PIG: u64 = 4;
@@ -260,6 +269,9 @@ public data Timeline {
     thick_hide: [|thick_hide|::Buff; 5];
     zombies: bool;
     lazarus: bool;
+    king_zul: bool;
+    daze: [|daze|::Debuff; 2];
+    binding: [|binding|::Debuff; 2];
     ghost_flight: [f32; 2];
     ghosts: |ghost_bolt|::Volley;
     protection: |unholy|::Buff;
@@ -646,15 +658,36 @@ public machine start_lazarus(
     t.ghost_flight[1] = |ghost_bolts|::FLIGHT;
     t.lazarus = true;
     start_pair(t, first_strike, |lazarus|::SPEED, |stats|::lazarus());
-    t.limits[FIRST_KNIGHT] = |stats|::bone_knight();
-    t.limits[SECOND_KNIGHT] = |stats|::bone_knight();
-    t.entries[FIRST_KNIGHT] = match first_strike {
-        true -> entry(0.45, |bone_knight|::SPEED + 0.01),
-        false -> entry(0.325, |bone_knight|::SPEED + 0.025)
+    crypt_escorts(t, first_strike, |bone_knight|::SPEED, |stats|::bone_knight());
+}
+
+public machine start_king_zul(
+    t: @mutable Timeline,
+    rank: u16,
+    first_strike: bool
+) {
+    initialize(t, rank, first_strike);
+    t.desert = true;
+    t.king_zul = true;
+    start_pair(t, first_strike, |king_zul|::SPEED, |stats|::king_zul());
+    crypt_escorts(t, first_strike, |priestess|::SPEED, |stats|::skeletal_priestess());
+}
+
+machine crypt_escorts(
+    t: @mutable Timeline,
+    first_strike: bool,
+    speed: f32,
+    limits: |stats|::Vitals
+) {
+    t.limits[3] = limits;
+    t.limits[4] = limits;
+    t.entries[3] = match first_strike {
+        true -> entry(0.45, speed + 0.01),
+        false -> entry(0.325, speed + 0.025)
     };
-    t.entries[SECOND_KNIGHT] = match first_strike {
-        true -> entry(0.075, |bone_knight|::SPEED),
-        false -> entry(0.2, |bone_knight|::SPEED + 0.01)
+    t.entries[4] = match first_strike {
+        true -> entry(0.075, speed),
+        false -> entry(0.2, speed + 0.01)
     };
 }
 
@@ -1012,6 +1045,11 @@ machine initialize(
     t.thick_hide = clear_thick_hide;
     t.zombies = false;
     t.lazarus = false;
+    t.king_zul = false;
+    mutable clear_daze: [|daze|::Debuff; 2];
+    mutable clear_binding: [|binding|::Debuff; 2];
+    t.daze = clear_daze;
+    t.binding = clear_binding;
     mutable ghosts: |ghost_bolt|::Volley;
     t.ghosts = ghosts;
     mutable protection: |unholy|::Buff;
@@ -1226,6 +1264,33 @@ machine reserved_debuff(
     alive && entry.staged && entry.action.label == label && entry.action.target == target
 }
 
+// A priestess reserves a victim only against another Spell of Binding.
+// Daze can coexist on that victim and has a separate duration.
+machine zul_target(
+    battle: @Timeline,
+    fighters: @[|stats|::Vitals; 5],
+    caster: u64,
+    mana: u16,
+    target: u64
+) -> bool
+    requires target < 2
+{
+    let partner: u64 = match caster == FIRST_PRIESTESS {
+        true -> SECOND_PRIESTESS,
+        false -> FIRST_PRIESTESS
+    };
+    transition {
+        caster == KING_ZUL -> |king_zul|::can_cast(mana, fighters[target].health, battle.daze[target]),
+        _ ->
+            |priestess|::can_cast(
+                mana,
+                fighters[target].health,
+                battle.binding[target],
+                reserved_debuff(battle.entries[partner], fighters[partner].health > 0, CAST_SPELL_OF_BINDING, target)
+            )
+    }
+}
+
 machine crypt_target(
     battle: @Timeline,
     fighters: @[|stats|::Vitals; 5],
@@ -1382,6 +1447,8 @@ machine desert_action(
     };
     let debuff_target: u64 = spirit_target(t, fighters, fighter, mp);
     let recipient: u64 = match {
+        t.king_zul && zul_target(t, fighters, fighter, mp, 0) -> 0,
+        t.king_zul && zul_target(t, fighters, fighter, mp, 1) -> 1,
         t.agnes && fighter == JACK && |jack|::can_cast(mp, fighters[0].health, t.bloodletting[0]) -> 0,
         t.agnes && fighter == JACK && |jack|::can_cast(mp, fighters[1].health, t.bloodletting[1]) -> 1,
         // These two different grasps can target the same fighter on the same turn.
@@ -1408,6 +1475,8 @@ machine desert_action(
         t.spirit != 0 -> |spirits|::CAST_TIME,
         t.bone_fiends -> |bone_fiend|::CAST_TIME,
         t.mystics -> |mystic|::CAST_TIME,
+        t.king_zul && fighter == KING_ZUL -> |king_zul|::CAST_TIME,
+        t.king_zul -> |priestess|::CAST_TIME,
         t.lazarus && fighter == LAZARUS -> |lazarus|::SLASH_TIME,
         t.lazarus -> |bone_knight|::CAST_TIME,
         elric -> |zombie_elric|::CAST_TIME,
@@ -1514,6 +1583,24 @@ machine desert_action(
             attack.clip = 1;
             attack.label = SLASH;
             attack.damage = |reanimated|::slash(roll_damage);
+        },
+        t.king_zul && fighter == KING_ZUL && recipient < 2 -> {
+            attack.target = recipient;
+            attack.label = CAST_DAZE;
+            attack.cost = |daze|::COST;
+        },
+        t.king_zul && recipient < 2 -> {
+            attack.target = recipient;
+            attack.label = CAST_SPELL_OF_BINDING;
+            attack.cost = |binding|::COST;
+        },
+        t.king_zul -> {
+            attack.clip = 1;
+            attack.label = SLASH;
+            attack.damage = match fighter == KING_ZUL {
+                true -> |king_zul|::SLASH_DAMAGE,
+                false -> |priestess|::slash(roll_damage)
+            };
         },
         t.lazarus && fighter == LAZARUS && mp >= |ghost_bolts|::COST -> {
             attack.label = CAST_GHOST_BOLTS;
@@ -2645,6 +2732,7 @@ machine move(
             let base_speed: f32 = |tongues|::speed(e.speed, e.curse, e.bypassed);
             let speed: f32 = match {
                 t.mystics && i < 2 -> |hex|::speed(t.hexes[i], base_speed),
+                t.king_zul && i < 2 -> |binding|::speed(t.binding[i], base_speed),
                 t.werewolves && i < 2 -> |rabies|::speed(t.rabies[i], base_speed),
                 _ -> base_speed
             };
@@ -2979,6 +3067,12 @@ machine apply(
         t.mystics && j < 2 && t.actor >= 2 && a.label == CAST_HEX -> {
             t.hexes[j] = |hex|::cast();
         },
+        t.king_zul && j < 2 && t.actor == KING_ZUL && a.label == CAST_DAZE -> {
+            t.daze[j] = |daze|::cast();
+        },
+        t.king_zul && j < 2 && (t.actor == FIRST_PRIESTESS || t.actor == SECOND_PRIESTESS) && a.label == CAST_SPELL_OF_BINDING -> {
+            t.binding[j] = |binding|::cast();
+        },
         t.werewolves && j < 2 && t.actor >= 2 && a.label == CAST_RABIES -> {
             t.rabies[j] = |rabies|::cast();
         },
@@ -3125,6 +3219,11 @@ machine apply(
                 false -> a.damage
             };
             let damage: u16 = match {
+                t.king_zul && t.actor < 2 && t.daze[t.actor].remaining > 0.0 -> {
+                    let effect: |daze|::Debuff = t.daze[t.actor];
+                    let random: f32 = |floats|::F32::from_u16((roll(t) % 65536) as u16) / 65536.0;
+                    |daze|::damage(effect, base_damage, random)
+                },
                 t.spirit == |spirits|::SKELETAL_BARON && j >= 2 && j < 5 -> |parry|::damage(t.spirit_effects[j], base_damage),
                 t.spirit == |spirits|::WRAITH && t.actor < 2 -> |manifest|::damage(t.spirit_effects[t.actor], base_damage),
                 t.bone_fiends && t.actor < 2 -> |swings|::damage(t.cursed_swings[t.actor], base_damage),
@@ -3819,6 +3918,15 @@ machine advance_desert(
     |swings|::advance(@mutable t.cursed_swings[1], dt);
     |hex|::advance(@mutable t.hexes[0], dt);
     |hex|::advance(@mutable t.hexes[1], dt);
+    match t.king_zul {
+        true -> {
+            |daze|::advance(@mutable t.daze[0], dt);
+            |daze|::advance(@mutable t.daze[1], dt);
+            |binding|::advance(@mutable t.binding[0], dt);
+            |binding|::advance(@mutable t.binding[1], dt);
+        },
+        false -> {}
+    };
     |diseased|::advance(@mutable t.diseased[0], dt);
     |diseased|::advance(@mutable t.diseased[1], dt);
     |spirits|::advance(@mutable t.spirit_effects[0], dt);
