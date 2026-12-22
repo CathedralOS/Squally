@@ -63,6 +63,9 @@ const FIRST_ACTION: u64 = 11;
 const SECOND_ACTION: u64 = 64;
 const TARGET: u64 = 9;
 const DESTINATION: u64 = 10;
+const ROUND_END: u64 = 14;
+const PLAYER_PASS: u64 = 18;
+const OPPONENT_PASS: u64 = 19;
 const PLAYER_BINARY: u64 = 3;
 const PLAYER_DECIMAL: u64 = 4;
 const PLAYER_HEX: u64 = 5;
@@ -87,6 +90,8 @@ public data Row {
 
 public data Match {
     round_end_ms: u64;
+    player_pass: |controls|::Choice;
+    opponent_pass: |controls|::Choice;
     control_hover: bool;
     preview: |card_list|::Preview;
     original: [u64; 32];
@@ -1491,6 +1496,9 @@ public machine begin(
 {
     game.preview.id = 0;
     game.control_hover = false;
+    game.player_pass = |controls|::Choice::None;
+    game.opponent_pass = |controls|::Choice::None;
+    game.round_end_ms = 0;
     clear_rows(game, 0);
     game.player_lives = match game.tutorial == 2 {
         true -> 2,
@@ -1589,7 +1597,7 @@ public machine play(
                     game.hand[i] = 0;
                     transition {
                         game.enemy_lives == 2 -> defend(game),
-                        game.player_lives == 2 -> finish_round(game),
+                        game.player_lives == 2 -> pass(game),
                         score(game, true) > score(game, false) -> {
                             game.page = 11;
                         },
@@ -1607,9 +1615,31 @@ public machine play(
 
 // Losing a round costs one life. On a tie both players lose a life.
 // Only a match victory publishes a pending save.
-machine finish_round(
+machine pass(
     game: @mutable Match
 ) {
+    let opponent_passed: bool = game.tutorial != 1 || game.enemy_reply == 0;
+    game.player_pass = |controls|::choice(score(game, true) > score(game, false), opponent_passed);
+    game.control_hover = false;
+    game.round_end_ms = 0;
+    game.page = PLAYER_PASS;
+}
+
+public machine pass_choice(
+    game: @Match
+) -> |controls|::Choice {
+    match {
+        game.page == PLAYER_PASS -> game.player_pass,
+        game.page == OPPONENT_PASS -> game.opponent_pass,
+        _ -> |controls|::Choice::None
+    }
+}
+
+machine enter_round_end(
+    game: @mutable Match
+) {
+    game.page = ROUND_END;
+    game.round_end_ms = 0;
     let player: u64 = score(game, true);
     let enemy: u64 = score(game, false);
     game.player_lives = match player <= enemy && game.player_lives > 0 {
@@ -1620,6 +1650,12 @@ machine finish_round(
         true -> game.enemy_lives - 1,
         false -> game.enemy_lives
     };
+}
+machine finish_round(
+    game: @mutable Match
+)
+    terminates?
+{
     transition {
         game.player_lives == 0 && game.enemy_lives == 0 -> {
             game.page = 17;
@@ -1646,10 +1682,7 @@ machine finish_round(
             game.pending = game.pending || !game.won;
             game.won = true;
         },
-        _ -> {
-            game.round_end_ms = 0;
-            game.page = 14;
-        }
+        _ -> next_round(game)
     }
 }
 
@@ -1663,9 +1696,9 @@ machine defend(
         true -> {
             game.enemy_hand = 0;
             game.enemy_reply = 0;
-            transition {
-                _ -> finish_round(game)
-            }
+            game.round_end_ms = 0;
+            game.opponent_pass = |controls|::choice(score(game, false) > score(game, true), !(game.player_pass in |controls|::Choice::None));
+            game.page = OPPONENT_PASS;
         },
         false -> {}
     }
@@ -1702,11 +1735,13 @@ public machine tick_round_end(
     terminates?
 {
     transition {
-        !game.active || game.page != 14 -> {},
-        game.round_end_ms >= |banners|::DISPLAY_MS || elapsed >= |banners|::DISPLAY_MS - game.round_end_ms -> next_round(game),
-        _ -> {
+        !game.active || (game.page != ROUND_END && game.page != PLAYER_PASS && game.page != OPPONENT_PASS) -> {},
+        game.round_end_ms < |banners|::DISPLAY_MS && elapsed < |banners|::DISPLAY_MS - game.round_end_ms -> {
             game.round_end_ms = game.round_end_ms + elapsed;
-        }
+        },
+        game.page == ROUND_END -> finish_round(game),
+        game.page == PLAYER_PASS && game.tutorial == 1 && game.enemy_reply != 0 -> defend(game),
+        _ -> enter_round_end(game)
     }
 }
 
@@ -1715,6 +1750,8 @@ machine next_round(
 )
     terminates?
 {
+    game.player_pass = |controls|::Choice::None;
+    game.opponent_pass = |controls|::Choice::None;
     // Binary zero survives the field cleanup. Neither deck has any draws.
     let row: u64 = match game.tutorial == 2 {
         true -> 3,
@@ -1924,7 +1961,7 @@ public machine input(
         key == 27 || (confirm && game.page == 12) -> {
             game.active = false;
         },
-        game.page == 14 -> {},
+        game.page == ROUND_END || game.page == PLAYER_PASS || game.page == OPPONENT_PASS -> {},
         confirm && (game.page == 13 || game.page == 17) -> begin(game, false),
         game.page < 7 && (key == 83 || (game.tutorial != 0 && confirm && page == 2)) -> {
             game.page = 7;
@@ -1936,9 +1973,8 @@ public machine input(
             game.page = key - 41;
         },
         page >= 8 && page <= 10 && confirm -> play(game, page - 5),
-        game.tutorial == 1 && page == 7 && key == 80 -> defend(game),
-        (page == 7 || page == 15 || page == 16) && key == 80 -> finish_round(game),
-        page == 11 && (key == 80 || confirm) -> finish_round(game),
+        (page == 7 || page == 15 || page == 16) && key == 80 -> pass(game),
+        page == 11 && (key == 80 || confirm) -> pass(game),
         _ -> {}
     }
 }
@@ -2290,7 +2326,7 @@ public machine click(
         !game.active -> {},
         game_end(game) && |controls|::leave_hit(x, y) -> input(game, 27),
         game_end(game) -> {},
-        game.page == 14 -> {},
+        game.page == ROUND_END || game.page == PLAYER_PASS || game.page == OPPONENT_PASS -> {},
         neutral(game) && |controls|::pass_hit(x, y) -> input(game, 80),
         slot < game.hand.length && (game.page == TARGET || game.page == DESTINATION) && game.tutorial >= |forest_puzzle|::PUZZLE_C -> select_action(game, slot),
         slot < game.hand.length -> input(game, 49 + slot),
@@ -2358,15 +2394,20 @@ public machine render(
     |ui|::draw(pixels, arena, pool, game.images[life_image(game.player_lives)], 38, 291);
     match {
         game_end(game) -> |controls|::leave(art, pixels, arena, pool, game.control_hover),
-        game.page >= 7 && game.page != 14 -> {
+        game.page >= 7 && game.page != ROUND_END -> {
             // Only Aster has a reply left in the opening turn.
             let passed: bool = game.tutorial != 1 || game.enemy_reply == 0;
-            let player: |controls|::Choice = |controls|::choice(score(game, true) > score(game, false), passed);
-            let enemy: |controls|::Choice = match passed {
-                true -> |controls|::Choice::Pass,
-                false -> |controls|::Choice::None
+            let locked: bool = !(game.player_pass in |controls|::Choice::None);
+            let player: |controls|::Choice = match locked {
+                true -> game.player_pass,
+                false -> |controls|::choice(score(game, true) > score(game, false), passed)
             };
-            |controls|::pass(art, pixels, arena, pool, player, enemy, false, game.control_hover && neutral(game));
+            let enemy: |controls|::Choice = match {
+                game.page == OPPONENT_PASS -> game.opponent_pass,
+                passed -> |controls|::Choice::Pass,
+                _ -> |controls|::Choice::None
+            };
+            |controls|::pass(art, pixels, arena, pool, player, enemy, locked, game.control_hover && neutral(game));
         },
         _ -> {}
     };
@@ -2912,7 +2953,9 @@ public machine banner_kind(
     game: @Match
 ) -> |banners|::Kind {
     match {
-        game.page == 14 -> |banners|::Kind::Round,
+        game.page == PLAYER_PASS -> |banners|::Kind::PlayerPass,
+        game.page == OPPONENT_PASS -> |banners|::Kind::OpponentPass,
+        game.page == ROUND_END -> |banners|::Kind::Round,
         game_end(game) -> |banners|::Kind::Result,
         _ -> |banners|::Kind::Hidden
     }
@@ -2941,7 +2984,9 @@ public machine banner(
             };
         },
         opacity == 0 -> {},
-        game.page == 14 -> |controls|::result_banner(art, pixels, arena, pool, false, score(game, true), score(game, false), opacity),
+        animation.kind != banner_kind(game) -> {},
+        |banners|::passing(animation.kind) -> |controls|::pass_banner(art, pixels, arena, pool, game.page == PLAYER_PASS, pass_choice(game), opacity),
+        game.page == ROUND_END -> |controls|::result_banner(art, pixels, arena, pool, false, score(game, true), score(game, false), opacity),
         game_end(game) -> |controls|::result_banner(art, pixels, arena, pool, true, game.player_lives, game.enemy_lives, opacity),
         _ -> {}
     }
