@@ -1,4 +1,6 @@
 use src/Scenes/Platformer/Level/Combat/Timeline.omg as timeline;
+use src/Scenes/Platformer/Level/Combat/Buffs/Distract/CastDistract.omg as distract;
+use src/Objects/Platformer/Combat/Projectiles/Fireball/Fireball.omg as fireball;
 use src/Scenes/Platformer/Level/Combat/Attacks/Abilities/TrainingHeal/TrainingHeal.omg as heal;
 use src/Scenes/Platformer/Level/Combat/Menus/ChoicesMenu/ItemsMenu.omg as combat_items;
 use src/Scenes/Platformer/Level/Combat/CombatMap.omg as combat;
@@ -22,6 +24,7 @@ public data State {
     hover: u8;
     pressed: u8;
     dragged: bool;
+    mouse_down: bool;
 }
 
 public machine begin(
@@ -32,6 +35,7 @@ public machine begin(
     state.hover = |choices|::NO_HIT;
     state.pressed = |choices|::NO_HIT;
     state.dragged = false;
+    state.mouse_down = false;
     state.menu = |choices|::CLOSED;
     state.selected = |choices|::ATTACK_INDEX;
     level.formation.timeline.equipment = level.life.equipment;
@@ -153,10 +157,89 @@ machine select_next(
     }
 }
 
+machine radial_focused(
+    state: @State,
+    level: @|forest|::Level
+) -> bool {
+    let turns: @|timeline|::Timeline = @level.formation.timeline;
+    turns.choosing && !turns.casting && !turns.won && !turns.lost && !turns.editing && !|fireball|::paused(@turns.fire) && !state.tutorial.open
+        && !level.battle.open && (state.menu == |choices|::CHOICES || state.menu == |choices|::ITEMS || state.menu == |choices|::ATTACK || state.menu == |choices|::DEFEND)
+}
+
+machine selected_button(
+    state: @State,
+    formation: @|combat|::Formation
+) -> u8 {
+    transition {
+        state.menu == |choices|::CHOICES -> state.selected,
+        state.menu == |choices|::ITEMS && formation.items.selected < 2 -> |choices|::FIRST_ITEM_INDEX + formation.items.selected,
+        state.menu == |choices|::ATTACK && formation.select_special -> |choices|::SPECIAL_INDEX,
+        state.menu == |choices|::ATTACK -> |choices|::BASIC_INDEX,
+        state.menu == |choices|::DEFEND && formation.timeline.actor == 1 && formation.select_distract -> |choices|::DISTRACT_INDEX,
+        state.menu == |choices|::DEFEND -> |choices|::GUARD_INDEX,
+        _ -> |choices|::NO_HIT
+    }
+}
+
+machine button_enabled(
+    menu: u8,
+    formation: @|combat|::Formation,
+    button: u8
+) -> bool {
+    transition {
+        // In a submenu the outer wheel buttons all return to Choices.
+        button <= |choices|::DEFEND_INDEX && menu != |choices|::CHOICES -> true,
+        button == |choices|::ATTACK_INDEX -> true,
+        button == |choices|::ITEMS_INDEX -> !formation.no_items && |combat_items|::has_items(@formation.items),
+        button == |choices|::DEFEND_INDEX -> !formation.no_defend,
+        menu == |choices|::ATTACK && button == |choices|::BASIC_INDEX -> true,
+        menu == |choices|::ATTACK && button == |choices|::SPECIAL_INDEX -> |choices|::has_special(formation) && |choices|::can_pay_special(formation),
+        menu == |choices|::DEFEND && button == |choices|::GUARD_INDEX -> !formation.no_defend,
+        menu == |choices|::DEFEND && button == |choices|::DISTRACT_INDEX ->
+            !formation.no_defend && formation.timeline.actor == 1 && formation.fighters[1].mana >= |distract|::COST,
+        menu == |choices|::ITEMS && button >= |choices|::FIRST_ITEM_INDEX -> !formation.no_items && button - |choices|::FIRST_ITEM_INDEX < formation.items.count,
+        _ -> false
+    }
+}
+
 public machine input(
     state: @mutable State,
     level: @mutable |forest|::Level,
     key: u64
+)
+    terminates?
+{
+    let focused: bool = radial_focused(state, level);
+    let previous: u8 = selected_button(state, @level.formation);
+    let scroll: bool = key == 87 || key == 38 || key == 83 || key == 40;
+    let confirm: bool = key == 13 || key == 32;
+    let forward: bool = confirm || key == 68 || key == 39;
+    match focused && forward && !button_enabled(state.menu, @level.formation, previous) {
+        true -> {
+            level.formation.cues.menu_error = true;
+        },
+        false -> {}
+    };
+    handle_key(state, level, key, confirm, forward);
+    // RadialScrollMenu clamps at each end. Only an actual index change
+    // plays the rollover, including when the new selection is disabled.
+    transition {
+        focused && scroll && selected_button(state, @level.formation) != previous -> {
+            level.formation.cues.menu_rollover = true;
+        },
+        focused && scroll -> {
+            level.formation.cues.menu_boundary = true;
+        },
+        _ -> {}
+    }
+}
+
+machine handle_key(
+    state: @mutable State,
+    level: @mutable |forest|::Level,
+    key: u64,
+    confirm: bool,
+    forward: bool
 )
     terminates?
 {
@@ -168,8 +251,6 @@ public machine input(
         false -> {}
     };
     let back: bool = key == 27 || key == 8 || key == 65 || key == 37;
-    let confirm: bool = key == 13 || key == 32;
-    let forward: bool = confirm || key == 68 || key == 39;
     transition {
         speaking && (state.tutorial.open || key != 9) -> {},
         level.battle.open -> edit(level, key),
@@ -306,6 +387,14 @@ public machine pointer(
 )
     terminates?
 {
+    // ClickableNode plays its rollover on mouse entry, never during a drag.
+    match !down && !up && !state.mouse_down && hit != state.hover && radial_focused(state, level) && button_enabled(state.menu, @level.formation, hit) {
+        true -> {
+            level.formation.cues.menu_rollover = true;
+        },
+        false -> {}
+    };
+    state.mouse_down = down || (state.mouse_down && !up);
     state.hover = hit;
     transition {
         state.tutorial.open || level.battle.open || !level.formation.timeline.choosing -> {},
