@@ -1,0 +1,151 @@
+use src/Scenes/Hexus/CardData/CardList.omg as cards;
+use src/Scenes/Hexus/HexusReward.omg as rewards;
+use src/Resources/HexusNotificationResources.omg as art;
+use src/Resources/MapLoader.omg as loader;
+use src/Resources/drawing.omg;
+use src/hacker_mode.omg as ui;
+use {squally_engine}/src/rendering/sprites.omg;
+use {omega}/language/core/authority/filesystem_authority.omg as fs;
+use {omega}/language/core/authority/presentation_authority.omg as presentation;
+
+// NotificationHud::update uses the first available slot, bottom to top on the right, then the left.
+const FADE_IN_MS: u64 = 350;
+const SUSTAIN_MS: u64 = 4000;
+const FADE_OUT_MS: u64 = 500;
+public const COOLDOWN_MS: u64 = FADE_IN_MS + SUSTAIN_MS + FADE_OUT_MS;
+const SLOTS_PER_SIDE: u64 = 6;
+
+data Slot {
+    image: |sprites|::SpriteHandle;
+    remaining: u64;
+}
+
+public data Hud {
+    slots: [Slot; 2 * SLOTS_PER_SIDE];
+    cards: [|sprites|::SpriteHandle; |cards|::FACE_COUNT];
+    // CurrencyPoolLCHexus has the largest grant, 24 IOUs. Index zero means no award.
+    currency: [|sprites|::SpriteHandle; 25];
+}
+
+machine push(
+    hud: @mutable Hud,
+    image: |sprites|::SpriteHandle,
+    index: u64
+)
+    terminates by hud.slots.length - index
+    requires index <= hud.slots.length
+{
+    transition {
+        image.index == 0 || index >= hud.slots.length -> {},
+        hud.slots[index].remaining == 0 -> {
+            hud.slots[index].image = image;
+            hud.slots[index].remaining = COOLDOWN_MS;
+        },
+        _ -> push(hud, image, index + 1)
+    }
+}
+
+public machine receive(
+    hud: @mutable Hud,
+    reward: |rewards|::Reward,
+    resources: @mutable |loader|::Workspace,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32]
+)
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let card: u64 = reward.card;
+    let coins: u64 = reward.coins;
+    match card > 0 && card < hud.cards.length {
+        true -> {
+            match hud.cards[card].index == 0 {
+                true -> {
+                    let painted: bool = |art|::card(@mutable resources.canvas, card);
+                    hud.cards[card] = |loader|::finish_image(resources, arena, pool, painted);
+                },
+                false -> {}
+            };
+            let image: |sprites|::SpriteHandle = hud.cards[card];
+            push(hud, image, 0);
+        },
+        false -> {}
+    };
+    match coins > 0 && coins < hud.currency.length {
+        true -> {
+            match hud.currency[coins].index == 0 {
+                true -> {
+                    let painted: bool = |art|::currency(@mutable resources.canvas, coins);
+                    hud.currency[coins] = |loader|::finish_image(resources, arena, pool, painted);
+                },
+                false -> {}
+            };
+            let image: |sprites|::SpriteHandle = hud.currency[coins];
+            push(hud, image, 0);
+        },
+        false -> {}
+    };
+}
+
+public machine tick(
+    hud: @mutable Hud,
+    elapsed: u64,
+    index: u64
+)
+    terminates by hud.slots.length - index
+    requires index <= hud.slots.length
+{
+    transition index < hud.slots.length {
+        true -> {
+            let remaining: u64 = hud.slots[index].remaining;
+            hud.slots[index].remaining = match remaining > elapsed {
+                true -> remaining - elapsed,
+                false -> 0
+            };
+            transition {
+                _ -> tick(hud, elapsed, index + 1)
+            }
+        },
+        false -> {}
+    }
+}
+
+public machine opacity(
+    remaining: u64
+) -> u8 {
+    match {
+        remaining >= COOLDOWN_MS -> 0,
+        remaining < FADE_OUT_MS -> (remaining * 255 / FADE_OUT_MS) as u8,
+        remaining > SUSTAIN_MS + FADE_OUT_MS -> ((COOLDOWN_MS - remaining) * 255 / FADE_IN_MS) as u8,
+        _ -> 255
+    }
+}
+
+public machine draw(
+    hud: @Hud,
+    pixels: @mutable [u32],
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32],
+    index: u64
+)
+    terminates?
+{
+    transition index < hud.slots.length {
+        true -> {
+            let x: i32 = match index < SLOTS_PER_SIDE {
+                true -> 725,
+                false -> 21
+            };
+            let y: i32 = 428 - ((index % SLOTS_PER_SIDE) * 80) as i32;
+            let alpha: u8 = opacity(hud.slots[index].remaining);
+            match alpha > 0 {
+                true -> |ui|::draw_opacity(pixels, arena, pool, hud.slots[index].image, x, y, alpha),
+                false -> {}
+            };
+            transition {
+                _ -> draw(hud, pixels, arena, pool, index + 1)
+            }
+        },
+        false -> {}
+    }
+}
