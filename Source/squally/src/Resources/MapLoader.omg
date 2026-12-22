@@ -66,6 +66,7 @@ use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/LambdaCrypts/Puzzle
 use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/LambdaCrypts/Puzzles/LCPuzzleCBehavior.omg as crypt_c;
 use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/LambdaCrypts/Puzzles/LCPuzzleDBehavior.omg as crypt_d;
 use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/LambdaCrypts/Puzzles/LCPuzzleEBehavior.omg as crypt_e;
+use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/LambdaCrypts/Puzzles/LCPuzzleFBehavior.omg as crypt_f;
 use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/CastleValgrind/Puzzles/CVPuzzleBBehavior.omg as castle_b;
 use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/CastleValgrind/Puzzles/CVPuzzleABehavior.omg as castle_a;
 use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/DataMines/Puzzles/DMPuzzleBBehavior.omg as mines_b;
@@ -93,13 +94,19 @@ const GROGG_PANEL: u64 = 0;
 const GORGON_PANEL: u64 = 1;
 const DESERT_PANEL: u64 = 2;
 
-public data Workspace {
-    developer: DeveloperSprites;
-    // Only one map is active. Keep the spring arrays out of the per-zone cache.
-    lava_waves: |liquid_node|::Waves;
-    pressure_released: bool;
+// The Greater Crypt stays cached while the developer scene can load lava.
+// Keep their node handles and wave state separate without a spring array per zone.
+public data LiquidState {
+    waves: |liquid_node|::Waves;
     bubbles: |lava_fx|::State;
     submerged: [bool; |lava|::CAPACITY];
+}
+
+public data Workspace {
+    developer: DeveloperSprites;
+    lava: LiquidState;
+    acid: LiquidState;
+    pressure_released: bool;
     mage_frames: |mage_portal|::Animation;
     canvas: |drawing|::Canvas;
     motion: |motion|::Scratch;
@@ -804,14 +811,32 @@ machine load_lava(
     reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
     terminates?
 {
+    transition {
+        |tmx|::named(@w.scene, item, "acid") -> load_pool(@mutable w.acid, @w.scene, @mutable w.canvas, level, arena, pool, item),
+        _ -> load_pool(@mutable w.lava, @w.scene, @mutable w.canvas, level, arena, pool, item)
+    }
+}
+
+machine load_pool(
+    w: @mutable LiquidState,
+    map: @|tmx|::Map,
+    canvas: @mutable |drawing|::Canvas,
+    level: @mutable |forest|::Level,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32],
+    item: |tmx|::Object
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
     let index: u64 = level.lava.count;
     transition {
-        index == 0 && !|lava_fx|::load(@mutable w.bubbles, @mutable w.canvas, arena, pool) -> false,
-        !|lava|::add(@mutable level.lava, @w.scene, item) -> false,
+        index == 0 && !|lava_fx|::load(@mutable w.bubbles, canvas, arena, pool, |tmx|::named(map, item, "acid")) -> false,
+        !|lava|::add(@mutable level.lava, map, item) -> false,
         index < level.lava.pools.length && index < w.submerged.length -> {
             match index == 0 {
                 true -> {
-                    |liquid_node|::reset(@mutable w.lava_waves);
+                    |liquid_node|::reset(@mutable w.waves);
                     |lava_fx|::reset(@mutable w.bubbles, level.seed);
                 },
                 false -> {}
@@ -825,9 +850,9 @@ machine load_lava(
             transition {
                 _ ->
                     handle.index > 0 && |lava_fx|::bind(@mutable w.bubbles, @mutable level.scene, region.left, region.top, region.width, region.depth)
-                        && (!|tmx|::named(@w.scene, item, "rising-lava") || |rising|::bind(
+                        && (!|tmx|::named(map, item, "rising-lava") || |rising|::bind(
                         @mutable level.rising,
-                        @w.scene,
+                        map,
                         item,
                         @level.lava,
                         index,
@@ -847,19 +872,28 @@ public machine tick_lava(
 )
     terminates?
 {
-    transition level.lava.count > 0 && dt > 0.0 {
-        true -> {
-            |lava_fx|::tick(@mutable w.bubbles, @mutable level.scene, dt);
-            |liquid_node|::tick(@mutable w.lava_waves, @level.lava, dt);
-            transition {
-                _ -> contacts(w, level, 0)
-            }
-        },
-        false -> {}
+    transition {
+        level.lava.count == 0 || dt <= 0.0 -> {},
+        level.lava.pools[0].acid -> tick_pools(@mutable w.acid, level, dt),
+        _ -> tick_pools(@mutable w.lava, level, dt)
+    }
+}
+
+machine tick_pools(
+    w: @mutable LiquidState,
+    level: @mutable |forest|::Level,
+    dt: f32
+)
+    terminates?
+{
+    |lava_fx|::tick(@mutable w.bubbles, @mutable level.scene, dt);
+    |liquid_node|::tick(@mutable w.waves, @level.lava, dt);
+    transition {
+        _ -> contacts(w, level, 0)
     }
 
     machine contacts(
-        w: @mutable Workspace,
+        w: @mutable LiquidState,
         level: @|forest|::Level,
         index: u64
     )
@@ -870,7 +904,7 @@ public machine tick_lava(
                 let touching: bool = |lava|::touching(level.lava.pools[index], level.position.x, level.position.y, |sea|::depth(@level.passage));
                 match touching != w.submerged[index] {
                     true -> {
-                        |liquid_node|::splash(@mutable w.lava_waves, index, level.position.x, !touching);
+                        |liquid_node|::splash(@mutable w.waves, index, level.position.x, !touching);
                         w.submerged[index] = touching;
                     },
                     false -> {}
@@ -966,7 +1000,7 @@ machine developer_layers(
                         level.seed
                     ),
                 |tmx|::typed(@w.scene, item, "entity") && |tmx|::named(@w.scene, item, "squally") -> developer_player(w, level, arena, pool, item),
-                |tmx|::typed(@w.scene, item, "object") && (|tmx|::named(@w.scene, item, "lava") || |tmx|::named(@w.scene, item, "rising-lava")) ->
+                |tmx|::typed(@w.scene, item, "object") && (|tmx|::named(@w.scene, item, "lava") || |tmx|::named(@w.scene, item, "acid") || |tmx|::named(@w.scene, item, "rising-lava")) ->
                     load_lava(w, level, arena, pool, item),
                 |tmx|::typed(@w.scene, item, "decor") ->
                     |objects|::decor(@w.scene, @mutable w.stream, item, |tmx|::center(item), |tmx|::anchor(@w.scene, item)) && emit_developer(
@@ -1242,6 +1276,13 @@ machine layers(
                     layers(w, level, arena, pool, at + count, end),
                 kind == |objects|::SIEGE_GUARD && |objects|::place_siege_guard(@w.scene, width, @mutable level.ambush, @mutable level.scene) ->
                     layers(w, level, arena, pool, at + 14, end),
+                kind == |objects|::ACID && width > 0 && width < w.scene.objects.length -> {
+                    let acid: |tmx|::Object = w.scene.objects[width];
+                    transition {
+                        load_lava(w, level, arena, pool, acid) -> layers(w, level, arena, pool, at + 14, end),
+                        _ -> false
+                    }
+                },
                 kind == |objects|::PORTCULLUS && load_portcullus(w, level, arena, pool, width, at) -> layers(w, level, arena, pool, at + 14, end),
                 kind < 4096 && count <= end - at && |forest|::apply_record(level, @w.stream.bytes[..], at) -> layers(w, level, arena, pool, at + count, end),
                 _ -> false
@@ -2171,6 +2212,7 @@ public machine load_challenge(
         level.shrine.base.index != 0 && level.challenge.tutorial == |crypt_c|::PUZZLE_C -> |crypt_c|::IMAGE_COUNT,
         level.shrine.base.index != 0 && level.challenge.tutorial == |crypt_d|::PUZZLE_D -> |crypt_d|::IMAGE_COUNT,
         level.shrine.base.index != 0 && level.challenge.tutorial == |crypt_e|::PUZZLE_E -> |crypt_e|::IMAGE_COUNT,
+        level.shrine.base.index != 0 && level.challenge.tutorial == |crypt_f|::PUZZLE_F -> |crypt_f|::IMAGE_COUNT,
         level.shrine.base.index != 0 && level.challenge.tutorial == |castle_b|::PUZZLE_B -> |castle_b|::IMAGE_COUNT,
         level.shrine.base.index != 0 && level.challenge.tutorial == |castle_a|::PUZZLE_A -> |castle_a|::IMAGE_COUNT,
         level.shrine.base.index != 0 && level.challenge.tutorial == |mines_a|::PUZZLE_A -> |mines_a|::IMAGE_COUNT,

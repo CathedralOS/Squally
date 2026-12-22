@@ -276,6 +276,55 @@ machine gem_room(
     active == BLUE_GEM_ROOM || active == PURPLE_GEM_ROOM || active == RED_GEM_ROOM
 }
 
+machine greater_crypt_room(
+    active: u8
+) -> bool {
+    active == GREATER_CRYPT_ROOM || active == GREATER_CRYPT_SIDE || active == GREATER_CRYPT_HALL
+}
+
+machine layered_crypt(
+    active: u8
+) -> bool {
+    active == LESSER_CRYPT_ROOM || active == GREATER_CRYPT_ROOM
+}
+
+// Older records only stored the Lesser Crypt portal in this checked byte.
+const LESSER_PRESENTED: u8 = 1;
+const GREATER_CRYPT_PRESENTED: u8 = 2;
+const EXPLORE_GREATER_CRYPT: u8 = 4;
+const GREATER_CRYPT_STONE: u8 = 8;
+const GREATER_CRYPT_WOLF: u8 = 16;
+
+machine crypt_portal_flags(
+    progress: Slot
+) -> u8 {
+    let greater_crypt_presented: u8 = match progress.greater_crypt_presented {
+        true -> GREATER_CRYPT_PRESENTED,
+        false -> 0
+    };
+    let explore_greater_crypt: u8 = match progress.explore_greater_crypt {
+        true -> EXPLORE_GREATER_CRYPT,
+        false -> 0
+    };
+    let greater_crypt_stone: u8 = match progress.greater_crypt_stone {
+        true -> GREATER_CRYPT_STONE,
+        false -> 0
+    };
+    let greater_crypt_wolf: u8 = match progress.greater_crypt_wolf {
+        true -> GREATER_CRYPT_WOLF,
+        false -> 0
+    };
+    LESSER_PRESENTED | greater_crypt_presented | explore_greater_crypt | greater_crypt_stone | greater_crypt_wolf
+}
+
+machine valid_crypt_flags(
+    flags: u8,
+    lazarus_defeated: bool
+) -> bool {
+    flags == LESSER_PRESENTED || (lazarus_defeated && (flags & (LESSER_PRESENTED | GREATER_CRYPT_PRESENTED)) == (LESSER_PRESENTED | GREATER_CRYPT_PRESENTED)
+        && flags <= (LESSER_PRESENTED | GREATER_CRYPT_PRESENTED | EXPLORE_GREATER_CRYPT | GREATER_CRYPT_STONE | GREATER_CRYPT_WOLF))
+}
+
 machine valid_gems(
     collected: u8,
     offered: u8
@@ -337,10 +386,20 @@ machine valid_lazarus(
     offered == GEM_MASK && has_heart && loot < ANCIENT_KEY_FLAG && |lazarus_drops|::valid(loot)
 }
 
+machine greater_hexus_record(
+    bytes: @[u8]
+) -> bool {
+    bytes.length == GREATER_HEXUS_RECORD && @bytes[0..4] == "SQKH" && (bytes[ELRIC_RECORD] & GREATER_CRYPT_PRESENTED) != 0 && valid_quantity(
+        @bytes[LAZARUS_RECORD..GREATER_HEXUS_RECORD],
+        0
+    ) && |crypt_prize|::valid(quantity(@bytes[LAZARUS_RECORD..GREATER_HEXUS_RECORD], 0))
+}
+
 machine lazarus_record(
     bytes: @[u8]
 ) -> bool {
-    bytes.length == LAZARUS_RECORD && @bytes[0..4] == "SQKG" && complete_roll(@bytes[LESSER_HEXUS_RECORD..LAZARUS_RECORD]) && valid_lazarus(
+    bytes.length >= LAZARUS_RECORD && ((bytes.length == LAZARUS_RECORD && @bytes[0..4] == "SQKG") || greater_hexus_record(bytes)) && complete_roll(@bytes[LESSER_HEXUS_RECORD..LAZARUS_RECORD])
+        && valid_lazarus(
         lazarus_flags(bytes) & (ANCIENT_KEY_FLAG - 1),
         offered_gems(bytes[LESSER_CRYPT_RECORD + 6]),
         (bytes[474] & (HEART_OF_SHADOW | DEMON_HEART)) != 0
@@ -366,8 +425,8 @@ machine elric_record(
     bytes: @[u8]
 ) -> bool {
     bytes.length >= ELRIC_RECORD && ((bytes.length == ELRIC_RECORD && @bytes[0..4] == "SQKD") || (bytes.length >= LESSER_CRYPT_RECORD && ((bytes.length == LESSER_CRYPT_RECORD
-        && @bytes[0..4] == "SQKE") || lesser_hexus_record(bytes)) && bytes[ELRIC_RECORD] == 1 && bytes[ELRIC_RECORD + 1] == 254)) && bytes[850] == |quests|::DEFEATED
-        && complete_roll(@bytes[JOHANN_RECORD..ELRIC_RECORD]) && |elric_drops|::valid(elric_reward(bytes))
+        && @bytes[0..4] == "SQKE") || lesser_hexus_record(bytes)) && valid_crypt_flags(bytes[ELRIC_RECORD], bytes.length >= LAZARUS_RECORD) && bytes[ELRIC_RECORD + 1] == 255 - bytes[ELRIC_RECORD]))
+        && bytes[850] == |quests|::DEFEATED && complete_roll(@bytes[JOHANN_RECORD..ELRIC_RECORD]) && |elric_drops|::valid(elric_reward(bytes))
 }
 
 machine johann_record(
@@ -412,11 +471,12 @@ machine graveyard_record(
 ) -> bool {
     bytes.length >= GRAVEYARD_RECORD && ((bytes.length == GRAVEYARD_RECORD && @bytes[0..4] == "SQJX") || graveyard_combat_record(bytes)) && (active <= GRAVEYARD_ROOM
         || (bytes.length >= CRYPT_TOWN_RECORD && active <= CRYPT_CHURCH_ROOM) || (bytes.length >= UPSTAIRS_RECORD && active == CHURCH_UPSTAIRS_ROOM)
-        || (bytes.length >= LESSER_CRYPT_RECORD && active == LESSER_CRYPT_ROOM) || (bytes.length >= LESSER_HEXUS_RECORD && gem_room(active)))
-        && bytes[848] <= 1 && bytes[849] == 255 - bytes[848] && (bytes[850] <= |quests|::TALK_TO_AMELIA || (bytes.length >= CRYPT_TOWN_RECORD
-        && bytes[850] == |quests|::TALK_TO_NEBEA) || (bytes.length >= UPSTAIRS_RECORD && bytes[850] == |quests|::DEMISE) || (bytes.length >= ELRIC_RECORD
-        && bytes[850] == |quests|::DEFEATED)) && bytes[851] == 255 - bytes[850] && valid_crypt_pocket(bytes[852]) && bytes[853] == 255 - bytes[852]
-        && bytes[854] <= 1 && bytes[855] == 255 - bytes[854] && bytes[856] <= 1 && bytes[857] == 255 - bytes[856]
+        || (bytes.length >= LESSER_CRYPT_RECORD && active == LESSER_CRYPT_ROOM) || (bytes.length >= LESSER_HEXUS_RECORD && gem_room(active)) || (greater_crypt_room(active)
+        && (saved_byte(bytes, ELRIC_RECORD, LAZARUS_RECORD) & GREATER_CRYPT_PRESENTED) != 0)) && bytes[848] <= 1 && bytes[849] == 255 - bytes[848]
+        && (bytes[850] <= |quests|::TALK_TO_AMELIA || (bytes.length >= CRYPT_TOWN_RECORD && bytes[850] == |quests|::TALK_TO_NEBEA) || (bytes.length >= UPSTAIRS_RECORD
+        && bytes[850] == |quests|::DEMISE) || (bytes.length >= ELRIC_RECORD && bytes[850] == |quests|::DEFEATED)) && bytes[851] == 255 - bytes[850]
+        && valid_crypt_pocket(bytes[852]) && bytes[853] == 255 - bytes[852] && bytes[854] <= 1 && bytes[855] == 255 - bytes[854] && bytes[856] <= 1
+        && bytes[857] == 255 - bytes[856]
 }
 
 machine crypts_1_1_a_progress(
@@ -1112,6 +1172,10 @@ public data Slot [copy] {
     lazarus_loot: u32;
     ancient_key: bool;
     lesser_crypt_presented: bool;
+    greater_crypt_presented: bool;
+    explore_greater_crypt: bool;
+    greater_crypt_stone: bool;
+    greater_crypt_wolf: bool;
     explore_lesser_crypt: bool;
     crypt_gems: u8;
     turned_in_gems: u8;
@@ -1130,6 +1194,7 @@ public data Slot [copy] {
     crypt_puzzle_c: u16;
     crypt_puzzle_d: u16;
     crypt_puzzle_e: u16;
+    crypt_puzzle_f: u16;
     ursula_pocket: u8;
     graveyard_stone: bool;
     elric_stage: u8;
@@ -1519,6 +1584,7 @@ machine extended_size(
     progress: Slot
 ) -> u64 {
     match {
+        progress.crypt_puzzle_f != 0 -> GREATER_HEXUS_RECORD,
         progress.lazarus_defeated -> LAZARUS_RECORD,
         lesser_hexus(progress) -> LESSER_HEXUS_RECORD,
         progress.lesser_crypt_presented -> LESSER_CRYPT_RECORD,
@@ -1653,8 +1719,8 @@ machine valid_ruins_layer(
         zone == |sea|::ZONE_1_3 -> layer <= TEMPLE_LAST_LAYER,
         zone == |sea|::ZONE_2_1 -> layer == 0 || layer == 2,
         zone == |sea|::ZONE_2_2 || zone == |sea|::ZONE_3_2 || wing(zone) || crypt(zone) || zone == |sea|::ZONE_3_8 -> layer <= 2,
-        zone == |sea|::CRYPTS_3_0 -> layer <= PYRAMID_LAYER_MASK,
-        gem_room(mines_map(zone)) -> layer == 0,
+        zone == |sea|::CRYPTS_3_0 || zone == |sea|::CRYPTS_4_0 -> layer <= PYRAMID_LAYER_MASK,
+        gem_room(mines_map(zone)) || greater_crypt_room(mines_map(zone)) -> layer == 0,
         zone == |sea|::CRYPTS_TOWN || zone == |sea|::CRYPTS_2_0 || zone == |sea|::MINES_2_0 -> layer <= 2,
         |sea_zones|::charter_interior(zone) || |sea_zones|::charter_deck(zone) -> layer == 0,
         zone == |sea|::MINES_3_6 || zone == |sea|::MINES_3_5 || zone == |sea|::MINES_3_4 || zone == |sea|::MINES_3_2 || zone == |sea|::MINES_3_0 || zone == |sea|::MINES_HOME_DAWN || zone == |sea|::MINES_1_1_A || zone == |sea|::MINES_2_2 || zone == |sea|::MINES_HOME_BURCH || zone == |sea|::MINES_2_3 || zone == |sea|::MINES_2_4 ->
@@ -1743,7 +1809,8 @@ const LESSER_CRYPT_RECORD: u64 = ELRIC_RECORD + 2;
 const ZELINA_MATCH_START: u64 = LESSER_CRYPT_RECORD + 8;
 const LESSER_HEXUS_RECORD: u64 = ZELINA_MATCH_START + 16;
 const LAZARUS_RECORD: u64 = LESSER_HEXUS_RECORD + 6;
-const ADVENTURE_CAPACITY: u64 = LAZARUS_RECORD + INN_HEXUS + LIONESS_HEADER;
+const GREATER_HEXUS_RECORD: u64 = LAZARUS_RECORD + 4;
+const ADVENTURE_CAPACITY: u64 = GREATER_HEXUS_RECORD + INN_HEXUS + LIONESS_HEADER;
 const EQUIPPED_CAPACITY: u64 = ADVENTURE_CAPACITY + SMITHING_HEADER + EQUIPMENT_HEADER;
 const PARTY_CAPACITY: u64 = EQUIPPED_CAPACITY + EXPERIENCE_HEADER;
 const DECK_PREFIX: u64 = 6;
@@ -1937,6 +2004,7 @@ machine deck_owned(
             crypt_c: progress.crypt_puzzle_c,
             crypt_d: progress.crypt_puzzle_d,
             crypt_e: progress.crypt_puzzle_e,
+            crypt_f: progress.crypt_puzzle_f,
             raka: progress.raka_match.reward,
             pirate: progress.pirate_puzzle,
             warrior: progress.warrior_puzzle,
@@ -2502,7 +2570,7 @@ machine save_quantity(
     start: u64,
     quantity: u16
 )
-    requires bytes.length >= PARTY_HEADER && start <= SMITHING_HEADER - 4 && start + 3 < bytes.length
+    requires bytes.length >= 4 && start <= SMITHING_HEADER - 4 && start + 3 < bytes.length
 {
     bytes[start] = (quantity % 256) as u8;
     bytes[start + 1] = (quantity / 256) as u8;
@@ -2514,7 +2582,7 @@ machine quantity(
     bytes: @[u8],
     start: u64
 ) -> u16
-    requires bytes.length >= PARTY_HEADER && start <= SMITHING_HEADER - 4 && start + 3 < bytes.length
+    requires bytes.length >= 4 && start <= SMITHING_HEADER - 4 && start + 3 < bytes.length
 {
     (bytes[start] as u16) | ((bytes[start + 1] as u16) * 256)
 }
@@ -2523,7 +2591,7 @@ machine valid_quantity(
     bytes: @[u8],
     start: u64
 ) -> bool
-    requires bytes.length >= PARTY_HEADER && start <= SMITHING_HEADER - 4 && start + 3 < bytes.length
+    requires bytes.length >= 4 && start <= SMITHING_HEADER - 4 && start + 3 < bytes.length
 {
     bytes[start + 2] == 255 - bytes[start] && bytes[start + 3] == 255 - bytes[start + 1]
 }
@@ -2576,7 +2644,7 @@ machine inn_size(
         offset > 0 && offset <= INN_HEXUS && bytes.length >= offset + 4 -> {
             let size: u64 = record_size(@bytes[offset..offset + 4]);
             transition {
-                size >= 134 && size <= LAZARUS_RECORD -> size + offset,
+                size >= 134 && size <= GREATER_HEXUS_RECORD -> size + offset,
                 _ -> 0
             }
         },
@@ -2845,7 +2913,7 @@ machine encode_profile(
                 _ -> 0
             }
         },
-        !valid_last_stone(progress.last_stone, progress.colosseum_stone, progress.athens_stone, progress.cistern_stone, progress.zone_2_2_stone, progress.pass_stone, progress.west_stone, progress.east_stone, progress.entrance_stone, progress.mines_rear_stone, progress.drammol_stone, progress.shaft_stone, progress.track_stone, progress.mayan_stone, progress.switchback_stone, progress.wheel_stone, progress.castle_stone, progress.town_stone != 0, progress.crypt_stone, progress.graveyard_stone, progress.crypt_town_stone) || (progress.zone == |sea|::ZONE_2_1 && progress.high_ledge && progress.ruins_layer != 0) || (progress.mermaid_loot == 0 && progress.mermaid_prior_clears != 0) || (progress.minotaur_loot == 0 && progress.minotaur_prior_clears != 0) || (progress.purple_mermaid_loot == 0 && progress.purple_mermaid_prior_clears != 0) || (progress.medusa_loot == 0 && progress.medusa_prior_clears != 0) || (progress.zone == |sea|::ZONE_2_2 && progress.high_ledge && progress.ruins_layer != 2) || (progress.dark_tiger_loot == 0 && progress.dark_tiger_prior_clears != 0) || progress.gallery_vase > 2 || progress.pyramid_vase > 2 || (progress.lion_man_loot == 0 && progress.lion_prior_clears != 0) || (progress.tiger_man_loot == 0 && progress.tiger_prior_clears != 0) || !valid_ruins_layer(progress.zone, progress.ruins_layer) || ((progress.zone == |sea|::ZONE_1_1 || progress.zone == |sea|::ZONE_1_2 || progress.zone == |sea|::ZONE_1_3 || progress.zone == |sea|::ZONE_1_4 || progress.colosseum_stone || progress.pyramid_stone || progress.pyramid_vase != 0 || progress.ruins_stone || progress.ruins_layer != 0 || progress.ruins_back_chest != 0) && !progress.talked_to_aphrodite) -> {
+        !valid_last_stone(progress.last_stone, progress.colosseum_stone, progress.athens_stone, progress.cistern_stone, progress.zone_2_2_stone, progress.pass_stone, progress.west_stone, progress.east_stone, progress.entrance_stone, progress.mines_rear_stone, progress.drammol_stone, progress.shaft_stone, progress.track_stone, progress.mayan_stone, progress.switchback_stone, progress.wheel_stone, progress.castle_stone, progress.town_stone != 0, progress.crypt_stone, progress.graveyard_stone, progress.crypt_town_stone, progress.greater_crypt_stone) || (progress.zone == |sea|::ZONE_2_1 && progress.high_ledge && progress.ruins_layer != 0) || (progress.mermaid_loot == 0 && progress.mermaid_prior_clears != 0) || (progress.minotaur_loot == 0 && progress.minotaur_prior_clears != 0) || (progress.purple_mermaid_loot == 0 && progress.purple_mermaid_prior_clears != 0) || (progress.medusa_loot == 0 && progress.medusa_prior_clears != 0) || (progress.zone == |sea|::ZONE_2_2 && progress.high_ledge && progress.ruins_layer != 2) || (progress.dark_tiger_loot == 0 && progress.dark_tiger_prior_clears != 0) || progress.gallery_vase > 2 || progress.pyramid_vase > 2 || (progress.lion_man_loot == 0 && progress.lion_prior_clears != 0) || (progress.tiger_man_loot == 0 && progress.tiger_prior_clears != 0) || !valid_ruins_layer(progress.zone, progress.ruins_layer) || ((progress.zone == |sea|::ZONE_1_1 || progress.zone == |sea|::ZONE_1_2 || progress.zone == |sea|::ZONE_1_3 || progress.zone == |sea|::ZONE_1_4 || progress.colosseum_stone || progress.pyramid_stone || progress.pyramid_vase != 0 || progress.ruins_stone || progress.ruins_layer != 0 || progress.ruins_back_chest != 0) && !progress.talked_to_aphrodite) -> {
             write_tag(bytes, "----");
             transition {
                 _ -> 0
@@ -3331,6 +3399,7 @@ machine landing_record(
     landing_fields(progress, bytes, size);
     let tag: @[u8] = match {
         size == 496 -> "SQIT",
+        size == GREATER_HEXUS_RECORD -> "SQKH",
         size == LAZARUS_RECORD -> "SQKG",
         size == LESSER_HEXUS_RECORD -> "SQKF",
         size == LESSER_CRYPT_RECORD -> "SQKE",
@@ -3731,6 +3800,7 @@ public machine record_size(
         tag == "SQH2" -> 82,
         tag == "SQIO" -> SHAMAN_RECORD,
         tag == "SQIT" -> TRACK_RECORD,
+        tag == "SQKH" -> GREATER_HEXUS_RECORD,
         tag == "SQKG" -> LAZARUS_RECORD,
         tag == "SQKF" -> LESSER_HEXUS_RECORD,
         tag == "SQKE" -> LESSER_CRYPT_RECORD,
@@ -4187,6 +4257,10 @@ machine write_pyramid(
         },
         false -> {}
     };
+    match size >= GREATER_HEXUS_RECORD && bytes.length >= GREATER_HEXUS_RECORD {
+        true -> save_quantity(@mutable bytes[LAZARUS_RECORD..GREATER_HEXUS_RECORD], 0, progress.crypt_puzzle_f),
+        false -> {}
+    };
     match size >= LAZARUS_RECORD && bytes.length >= LAZARUS_RECORD {
         true -> {
             let key: u32 = match progress.ancient_key {
@@ -4209,7 +4283,7 @@ machine write_pyramid(
     };
     match size >= LESSER_CRYPT_RECORD && bytes.length >= LESSER_CRYPT_RECORD {
         true -> {
-            bytes[ELRIC_RECORD] = 1;
+            bytes[ELRIC_RECORD] = crypt_portal_flags(progress);
             bytes[ELRIC_RECORD + 1] = 255 - bytes[ELRIC_RECORD];
         },
         false -> {}
@@ -5398,15 +5472,17 @@ machine valid_last_stone(
     town_stone: bool,
     crypt_stone: bool,
     graveyard_stone: bool,
-    crypt_town_stone: bool
+    crypt_town_stone: bool,
+    greater_crypt_stone: bool
 ) -> bool {
-    zone == 0 || (crypt_town_stone && zone as u64 == |sea|::CRYPTS_TOWN) || (graveyard_stone && zone as u64 == |sea|::CRYPTS_2_0) || (crypt_stone
-        && zone as u64 == |sea|::CRYPTS_1_0) || stone_map(zone) || (colosseum_stone && zone as u64 == |sea|::ZONE_1_4) || (athens_stone && zone as u64 == |sea|::ATHENS)
-        || (cistern_stone && zone as u64 == |sea|::ZONE_2_0) || (zone_2_2_stone && zone as u64 == |sea|::ZONE_2_2) || (pass_stone && zone as u64 == |sea|::ZONE_3_1)
-        || (west_stone && zone as u64 == |sea|::ZONE_3_3) || (east_stone && zone as u64 == |sea|::ZONE_3_7) || (entrance_stone && zone as u64 == |sea|::MINES_1_0)
-        || (mines_rear_stone && zone as u64 == |sea|::MINES_1_2) || (drammol_stone && zone as u64 == |sea|::MINES_TOWN) || (shaft_stone && zone as u64 == |sea|::MINES_3_0)
-        || (town_stone && zone as u64 == |sea|::CASTLE_TOWN) || (castle_stone && zone as u64 == |sea|::CASTLE_1_0) || (wheel_stone && zone as u64 == |sea|::MINES_3_6)
-        || (switchback_stone && zone as u64 == |sea|::MINES_3_5) || (mayan_stone && zone as u64 == |sea|::MINES_3_3) || (track_stone && zone as u64 == |sea|::MINES_3_1)
+    zone == 0 || (greater_crypt_stone && zone as u64 == |sea|::CRYPTS_4_0) || (crypt_town_stone && zone as u64 == |sea|::CRYPTS_TOWN) || (graveyard_stone
+        && zone as u64 == |sea|::CRYPTS_2_0) || (crypt_stone && zone as u64 == |sea|::CRYPTS_1_0) || stone_map(zone) || (colosseum_stone && zone as u64 == |sea|::ZONE_1_4)
+        || (athens_stone && zone as u64 == |sea|::ATHENS) || (cistern_stone && zone as u64 == |sea|::ZONE_2_0) || (zone_2_2_stone && zone as u64 == |sea|::ZONE_2_2)
+        || (pass_stone && zone as u64 == |sea|::ZONE_3_1) || (west_stone && zone as u64 == |sea|::ZONE_3_3) || (east_stone && zone as u64 == |sea|::ZONE_3_7)
+        || (entrance_stone && zone as u64 == |sea|::MINES_1_0) || (mines_rear_stone && zone as u64 == |sea|::MINES_1_2) || (drammol_stone && zone as u64 == |sea|::MINES_TOWN)
+        || (shaft_stone && zone as u64 == |sea|::MINES_3_0) || (town_stone && zone as u64 == |sea|::CASTLE_TOWN) || (castle_stone && zone as u64 == |sea|::CASTLE_1_0)
+        || (wheel_stone && zone as u64 == |sea|::MINES_3_6) || (switchback_stone && zone as u64 == |sea|::MINES_3_5) || (mayan_stone && zone as u64 == |sea|::MINES_3_3)
+        || (track_stone && zone as u64 == |sea|::MINES_3_1)
 }
 
 machine colosseum_flags(
@@ -5717,6 +5793,9 @@ const FIREWALL_ENTRANCE: u8 = 56;
 const BLUE_GEM_ROOM: u8 = 57;
 const PURPLE_GEM_ROOM: u8 = 58;
 const RED_GEM_ROOM: u8 = 59;
+const GREATER_CRYPT_ROOM: u8 = 60;
+const GREATER_CRYPT_SIDE: u8 = 61;
+const GREATER_CRYPT_HALL: u8 = 62;
 const CASTLE_TUNNEL_SIDE: u8 = 41;
 const CASTLE_SECRET_TUNNEL: u8 = 40;
 const CASTLE_DARK_INN: u8 = 39;
@@ -5971,28 +6050,31 @@ machine valid_power(
 machine valid_dock_progress(
     progress: Slot
 ) -> bool {
-    ((!progress.lazarus_defeated && progress.lazarus_loot == 0 && !progress.ancient_key) || (progress.lazarus_defeated && valid_lazarus(
+    valid_crypt_flags(crypt_portal_flags(progress), progress.lazarus_defeated) && (!greater_crypt_room(mines_map(progress.zone)) || progress.greater_crypt_presented)
+        && ((!progress.lazarus_defeated && progress.lazarus_loot == 0 && !progress.ancient_key) || (progress.lazarus_defeated && valid_lazarus(
         progress.lazarus_loot,
         progress.turned_in_gems,
         progress.heart_of_shadow || progress.demon_heart
     ))) && (!lesser_hexus(progress) || progress.lesser_crypt_presented) && valid_crypt_pocket(progress.zelina_pocket) && (progress.crypt_puzzle_e == 0
-        || |crypt_prize|::valid(progress.crypt_puzzle_e)) && (progress.zone != |sea|::CRYPTS_3_0 || progress.lesser_crypt_presented) && (!progress.lesser_crypt_presented
-        || progress.elric_stage == |quests|::DEFEATED) && |graveyard|::valid(progress.graveyard_loot) && ((progress.elric_stage <= |quests|::DEMISE
-        && progress.elric_loot == 0) || (progress.elric_stage == |quests|::DEFEATED && |elric_drops|::valid(progress.elric_loot))) && valid_crypt_pocket(progress.nebea_pocket)
-        && valid_crypt_pocket(progress.johann_pocket) && valid_crypt_pocket(progress.amelia_pocket) && valid_crypt_duels(
-        progress.crypt_puzzle_c,
-        progress.crypt_puzzle_d
-    ) && valid_crypt_pocket(progress.thion_pocket) && valid_crypt_pocket(progress.elric_pocket) && valid_crypt_pocket(progress.ursula_pocket)
-        && valid_crypt_chest(progress.crypt_chest) && valid_crypt_passage(progress.bone_fiend_loot, progress.mystic_loot, progress.crypt_puzzle_a)
-        && (!crypts_progress(progress) || progress.crypt_presented) && (progress.assassin_loot == 0 || |crypt_drops|::valid(progress.assassin_loot))
-        && (!progress.crypt_presented || progress.king_spoken) && valid_castle_generic_chest(progress.dark_inn_chest) && valid_castle_chests(
-        progress.court_rare,
-        progress.court_generic
-    ) && valid_throne_room(progress.castle_puzzle_f, progress.agnes_loot, progress.king_spoken, progress.opal_pocket, progress.king_pocket) && valid_outside_throne(
-        progress.castle_puzzle_e,
-        progress.tyracius_pocket,
-        progress.throne_chest
-    ) && valid_tunnel_side(progress.castle_puzzle_d, progress.side_rare, progress.side_generic) && valid_secret_tunnel(
+        || |crypt_prize|::valid(progress.crypt_puzzle_e)) && (progress.crypt_puzzle_f == 0 || (progress.greater_crypt_presented && |crypt_prize|::valid(progress.crypt_puzzle_f)))
+        && (progress.zone != |sea|::CRYPTS_3_0 || progress.lesser_crypt_presented) && (!progress.lesser_crypt_presented || progress.elric_stage == |quests|::DEFEATED)
+        && |graveyard|::valid(progress.graveyard_loot) && ((progress.elric_stage <= |quests|::DEMISE && progress.elric_loot == 0) || (progress.elric_stage == |quests|::DEFEATED
+        && |elric_drops|::valid(progress.elric_loot))) && valid_crypt_pocket(progress.nebea_pocket) && valid_crypt_pocket(progress.johann_pocket)
+        && valid_crypt_pocket(progress.amelia_pocket) && valid_crypt_duels(progress.crypt_puzzle_c, progress.crypt_puzzle_d) && valid_crypt_pocket(progress.thion_pocket)
+        && valid_crypt_pocket(progress.elric_pocket) && valid_crypt_pocket(progress.ursula_pocket) && valid_crypt_chest(progress.crypt_chest)
+        && valid_crypt_passage(progress.bone_fiend_loot, progress.mystic_loot, progress.crypt_puzzle_a) && (!crypts_progress(progress) || progress.crypt_presented)
+        && (progress.assassin_loot == 0 || |crypt_drops|::valid(progress.assassin_loot)) && (!progress.crypt_presented || progress.king_spoken)
+        && valid_castle_generic_chest(progress.dark_inn_chest) && valid_castle_chests(progress.court_rare, progress.court_generic) && valid_throne_room(
+        progress.castle_puzzle_f,
+        progress.agnes_loot,
+        progress.king_spoken,
+        progress.opal_pocket,
+        progress.king_pocket
+    ) && valid_outside_throne(progress.castle_puzzle_e, progress.tyracius_pocket, progress.throne_chest) && valid_tunnel_side(
+        progress.castle_puzzle_d,
+        progress.side_rare,
+        progress.side_generic
+    ) && valid_secret_tunnel(
         progress.dark_town.harvested,
         progress.unhaunted,
         progress.werewolf_loot,
@@ -6063,12 +6145,13 @@ machine valid_charter(
     transition {
         // The town entrance is usable before the player discovers a charter port.
         port == 0 ->
-            docks && !discovered && (active < MINES_COVE || active == MINES_DOCKS || (active >= CASTLE_APPROACH && active <= RED_GEM_ROOM) || station_room(active)),
+            docks && !discovered && (active < MINES_COVE || active == MINES_DOCKS || (active >= CASTLE_APPROACH && active <= GREATER_CRYPT_HALL)
+                || station_room(active)),
         active == MINES_DOCKS -> docks && port as u64 == |sea|::MINES_3_8,
         active == MINES_COVE -> port as u64 == |sea|::MINES_3_7,
         active == CHARTER_FOREST -> port as u64 == |sea|::ELBRIDGE,
         _ ->
-            (active <= CHARTER_CAPTAIN || (active >= CASTLE_APPROACH && active <= RED_GEM_ROOM) || station_room(active)) && (port as u64 == |sea|::MINES_3_7
+            (active <= CHARTER_CAPTAIN || (active >= CASTLE_APPROACH && active <= GREATER_CRYPT_HALL) || station_room(active)) && (port as u64 == |sea|::MINES_3_7
                 || port as u64 == |sea|::ELBRIDGE || (docks && port as u64 == |sea|::MINES_3_8))
     }
 }
@@ -6490,7 +6573,7 @@ machine branch_record(
                     shelf_record(bytes, active) && (active < MINES_PURPLE || active == MINES_FORGE || castle_floor(active) || active == MINES_DRAMMOL
                         || active == MINES_MAYAN || active == MINES_TRACK || active == MINES_COVE || station_room(active) || active == MINES_DOCKS
                         || active == CASTLE_SECRET_TUNNEL || active == CASTLE_OUTSIDE_THRONE || active == CRYPT_PASSAGE || active == GRAVEYARD_ROOM
-                        || active == CRYPT_TOWN_ROOM || active == LESSER_CRYPT_ROOM || (bytes[208] & PYRAMID_LAYER_MASK) == 0) && (bytes.length >= 472
+                        || active == CRYPT_TOWN_ROOM || layered_crypt(active) || (bytes[208] & PYRAMID_LAYER_MASK) == 0) && (bytes.length >= 472
                         || active >= MINES_BLUE || bytes[444] != 0 || bytes[446] != 0 || |forest_duel|::played(|dm_duel|::decode(@bytes[448..462]))
                         || chest != 0 || bytes[468] != 0) && bytes[446] <= 1 && bytes[445] == 255 - bytes[444] && bytes[447] == 255 - bytes[446]
                         && |dm_duel|::intact(@bytes[448..462]) && complete_roll(@bytes[462..468]) && bytes[469] == 255 - bytes[468] && valid_branch_rewards(
@@ -6553,10 +6636,10 @@ machine depth_location(
     let upper: bool = (flags & MINES_UPPER) != 0;
     let ridge: bool = (flags & MINES_RIDGE) != 0;
     match {
-        active == LESSER_CRYPT_ROOM -> layer <= PYRAMID_LAYER_MASK && !upper && !ridge,
+        layered_crypt(active) -> layer <= PYRAMID_LAYER_MASK && !upper && !ridge,
         active == GRAVEYARD_ROOM || active == CRYPT_TOWN_ROOM -> layer <= 2 && !upper && !ridge,
-        active == CRYPT_CHURCH_ROOM || active == CHURCH_UPSTAIRS_ROOM || active == FIREWALL_ENTRANCE || gem_room(active) -> layer == 0 && !upper
-                && !ridge,
+        active == CRYPT_CHURCH_ROOM || active == CHURCH_UPSTAIRS_ROOM || active == FIREWALL_ENTRANCE || gem_room(active) || greater_crypt_room(active) ->
+            layer == 0 && !upper && !ridge,
         active == MINES_TUNNEL || active == MINES_WHEEL || active == CHARTER_DECK || active == CHARTER_FOREST || active == CHARTER_HULL || active == CHARTER_CAPTAIN ->
             layer == 0 && !upper && !ridge,
         active == MINES_GALLERY || active == MINES_SWITCHBACK -> layer == 0 && !ridge,
@@ -6650,6 +6733,9 @@ machine mines_map(
         |sea|::CRYPTS_3_1 -> BLUE_GEM_ROOM,
         |sea|::CRYPTS_3_2 -> PURPLE_GEM_ROOM,
         |sea|::CRYPTS_3_3 -> RED_GEM_ROOM,
+        |sea|::CRYPTS_4_0 -> GREATER_CRYPT_ROOM,
+        |sea|::CRYPTS_4_0_A -> GREATER_CRYPT_SIDE,
+        |sea|::CRYPTS_4_1 -> GREATER_CRYPT_HALL,
         |sea|::CRYPTS_CHURCH_UPSTAIRS -> CHURCH_UPSTAIRS_ROOM,
         |sea|::CRYPTS_2_0 -> GRAVEYARD_ROOM,
         |sea|::CRYPTS_1_1_A -> CRYPTS_1_1_A_ROOM,
@@ -6760,7 +6846,7 @@ machine valid_mines_record(
             let active: u8 = bytes[378];
             let flags: u8 = bytes[380];
             let location: bool = active == 0 || (((bytes[208] & PYRAMID_LAYER_MASK) <= 1 || active == MINES_DEPTHS || active == MINES_DRAMMOL
-                || active == GRAVEYARD_ROOM || active == CRYPT_TOWN_ROOM || active == LESSER_CRYPT_ROOM || castle_floor(active)) && bytes[362] == 0
+                || active == GRAVEYARD_ROOM || active == CRYPT_TOWN_ROOM || layered_crypt(active) || castle_floor(active)) && bytes[362] == 0
                 && (bytes[336] & (WEST_CRYPT | EAST_CRYPT)) == 0 && (bytes[320] & (WEST_ACTIVE | EAST_ACTIVE)) == 0 && (bytes[316] & TOMB_ACTIVE) == 0
                 && !pass_active(bytes) && bytes[298] == 0 && (bytes[286] & (ZONE_2_5_ACTIVE | ZONE_2_6_ACTIVE | ZONE_2_7_ACTIVE)) == 0);
             transition {
@@ -7224,7 +7310,7 @@ machine valid_colosseum(
     let layer: u8 = bytes[208] & PYRAMID_LAYER_MASK;
     let location: bool = match {
         town || wing_active(bytes) || (tomb_flags(bytes) & TOMB_ACTIVE) != 0 ->
-            pyramid_room && (layer <= PYRAMID_BACK || mines_active(bytes) == MINES_DRAMMOL || mines_active(bytes) == LESSER_CRYPT_ROOM || castle_floor(mines_active(bytes)))
+            pyramid_room && (layer <= PYRAMID_BACK || mines_active(bytes) == MINES_DRAMMOL || layered_crypt(mines_active(bytes)) || castle_floor(mines_active(bytes)))
                 && (bytes[216] & TREASURE_ROOM) == 0,
         active || (flags & (HOME_HERA_ACTIVE | TOWN_WELL_ACTIVE)) != 0 || (gauntlet_flags(bytes) & ZONE_1_5_ACTIVE) != 0 || (cistern_flags(bytes) & (CISTERN_ACTIVE | ZONE_2_1_ACTIVE | ZONE_2_2_ACTIVE)) != 0 || summit_flags(bytes) == ZONE_2_3_ACTIVE || east_cistern(bytes) || pass_active(bytes) || interior_id(bytes) != 0 || (medusa_flags(bytes) & (ZONE_2_5_ACTIVE | ZONE_2_6_ACTIVE | ZONE_2_7_ACTIVE)) != 0 ->
             pyramid_room && layer == 0 && (bytes[216] & TREASURE_ROOM) == 0,
@@ -7252,7 +7338,8 @@ machine valid_colosseum(
         saved_byte(bytes, 616, CASTLE_TOWN_RECORD) != 0,
         (saved_byte(bytes, 794, CRYPTS_RECORD) & CRYPT_STONE) != 0,
         saved_byte(bytes, 848, GRAVEYARD_RECORD) == 1,
-        saved_byte(bytes, 880, CRYPT_TOWN_RECORD) == 1
+        saved_byte(bytes, 880, CRYPT_TOWN_RECORD) == 1,
+        (saved_byte(bytes, ELRIC_RECORD, LAZARUS_RECORD) & GREATER_CRYPT_STONE) != 0
     ) && bytes[235] == 255 - bytes[234]
 }
 
@@ -7381,7 +7468,7 @@ machine valid_pyramid(
     valid_record && bytes[209] == 255 - flags && ((flags / PYRAMID_VASE_UNIT) & PYRAMID_VASE_MASK) <= 2 && match {
         path != 0 -> here && path <= TEMPLE_LAST_LAYER + 1 && (flags & PYRAMID_LAYER_MASK) == 0,
         here ->
-            (flags & PYRAMID_LAYER_MASK) <= PYRAMID_BACK || mines_active(bytes) == MINES_DRAMMOL || mines_active(bytes) == LESSER_CRYPT_ROOM || castle_floor(mines_active(bytes)),
+            (flags & PYRAMID_LAYER_MASK) <= PYRAMID_BACK || mines_active(bytes) == MINES_DRAMMOL || layered_crypt(mines_active(bytes)) || castle_floor(mines_active(bytes)),
         _ -> (flags & PYRAMID_LAYER_MASK) == 0 && (flags != 0 || bytes.length >= 216)
     }
 }
@@ -7495,7 +7582,7 @@ machine valid_repair(
                     transition {
                         bytes.length == 176 -> (@bytes[0..4] == "SQHQ" && (bytes[172] != 0 || bytes[174] != 0)),
                         bytes.length == 178 -> (@bytes[0..4] == "SQHR" && valid_gorgon(bytes)),
-                        bytes.length == 202 || bytes.length == 208 || bytes.length == 210 || bytes.length == 216 || bytes.length == 224 || bytes.length == 226 || bytes.length == 234 || bytes.length == 236 || bytes.length == 238 || bytes.length == 240 || bytes.length == 242 || bytes.length == 244 || bytes.length == 246 || bytes.length == 254 || bytes.length == 264 || bytes.length == 276 || bytes.length == 286 || bytes.length == 296 || bytes.length == 300 || bytes.length == 316 || bytes.length == 320 || bytes.length == 336 || bytes.length == 362 || bytes.length == 378 || bytes.length == 408 || bytes.length == 444 || bytes.length == 470 || bytes.length == 472 || bytes.length == 474 || bytes.length == 476 || bytes.length == SHAMAN_RECORD || bytes.length == DAWN_RECORD || bytes.length == SHAFT_RECORD || bytes.length == TRACK_RECORD || bytes.length == TUNNEL_RECORD || bytes.length == GALLERY_RECORD || bytes.length == NECROMANCER_RECORD || bytes.length == SWITCHBACK_RECORD || bytes.length == WHEEL_RECORD || bytes.length == COVE_RECORD || bytes.length == SHIP_RECORD || bytes.length == DOCK_RECORD || bytes.length == STATION_RECORD || bytes.length == CASTLE_RECORD || bytes.length == BRIDGE_RECORD || bytes.length == COURTYARD_RECORD || bytes.length == GATE_RECORD || bytes.length == CASTLE_TOWN_RECORD || bytes.length == STUDY_RECORD || bytes.length == DARK_STUDY_RECORD || bytes.length == DARK_TOWN_RECORD || bytes.length == DARK_INTERIOR_RECORD || bytes.length == SECRET_TUNNEL_RECORD || bytes.length == TUNNEL_SIDE_RECORD || bytes.length == OUTSIDE_THRONE_RECORD || bytes.length == THRONE_ROOM_RECORD || bytes.length == COURT_RECORD || bytes.length == DARK_INN_UPSTAIRS_RECORD || bytes.length == CRYPT_DOOR_RECORD || bytes.length == CRYPTS_RECORD || bytes.length == CRYPT_PASSAGE_RECORD || bytes.length == CRYPTS_1_2_RECORD || bytes.length == CRYPTS_1_1_A_RECORD || bytes.length == GRAVEYARD_RECORD || bytes.length == GRAVEYARD_COMBAT_RECORD || bytes.length == CRYPT_TOWN_RECORD || bytes.length == CRYPT_DUELS_RECORD || bytes.length == UPSTAIRS_RECORD || bytes.length == JOHANN_RECORD || bytes.length == ELRIC_RECORD || bytes.length == LESSER_CRYPT_RECORD || bytes.length == LESSER_HEXUS_RECORD || bytes.length == LAZARUS_RECORD ->
+                        bytes.length == 202 || bytes.length == 208 || bytes.length == 210 || bytes.length == 216 || bytes.length == 224 || bytes.length == 226 || bytes.length == 234 || bytes.length == 236 || bytes.length == 238 || bytes.length == 240 || bytes.length == 242 || bytes.length == 244 || bytes.length == 246 || bytes.length == 254 || bytes.length == 264 || bytes.length == 276 || bytes.length == 286 || bytes.length == 296 || bytes.length == 300 || bytes.length == 316 || bytes.length == 320 || bytes.length == 336 || bytes.length == 362 || bytes.length == 378 || bytes.length == 408 || bytes.length == 444 || bytes.length == 470 || bytes.length == 472 || bytes.length == 474 || bytes.length == 476 || bytes.length == SHAMAN_RECORD || bytes.length == DAWN_RECORD || bytes.length == SHAFT_RECORD || bytes.length == TRACK_RECORD || bytes.length == TUNNEL_RECORD || bytes.length == GALLERY_RECORD || bytes.length == NECROMANCER_RECORD || bytes.length == SWITCHBACK_RECORD || bytes.length == WHEEL_RECORD || bytes.length == COVE_RECORD || bytes.length == SHIP_RECORD || bytes.length == DOCK_RECORD || bytes.length == STATION_RECORD || bytes.length == CASTLE_RECORD || bytes.length == BRIDGE_RECORD || bytes.length == COURTYARD_RECORD || bytes.length == GATE_RECORD || bytes.length == CASTLE_TOWN_RECORD || bytes.length == STUDY_RECORD || bytes.length == DARK_STUDY_RECORD || bytes.length == DARK_TOWN_RECORD || bytes.length == DARK_INTERIOR_RECORD || bytes.length == SECRET_TUNNEL_RECORD || bytes.length == TUNNEL_SIDE_RECORD || bytes.length == OUTSIDE_THRONE_RECORD || bytes.length == THRONE_ROOM_RECORD || bytes.length == COURT_RECORD || bytes.length == DARK_INN_UPSTAIRS_RECORD || bytes.length == CRYPT_DOOR_RECORD || bytes.length == CRYPTS_RECORD || bytes.length == CRYPT_PASSAGE_RECORD || bytes.length == CRYPTS_1_2_RECORD || bytes.length == CRYPTS_1_1_A_RECORD || bytes.length == GRAVEYARD_RECORD || bytes.length == GRAVEYARD_COMBAT_RECORD || bytes.length == CRYPT_TOWN_RECORD || bytes.length == CRYPT_DUELS_RECORD || bytes.length == UPSTAIRS_RECORD || bytes.length == JOHANN_RECORD || bytes.length == ELRIC_RECORD || bytes.length == LESSER_CRYPT_RECORD || bytes.length == LESSER_HEXUS_RECORD || bytes.length == LAZARUS_RECORD || bytes.length == GREATER_HEXUS_RECORD ->
                             (((bytes.length == 202 && @bytes[0..4] == "SQHU") || (bytes.length >= 208 && ((bytes.length == 208 && @bytes[0..4] == "SQHV"
                                 && tiger_man_rewards(bytes) != 0) || (bytes.length >= 210 && valid_pyramid(bytes))) && bytes[205] == 255 - bytes[202]
                                 && bytes[206] == 255 - bytes[203] && bytes[207] == 255 - bytes[204])) && valid_gorgon(bytes) && bytes[179] == 255 - bytes[178]
@@ -7970,6 +8057,9 @@ machine decode_profile(
                 sailing && room == PYRAMID_ROOM && mines_active(bytes) == BLUE_GEM_ROOM -> |sea|::CRYPTS_3_1,
                 sailing && room == PYRAMID_ROOM && mines_active(bytes) == PURPLE_GEM_ROOM -> |sea|::CRYPTS_3_2,
                 sailing && room == PYRAMID_ROOM && mines_active(bytes) == RED_GEM_ROOM -> |sea|::CRYPTS_3_3,
+                sailing && room == PYRAMID_ROOM && mines_active(bytes) == GREATER_CRYPT_ROOM -> |sea|::CRYPTS_4_0,
+                sailing && room == PYRAMID_ROOM && mines_active(bytes) == GREATER_CRYPT_SIDE -> |sea|::CRYPTS_4_0_A,
+                sailing && room == PYRAMID_ROOM && mines_active(bytes) == GREATER_CRYPT_HALL -> |sea|::CRYPTS_4_1,
                 sailing && room == PYRAMID_ROOM && mines_active(bytes) == CHURCH_UPSTAIRS_ROOM -> |sea|::CRYPTS_CHURCH_UPSTAIRS,
                 sailing && room == PYRAMID_ROOM && mines_active(bytes) == GRAVEYARD_ROOM -> |sea|::CRYPTS_2_0,
                 sailing && room == PYRAMID_ROOM && mines_active(bytes) == CRYPTS_1_1_A_ROOM -> |sea|::CRYPTS_1_1_A,
@@ -8238,7 +8328,11 @@ machine decode_profile(
                         lazarus_defeated: bytes.length >= LAZARUS_RECORD,
                         lazarus_loot: lazarus_flags(bytes) & (ANCIENT_KEY_FLAG - 1),
                         ancient_key: (lazarus_flags(bytes) & ANCIENT_KEY_FLAG) != 0,
-                        lesser_crypt_presented: saved_byte(bytes, ELRIC_RECORD, LESSER_CRYPT_RECORD) != 0,
+                        lesser_crypt_presented: (saved_byte(bytes, ELRIC_RECORD, LESSER_CRYPT_RECORD) & LESSER_PRESENTED) != 0,
+                        greater_crypt_presented: (saved_byte(bytes, ELRIC_RECORD, LAZARUS_RECORD) & GREATER_CRYPT_PRESENTED) != 0,
+                        explore_greater_crypt: (saved_byte(bytes, ELRIC_RECORD, LAZARUS_RECORD) & EXPLORE_GREATER_CRYPT) != 0,
+                        greater_crypt_stone: (saved_byte(bytes, ELRIC_RECORD, LAZARUS_RECORD) & GREATER_CRYPT_STONE) != 0,
+                        greater_crypt_wolf: (saved_byte(bytes, ELRIC_RECORD, LAZARUS_RECORD) & GREATER_CRYPT_WOLF) != 0,
                         explore_lesser_crypt: (saved_byte(bytes, LESSER_CRYPT_RECORD + 6, LESSER_HEXUS_RECORD) & EXPLORE_LESSER_CRYPT) != 0,
                         crypt_gems: collected_gems(saved_byte(bytes, LESSER_CRYPT_RECORD + 6, LESSER_HEXUS_RECORD)),
                         turned_in_gems: offered_gems(saved_byte(bytes, LESSER_CRYPT_RECORD + 6, LESSER_HEXUS_RECORD)),
@@ -8246,6 +8340,10 @@ machine decode_profile(
                         zelina_pocket: saved_byte(bytes, LESSER_CRYPT_RECORD + 4, LESSER_HEXUS_RECORD),
                         crypt_puzzle_e: match bytes.length >= LESSER_HEXUS_RECORD {
                             true -> quantity(@bytes[LESSER_CRYPT_RECORD..LESSER_HEXUS_RECORD], 0),
+                            false -> 0
+                        },
+                        crypt_puzzle_f: match bytes.length >= GREATER_HEXUS_RECORD {
+                            true -> quantity(@bytes[LAZARUS_RECORD..GREATER_HEXUS_RECORD], 0),
                             false -> 0
                         },
                         zelina_match: match bytes.length >= LESSER_HEXUS_RECORD {
@@ -8807,6 +8905,10 @@ machine decode_profile(
                         lazarus_loot: 0,
                         ancient_key: false,
                         lesser_crypt_presented: false,
+                        greater_crypt_presented: false,
+                        explore_greater_crypt: false,
+                        greater_crypt_stone: false,
+                        greater_crypt_wolf: false,
                         explore_lesser_crypt: false,
                         crypt_gems: 0,
                         turned_in_gems: 0,
@@ -8825,6 +8927,7 @@ machine decode_profile(
                         crypt_puzzle_c: 0,
                         crypt_puzzle_d: 0,
                         crypt_puzzle_e: 0,
+                        crypt_puzzle_f: 0,
                         ursula_pocket: 0,
                         graveyard_stone: false,
                         elric_stage: 0,
@@ -9195,6 +9298,10 @@ machine decode_profile(
                 lazarus_loot: 0,
                 ancient_key: false,
                 lesser_crypt_presented: false,
+                greater_crypt_presented: false,
+                explore_greater_crypt: false,
+                greater_crypt_stone: false,
+                greater_crypt_wolf: false,
                 explore_lesser_crypt: false,
                 crypt_gems: 0,
                 turned_in_gems: 0,
@@ -9213,6 +9320,7 @@ machine decode_profile(
                 crypt_puzzle_c: 0,
                 crypt_puzzle_d: 0,
                 crypt_puzzle_e: 0,
+                crypt_puzzle_f: 0,
                 ursula_pocket: 0,
                 graveyard_stone: false,
                 elric_stage: 0,
