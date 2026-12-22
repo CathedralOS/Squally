@@ -266,6 +266,58 @@ machine option(
     }
 }
 
+// Portal passes KEY_V to InteractObject. Its inputToString maps A-Z to
+// the uppercase letter and has no action string for an unlocked door.
+const PORTAL_INPUT: u64 = 86;
+machine input_to_string(
+    input: u64
+) -> @[u8] {
+    let letters: @[u8] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    match {
+        input >= 65 && input <= 90 && input - 65 < letters.length -> @letters[input - 65..input - 64],
+        _ -> "UNMAPPED"
+    }
+}
+
+machine graveyard_hint(
+    canvas: @mutable |drawing|::Canvas,
+    unlock: bool
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    mutable action: [u8; 128];
+    let path: @[u8] = match unlock {
+        true -> "Objects/Doors/Unlock.json",
+        false -> "Objects/Doors/Locked.json"
+    };
+    let length: u64 = translated(canvas, path, "", @mutable action[..]);
+    transition {
+        length == 0 || length > 128 -> false,
+        !unlock -> |drawing|::hint(canvas, @action[0..length]),
+        _ -> {
+            mutable prefix: [u8; 128];
+            mutable message: [u8; 256];
+            let size: u64 = |drawing|::english(canvas, "../Common/Dash.json");
+            transition size > 0 && size <= 65536 {
+                true -> {
+                    let first: u64 = |drawing|::substitute(@mutable prefix[..], @canvas.json[0..size], input_to_string(PORTAL_INPUT), 0, 0);
+                    transition first > 0 && first <= 128 && length <= 128 {
+                        true -> {
+                            let count: u64 = |drawing|::replace(@mutable message[..], @prefix[0..first], "%s2", @action[0..length], 0, 0);
+                            transition {
+                                _ -> count > 0 && count <= 256 && |drawing|::hint(canvas, @message[0..count])
+                            }
+                        },
+                        false -> false
+                    }
+                },
+                false -> false
+            }
+        }
+    }
+}
+
 public machine door_prompts(
     resources: @mutable |loader|::Workspace,
     level: @mutable |forest|::Level,
@@ -287,7 +339,13 @@ public machine door_prompts(
     };
     match level.passage.navigation.portals.count > 0 {
         true -> {
-            let painted: bool = |drawing|::hint(@mutable resources.canvas, "V   Enter");
+            let painted: bool = |drawing|::hint(
+                @mutable resources.canvas,
+                match zone == |sea|::CRYPTS_2_0 || |zones|::greater_crypt(zone) {
+                    true -> input_to_string(PORTAL_INPUT),
+                    false -> "V   Enter"
+                }
+            );
             level.passage.navigation.prompt = |loader|::finish_image(resources, arena, pool, painted);
         },
         false -> {}
@@ -297,7 +355,7 @@ public machine door_prompts(
             || dungeon || zone == |sea|::ZONE_3_8 || zone == |sea|::MINES_1_0 || zone == |sea|::MINES_1_2 || zone == |sea|::MINES_2_0 || zone == |sea|::MINES_2_1
             || zone == |sea|::MINES_2_5 || zone == |sea|::MINES_TOWN || zone == |sea|::MINES_3_1 || zone == |sea|::MINES_3_3 || zone == |sea|::MINES_3_7
             || zone == |sea|::MINES_3_8 || zone == |sea|::MINES_TRAIN || zone == |sea|::CASTLE_TRAIN || zone == |sea|::CRYPTS_1_1 || zone == |sea|::CRYPTS_3_0
-            || |zones|::crypt_streets(zone) {
+            || zone == |sea|::CRYPTS_4_0 || |zones|::crypt_streets(zone) {
         true -> {
             let painted: bool = |drawing|::hint(@mutable resources.canvas, "V   Cross bridge");
             level.passage.bridge_prompt = |loader|::finish_image(resources, arena, pool, painted);
@@ -306,15 +364,20 @@ public machine door_prompts(
     };
     let keyed: bool = zone == |sea|::MINES_4_0 || zone == |zones|::FOREST_1_3 || zone == |sea|::MAGES_GUILD || zone == |sea|::ATHENS || zone == |sea|::CASTLE_1_2
         || zone == |sea|::CRYPTS_2_0;
-    match keyed {
-        true -> {
+    match {
+        zone == |sea|::CRYPTS_2_0 -> {
+            let locked: bool = graveyard_hint(@mutable resources.canvas, false);
+            level.passage.locked_prompt = |loader|::finish_image(resources, arena, pool, locked);
+            let unlock: bool = graveyard_hint(@mutable resources.canvas, true);
+            level.passage.unlock_prompt = |loader|::finish_image(resources, arena, pool, unlock);
+        },
+        keyed -> {
             let locked: bool = |drawing|::hint(
                 @mutable resources.canvas,
                 match zone {
                     |zones|::MAGES_GUILD -> "Prison key required",
                     |zones|::FOREST_1_3 -> "Town key required",
                     |zones|::CASTLE_1_2 -> "Crypt key required",
-                    |zones|::CRYPTS_2_0 -> "Rusty key required",
                     |zones|::MINES_4_0 -> "Demon Heart required",
                     _ -> "Locked"
                 }
@@ -326,14 +389,13 @@ public machine door_prompts(
                     |zones|::MAGES_GUILD -> "V   Use the prison key",
                     |zones|::FOREST_1_3 -> "V   Use the town key",
                     |zones|::CASTLE_1_2 -> "V   Use the crypt key",
-                    |zones|::CRYPTS_2_0 -> "V   Use the rusty key",
                     |zones|::MINES_4_0 -> "V   Use the Demon Heart",
                     _ -> "V   Unlock"
                 }
             );
             level.passage.unlock_prompt = |loader|::finish_image(resources, arena, pool, unlock);
         },
-        false -> {}
+        _ -> {}
     };
     transition {
         _ ->
@@ -343,7 +405,7 @@ public machine door_prompts(
                 arena,
                 pool
             ) && (level.passage.navigation.portals.count == 0 || level.passage.navigation.prompt.index != 0) && ((!dungeon && zone != |sea|::ZONE_3_8
-                && zone != |sea|::CRYPTS_1_1 && zone != |sea|::CRYPTS_3_0 && !|zones|::crypt_streets(zone)) || level.passage.bridge_prompt.index != 0)
+                && zone != |sea|::CRYPTS_1_1 && zone != |sea|::CRYPTS_3_0 && zone != |sea|::CRYPTS_4_0 && !|zones|::crypt_streets(zone)) || level.passage.bridge_prompt.index != 0)
                 && (!keyed || (level.passage.locked_prompt.index != 0 && level.passage.unlock_prompt.index != 0)) && ((resources.scene.zone != |sea|::SHORELINE
                 && resources.scene.zone != |sea|::ZONE_1_0 && resources.scene.zone != |sea|::ZONE_1_2 && resources.scene.zone != |sea|::ZONE_1_3
                 && resources.scene.zone != |sea|::ATHENS && resources.scene.zone != |sea|::ZONE_2_2 && resources.scene.zone != |sea|::ZONE_3_3
