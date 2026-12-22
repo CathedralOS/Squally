@@ -1,0 +1,366 @@
+use src/Resources/MapLoader.omg as loader;
+use src/Resources/drawing.omg;
+use src/Scenes/Hexus/CardData/CardList.omg as cards;
+use src/hexus.omg;
+use src/sarude.omg;
+use src/hacker_mode.omg as ui;
+use {squally_engine}/src/rendering/sprites.omg;
+use {omega}/language/core/authority/presentation_authority.omg as presentation;
+use {omega}/language/core/authority/filesystem_authority.omg as fs;
+
+// GameState and HexusConfig place the two stacks on either side of the right column.
+const DECK_X: i32 = 902;
+const GRAVEYARD_X: i32 = 838;
+const PLAYER_Y: i32 = 480;
+const ENEMY_Y: i32 = 60;
+const ICON_OFFSET: i32 = 72;
+const WIDTH: i32 = 45;
+const HEIGHT: i32 = 67;
+
+public data Art {
+    pad: |sprites|::SpriteHandle;
+    earth: |sprites|::SpriteHandle;
+    light: |sprites|::SpriteHandle;
+    shadow: |sprites|::SpriteHandle;
+    remaining: |sprites|::SpriteHandle;
+    draws: |sprites|::SpriteHandle;
+    count_frame: |sprites|::SpriteHandle;
+    infinity: |sprites|::SpriteHandle;
+    digits: [|sprites|::SpriteHandle; 10];
+}
+
+machine image(
+    resources: @mutable |loader|::Workspace,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32],
+    path: @[u8],
+    icon: bool
+) -> |sprites|::SpriteHandle
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let width: i32 = match icon {
+        true -> 40,
+        false -> WIDTH
+    };
+    let height: i32 = match icon {
+        true -> 40,
+        false -> HEIGHT
+    };
+    let ok: bool = |drawing|::begin(@mutable resources.canvas, width as u32, height as u32, 0) && |drawing|::picture(
+        @mutable resources.canvas,
+        path,
+        0,
+        0,
+        width,
+        height
+    );
+    transition {
+        _ -> |loader|::finish_image(resources, arena, pool, ok)
+    }
+}
+
+machine glyph(
+    resources: @mutable |loader|::Workspace,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32],
+    text: @[u8]
+) -> |sprites|::SpriteHandle
+    reaches |drawing|::Native + |presentation|::SurfacePresentation
+    terminates?
+{
+    let ok: bool = |drawing|::begin(@mutable resources.canvas, 16, 20, 0) && |drawing|::text(
+        resources.canvas.context,
+        text,
+        "Consolas",
+        16.0,
+        1,
+        0xFFFFFFFF,
+        -2.0,
+        0.0,
+        20.0,
+        20.0,
+        1
+    );
+    transition {
+        _ -> |loader|::finish_image(resources, arena, pool, ok)
+    }
+}
+
+machine digits(
+    resources: @mutable |loader|::Workspace,
+    art: @mutable Art,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32],
+    index: u64
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation
+    terminates?
+{
+    let values: @[u8] = "0123456789";
+    transition index < art.digits.length && index < values.length {
+        true -> {
+            art.digits[index] = glyph(resources, arena, pool, @values[index..index + 1]);
+            transition {
+                art.digits[index].index > 0 -> digits(resources, art, arena, pool, index + 1),
+                _ -> false
+            }
+        },
+        false -> true
+    }
+}
+
+public machine load(
+    resources: @mutable |loader|::Workspace,
+    art: @mutable Art,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32]
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    transition art.digits[9].index > 0 && art.pad.index > 0 {
+        true -> true,
+        false -> {
+            art.pad = image(resources, arena, pool, "../Hexus/CardPad.png", false);
+            art.earth = image(resources, arena, pool, "../Hexus/CardBackEarth.png", false);
+            art.light = image(resources, arena, pool, "../Hexus/CardBackLight.png", false);
+            art.shadow = image(resources, arena, pool, "../Hexus/CardBackShadow.png", false);
+            art.remaining = image(resources, arena, pool, "../Hexus/RemainingCardsIcon.png", true);
+            art.draws = image(resources, arena, pool, "../Hexus/CardDrawIconSmall.png", true);
+            art.infinity = glyph(resources, arena, pool, "∞");
+            let frame: bool = |drawing|::begin(@mutable resources.canvas, 24, 16, 0xC4000000);
+            art.count_frame = |loader|::finish_image(resources, arena, pool, frame);
+            transition {
+                _ ->
+                    art.pad.index > 0 && art.earth.index > 0 && art.light.index > 0 && art.shadow.index > 0 && art.remaining.index > 0 && art.draws.index > 0
+                        && art.infinity.index > 0 && art.count_frame.index > 0 && digits(resources, art, arena, pool, 0)
+            }
+        }
+    }
+}
+
+public machine top(
+    table: @|sarude|::Table,
+    player: bool
+) -> u8 {
+    let side: u64 = match player {
+        true -> 0,
+        false -> 1
+    };
+    let count: u64 = table.game.sides[side].graveyard.count;
+    transition count > 0 && count <= table.game.sides[side].graveyard.ids.length {
+        true -> {
+            let handle: u64 = table.game.sides[side].graveyard.ids[count - 1];
+            transition handle > 0 && handle < table.game.cards.length {
+                true -> {
+                    let face: u64 = |sarude|::face_key(table.game.cards[handle]);
+                    transition face < |cards|::FACE_COUNT {
+                        true -> face as u8,
+                        false -> 0
+                    }
+                },
+                false -> 0
+            }
+        },
+        false -> 0
+    }
+}
+
+public machine over_graveyard(
+    x: u64,
+    y: u64,
+    player: bool
+) -> bool {
+    let center: i32 = match player {
+        true -> PLAYER_Y,
+        false -> ENEMY_Y
+    };
+    x >= ((GRAVEYARD_X - WIDTH / 2) as u64) && x < ((GRAVEYARD_X - WIDTH / 2 + WIDTH) as u64) && y >= ((center - HEIGHT / 2) as u64) && y < ((center - HEIGHT / 2 + HEIGHT) as u64)
+}
+
+machine preview(
+    preview: @mutable |cards|::Preview,
+    key: u8
+) {
+    transition key > 0 {
+        true -> {
+            preview.id = key;
+            preview.value = |cards|::attack(key);
+        },
+        false -> {}
+    }
+}
+
+public machine hover_table(
+    table: @mutable |sarude|::Table,
+    x: u64,
+    y: u64
+) {
+    transition {
+        !|sarude|::can_preview(table) -> {},
+        over_graveyard(x, y, true) -> {
+            let key: u8 = top(table, true);
+            transition {
+                _ -> preview(@mutable table.preview, key)
+            }
+        },
+        over_graveyard(x, y, false) -> {
+            let key: u8 = top(table, false);
+            transition {
+                _ -> preview(@mutable table.preview, key)
+            }
+        },
+        _ -> {}
+    }
+}
+
+public machine hover_challenge(
+    game: @mutable |hexus|::Match,
+    x: u64,
+    y: u64
+)
+    terminates?
+{
+    transition {
+        !|hexus|::can_preview(game) -> {},
+        over_graveyard(x, y, true) -> {
+            let key: u8 = |hexus|::graveyard_key(game, true);
+            transition {
+                _ -> preview(@mutable game.preview, key)
+            }
+        },
+        over_graveyard(x, y, false) -> {
+            let key: u8 = |hexus|::graveyard_key(game, false);
+            transition {
+                _ -> preview(@mutable game.preview, key)
+            }
+        },
+        _ -> {}
+    }
+}
+
+machine piles(
+    art: @Art,
+    pixels: @mutable [u32],
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32],
+    faces: @[|sprites|::SpriteHandle; |cards|::FACE_COUNT],
+    player: bool,
+    back: |sprites|::SpriteHandle,
+    count: u64,
+    key: u8
+)
+    terminates?
+{
+    let center: i32 = match player {
+        true -> PLAYER_Y,
+        false -> ENEMY_Y
+    };
+    let y: i32 = center - HEIGHT / 2;
+    let label: i32 = match player {
+        true -> PLAYER_Y + 40,
+        false -> ENEMY_Y - 56
+    };
+    let face: u64 = key as u64;
+    |ui|::draw(pixels, arena, pool, art.pad, GRAVEYARD_X - WIDTH / 2, y);
+    |ui|::draw(pixels, arena, pool, art.pad, DECK_X - WIDTH / 2, y);
+    match count > 0 {
+        true -> |ui|::draw(pixels, arena, pool, back, DECK_X - WIDTH / 2, y),
+        false -> {}
+    };
+    match face > 0 && face < faces.length && faces[face].index > 0 {
+        true -> |ui|::draw(pixels, arena, pool, faces[face], GRAVEYARD_X - WIDTH / 2, y),
+        false -> {}
+    };
+    |ui|::draw(pixels, arena, pool, art.count_frame, DECK_X - 12, label);
+    |ui|::draw(pixels, arena, pool, art.digits[count / 10 % 10], DECK_X - 12, label - 2);
+    transition {
+        _ -> |ui|::draw(pixels, arena, pool, art.digits[count % 10], DECK_X - 3, label - 2)
+    }
+}
+
+machine turns(
+    art: @Art,
+    pixels: @mutable [u32],
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32],
+    player: bool,
+    moves: u64,
+    unlimited: bool,
+    show_draws: bool,
+    draw_count: u64
+)
+    terminates?
+{
+    let y: i32 = match player {
+        true -> PLAYER_Y - ICON_OFFSET,
+        false -> ENEMY_Y + ICON_OFFSET
+    };
+    |ui|::draw(pixels, arena, pool, art.remaining, GRAVEYARD_X - 20, y - 20);
+    match unlimited {
+        true -> |ui|::draw(pixels, arena, pool, art.infinity, GRAVEYARD_X, y + 2),
+        false -> |ui|::draw(pixels, arena, pool, art.digits[moves % 10], GRAVEYARD_X, y + 2)
+    };
+    transition show_draws {
+        true -> {
+            |ui|::draw(pixels, arena, pool, art.draws, DECK_X - 20, y - 20);
+            match draw_count >= 10 {
+                true -> |ui|::draw(pixels, arena, pool, art.digits[draw_count / 10 % 10], DECK_X - 8, y + 2),
+                false -> {}
+            };
+            transition {
+                _ -> |ui|::draw(pixels, arena, pool, art.digits[draw_count % 10], DECK_X, y + 2)
+            }
+        },
+        false -> {}
+    }
+}
+
+public machine draw_table(
+    art: @Art,
+    table: @|sarude|::Table,
+    pixels: @mutable [u32],
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32],
+    faces: @[|sprites|::SpriteHandle; |cards|::FACE_COUNT]
+)
+    terminates?
+{
+    piles(art, pixels, arena, pool, faces, true, art.earth, table.game.sides[0].deck.count, top(table, true));
+    piles(art, pixels, arena, pool, faces, false, art.light, table.game.sides[1].deck.count, top(table, false));
+    let last_round: bool = table.game.sides[0].lives <= 1 && table.game.sides[1].lives <= 1;
+    let passed: bool = table.game.sides[0].passed || table.game.sides[1].passed;
+    transition table.game.phase == 2 && table.game.turn < 2 {
+        true -> turns(art, pixels, arena, pool, table.game.turn == 0, table.game.moves, passed, !last_round && !passed, table.game.sides[table.game.turn].draws),
+        false -> {}
+    }
+}
+
+public machine draw_challenge(
+    art: @Art,
+    game: @|hexus|::Match,
+    pixels: @mutable [u32],
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32],
+    faces: @[|sprites|::SpriteHandle; |cards|::FACE_COUNT]
+)
+    terminates?
+{
+    piles(art, pixels, arena, pool, faces, true, art.earth, |hexus|::deck_count(game, true), |hexus|::graveyard_key(game, true));
+    piles(art, pixels, arena, pool, faces, false, art.shadow, |hexus|::deck_count(game, false), |hexus|::graveyard_key(game, false));
+    transition (game.page >= 7 && game.page <= 11) || (game.page >= 15 && game.page <= 17) {
+        true -> {
+            // Aster can still play his scripted reply in the first round.
+            let passed: bool = game.tutorial != 1 || game.enemy_reply == 0;
+            let remaining: u64 = match game.hand[1] == 0 {
+                true -> 1,
+                false -> 2
+            };
+            transition {
+                _ -> turns(art, pixels, arena, pool, true, remaining, passed, !passed, 1)
+            }
+        },
+        false -> {}
+    }
+}

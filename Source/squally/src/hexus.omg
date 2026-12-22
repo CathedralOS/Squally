@@ -1,3 +1,4 @@
+use src/Scenes/Hexus/Components/Controls.omg as controls;
 use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/LambdaCrypts/Puzzles/LCPuzzleABehavior.omg as crypt_a;
 use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/LambdaCrypts/Puzzles/LCPuzzleCBehavior.omg as crypt_c;
 use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/LambdaCrypts/Puzzles/LCPuzzleDBehavior.omg as crypt_d;
@@ -84,13 +85,17 @@ public data Row {
 }
 
 public data Match {
+    control_hover: bool;
     preview: |card_list|::Preview;
     original: [u64; 32];
     cards: [Card; 32];
     rows: [Row; 6];
     hand: [u64; HAND_SIZE];
     images: [|sprites|::SpriteHandle; |crypt_a|::IMAGE_COUNT];
-    deck: [u64; 3];
+    deck: [u64; 8];
+    deck_size: u64;
+    enemy_deck: [u64; 6];
+    enemy_deck_size: u64;
     next_draw: u64;
     crypt_reward: u16;
     // The guild lessons and regional puzzles share the same table.
@@ -106,6 +111,7 @@ public data Match {
     // POP puts itself under the other cards before retrieving the top.
     graveyard_top: u64;
     graveyard_bottom: u64;
+    enemy_graveyard_top: u64;
     below: [u64; 32];
     loaded: u64;
     opponent: u64;
@@ -196,11 +202,55 @@ machine clear_rows(
     }
 }
 
-// Tutorial A starts in the deciding round. Alder has passed, both
-// players have lost one life and no more cards can be drawn.
+// Tutorial A and D both start in the deciding round. Their zeroes
+// stay face down, in StateLoadInitialState draw order.
+machine tutorial_decks(
+    game: @mutable Match
+) {
+    game.deck_size = game.deck.length;
+    game.enemy_deck_size = game.enemy_deck.length;
+    tutorial_zeroes(game, game.deck.length)
+}
+
+machine tutorial_zeroes(
+    game: @mutable Match,
+    remaining: u64
+)
+    terminates by remaining
+{
+    transition remaining > 0 && remaining <= game.deck.length {
+        true -> {
+            let index: u64 = game.deck.length - remaining;
+            let player: u64 = 13 + index;
+            let suit: u64 = match {
+                index < 2 -> 0,
+                index < 5 -> 1,
+                _ -> 2
+            };
+            game.deck[index] = player;
+            game.cards[player] = Card { suit: suit, value: 0, face: 0 };
+            game.original[player] = 0;
+            match index < 6 {
+                true -> {
+                    let enemy: u64 = 21 + index;
+                    game.enemy_deck[index] = enemy;
+                    game.cards[enemy] = Card { suit: index / 2, value: 0, face: 0 };
+                    game.original[enemy] = 0;
+                },
+                false -> {}
+            };
+            transition {
+                _ -> tutorial_zeroes(game, remaining - 1)
+            }
+        },
+        false -> {}
+    }
+}
+
 machine alder_deal(
     game: @mutable Match
 ) {
+    tutorial_decks(game);
     deal(game, 1, 0, 0, 2);
     deal(game, 2, 0, 8, 3);
     deal(game, 3, 1, 11, 6);
@@ -253,6 +303,7 @@ machine necron_deal(
 machine igneus_deal(
     game: @mutable Match
 ) {
+    tutorial_decks(game);
     deal(game, 1, 4, 0, 2);
     deal(game, 2, 4, 2, 3);
     deal(game, 3, 1, 1, 4);
@@ -625,15 +676,28 @@ machine castle_puzzle_b_deal(
     game.staged_slot = 0;
 }
 
+machine discard_opening(
+    game: @mutable Match,
+    id: u64,
+    suit: u64
+)
+    requires id > 0 && id < 32
+{
+    game.cards[id] = Card { suit: suit, value: 0, face: 0 };
+    game.original[id] = 0;
+    discard_enemy(game, id)
+}
+
 // Resolve the opponent's opening turn against the authored card handles.
 // Other cards in the target row keep their attack.
 machine opening_and(
     game: @mutable Match,
+    played: u64,
     source: u64,
     target: u64,
     target_row: u64
 )
-    requires source > 0 && source < 32 && target > 0 && target < 32 && target_row >= 3 && target_row < 6
+    requires played > 0 && played < 32 && source > 0 && source < 32 && target > 0 && target < 32 && target_row >= 3 && target_row < 6
 {
     let before: u64 = game.cards[target].value;
     let total: u64 = game.rows[target_row].total;
@@ -643,8 +707,61 @@ machine opening_and(
             game.cards[target].value = result;
             game.rows[target_row].total = total - before + result;
             game.rows[target_row].shifted = true;
+            discard_opening(game, played, LOGICAL_AND);
         },
         false -> {}
+    }
+}
+
+public machine deck_count(
+    game: @Match,
+    player: bool
+) -> u64 {
+    match {
+        !player -> game.enemy_deck_size,
+        game.next_draw < game.deck_size -> game.deck_size - game.next_draw,
+        _ -> 0
+    }
+}
+
+public machine graveyard_key(
+    game: @Match,
+    player: bool
+) -> u8 {
+    let top: u64 = match player {
+        true -> game.graveyard_top,
+        false -> game.enemy_graveyard_top
+    };
+    transition {
+        top > 0 && top < game.cards.length -> preview_key(game.cards[top].suit, game.original[top]),
+        _ -> 0
+    }
+}
+
+// PUSH and ABSORB use the target row's graveyard. The played action
+// stays in the acting player's pile.
+machine discard_from_row(
+    game: @mutable Match,
+    card: u64,
+    row: u64
+) {
+    transition row >= PLAYER_BINARY {
+        true -> discard(game, card),
+        false -> discard_enemy(game, card)
+    }
+}
+
+machine discard_enemy(
+    game: @mutable Match,
+    card: u64
+) {
+    transition {
+        card > 0 && card < game.cards.length -> {
+            game.cards[card].value = game.original[card];
+            game.below[card] = game.enemy_graveyard_top;
+            game.enemy_graveyard_top = card;
+        },
+        _ -> {}
     }
 }
 
@@ -699,7 +816,7 @@ machine castle_puzzle_d_deal(
     game.hand[3] = 16;
     game.staged_slot = 0;
     // Wraith's AND removes the largest possible attack, Binary 11.
-    opening_and(game, 4, 1, PLAYER_BINARY);
+    opening_and(game, 17, 4, 1, PLAYER_BINARY);
 }
 
 machine castle_puzzle_e_deal(
@@ -727,8 +844,8 @@ machine castle_puzzle_e_deal(
     game.hand[3] = 14;
     game.staged_slot = 0;
     // Abomination can remove all 14 attack with Decimal 1 and all 12 with Binary 3.
-    opening_and(game, 7, 2, PLAYER_DECIMAL);
-    opening_and(game, 3, 1, PLAYER_DECIMAL);
+    opening_and(game, 15, 7, 2, PLAYER_DECIMAL);
+    opening_and(game, 16, 3, 1, PLAYER_DECIMAL);
 }
 
 machine crypt_puzzle(
@@ -799,7 +916,8 @@ machine crypt_puzzle_e_deal(
     game.hand[1] = 7;
     game.hand[2] = 8;
     // The enemy opens with AND from decimal nine, then Flip2 on the decimal row.
-    opening_and(game, 4, 1, PLAYER_BINARY);
+    opening_and(game, 9, 4, 1, PLAYER_BINARY);
+    discard_opening(game, 10, FLIP_TWO);
     game.cards[2].value = (game.cards[2].value % 16) ^ 2;
     game.rows[PLAYER_DECIMAL].total = game.cards[2].value;
     game.rows[PLAYER_DECIMAL].shifted = true;
@@ -855,13 +973,13 @@ machine crypt_puzzle_a_deal(
     game.deck[0] = 8;
     game.deck[1] = 9;
     game.deck[2] = 10;
-    game.next_draw = 0;
+    game.deck_size = 3;
 }
 
 machine draw_card(
     game: @mutable Match
 ) {
-    transition game.next_draw < game.deck.length {
+    transition game.next_draw < game.deck_size && game.next_draw < game.deck.length {
         true -> {
             let handle: u64 = game.deck[game.next_draw];
             game.next_draw = game.next_draw + 1;
@@ -962,8 +1080,8 @@ machine castle_puzzle_c_deal(
 
     // HexusAIHelper maximizes the score difference on each play. Decimal
     // zero removes all 15 attack from the hex row, then all 12 from decimal.
-    opening_and(game, 4, 2, PLAYER_HEX);
-    opening_and(game, 4, 1, PLAYER_DECIMAL);
+    opening_and(game, 10, 4, 2, PLAYER_HEX);
+    opening_and(game, 11, 4, 1, PLAYER_DECIMAL);
 }
 
 machine castle_puzzle_a_deal(
@@ -982,7 +1100,7 @@ machine castle_puzzle_a_deal(
 
     // The Thug opens with AND. Binary 0 and Decimal 15 are the only
     // source and target. Both decks and the opponent's hand are now empty.
-    opening_and(game, 2, 1, PLAYER_DECIMAL);
+    opening_and(game, 6, 2, 1, PLAYER_DECIMAL);
 }
 
 machine mines_puzzle_a_deal(
@@ -1100,16 +1218,9 @@ machine target_card(
                             }
                         },
                         action.suit == PUSH -> {
-                            // GameState clears operations on insertion into either graveyard.
-                            game.cards[id].value = game.original[id];
                             let played: u64 = game.hand[game.staged_slot % HAND_SIZE];
                             discard(game, played);
-                            match row >= PLAYER_BINARY {
-                                true -> {
-                                    discard(game, id);
-                                },
-                                false -> {}
-                            };
+                            discard_from_row(game, id, row);
                             game.rows[row].total = remaining;
                             remove_card(@mutable game.rows[row], column);
                             transition {
@@ -1312,6 +1423,12 @@ machine try_absorb(
             let id: u64 = game.rows[row].cards[column];
             transition id > 0 && id < 32 && game.cards[id].suit == ABSORB {
                 true -> {
+                    let played: u64 = game.hand[game.staged_slot % HAND_SIZE];
+                    match played > 0 && played < 32 && game.cards[played].suit == PUSH {
+                        true -> discard(game, played),
+                        false -> {}
+                    };
+                    discard_from_row(game, id, row);
                     remove_card(@mutable game.rows[row], column);
                     transition {
                         _ -> true
@@ -1371,6 +1488,7 @@ public machine begin(
     terminates?
 {
     game.preview.id = 0;
+    game.control_hover = false;
     clear_rows(game, 0);
     game.player_lives = match game.tutorial == 2 {
         true -> 2,
@@ -1392,6 +1510,10 @@ public machine begin(
     game.enemy_reply = 0;
     game.graveyard_top = 0;
     game.graveyard_bottom = 0;
+    game.enemy_graveyard_top = 0;
+    game.next_draw = 0;
+    game.deck_size = 0;
+    game.enemy_deck_size = 0;
     game.source = 0;
     game.staged_slot = 1;
     game.changed = 0;
@@ -1546,6 +1668,30 @@ machine defend(
     }
 }
 
+// Only the Aster and Necron lessons continue to a second round.
+// Neither deal includes a steal or Decimal 1, so row and owner agree.
+machine discard_round_row(
+    game: @mutable Match,
+    row: u64,
+    column: u64
+)
+    terminates?
+{
+    transition row < 6 && column < 8 && column < game.rows[row].count {
+        true -> {
+            let id: u64 = game.rows[row].cards[column];
+            match id < 32 && game.cards[id].suit == 0 && game.original[id] == 0 {
+                true -> {},
+                false -> discard_from_row(game, id, row)
+            };
+            transition {
+                _ -> discard_round_row(game, row, column + 1)
+            }
+        },
+        false -> {}
+    }
+}
+
 machine next_round(
     game: @mutable Match
 )
@@ -1557,6 +1703,13 @@ machine next_round(
         false -> 0
     };
     let zero: u64 = game.rows[row % 6].cards[0];
+    // GameState::getPlayerRows and getEnemyRows return Decimal, Hex, Binary.
+    discard_round_row(game, PLAYER_DECIMAL, 0);
+    discard_round_row(game, PLAYER_HEX, 0);
+    discard_round_row(game, PLAYER_BINARY, 0);
+    discard_round_row(game, ENEMY_DECIMAL, 0);
+    discard_round_row(game, ENEMY_HEX, 0);
+    discard_round_row(game, ENEMY_BINARY, 0);
     clear_rows(game, 0);
     let kept: bool = place(game, zero, row);
     game.page = match game.hand[0] != 0 || game.hand[1] != 0 || game.hand[2] != 0 {
@@ -2051,6 +2204,35 @@ machine preview_key(
     }
 }
 
+// CardPreviewComponent keeps the last preview while a row-only action is staged.
+public machine preview_allowed(
+    key: u8
+) -> bool {
+    key != 0 && !|card_list|::numeric(key) && key != |card_list|::SHL && key != |card_list|::SHR && key != |card_list|::GREED && key != |card_list|::BONUS_MOVES
+}
+
+machine game_end(
+    game: @Match
+) -> bool {
+    game.page == 12 || game.page == 13 || game.page == 17
+}
+
+machine neutral(
+    game: @Match
+) -> bool {
+    game.page == 7 || game.page == 11 || game.page == 15 || game.page == 16
+}
+
+public machine can_preview(
+    game: @Match
+) -> bool {
+    let action: Card = staged_card(game);
+    game.active && (neutral(game) || (game.tutorial >= 3 && (game.page == TARGET || game.page == DESTINATION) && preview_allowed(preview_key(
+        action.suit,
+        action.value
+    ))))
+}
+
 public machine hover(
     game: @mutable Match,
     x: u64,
@@ -2058,7 +2240,8 @@ public machine hover(
 )
     terminates?
 {
-    transition game.active && ((game.page >= 7 && game.page <= 10) || game.page == 16) {
+    game.control_hover = (game_end(game) && |controls|::leave_hit(x, y)) || (neutral(game) && |controls|::pass_hit(x, y));
+    transition can_preview(game) {
         true -> {
             let id: u64 = card_at(game, x, y);
             // Keep the preview while the pointer travels to its help button.
@@ -2084,23 +2267,17 @@ public machine click(
     game.preview.id = 0;
     let row: u64 = row_at(y);
     let slot: u64 = hand_at(game, 0, x, y);
-    let select: u64 = match game.tutorial == 2 {
-        true -> 49,
-        false -> 50
-    };
-    let button: u64 = match {
-        first_hand_slot(game.tutorial) && game.page == 7 -> 49,
-        game.tutorial >= 3 && game.page == 7 -> 50,
-        game.page == 7 || game.page == 16 -> 80,
-        _ -> 13
-    };
+    game.control_hover = false;
     transition {
         !game.active -> {},
+        game_end(game) && |controls|::leave_hit(x, y) -> input(game, 27),
+        game_end(game) -> {},
+        game.page == 14 -> input(game, 13),
+        neutral(game) && |controls|::pass_hit(x, y) -> input(game, 80),
         slot < game.hand.length && (game.page == TARGET || game.page == DESTINATION) && game.tutorial >= |forest_puzzle|::PUZZLE_C -> select_action(game, slot),
         slot < game.hand.length -> input(game, 49 + slot),
         choosing_row(game) -> {
             transition {
-                x >= 744 && x < 934 && y >= 415 && y < 469 -> input(game, 27),
                 x >= ROW_LEFT && x < ROW_LEFT + ROW_WIDTH && row < 6 -> input(game, 49 + row),
                 _ -> {}
             }
@@ -2108,7 +2285,6 @@ public machine click(
         game.tutorial >= 3 && (game.page == TARGET || game.page == DESTINATION) -> {
             let column: u64 = field_at(game, row, 0, x, y);
             transition {
-                x >= 744 && x < 934 && y >= 415 && y < 469 -> input(game, 27),
                 game.tutorial == |puzzle_d|::PUZZLE_D -> {
                     transition row < 3 && column < 8 {
                         true -> steal(game, steal_key(row, column)),
@@ -2125,14 +2301,8 @@ public machine click(
                 _ -> {}
             }
         },
-        x >= 744 && x < 934 && y >= 415 && y < 469 && game.page == 15 -> input(game, select),
-        x >= 744 && x < 934 && y >= 415 && y < 469 -> input(game, button),
-        x >= 736 && x < 942 && y >= 364 && y < 400 && game.page < 7 -> input(game, 83),
-        x >= 736 && x < 942 && y >= 364 && y < 400 && game.page == 7 && game.tutorial >= 3 -> input(game, 80),
-        x >= 736 && x < 942 && y >= 364 && y < 400 && game.page == 7 && game.tutorial != 0 -> input(game, select),
-        x >= 736 && x < 942 && y >= 364 && y < 400 && game.page == 15 -> input(game, 80),
-        x >= 736 && x < 942 && y >= 364 && y < 400 && ((game.page >= 8 && game.page <= 10) || game.page == 12 || game.page == 13 || game.page == 17) ->
-            input(game, 27),
+        game.page < 7 && x >= 744 && x < 934 && y >= 415 && y < 469 -> input(game, 13),
+        game.page < 7 && x >= 736 && x < 942 && y >= 364 && y < 400 -> input(game, 83),
         x >= ROW_LEFT && x < ROW_LEFT + ROW_WIDTH && row >= 3 && row < 6 -> play(game, row),
         _ -> {}
     }
@@ -2154,23 +2324,12 @@ public machine render(
     game: @Match,
     pixels: @mutable [u32],
     arena: @|sprites|::SpriteArena,
-    pool: @[u32]
+    pool: @[u32],
+    art: @|controls|::Art
 )
     terminates?
 {
     |ui|::draw(pixels, arena, pool, game.images[0], 0, 0);
-    let status: u64 = match {
-        game.page == 12 -> 55,
-        game.page == 13 -> 56,
-        game.page == 14 -> 58,
-        game.page == 17 && game.tutorial == |puzzle_a|::PUZZLE_A -> |puzzle_a|::DRAW_STATUS,
-        game.page == 17 && first_hand_slot(game.tutorial) -> 66,
-        game.page == 17 && game.tutorial == |forest_puzzle|::PUZZLE_F -> 45,
-        game.page == 17 && game.tutorial == |forest_puzzle|::PUZZLE_B -> 68,
-        game.page == 17 -> 59,
-        _ -> 54
-    };
-    |ui|::draw(pixels, arena, pool, game.images[status % 70], 34, 337);
     |hand_display|::draw(pixels, arena, pool, @game.images[25..35], game.enemy_hand, false);
     |hand_display|::draw(pixels, arena, pool, @game.images[25..35], occupied(game, game.hand.length, 0), true);
     rows(game, pixels, arena, pool, 0);
@@ -2179,32 +2338,20 @@ public machine render(
     number(game, pixels, arena, pool, score(game, true), 15, 182, 288);
     |ui|::draw(pixels, arena, pool, game.images[life_image(game.enemy_lives)], 38, 213);
     |ui|::draw(pixels, arena, pool, game.images[life_image(game.player_lives)], 38, 291);
-    let action: Card = staged_card(game);
-    let panel: u64 = match {
-        game.tutorial == |puzzle_a|::PUZZLE_A && game.page == 17 -> |puzzle_a|::DRAW_PANEL,
-        first_hand_slot(game.tutorial) && game.page == 17 -> 69,
-        game.tutorial == |castle_a|::PUZZLE_A && game.page == 7 && game.hand[1] == 0 -> |castle_a|::LAST_CARD,
-        game.tutorial == |mines_b|::PUZZLE_B && game.page == 7 && game.hand[1] == 0 -> |mines_b|::LAST_CARD,
-        first_hand_slot(game.tutorial) && game.page == 7 -> 42,
-        game.tutorial == |crypt_c|::PUZZLE_C && game.page == TARGET && action.suit == LOGICAL_XOR -> |crypt_c|::XOR_PANEL,
-        game.tutorial == |crypt_f|::PUZZLE_F && game.page == TARGET && action.suit == FLIP_THREE -> |crypt_f|::FLIP_3_PANEL,
-        game.tutorial == |castle_d|::PUZZLE_D && game.page == TARGET && action.suit == CLEAR -> 67,
-        game.tutorial == |castle_f|::PUZZLE_F && game.page == TARGET && action.suit == ROTATE_LEFT -> 68,
-        first_hand_slot(game.tutorial) && game.page == TARGET && action.face == THIRD_ACTION -> 68,
-        game.tutorial == |forest_puzzle|::PUZZLE_F && game.page == 17 -> 51,
-        game.tutorial >= |forest_puzzle|::PUZZLE_E && game.page == TARGET && action.face == SECOND_ACTION -> 67,
-        game.tutorial >= |forest_puzzle|::PUZZLE_E && game.page == 7 && game.hand[2] == 0 && action.face == SECOND_ACTION -> 69,
-        game.tutorial >= |forest_puzzle|::PUZZLE_E && game.page == 7 && game.hand[2] == 0 -> 68,
-        game.tutorial == |forest_puzzle|::PUZZLE_D && game.page == 0 -> 64,
-        game.tutorial == |forest_puzzle|::PUZZLE_D && game.page == 7 && game.hand[2] == 0 -> 67,
-        game.tutorial == |forest_puzzle|::PUZZLE_C && game.page == 7 && game.rows[2].count == 4 -> 67,
-        game.tutorial == |forest_puzzle|::PUZZLE_C && game.page == 7 && game.hand[2] == 0 -> 64,
-        game.tutorial == |forest_puzzle|::PUZZLE_B && game.page == 17 -> 69,
-        game.tutorial >= 3 && game.page == 16 -> 43,
-        game.page >= 14 && game.page <= 17 -> 60 + (game.page - 14),
-        _ -> 35 + game.page % 14
+    match {
+        game_end(game) -> |controls|::leave(art, pixels, arena, pool, game.control_hover),
+        game.page >= 7 && game.page != 14 -> {
+            // Only Aster has a reply left in the opening turn.
+            let passed: bool = game.tutorial != 1 || game.enemy_reply == 0;
+            let player: |controls|::Choice = |controls|::choice(score(game, true) > score(game, false), passed);
+            let enemy: |controls|::Choice = match passed {
+                true -> |controls|::Choice::Pass,
+                false -> |controls|::Choice::None
+            };
+            |controls|::pass(art, pixels, arena, pool, player, enemy, false, game.control_hover && neutral(game));
+        },
+        _ -> {}
     };
-    |ui|::draw(pixels, arena, pool, game.images[panel % 70], 730, 12);
     transition {
         game.tutorial == |forest_puzzle|::PUZZLE_D && game.page == 0 -> |ui|::draw(pixels, arena, pool, game.images[51], 268, 470),
         game.first_win && game.page == 12 -> prize(game, game.reward, pixels, arena, pool),
@@ -2752,5 +2899,31 @@ machine puzzle_value(
             |ui|::draw(pixels, arena, pool, game.images[8], x, y + 36);
             number(game, pixels, arena, pool, value, 25, x + 21, y + 36);
         }
+    }
+}
+
+public machine banner(
+    game: @Match,
+    pixels: @mutable [u32],
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32],
+    art: @|controls|::Art
+)
+    terminates?
+{
+    transition {
+        game.page < 7 -> {
+            let lesson: u64 = match game.tutorial == |forest_puzzle|::PUZZLE_D && game.page == 0 {
+                true -> 64,
+                false -> 35 + game.page % 7
+            };
+            match lesson < game.images.length {
+                true -> |ui|::draw(pixels, arena, pool, game.images[lesson], 730, 12),
+                false -> {}
+            };
+        },
+        game.page == 14 -> |controls|::result_banner(art, pixels, arena, pool, false, score(game, true), score(game, false)),
+        game_end(game) -> |controls|::result_banner(art, pixels, arena, pool, true, game.player_lives, game.enemy_lives),
+        _ -> {}
     }
 }

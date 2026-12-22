@@ -1,3 +1,4 @@
+use src/Scenes/Hexus/Components/Controls.omg as controls;
 use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/DataMines/DMHexusConfig.omg as dm_duel;
 use src/Scenes/Hexus/CardData/CardList.omg as cards;
 use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/EndianForest/Tier4EFHexusBehavior.omg as robin_duel;
@@ -18,6 +19,9 @@ const SPEECH_DELAY_MS: u64 = 500;
 public const SPEECH_DURATION_MS: u64 = 4000;
 
 public data Table {
+    control_hover: bool;
+    player_choice: |controls|::Choice;
+    enemy_choice: |controls|::Choice;
     preview: |cards|::Preview;
     offering: bool;
     invitation: |sprites|::SpriteHandle;
@@ -26,10 +30,6 @@ public data Table {
     speech_ms: u64;
     deck: |cards|::Deck;
     deck_faces: [|sprites|::SpriteHandle; |cards|::FACE_COUNT];
-    inspect: |sprites|::SpriteHandle;
-    choose_row: |sprites|::SpriteHandle;
-    choose_target: |sprites|::SpriteHandle;
-    bonus_plays: |sprites|::SpriteHandle;
     peeking: bool;
     game: |duel|::Game;
     images: [|sprites|::SpriteHandle; 133];
@@ -103,6 +103,9 @@ public machine begin(
     t.speech_ms = 0;
     t.active = true;
     t.first_win = false;
+    t.control_hover = false;
+    t.player_choice = |controls|::Choice::None;
+    t.enemy_choice = |controls|::Choice::None;
     t.dialogue = match t.trained && t.game.forest_tier == 0 {
         true -> 112,
         false -> 0
@@ -121,11 +124,39 @@ public machine begin(
     }
 }
 
+machine pass_enabled(
+    t: @Table
+) -> bool {
+    t.game.phase == 2 && t.game.turn == 0 && !t.game.sides[0].passed && t.operation == 0 && !t.peeking && t.dialogue == 0
+}
+
 machine updated(
     t: @mutable Table
 )
     terminates?
 {
+    // StatePass locks each icon at the moment that side passes.
+    let player: u64 = |duel|::score(@t.game, 0);
+    let enemy: u64 = |duel|::score(@t.game, 1);
+    match {
+        !t.game.sides[0].passed -> {
+            t.player_choice = |controls|::Choice::None;
+        },
+        t.player_choice in |controls|::Choice::None -> {
+            t.player_choice = |controls|::choice(player > enemy, t.game.sides[1].passed);
+        },
+        _ -> {}
+    };
+    match {
+        !t.game.sides[1].passed -> {
+            t.enemy_choice = |controls|::Choice::None;
+        },
+        t.enemy_choice in |controls|::Choice::None -> {
+            t.enemy_choice = |controls|::choice(enemy > player, t.game.sides[0].passed);
+        },
+        _ -> {}
+    };
+    t.control_hover = false;
     t.preview.id = 0;
     t.cursor = 0;
     t.blocked = false;
@@ -592,6 +623,26 @@ machine field_hit(
     }
 }
 
+machine preview_operation(
+    face: u64
+) -> bool {
+    face < |cards|::FACE_COUNT && |hexus|::preview_allowed(face as u8)
+}
+
+public machine can_preview(
+    t: @Table
+) -> bool {
+    let operation: u64 = t.operation;
+    match {
+        !t.active || t.first_win || t.dialogue != 0 -> false,
+        t.peeking || t.game.phase == 1 -> true,
+        t.game.phase != 2 || t.game.turn != 0 -> false,
+        operation == 0 -> true,
+        operation < t.game.cards.length -> preview_operation(face_key(t.game.cards[operation])),
+        _ -> false
+    }
+}
+
 machine hovered(
     t: @Table,
     x: u64,
@@ -607,7 +658,7 @@ machine hovered(
     let visual: u64 = |hexus|::row_at(y);
     let row: u64 = (visual % 6 + 3) % 6;
     transition {
-        !t.active || t.first_win || t.dialogue != 0 || t.game.phase > 2 -> 0,
+        !can_preview(t) -> 0,
         slot < 8 -> {
             let index: u64 = offset(t) % |cards|::MAX_CARDS + slot;
             transition {
@@ -627,6 +678,12 @@ public machine hover(
 )
     terminates?
 {
+    t.control_hover = match {
+        t.peeking || t.dialogue != 0 -> false,
+        t.game.phase == 1 -> |controls|::done_hit(x, y),
+        t.game.phase >= 4 -> |controls|::leave_hit(x, y),
+        _ -> pass_enabled(t) && |controls|::pass_hit(x, y)
+    };
     let id: u64 = hovered(t, x, y);
     transition id > 0 && id < t.game.cards.length {
         true -> {
@@ -658,14 +715,11 @@ public machine click(
         t.peeking && y >= 474 && y < 538 && x >= 266 && x < 291 -> input(t, 37),
         t.peeking && y >= 474 && y < 538 && x >= 741 && x < 766 -> input(t, 39),
         t.peeking -> input(t, 13),
-        t.dialogue != 0 -> advance(t),
-        x >= 744 && x < 934 && y >= 416 && y < 470 -> {
-            transition {
-                t.operation != 0 -> input(t, 27),
-                t.game.phase == 2 -> input(t, 80),
-                _ -> advance(t)
-            }
-        },
+        t.dialogue != 0 || t.game.phase == 3 -> advance(t),
+        t.game.phase == 1 && |controls|::done_hit(x, y) -> advance(t),
+        t.game.phase >= 4 && |controls|::leave_hit(x, y) -> advance(t),
+        t.game.phase >= 4 -> {},
+        pass_enabled(t) && |controls|::pass_hit(x, y) -> input(t, 80),
         t.operation != 0 && visual < 6 -> {
             let row: u64 = (visual + 3) % 6;
             let row_mode: bool = |duel|::row_operation(operation_suit(t));
@@ -759,7 +813,7 @@ machine number(
 
 // Opponent-only faces follow the player's collectible cards. Absorb retains
 // its original board art because the stored base identifies its chosen row.
-machine face_key(
+public machine face_key(
     c: |duel|::Card
 ) -> u64 {
     match c.suit {
@@ -916,45 +970,6 @@ machine hand(
     }
 }
 
-machine panel(
-    t: @Table
-) -> u64 {
-    let player: u64 = |duel|::score(@t.game, 0);
-    let enemy: u64 = |duel|::score(@t.game, 1);
-    transition {
-        t.game.phase == 1 ->
-            match t.game.swaps {
-                3 -> 94,
-                2 -> 95,
-                _ -> 96
-            },
-        t.game.phase == 3 ->
-            match {
-                player > enemy -> 105,
-                player < enemy -> 106,
-                _ -> 107
-            },
-        t.game.phase == 4 -> 108,
-        t.game.phase == 5 -> 109,
-        t.game.phase == 6 -> 110,
-        t.game.turn == 1 -> 101,
-        t.blocked -> 120,
-        t.source != 0 -> 104,
-        t.operation > 0 && t.operation < |duel|::CARD_SLOTS ->
-            match t.game.cards[t.operation].suit == 3 {
-                true -> 102,
-                false -> 103
-            },
-        t.game.sides[1].passed ->
-            match player > enemy {
-                true -> 100,
-                false -> 99
-            },
-        t.game.moves == 2 -> 97,
-        _ -> 98
-    }
-}
-
 machine stats(
     t: @Table,
     pixels: @mutable [u32],
@@ -966,13 +981,11 @@ machine stats(
     requires side < 2
 {
     let y: u64 = (1 - side) * 78;
-    let line: u64 = 322 + (1 - side) * 24;
     number(t, pixels, arena, pool, |duel|::score(@t.game, side), 182, 210 + y, true);
     |hand_display|::draw(pixels, arena, pool, @t.images[67..77], t.game.sides[side].hand.count, side == 0);
-    number(t, pixels, arena, pool, t.game.sides[side].deck.count, 902, line, false);
     draw(t, pixels, arena, pool, 87 + t.game.sides[side].lives % 3, 38, 213 + y);
     transition {
-        t.game.sides[side].passed -> draw(t, pixels, arena, pool, 92, 34, 181 + y * 2),
+        t.game.sides[side].passed -> {},
         t.game.turn == side && t.game.phase == 2 -> draw(t, pixels, arena, pool, 93, 34, 181 + y * 2),
         _ -> {}
     }
@@ -1009,31 +1022,50 @@ public machine render(
     t: @Table,
     pixels: @mutable [u32],
     arena: @|sprites|::SpriteArena,
-    pool: @[u32]
+    pool: @[u32],
+    art: @|controls|::Art
 )
     terminates?
 {
     draw(t, pixels, arena, pool, 0, 0, 0);
-    let suit: u64 = operation_suit(t);
-    match {
-        t.peeking -> |ui|::draw(pixels, arena, pool, t.inspect, 730, 12),
-        |duel|::row_operation(suit) -> |ui|::draw(pixels, arena, pool, t.choose_row, 730, 12),
-        direct(suit) || suit == |duel|::SUB || suit == |burch_duel|::AND_CARD || suit == |burch_duel|::OR_CARD || suit == |burch_duel|::XOR_CARD ->
-            |ui|::draw(pixels, arena, pool, t.choose_target, 730, 12),
-        t.game.phase == 2 && t.game.turn == 0 && t.operation == 0 && !t.blocked && !t.game.sides[1].passed && t.game.moves > 2 -> {
-            |ui|::draw(pixels, arena, pool, t.bonus_plays, 730, 12);
-            number(t, pixels, arena, pool, t.game.moves, 905, 380, false);
-        },
-        _ -> draw(t, pixels, arena, pool, panel(t), 730, 12)
-    };
-    number(t, pixels, arena, pool, t.game.round, 873, 31, false);
     stats(t, pixels, arena, pool, 1);
     stats(t, pixels, arena, pool, 0);
     field(t, pixels, arena, pool, 0, 0);
     hand(t, pixels, arena, pool, 0);
     pages(t, pixels, arena, pool);
-    transition t.dialogue != 0 {
-        true -> draw(t, pixels, arena, pool, t.dialogue, 88, 203),
-        false -> {}
+    transition {
+        t.dialogue != 0 -> draw(t, pixels, arena, pool, t.dialogue, 88, 203),
+        t.peeking -> {},
+        t.game.phase == 1 -> |controls|::done(art, pixels, arena, pool, t.control_hover),
+        t.game.phase >= 4 -> |controls|::leave(art, pixels, arena, pool, t.control_hover),
+        t.game.phase == 2 -> {
+            let locked: bool = t.game.sides[0].passed;
+            let player: |controls|::Choice = match locked {
+                true -> t.player_choice,
+                false -> |controls|::choice(|duel|::score(@t.game, 0) > |duel|::score(@t.game, 1), t.game.sides[1].passed)
+            };
+            transition {
+                _ -> |controls|::pass(art, pixels, arena, pool, player, t.enemy_choice, locked, t.control_hover && pass_enabled(t))
+            }
+        },
+        _ -> {}
+    }
+}
+
+public machine banner(
+    t: @Table,
+    pixels: @mutable [u32],
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32],
+    art: @|controls|::Art
+)
+    terminates?
+{
+    transition {
+        t.dialogue != 0 -> {},
+        t.game.phase == 1 -> |controls|::replacements(art, pixels, arena, pool, t.game.swaps),
+        t.game.phase == 3 -> |controls|::result_banner(art, pixels, arena, pool, false, |duel|::score(@t.game, 0), |duel|::score(@t.game, 1)),
+        t.game.phase >= 4 -> |controls|::result_banner(art, pixels, arena, pool, true, t.game.sides[0].lives, t.game.sides[1].lives),
+        _ -> {}
     }
 }
