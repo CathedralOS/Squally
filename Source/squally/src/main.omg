@@ -10,6 +10,7 @@ use src/Scenes/Platformer/Components/Entities/Squally/Visual/SquallyEquipmentVis
 use src/Menus/Pause/PlatformerPauseMenu.omg as pause_menu;
 use src/Menus/Cards/CardsMenu.omg as cards_menu;
 use src/Resources/CardsResources.omg as cards_art;
+use src/Scenes/Hexus/Deck.omg as deck_widgets;
 use src/Resources/PauseResources.omg as pause_art;
 use src/Menus/Party/QuickSwapMenu.omg as swap;
 use src/Resources/QuickSwapResources.omg as swap_art;
@@ -1956,7 +1957,7 @@ machine launch(
                 false,
             game.swap_art.window.index == 0 && (game.swap.open || swap_available(game)) && !|swap_art|::load(@mutable game.resources, @mutable game.swap_art, @mutable game.sprites, @mutable game.pool[..]) ->
                 false,
-            game.cards_art.inspect.index == 0 && game.zones[zone].table.active -> {
+            game.cards_art.preview_pad.index == 0 && (game.zones[zone].table.active || game.zones[zone].challenge.active) -> {
                 transition |cards_art|::load_table(@mutable game.resources, @mutable game.cards_art, @mutable game.sprites, @mutable game.pool[..]) {
                     true -> {
                         equip_deck(game);
@@ -2279,13 +2280,20 @@ machine launch(
                 let zone: u64 = zone_index(game.zone);
                 let x: u64 = game.message.words[3] & 65535;
                 let y: u64 = (game.message.words[3] / 65536) & 65535;
+                game.cards_art.over_help = |cards_art|::help_hit(x, y);
                 match {
                     kind == 514 -> {
                         let preview: |card_list|::Preview = match_preview(game);
                         |cards_menu|::open_help(@mutable game.cards_menu, preview.id);
                     },
-                    game.zones[zone].table.active -> |sarude|::hover(@mutable game.zones[zone].table, x, y),
-                    _ -> |hexus|::hover(@mutable game.zones[zone].challenge, x, y)
+                    game.zones[zone].table.active -> {
+                        |sarude|::hover(@mutable game.zones[zone].table, x, y);
+                        |deck_widgets|::hover_table(@mutable game.zones[zone].table, x, y);
+                    },
+                    _ -> {
+                        |hexus|::hover(@mutable game.zones[zone].challenge, x, y);
+                        |deck_widgets|::hover_challenge(@mutable game.zones[zone].challenge, x, y);
+                    }
                 };
                 transition {
                     _ -> blocks? pump(game)
@@ -6132,8 +6140,18 @@ machine render_screen(
             |triangles|::draw(@mutable game.pixels[..], game.zones[zone_index(game.zone)].formation.elapsed_ms);
         },
         game.playing && game.zones[zone_index(game.zone)].table.active -> {
-            |sarude|::render(@game.zones[zone_index(game.zone)].table, @mutable game.pixels[..], @game.sprites, @game.pool[..]);
             let opponent: u64 = zone_index(game.zone);
+            |sarude|::render(@game.zones[opponent].table, @mutable game.pixels[..], @game.sprites, @game.pool[..], @game.cards_art.controls);
+            draw_match_preview(game);
+            |deck_widgets|::draw_table(
+                @game.cards_art.deck,
+                @game.zones[opponent].table,
+                @mutable game.pixels[..],
+                @game.sprites,
+                @game.pool[..],
+                @game.cards_art.deck_faces
+            );
+            |sarude|::banner(@game.zones[opponent].table, @mutable game.pixels[..], @game.sprites, @game.pool[..], @game.cards_art.controls);
             transition {
                 game.zones[opponent].table.first_win && (opponent == |sea|::CRYPTS_1_1_A || opponent == |sea|::CRYPTS_TOWN || opponent == |sea|::CRYPTS_4_0 || opponent == |sea|::CRYPTS_3_0 || opponent == |sea|::CRYPTS_CHURCH_UPSTAIRS) ->
                     |hexus|::draw_crypt_prize(
@@ -6151,12 +6169,23 @@ machine render_screen(
                         @game.sprites,
                         @game.pool[..]
                     ),
-                _ -> draw_match_preview(game)
+                _ -> draw_match_help(game)
             }
         },
         game.playing && game.zones[zone_index(game.zone)].challenge.active -> {
-            |hexus|::render(@game.zones[zone_index(game.zone)].challenge, @mutable game.pixels[..], @game.sprites, @game.pool[..]);
+            let zone: u64 = zone_index(game.zone);
+            |hexus|::render(@game.zones[zone].challenge, @mutable game.pixels[..], @game.sprites, @game.pool[..], @game.cards_art.controls);
             draw_match_preview(game);
+            |deck_widgets|::draw_challenge(
+                @game.cards_art.deck,
+                @game.zones[zone].challenge,
+                @mutable game.pixels[..],
+                @game.sprites,
+                @game.pool[..],
+                @game.cards_art.deck_faces
+            );
+            |hexus|::banner(@game.zones[zone].challenge, @mutable game.pixels[..], @game.sprites, @game.pool[..], @game.cards_art.controls);
+            draw_match_help(game);
         },
         game.playing && game.zone == |sea|::MINES_2_3 && game.zones[|sea|::MINES_2_3].crack.active ->
             |crack|::draw(
@@ -7635,9 +7664,10 @@ machine match_preview(
     game: @Game
 ) -> |card_list|::Preview {
     let zone: u64 = zone_index(game.zone);
-    match game.zones[zone].table.active {
-        true -> game.zones[zone].table.preview,
-        false -> game.zones[zone].challenge.preview
+    match {
+        game.zones[zone].table.active && game.zones[zone].table.dialogue == 0 && !game.zones[zone].table.first_win -> game.zones[zone].table.preview,
+        game.zones[zone].challenge.active && game.zones[zone].challenge.page >= 7 -> game.zones[zone].challenge.preview,
+        _ -> |card_list|::Preview { id: 0, value: 0 }
     }
 }
 
@@ -7647,9 +7677,22 @@ machine draw_match_preview(
     terminates?
 {
     let preview: |card_list|::Preview = match_preview(game);
+    let zone: u64 = zone_index(game.zone);
+    transition {
+        game.zones[zone].table.active && (game.zones[zone].table.dialogue != 0 || game.zones[zone].table.first_win) -> {},
+        game.zones[zone].challenge.active && game.zones[zone].challenge.page < 7 -> {},
+        _ -> |cards_art|::draw_preview(@game.cards_art, preview, @mutable game.pixels[..], @game.sprites, @game.pool[..])
+    }
+}
+
+machine draw_match_help(
+    game: @mutable Game
+)
+    terminates?
+{
     transition game.cards_menu.help {
         true -> |cards_art|::draw(@game.cards_art, @game.cards_menu, @mutable game.pixels[..], @game.sprites, @game.pool[..]),
-        false -> |cards_art|::draw_preview(@game.cards_art, preview, @mutable game.pixels[..], @game.sprites, @game.pool[..])
+        false -> {}
     }
 }
 
@@ -10929,12 +10972,10 @@ machine animate(
         game.zones[zone_index(before)].air_swim = game.swim.remaining > 0.0;
         |water_spell|::tick(@mutable game.swim, ms * 0.001);
         game.zones[zone_index(before)].vases.bonus = game.drop_bonus;
-        match before == |sea|::CASTLE_1_2 {
+        match before == |sea|::CASTLE_1_2 || before == |sea|::CRYPTS_4_2 || before == |sea|::MINES_TOWN {
             true -> {
                 let has_crypt_key: bool = |inventory|::quantity(@game.zones[4].rewards, |crypt_key|::ITEM) > 0;
-                |sea|::crypt_inventory_changed(@mutable game.zones[|sea|::CASTLE_1_2].passage, has_crypt_key);
-                |sea|::crypt_inventory_changed(@mutable game.zones[|sea|::CRYPTS_4_2].passage, has_crypt_key);
-                |sea|::crypt_inventory_changed(@mutable game.zones[|sea|::MINES_TOWN].passage, has_crypt_key);
+                |sea|::crypt_inventory_changed(@mutable game.zones[zone_index(before)].passage, has_crypt_key);
             },
             false -> {}
         };
