@@ -299,6 +299,7 @@ use src/Platform/Windows/WindowMessages.omg as window_messages;
 use src/Platform/Windows/VideoSettings.omg as display;
 use src/Engine/Config/ConfigManager.omg as config_manager;
 use src/Menus/SaveSelect/SaveSlotPreview.omg as slot_preview;
+use src/Menus/MusicOverlay/MusicOverlay.omg as music_overlay;
 use src/Menus/Tutorials/TutorialScene.omg as tutorial_scene;
 use src/Menus/Tutorials/TutorialSelectMenu.omg as tutorial_menu;
 use src/Menus/Tutorials/HexusStoreMenu.omg as tutorial_store;
@@ -497,6 +498,8 @@ data Game {
     last_ms: u64;
     drop_bonus: u16;
     title: Screen;
+    title_visible: bool;
+    music_overlay: |music_overlay|::State;
     selector: Screen;
     previews: |slot_preview|::Art;
     selecting: bool;
@@ -589,6 +592,13 @@ machine launch(
     mutable token: u64;
     transition |drawing|::Native::GdiplusStartup(@mutable token, @config, 0) == 0 {
         true -> {
+            mutable name: [u16; 1024];
+            mutable value: [u16; 1024];
+            game.sounds.muted = |drawing|::append(@mutable name, 0, "SQUALLY_MUTE", 0) && |drawing|::Native::GetEnvironmentVariableW(
+                @name,
+                @mutable value,
+                1024
+            ) == 1 && value[0] == 49;
             blocks? read_config(game);
             let status: i32 = blocks? show_title(game);
             |drawing|::release_terrain(@mutable game.resources.canvas);
@@ -617,7 +627,7 @@ machine launch(
                 game.first_strike_frame = |first_strike|::load(@mutable game.resources, @mutable game.sprites, @mutable game.pool[..]);
                 transition {
                     game.first_strike_frame.index == 0 -> 599,
-                    _ -> load_motion(game, |actor_rigs|::TRAINING_DUMMY)
+                    _ -> load_motion(game, |actor_rigs|::SQUALLY)
                 }
             }
         }
@@ -2066,7 +2076,7 @@ machine launch(
             !|drawing|::initialize(@mutable game.resources.canvas) -> 3,
             !|menu_resources|::load(@mutable game.resources.canvas, @mutable game.title.menu, @mutable game.title.scene, @mutable game.sprites, @mutable game.pool[..], @mutable game.menu_background, false) ->
                 7,
-            !|map_loader|::load_motion(@mutable game.resources, @mutable game.rigs[|actor_rigs|::SQUALLY], @mutable game.sprites, @mutable game.pool[..], |actor_rigs|::SQUALLY) || !bind_title(game) ->
+            !|menu_resources|::load_stab(@mutable game.menu_background, @mutable game.resources, @mutable game.sprites, @mutable game.pool[..]) || !bind_title(game) ->
                 12,
             _ -> {
                 game.window = create_window();
@@ -2359,7 +2369,16 @@ machine launch(
         blocks?
         terminates?
     {
+        let title_visible: bool = !game.playing && !game.selecting && !game.developer_open && !game.options.settings.open && !game.tutorials.menu.open;
+        match {
+            title_visible && !game.title_visible -> |menu_resources|::enter_title(@mutable game.menu_background, @mutable game.title.scene),
+            game.title_visible && !title_visible -> |music_overlay|::leave(@mutable game.music_overlay),
+            _ -> {}
+        };
+        game.title_visible = title_visible;
         transition {
+            title_visible && !|music_overlay|::prepare(@mutable game.music_overlay, @mutable game.resources.canvas, @mutable game.sprites, @mutable game.pool[..]) ->
+                close(game, 7),
             !game.playing && game.selecting && !prepare_previews(game, 0) -> close(game, 8),
             game.lexicon.menu.open && !|book|::prepare(@mutable game.lexicon, @mutable game.resources, @mutable game.sprites, @mutable game.pool[..]) ->
                 close(game, 12),
@@ -3325,6 +3344,9 @@ machine launch(
         let packed: u64 = game.message.words[3];
         let old: u64 = hovered(game);
         let requested: |menus|::Action = pointer_event(game, packed, kind);
+        let dragging: bool = (|gui|::windows_message_word_parameter(@game.message) & 1) != 0;
+        let cue: |menus|::Feedback = |menus|::feedback(requested, old, hovered(game), kind == 512, dragging);
+        |effects|::menu_feedback(@mutable game.resources.canvas, @mutable game.sounds, cue);
         transition {
             requested in |menus|::Action::Tutorials -> blocks? show_tutorials(game),
             requested in |menus|::Action::Options -> blocks? open_options(game),
@@ -5083,7 +5105,10 @@ machine launch(
         |menus|::reset(@mutable game.selector.menu, @mutable game.selector.scene);
         game.requested = |menus|::Action::None;
         game.save_failed = false;
-        |effects|::stop(@mutable game.sounds);
+        match game.playing {
+            true -> |effects|::stop(@mutable game.sounds),
+            false -> {}
+        };
         match game.developer_run && game.map_ready[|zones|::DEVELOPER] {
             true -> {
                 release_map(game);
@@ -7329,6 +7354,7 @@ machine render_screen(
         },
         _ -> {
             |renderer|::render(@mutable game.pixels[..], size, @game.title.scene, @game.sprites, @game.pool[..], lens);
+            |music_overlay|::draw(@game.music_overlay, @mutable game.pixels[..], @game.sprites, @game.pool[..]);
         }
     }
 }
@@ -9771,10 +9797,10 @@ machine bind_title(
     root.position.x = 114.0;
     root.position.y = 80.0;
     let title: |nodes|::NodeHandle = |nodes|::insert(@mutable game.title.scene, root);
-    let title_ok: bool = |animation|::bind_parts(@game.rigs[|actor_rigs|::SQUALLY], @mutable game.title.scene, @mutable game.idle, title, true);
+    let title_ok: bool = |animation|::bind_parts(@game.menu_background.squally, @mutable game.title.scene, @mutable game.idle, title, true);
     let tree: |nodes|::NodeHandle = game.title.menu.tree;
     |nodes|::move_span(@mutable game.title.scene, game.idle.span, tree, true);
-    |animation|::play(@game.rigs[|actor_rigs|::SQUALLY], @mutable game.title.scene, @mutable game.idle, 0, 0.0, true);
+    |animation|::play(@game.menu_background.squally, @mutable game.title.scene, @mutable game.idle, 0, 0.0, true);
     transition {
         _ -> (title_ok && title.index != 0)
     }
@@ -11585,7 +11611,14 @@ machine animate(
             }
         },
         false -> {
-            |animation|::play(@game.rigs[|actor_rigs|::SQUALLY], @mutable game.title.scene, @mutable game.idle, 0, |floats|::F32::from_u64(budget) * 0.5, true);
+            match game.title_visible {
+                true -> {
+                    let milliseconds: f32 = |floats|::F32::from_u64(elapsed);
+                    |menu_resources|::tick_title(@mutable game.menu_background, @mutable game.title.scene, @mutable game.idle, milliseconds);
+                    |music_overlay|::tick(@mutable game.music_overlay, game.sounds.mixer.music.playing, milliseconds);
+                },
+                false -> {}
+            };
         }
     }
 
