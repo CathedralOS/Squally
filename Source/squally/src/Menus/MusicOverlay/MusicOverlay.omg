@@ -1,0 +1,182 @@
+use src/Resources/drawing.omg;
+use src/Menus/Dialogue/PlatformerDialogueBox.omg as typography;
+use src/Resources/HelperNotificationResources.omg as strings;
+use {squally_engine}/src/rendering/sprites.omg;
+use {squally_engine}/src/rendering/renderer.omg;
+use {omega}/language/core/authority/filesystem_authority.omg as fs;
+use {omega}/language/core/authority/presentation_authority.omg as presentation;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/numeric/numeric_policy.omg as numeric;
+
+// Music::play defers EventMusicPlayed by the track start delay. The two MoveTo
+// actions use a 128-design-unit displacement in the 1920 x 1080 title scene.
+const START_DELAY_MS: f32 = 500.0;
+const MOVE_MS: f32 = 500.0;
+const HOLD_MS: f32 = 2000.0;
+const SCROLL_PIXELS: i32 = 64;
+const H2: f32 = 14.0;
+
+public data State {
+    elapsed_ms: f32;
+    title_announced: bool;
+    visible: bool;
+    offset_y: i32;
+    language: u8;
+    credit: |sprites|::SpriteHandle;
+}
+
+public machine leave(
+    state: @mutable State
+) {
+    state.elapsed_ms = 0.0;
+    state.visible = false;
+    state.offset_y = SCROLL_PIXELS;
+}
+
+public machine tick(
+    state: @mutable State,
+    playing: bool,
+    elapsed_ms: f32
+) {
+    transition {
+        !playing -> leave(state),
+        // CachedLastPlayedMusic suppresses another notification for the same track.
+        state.title_announced && !state.visible -> {},
+        elapsed_ms <= 0.0 -> {},
+        _ -> {
+            state.elapsed_ms = state.elapsed_ms + elapsed_ms;
+            let elapsed: f32 = state.elapsed_ms - START_DELAY_MS;
+            transition {
+                elapsed < 0.0 -> {
+                    state.offset_y = SCROLL_PIXELS;
+                },
+                _ -> {
+                    state.title_announced = true;
+                    state.visible = elapsed < MOVE_MS + HOLD_MS + MOVE_MS;
+                    let scroll: f32 = match {
+                        elapsed < MOVE_MS -> 1.0 - elapsed / MOVE_MS,
+                        elapsed < MOVE_MS + HOLD_MS -> 0.0,
+                        state.visible -> (elapsed - MOVE_MS - HOLD_MS) / MOVE_MS,
+                        _ -> 1.0
+                    };
+                    let pixels: u16 in |numeric|::Saturating = |floats|::U16::from_f32(scroll * 64.0 + 0.5);
+                    let offset: u16 = pixels as - |numeric|::Saturating;
+                    state.offset_y = offset as i32;
+                }
+            }
+        }
+    }
+}
+
+machine label(
+    canvas: @mutable |drawing|::Canvas,
+    template: @[u8],
+    name: @[u8],
+    size: f32,
+    top: f32
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    mutable value: [u8; 256];
+    mutable caption: [u8; 512];
+    let length: u64 = |strings|::formatted(canvas, name, "", @mutable value[..]);
+    transition length > 0 && length <= value.length {
+        true -> {
+            let count: u64 = |strings|::formatted(canvas, template, @value[0..length], @mutable caption[..]);
+            transition count > 0 && count <= caption.length {
+                true -> {
+                    let text: @[u8] = @caption[0..count];
+                    let black: u32 = 0xFF000000;
+                    transition {
+                        _ ->
+                            |typography|::label(canvas, text, size, -1.0, top, 348.0, 32.0, |typography|::RIGHT, true, black) && |typography|::label(
+                                canvas,
+                                text,
+                                size,
+                                1.0,
+                                top,
+                                348.0,
+                                32.0,
+                                |typography|::RIGHT,
+                                true,
+                                black
+                            ) && |typography|::label(canvas, text, size, 0.0, top - 1.0, 348.0, 32.0, |typography|::RIGHT, true, black) && |typography|::label(
+                                canvas,
+                                text,
+                                size,
+                                0.0,
+                                top + 1.0,
+                                348.0,
+                                32.0,
+                                |typography|::RIGHT,
+                                true,
+                                black
+                            ) && |typography|::label(canvas, text, size, 0.0, top, 348.0, 32.0, |typography|::RIGHT, true, 0xFFFFFFFF)
+                    }
+                },
+                false -> false
+            }
+        },
+        false -> false
+    }
+}
+
+public machine prepare(
+    state: @mutable State,
+    canvas: @mutable |drawing|::Canvas,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32]
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    transition {
+        !state.visible || (state.credit.index > 0 && state.language == canvas.language) -> true,
+        _ -> {
+            // MusicOverlay::initializePositions anchors the labels to (924,492) and (924,508).
+            let painted: bool = |drawing|::begin(canvas, 384, 56, 0) && |drawing|::picture(canvas, "../UI/Menus/MusicOverlay/Note.png", 354, 14, 20, 29)
+                && label(canvas, "../Menus/Music/Track.json", "../Menus/Music/Lemmonias/WWGTT.json", H2, 4.0) && label(
+                canvas,
+                "../Menus/Music/Artist.json",
+                "../Menus/Music/Lemmonias/Lemmonias.json",
+                |typography|::H3,
+                20.0
+            );
+            let closed: bool = |drawing|::finish(canvas);
+            transition painted && closed {
+                true -> {
+                    state.credit = |sprites|::upload_bgra(arena, pool, 384, 56, @canvas.pixels[0..384 * 56 * 4]);
+                    state.language = canvas.language;
+                    transition {
+                        _ -> state.credit.index > 0
+                    }
+                },
+                false -> false
+            }
+        }
+    }
+}
+
+public machine draw(
+    state: @State,
+    pixels: @mutable [u32],
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32]
+)
+    terminates?
+{
+    transition state.visible && state.credit.index > 0 && state.offset_y >= 0 && state.offset_y <= SCROLL_PIXELS {
+        true -> {
+            mutable credit: |renderer|::Draw;
+            credit.x = 576;
+            credit.y = 472 + state.offset_y;
+            credit.opacity = 255;
+            credit.sprite = state.credit;
+            transition {
+                _ -> |renderer|::blit(pixels, |renderer|::Size { width: 960, height: 540 }, arena, pool, credit)
+            }
+        },
+        false -> {}
+    }
+}

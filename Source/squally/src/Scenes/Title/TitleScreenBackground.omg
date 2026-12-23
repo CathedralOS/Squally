@@ -1,0 +1,340 @@
+use src/menus.omg;
+use src/Resources/drawing.omg;
+use src/Scenes/Title/TitleParticles.omg as particles;
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {squally_engine}/src/rendering/sprites.omg;
+use {squally_engine}/src/animation.omg;
+use {omega}/language/core/authority/filesystem_authority.omg as fs;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/numeric/numeric_policy.omg as numeric;
+use {omega}/language/core/math/math.omg;
+
+public data State {
+    trees: |nodes|::NodeHandle;
+    far_vines: |nodes|::NodeHandle;
+    middle_trees: |nodes|::NodeHandle;
+    fog: [|nodes|::NodeHandle; 2];
+    vines: |nodes|::NodeHandle;
+    near_fog: [|nodes|::NodeHandle; 2];
+    soil: |nodes|::NodeHandle;
+    leaves: |nodes|::NodeHandle;
+    eyes_a: |nodes|::NodeHandle;
+    eyes_b: |nodes|::NodeHandle;
+    slime: |nodes|::NodeHandle;
+    blink_a: [|sprites|::SpriteHandle; 5];
+    blink_b: [|sprites|::SpriteHandle; 4];
+    reaction: [|sprites|::SpriteHandle; 38];
+    fireflies: |particles|::Effect;
+    wind: |particles|::Effect;
+    galaxy: |particles|::Effect;
+    ether: |nodes|::NodeHandle;
+    controls: |nodes|::HandleSpan;
+    entered: bool;
+    delay: f32;
+    duration: f32;
+    seconds: f32;
+}
+
+machine sequence(
+    canvas: @mutable |drawing|::Canvas,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32],
+    frames: @mutable [|sprites|::SpriteHandle],
+    prefix: @[u8],
+    index: u64
+) -> bool
+    reaches |drawing|::Native + |fs|::FilesystemContentRead
+    terminates?
+{
+    let start: u64 = prefix.length;
+    transition {
+        index == frames.length -> true,
+        start <= 120 && index < frames.length && index < 100 -> {
+            mutable path: [u8; 128];
+            let suffix: [u8; 2] = [(48 + index / 10) as u8, (48 + index % 10) as u8];
+            let ready: bool = |drawing|::insert(@mutable path[..], prefix, 0, 0) && |drawing|::insert(@mutable path[..], @suffix[..], start, 0)
+                && |drawing|::insert(@mutable path[..], ".png", start + 2, 0) && |drawing|::decode_artwork(canvas, @path[0..start + 6]);
+            let width: u64 = canvas.decoder.image.width;
+            let height: u64 = canvas.decoder.image.height;
+            transition {
+                ready && width > 0 && width <= 4096 && height > 0 && height <= 4096 && width * height * 4 <= canvas.decoded.length -> {
+                    frames[index] = |sprites|::upload_half_bgra(arena, pool, width as u16, height as u16, @canvas.decoded[0..width * height * 4]);
+                    transition {
+                        frames[index].index == 0 -> false,
+                        _ -> sequence(canvas, arena, pool, frames, prefix, index + 1)
+                    }
+                },
+                _ -> false
+            }
+        },
+        _ -> false
+    }
+}
+
+public machine actors(
+    state: @mutable State,
+    canvas: @mutable |drawing|::Canvas,
+    scene: @mutable |nodes|::NodeArena,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32]
+) -> bool
+    reaches |drawing|::Native + |fs|::FilesystemContentRead
+    terminates?
+{
+    transition {
+        sequence(canvas, arena, pool, @mutable state.blink_a[..], "../UI/Menus/Backgrounds/EyesA_00", 0) && sequence(canvas, arena, pool, @mutable state.blink_b[..], "../UI/Menus/Backgrounds/EyesB_00", 0) && sequence(canvas, arena, pool, @mutable state.reaction[..], "../UI/Menus/TitleScreen/Slime/Slime_00", 0) -> {
+            state.eyes_a = |menus|::place(scene, state.blink_a[0], 1008, 360, true);
+            state.eyes_b = |menus|::place(scene, state.blink_b[0], 1008, 360, true);
+            state.slime = |menus|::place(scene, state.reaction[0], 1072, 220, true);
+            transition {
+                _ -> state.eyes_a.index > 0 && state.eyes_b.index > 0 && state.slime.index > 0
+            }
+        },
+        _ -> false
+    }
+}
+
+machine phase(
+    seconds: f32,
+    period: f32
+) -> f32 {
+    let laps: u32 in |numeric|::Saturating = |floats|::U32::from_f32(seconds / period);
+    seconds - period * |floats|::F32::from_u32(laps as - |numeric|::Saturating)
+}
+
+machine ease(
+    t: f32
+) -> f32 {
+    0.5 - 0.5 * |floats|::F32::from_f64(|math|::cos(|floats|::F64::from_f32(t) * 3.141592653589793))
+}
+
+// FloatingSprite starts centered on its first half-cycle, then alternates between endpoints.
+machine floating(
+    seconds: f32,
+    period: f32
+) -> f32 {
+    let at: f32 = phase(seconds, period * 2.0);
+    match {
+        seconds < period -> ease(seconds / period),
+        at < period -> -1.0 + 2.0 * ease(at / period),
+        _ -> 1.0 - 2.0 * ease((at - period) / period)
+    }
+}
+
+machine place(
+    scene: @mutable |nodes|::NodeArena,
+    node: |nodes|::NodeHandle,
+    x: f32,
+    y: f32
+) {
+    let index: u64 = node.index;
+    transition {
+        index > 0 && index < 4096 && |nodes|::valid(scene, node) -> {
+            scene.nodes[index].position.x = x;
+            scene.nodes[index].position.y = y;
+        },
+        _ -> {}
+    }
+}
+
+machine layers(
+    state: @State,
+    scene: @mutable |nodes|::NodeArena
+) {
+    let horizontal: f32 = floating(state.seconds, 7.0);
+    let vertical: f32 = floating(state.seconds, 5.0);
+    place(scene, state.trees, -6.0 * horizontal, 4.0 * vertical);
+    place(scene, state.far_vines, 6.0 * horizontal, 110.0 - 4.0 * vertical);
+    place(scene, state.middle_trees, 4.0 * horizontal, -4.0 * vertical);
+    place(scene, state.vines, -12.0 * horizontal, 172.0);
+    place(scene, state.soil, -16.0 * horizontal, -270.0);
+    place(scene, state.leaves, -16.0 * horizontal, 254.0);
+    let fog: f32 = phase(23.0 * state.seconds, 1024.0);
+    let near: f32 = phase(49.0 * state.seconds, 1024.0);
+    place(scene, state.fog[0], -fog, -60.0);
+    place(scene, state.fog[1], 1024.0 - fog, -60.0);
+    place(scene, state.near_fog[0], -near, -128.0);
+    place(scene, state.near_fog[1], 1024.0 - near, -128.0);
+}
+
+machine frame(
+    scene: @mutable |nodes|::NodeArena,
+    node: |nodes|::NodeHandle,
+    sequence: @[|sprites|::SpriteHandle],
+    time: f32,
+    rate: f32
+) {
+    let raw: u64 in |numeric|::Saturating = |floats|::U64::from_f64(|floats|::F64::from_f32(time / rate));
+    let index: u64 = raw as - |numeric|::Saturating;
+    let slot: u64 = node.index;
+    transition {
+        slot > 0 && slot < 4096 && |nodes|::valid(scene, node) -> {
+            scene.nodes[slot].opacity = match index < sequence.length {
+                true -> 255,
+                false -> 0
+            };
+            transition {
+                index < sequence.length -> {
+                    scene.nodes[slot].sprite = sequence[index];
+                },
+                _ -> {}
+            }
+        },
+        _ -> {}
+    }
+}
+
+machine eyes(
+    scene: @mutable |nodes|::NodeArena,
+    node: |nodes|::NodeHandle,
+    sequence: @[|sprites|::SpriteHandle],
+    seconds: f32,
+    reverse_delay: f32,
+    repeat_delay: f32
+) {
+    let duration: f32 = |floats|::F32::from_u64(sequence.length) * 0.025;
+    let end: f32 = duration * 2.0 + reverse_delay;
+    let at: f32 = phase(seconds, end + repeat_delay);
+    let time: f32 = match {
+        at < duration + reverse_delay -> at,
+        at < end -> end - at - 0.00001,
+        _ -> 0.0
+    };
+    frame(scene, node, sequence, time, 0.025);
+}
+
+machine bounce(
+    time: f32
+) -> f32 {
+    let at: f32 = phase(time, 6.0);
+    match {
+        at < 3.0 -> -32.0 * ease(at / 3.0),
+        _ -> -32.0 + 32.0 * ease((at - 3.0) / 3.0)
+    }
+}
+
+machine offset(
+    time: f32
+) -> f32 {
+    match {
+        time < 18.0 -> bounce(time),
+        time < 24.0 -> -231.0 * ease((time - 18.0) / 6.0),
+        time < 24.4 -> -231.0,
+        time < 25.65 -> -231.0 + 4.0 * ease((time - 24.4) / 1.25),
+        time < 26.9 -> -227.0 - 4.0 * ease((time - 25.65) / 1.25),
+        time < 27.3 -> -231.0,
+        time < 33.3 -> -231.0 + 231.0 * ease((time - 27.3) / 6.0),
+        _ -> bounce(time - 33.3)
+    }
+}
+
+machine hero(
+    state: @State,
+    scene: @mutable |nodes|::NodeArena,
+    rig: @|animation|::Rig,
+    idle: @mutable |animation|::Playback,
+    dt_ms: f32
+)
+    terminates?
+{
+    let time: f32 = phase(state.seconds, 51.3);
+    let reaction: f32 = match {
+        time >= 26.9 -> time - 26.9,
+        time >= 24.0 -> time - 24.0,
+        _ -> 0.0
+    };
+    idle.appearance.offset_y = offset(time);
+    match reaction < 0.0 || reaction >= 1.33 {
+        true -> frame(scene, state.slime, @state.reaction[..], 0.0, 0.035),
+        false -> frame(scene, state.slime, @state.reaction[..], reaction, 0.035)
+    };
+    transition {
+        time >= 24.0 && reaction < 0.4 -> {
+            idle.clip = 1;
+            idle.elapsed = 0.0;
+            |animation|::play_once(rig, scene, idle, 1, reaction * 1000.0, true);
+        },
+        _ -> |animation|::play(rig, scene, idle, 0, dt_ms * 0.5, true)
+    }
+}
+
+machine fade(
+    scene: @mutable |nodes|::NodeArena,
+    index: u64,
+    count: u64,
+    opacity: u8
+)
+    terminates?
+{
+    transition {
+        count > 0 && index > 0 && index < 4096 && index <= scene.count -> {
+            scene.nodes[index].opacity = opacity;
+            transition {
+                _ -> fade(scene, index + 1, count - 1, opacity)
+            }
+        },
+        _ -> {}
+    }
+}
+
+machine foreground(
+    state: @State,
+    scene: @mutable |nodes|::NodeArena,
+    opacity: u8
+)
+    terminates?
+{
+    fade(scene, state.ether.index, 1, opacity);
+    fade(scene, state.controls.first.index, state.controls.length, opacity);
+}
+
+public machine enter(
+    state: @mutable State,
+    scene: @mutable |nodes|::NodeArena
+)
+    terminates?
+{
+    state.delay = match
+    state.entered {
+        true -> 0.15, false -> 0.5
+    }
+    ;
+    state.duration = match
+    state.entered {
+        true -> 0.25, false -> 0.75
+    }
+    ;
+    state.entered = true;
+    state.seconds = 0.0;
+    |particles|::accelerate(@mutable state.fireflies, 2.0);
+    |particles|::accelerate(@mutable state.wind, 5.0);
+    |particles|::accelerate(@mutable state.galaxy, 5.0);
+    layers(state, scene);
+    foreground(state, scene, 0);
+    |particles|::tick(@mutable state.fireflies, scene, 0.0, 255);
+    |particles|::tick(@mutable state.wind, scene, 0.0, 255);
+    |particles|::tick(@mutable state.galaxy, scene, 0.0, 0);
+}
+
+public machine tick(
+    state: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    rig: @|animation|::Rig,
+    idle: @mutable |animation|::Playback,
+    dt_ms: f32
+)
+    terminates?
+{
+    let elapsed: f32 = dt_ms * 0.001;
+    state.seconds = state.seconds + elapsed;
+    let alpha: u8 in |numeric|::Saturating = |floats|::U8::from_f32(255.0 * (state.seconds - state.delay) / state.duration);
+    let opacity: u8 = alpha as - |numeric|::Saturating;
+    layers(state, scene);
+    eyes(scene, state.eyes_a, @state.blink_a[..], state.seconds, 1.54, 2.5);
+    eyes(scene, state.eyes_b, @state.blink_b[..], state.seconds, 1.25, 3.25);
+    hero(state, scene, rig, idle, dt_ms);
+    foreground(state, scene, opacity);
+    |particles|::tick(@mutable state.fireflies, scene, elapsed, 255);
+    |particles|::tick(@mutable state.wind, scene, elapsed, 255);
+    |particles|::tick(@mutable state.galaxy, scene, elapsed, opacity);
+}
