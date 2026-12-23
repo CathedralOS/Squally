@@ -307,6 +307,7 @@ use src/Scenes/Tutorials/Save/TutorialSaveKeys.omg as tutorial_keys;
 use src/Scenes/Platformer/Components/Squalr/ValueBarBehavior.omg as tutorial_bars;
 use src/Scenes/Platformer/Components/Squalr/TutorialMap.omg as tutorial_map;
 use src/Menus/Options/OptionsScene.omg as options_scene;
+use src/Engine/SmartScene.omg as smart_scene;
 use src/Engine/Hackables/Menus/CodeEditor/Lexicon/LexiconScene.omg as book;
 use src/Menus/Options/OptionsMenu.omg as options;
 use src/Menus/Options/MemesTab.omg as memes;
@@ -524,6 +525,7 @@ data Game {
     info: [i32; 11];
     message: |gui|::WindowsMessage;
     window: u64;
+    scene_fade: |smart_scene|::State;
 
     // Keep the 1.5 GiB sprite pool last so field offsets fit x86-64 displacements.
     pool: [u32; 402653184];
@@ -1912,6 +1914,7 @@ machine launch(
         transition game.tutorials.store.open {
             true -> {
                 let previous: u8 = game.tutorials.store.hover;
+                let returning: bool = game.tutorials.store.remaining_ms != 0;
                 let action: u8 = match {
                     escape -> |tutorial_store|::BACK,
                     kind >= 512 && kind <= 514 -> |tutorial_store|::pointer(@mutable game.tutorials.store, x, y, kind == 513, kind == 514),
@@ -1929,8 +1932,15 @@ machine launch(
                         blocks? save_tutorial(game, |tutorial_keys|::GOLD);
                         match action == |tutorial_store|::COMPLETE {
                             true -> {
-                                game.tutorials.menu.completed[6] = true;
+                                game.tutorials.menu.completed[|tutorial_menu|::SHOP as u64] = true;
                                 blocks? save_tutorial(game, |tutorial_menu|::SHOP);
+                                // The action starts after saving. The previous frame may predate the purchase.
+                                match !returning {
+                                    true -> {
+                                        game.last_ms = Clock::milliseconds();
+                                    },
+                                    false -> {}
+                                };
                             },
                             false -> {}
                         };
@@ -2304,6 +2314,8 @@ machine launch(
         transition path.length > 0 && load_developer_map(game, path) {
             true -> {
                 game.zone = zone;
+                // Developer maps reuse the same zone slot when a portal loads another TMX.
+                game.scene_fade.scene = |smart_scene|::Kind::None;
                 |options_scene|::reset_pause(@mutable game.options);
                 let length: u64 = door.transition_length;
                 let spawn: |spawns|::Spawn = match length > 0 && length <= door.transition_name.length {
@@ -2422,7 +2434,7 @@ machine launch(
             game.options.settings.open && !|options_scene|::prepare(@mutable game.options, @mutable game.resources, @mutable game.sprites, @mutable game.pool[..]) ->
                 close(game, 12),
             game.playing && !prepare_menus(game) -> close(game, 12),
-            entering -> {
+            entering || (game.tutorials.store.open && !(game.scene_fade.scene in |smart_scene|::Kind::Store)) -> {
                 game.last_ms = Clock::milliseconds();
                 transition {
                     _ -> blocks? draw_frame(game)
@@ -2556,6 +2568,7 @@ machine launch(
             true -> |options_scene|::draw(@game.options, @mutable game.pixels[..], @game.sprites, @game.pool[..]),
             false -> {}
         };
+        finish_scene_frame(game, Clock::milliseconds());
         transition {
             _ -> blocks? present(game)
         }
@@ -5791,6 +5804,7 @@ machine launch(
             !game.playing && game.developer_open -> {
                 Clock::sleep(16);
                 transition {
+                    game.scene_fade.opacity > 0 -> blocks? draw_frame(game),
                     _ -> blocks? present(game)
                 }
             },
@@ -5808,7 +5822,7 @@ machine launch(
                 };
                 animate(game, elapsed);
                 match {
-                    game.tutorials.menu.open -> |tutorial_scene|::tick(@mutable game.tutorials, |floats|::F32::from_u64(elapsed)),
+                    game.tutorials.menu.open -> |tutorial_scene|::tick(@mutable game.tutorials, elapsed),
                     game.playing && game.lesson.active && !game.pause_menu.open && !game.inventory_menu.open && !game.swap.open && !game.crafting.open && !game.lexicon.menu.open -> {
                         |tutorial_map|::tick(@mutable game.lesson, @mutable game.zones[|zones|::DEVELOPER], |floats|::F32::from_u64(elapsed) * 0.001);
                         let lesson: u8 = game.lesson.lesson;
@@ -6323,6 +6337,29 @@ machine draw_previews(
         },
         false -> {}
     }
+}
+
+machine finish_scene_frame(
+    game: @mutable Game,
+    now_ms: u64
+)
+    terminates?
+{
+    let zone: u64 = zone_index(game.zone);
+    let scene: |smart_scene|::Kind = match {
+        game.playing && |combat|::visible(@game.zones[zone].formation) -> |smart_scene|::Kind::Combat,
+        game.playing -> |smart_scene|::Kind::Platformer,
+        game.tutorials.store.open -> |smart_scene|::Kind::Store,
+        game.tutorials.menu.open -> |smart_scene|::Kind::Tutorials,
+        game.options.settings.open -> |smart_scene|::Kind::Options,
+        game.developer_open -> |smart_scene|::Kind::Developer,
+        game.selecting -> |smart_scene|::Kind::SaveSelect,
+        _ -> |smart_scene|::Kind::Title
+    };
+    let paused: bool = game.playing && (game.pause_menu.open || game.hacker.combat_open || game.zones[zone].corridor.open || game.inventory_menu.open
+        || game.party.open || game.cards_menu.open || game.lexicon.menu.open);
+    |smart_scene|::update(@mutable game.scene_fade, scene, game.zone, now_ms, paused);
+    |smart_scene|::draw(@game.scene_fade, @mutable game.pixels[..]);
 }
 
 machine render_screen(
