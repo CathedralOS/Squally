@@ -49,6 +49,8 @@ public data State {
     half_height: f32;
     origin: |nodes|::Vec3;
     target: |nodes|::Vec3;
+    contact: |nodes|::Vec3;
+    angle: f32;
     flight_time: f32;
     random: u64;
     next: u64;
@@ -109,6 +111,104 @@ machine bind_actor(
     }
 }
 
+// Both launcher SCMLs have one Idle key. PivotLauncher rotates the named
+// bone once toward the stationary target's feet. Keep the stand fixed.
+machine aim_launcher(
+    rig: @mutable |animation|::Rig,
+    motion: @|motion|::Scratch,
+    angle: f32
+) -> bool
+    terminates?
+{
+    let end: u64 = |xml|::find(@motion.source[..], 0, motion.source.length, "</mainline>");
+    let radians: f64 = |floats|::F64::from_f32(angle) * 0.017453292519943295;
+    let cosine: f32 = |floats|::F32::from_f64(|math|::cos(radians));
+    let sine: f32 = |floats|::F32::from_f64(|math|::sin(radians));
+    transition {
+        _ -> end < motion.source.length && rotate(rig, motion, angle, cosine, sine, 0, end, motion.bones.length, false)
+    }
+
+    machine rotate(
+        rig: @mutable |animation|::Rig,
+        motion: @|motion|::Scratch,
+        angle: f32,
+        cosine: f32,
+        sine: f32,
+        start: u64,
+        end: u64,
+        pivot: u64,
+        aimed: bool
+    ) -> bool
+        terminates?
+    {
+        let node: |xml|::Span = |xml|::tag(@motion.source[..], start, end, "_ref ");
+        let track: u64 = |xml|::integer(@motion.source[..], node, " timeline=\"", motion.tracks.length);
+        let id: u64 = |xml|::integer(@motion.source[..], node, " id=\"", motion.bones.length);
+        let parent: u64 = |xml|::integer(@motion.source[..], node, " parent=\"", motion.bones.length);
+        let order: u64 = |xml|::integer(@motion.source[..], node, " z_index=\"", |animation|::PART_CAPACITY);
+        transition {
+            node.start == end -> aimed,
+            track < motion.track_count && track < motion.tracks.length && |xml|::equals(@motion.source[..], |xml|::attr(@motion.source[..], motion.tracks[track].node, " name=\""), "pivot_bone") ->
+                rotate(rig, motion, angle, cosine, sine, node.end, end, id, aimed),
+            parent == pivot && pivot < motion.bones.length && order < |animation|::PART_CAPACITY -> {
+                let part: u64 = rig.keys[0].order[order] as u64;
+                transition part < |animation|::PART_CAPACITY {
+                    true -> {
+                        let x: f32 = |floats|::F32::from_f64(motion.bones[pivot].x);
+                        let y: f32 = |floats|::F32::from_f64(motion.bones[pivot].y);
+                        let pose: |animation|::Pose = rig.keys[0].parts[part];
+                        let dx: f32 = pose.x - x;
+                        let dy: f32 = pose.y - y;
+                        rig.keys[0].parts[part].x = x + dx * cosine - dy * sine;
+                        rig.keys[0].parts[part].y = y + dx * sine + dy * cosine;
+                        rig.keys[0].parts[part].angle = pose.angle + angle;
+                        transition {
+                            _ -> rotate(rig, motion, angle, cosine, sine, node.end, end, pivot, true)
+                        }
+                    },
+                    false -> false
+                }
+            },
+            _ -> rotate(rig, motion, angle, cosine, sine, node.end, end, pivot, aimed)
+        }
+    }
+}
+
+// The trajectory passes through the target center. Enter the overlapping
+// interval of the two colliders on each axis, even across a long frame.
+machine entry(
+    distance: f32,
+    extent: f32
+) -> f32 {
+    let span: f32 = |math|::abs_f32(distance);
+    match span > extent {
+        true -> 1.0 - extent / span,
+        false -> 0.0
+    }
+}
+
+machine first_contact(
+    delta: |nodes|::Vec3,
+    width: f32,
+    height: f32,
+    fire: bool
+) -> f32 {
+    // EntityCollisionBehaviorBase uses 90% of the scaled entity. Projectiles
+    // are 64x16 darts or 48x48 fireballs. Both colliders extend 12 in Z.
+    let half_width: f32 = match fire {
+        true -> 24.0,
+        false -> 32.0
+    };
+    let half_height: f32 = match fire {
+        true -> 24.0,
+        false -> 8.0
+    };
+    let horizontal: f32 = entry(delta.x, width * 0.45 + half_width);
+    let vertical: f32 = entry(delta.y, height * 0.45 + half_height);
+    let depth: f32 = entry(delta.z, 24.0);
+    |math|::max_f32(depth, |math|::max_f32(horizontal, vertical))
+}
+
 machine bind_pool(
     state: @mutable State,
     scene: @mutable |nodes|::NodeArena,
@@ -121,10 +221,7 @@ machine bind_pool(
             mutable node: |nodes|::Node;
             node.position = state.origin;
             node.sprite = state.flight[0];
-            node.rotation_deg = |terrain|::heading(
-                |floats|::F64::from_f32(state.target.x - state.origin.x),
-                |floats|::F64::from_f32(state.target.y - state.origin.y)
-            );
+            node.rotation_deg = state.angle;
             state.shots[index].handle = |nodes|::insert(scene, node);
             state.shots[index].moving = false;
             state.shots[index].exploding = false;
@@ -166,11 +263,18 @@ machine bind_launcher(
     };
     base.y = base.y - |floats|::F32::from_f64(launcher.height * 0.25);
     let feet: |nodes|::Vec3 = position(@resources.scene, enemy);
-    let size: f32 = match
-    state.lesson {
-        0 -> 288.0, 2 -> 320.0, 3 -> 480.0, _ -> 420.0
-    }
-    ;
+    let size: f32 = match {
+        state.lesson == |bars|::KNOWN_INT -> 288.0,
+        state.lesson == |bars|::UNKNOWN_INT -> 320.0,
+        state.lesson == |bars|::UNKNOWN_FLOAT -> 480.0,
+        _ -> 420.0
+    };
+    let width: f32 = match {
+        state.lesson == |bars|::KNOWN_FLOAT -> 360.0,
+        state.lesson == |bars|::UNKNOWN_FLOAT -> 480.0,
+        state.lesson == |bars|::KNOWN_DOUBLE -> 420.0,
+        _ -> 196.0
+    };
     let scale: f32 = |portraits|::scale(state.lesson);
     let height: f32 = size * scale * 0.5;
     state.target = feet;
@@ -182,7 +286,15 @@ machine bind_launcher(
         true -> |floats|::F32::from_f64(speed),
         false -> 320.0
     };
-    state.flight_time = 2.0 * |math|::sqrt_f32(dx * dx + dy * dy + dz * dz) / launch_speed;
+    state.angle = |terrain|::heading(|floats|::F64::from_f32(feet.x - base.x), |floats|::F64::from_f32(feet.y - base.y));
+    let delta: |nodes|::Vec3 = |nodes|::Vec3 { x: dx * 2.0, y: dy * 2.0, z: dz * 2.0 };
+    let fraction: f32 = first_contact(delta, width * scale, size * scale, fire);
+    state.flight_time = fraction * 2.0 * |math|::sqrt_f32(dx * dx + dy * dy + dz * dz) / launch_speed;
+    state.contact = |nodes|::Vec3 {
+        x: state.origin.x + dx * fraction,
+        y: state.origin.y + dy * fraction,
+        z: state.origin.z + dz * fraction
+    };
     mutable pivot: |nodes|::Vec3 = state.interaction;
     pivot.y = pivot.y - state.half_height;
     transition {
@@ -191,6 +303,7 @@ machine bind_launcher(
             false,
         !|view|::bind(@mutable state.display, scene, resources, arena, pool, state.target, height, |bars|::known(state.lesson)) -> false,
         !bind_actor(@mutable state.launcher, scene, resources, arena, pool, base, path, |motion|::AnimationProfile::Single, 1.0) -> false,
+        !aim_launcher(@mutable state.launcher.rig, @resources.motion, state.angle) -> false,
         !bind_actor(@mutable state.lever, scene, resources, arena, pool, pivot, "Objects/Switches/Lever/", |motion|::AnimationProfile::Lever, 1.0) -> false,
         fire ->
             |projectiles|::bolt_frames(resources, arena, pool, @mutable state.flight[..], "FX/FireBall/FireBall_0000.png", 0) && |projectiles|::bolt_frames(
@@ -433,7 +546,7 @@ machine advance(
                             state.shots[slot].exploding = false;
                         },
                         elapsed >= state.flight_time -> {
-                            scene.nodes[index].position = state.target;
+                            scene.nodes[index].position = state.contact;
                             scene.nodes[index].opacity = match fire {
                                 true -> 255,
                                 false -> 0
@@ -454,9 +567,9 @@ machine advance(
                                 false -> 0
                             };
                             scene.nodes[index].sprite = state.flight[image % 8];
-                            scene.nodes[index].position.x = state.origin.x + t * (state.target.x - state.origin.x);
-                            scene.nodes[index].position.y = state.origin.y + t * (state.target.y - state.origin.y);
-                            scene.nodes[index].position.z = state.origin.z + t * (state.target.z - state.origin.z);
+                            scene.nodes[index].position.x = state.origin.x + t * (state.contact.x - state.origin.x);
+                            scene.nodes[index].position.y = state.origin.y + t * (state.contact.y - state.origin.y);
+                            scene.nodes[index].position.z = state.origin.z + t * (state.contact.z - state.origin.z);
                         }
                     };
                 },
