@@ -310,6 +310,7 @@ use src/Menus/Options/OptionsScene.omg as options_scene;
 use src/Engine/Hackables/Menus/CodeEditor/Lexicon/LexiconScene.omg as book;
 use src/Menus/Options/OptionsMenu.omg as options;
 use src/Menus/Options/MemesTab.omg as memes;
+use src/Menus/Options/VideoTab.omg as video_tab;
 use {squally_engine}/src/nodes/node_arena.omg as nodes;
 use {squally_engine}/src/rendering/sprites.omg;
 use {squally_engine}/src/rendering/renderer.omg;
@@ -366,6 +367,17 @@ data Screen {
 
 // Only the first three slots have save files. Profile 99 is rebuilt for each debug launch.
 const DEVELOPER_SLOT: u64 = 3;
+
+data InputResult [copy] {
+    case Handled;
+    case Redraw;
+    case Options;
+    case Title;
+    case AcceptDelete;
+    case Back;
+    case Developer;
+    case MenuPointer;
+}
 
 data Game {
     developer: |developer|::Scene;
@@ -1880,6 +1892,18 @@ machine launch(
         }
     }
 
+    machine rollover(
+        game: @mutable Game,
+        kind: u64,
+        key: u64,
+        entered: bool
+    )
+        terminates?
+    {
+        let cue: |menus|::Feedback = |menus|::rollover(entered, kind == 512, (key & 1) != 0);
+        |effects|::menu_feedback(@mutable game.resources.canvas, @mutable game.sounds, cue);
+    }
+
     machine tutorial_input(
         game: @mutable Game,
         kind: u64,
@@ -1893,11 +1917,14 @@ machine launch(
         let escape: bool = kind == 256 && key == 27;
         transition game.tutorials.store.open {
             true -> {
+                let previous: u8 = game.tutorials.store.hover;
                 let action: u8 = match {
                     escape -> |tutorial_store|::BACK,
                     kind >= 512 && kind <= 514 -> |tutorial_store|::pointer(@mutable game.tutorials.store, x, y, kind == 513, kind == 514),
                     _ -> |tutorial_store|::NONE
                 };
+                let entered: bool = game.tutorials.store.hover != |tutorial_store|::NONE && previous != game.tutorials.store.hover;
+                rollover(game, kind, key, entered);
                 |effects|::transaction(@mutable game.sounds, action);
                 match {
                     action == |tutorial_store|::BACK -> {
@@ -1921,11 +1948,14 @@ machine launch(
                 }
             },
             false -> {
+                let previous: u8 = game.tutorials.menu.hover;
                 let action: u8 = match {
                     escape -> |tutorial_menu|::RETURN,
                     kind >= 512 && kind <= 514 -> |tutorial_menu|::pointer(@mutable game.tutorials.menu, x, y, kind == 513, kind == 514),
                     _ -> |tutorial_menu|::NONE
                 };
+                let entered: bool = game.tutorials.menu.hover != |tutorial_menu|::NONE && previous != game.tutorials.menu.hover;
+                rollover(game, kind, key, entered);
                 transition {
                     action == |tutorial_menu|::RETURN -> blocks? navigate(game, false),
                     action == |tutorial_menu|::ENTRY + |tutorial_menu|::SHOP -> {
@@ -2001,6 +2031,10 @@ machine launch(
     {
         let x: u64 = game.message.words[3] & 65535;
         let y: u64 = (game.message.words[3] / 65536) & 65535;
+        let old_control: u8 = game.options.settings.hover;
+        let old_language: u8 = game.options.settings.language_hover;
+        let old_video: u8 = game.options.settings.video.hover;
+        let old_link: u8 = game.options.pane.hover;
         let fullscreen: bool = game.options.settings.video.fullscreen;
         let resolution: u8 = game.options.settings.video.resolution;
         match game.options.settings.tab == |options|::MEMES {
@@ -2027,6 +2061,10 @@ machine launch(
             kind >= 512 && kind <= 514 -> |options|::pointer(@mutable game.options.settings, x, y, kind == 513, kind == 514),
             _ -> false
         };
+        let entered: bool = (old_control != game.options.settings.hover && game.options.settings.hover != |options|::NONE) || (old_language != game.options.settings.language_hover
+            && game.options.settings.language_hover != 0) || (old_video != game.options.settings.video.hover && game.options.settings.video.hover != |video_tab|::NONE)
+            || (old_link != game.options.pane.hover && game.options.pane.hover != 0);
+        rollover(game, kind, key, entered);
         match fullscreen != game.options.settings.video.fullscreen || resolution != game.options.settings.video.resolution {
             true -> {
                 let resized: bool = |display|::apply(game.window, game.options.settings.video.fullscreen, game.options.settings.video.resolution);
@@ -2616,7 +2654,33 @@ machine launch(
             },
             event && game.tutorials.menu.open && (kind == 256 || kind == 257 || (kind >= 512 && kind <= 522)) -> blocks? tutorial_input(game, kind, key),
             event && game.options.settings.open && (kind == 256 || kind == 257 || (kind >= 512 && kind <= 522)) -> blocks? options_input(game, kind, key),
-            event && game.playing && game.zones[zone_index(game.zone)].escape.page > 0 && (kind == 256 || kind == 257) -> {
+            !event -> blocks? wait_frame(game),
+            _ -> {
+                let result: InputResult = blocks? dispatch_overlay(game, kind, key);
+                transition result {
+                    InputResult::Handled -> blocks? pump(game),
+                    InputResult::Redraw -> blocks? redraw(game),
+                    InputResult::Options -> blocks? open_options(game),
+                    InputResult::Title -> blocks? navigate(game, false),
+                    InputResult::AcceptDelete -> blocks? accept_delete(game),
+                    InputResult::Back -> blocks? back(game),
+                    InputResult::Developer -> blocks? developer_input(game, kind, key),
+                    InputResult::MenuPointer -> blocks? pointer(game, kind)
+                }
+            }
+        }
+    }
+
+    machine dispatch_overlay(
+        game: @mutable Game,
+        kind: u64,
+        key: u64
+    ) -> InputResult
+        blocks?
+        terminates?
+    {
+        transition {
+            game.playing && game.zones[zone_index(game.zone)].escape.page > 0 && (kind == 256 || kind == 257) -> {
                 let zone: u64 = zone_index(game.zone);
                 match kind == 256 && key == 32 && (game.message.words[3] & 1073741824) == 0 && |escape_dialogue|::complete(
                         @game.escape_dialogue,
@@ -2635,10 +2699,10 @@ machine launch(
                     false -> {}
                 };
                 transition {
-                    _ -> blocks? pump(game)
+                    _ -> InputResult::Handled
                 }
             },
-            event && game.playing && (game.zone == |sea|::CRYPTS_4_1 || game.zone == |sea|::CRYPTS_4_0) && (kind == 256 || kind == 257 || (kind >= 512 && kind <= 522)) && (game.hacker.combat_open || (kind == 256 && key == 9 && (game.message.words[3] & 1073741824) == 0 && !game.potion.open && !game.pause_menu.open && |hacker_hud|::can_edit_combat(@game.zones[zone_index(game.zone)].formation))) -> {
+            game.playing && (game.zone == |sea|::CRYPTS_4_1 || game.zone == |sea|::CRYPTS_4_0) && (kind == 256 || kind == 257 || (kind >= 512 && kind <= 522)) && (game.hacker.combat_open || (kind == 256 && key == 9 && (game.message.words[3] & 1073741824) == 0 && !game.potion.open && !game.pause_menu.open && |hacker_hud|::can_edit_combat(@game.zones[zone_index(game.zone)].formation))) -> {
                 let active_zone: u64 = zone_index(game.zone);
                 |hacker_hud|::combat_event(
                     @mutable game.hacker,
@@ -2649,18 +2713,18 @@ machine launch(
                     game.message.words[3]
                 );
                 transition {
-                    _ -> blocks? pump(game)
+                    _ -> InputResult::Handled
                 }
             },
-            event && game.playing && hacker_visible(@game.zones[zone_index(game.zone)]) && (kind == 256 || kind == 257 || (kind >= 512 && kind <= 522)) -> {
+            game.playing && hacker_visible(@game.zones[zone_index(game.zone)]) && (kind == 256 || kind == 257 || (kind >= 512 && kind <= 522)) -> {
                 let current: u64 = zone_index(game.zone);
                 let view: |camera|::View = hack_view(@game.zones[current]);
                 |hacker_hud|::event(@mutable game.hacker, @mutable game.zones[current].corridor, view, kind, key, game.message.words[3]);
                 transition {
-                    _ -> blocks? pump(game)
+                    _ -> InputResult::Handled
                 }
             },
-            event && game.playing && game.experience.victory.active && (kind == 256 || kind == 257 || (kind >= 512 && kind <= 522)) -> {
+            game.playing && game.experience.victory.active && (kind == 256 || kind == 257 || (kind >= 512 && kind <= 522)) -> {
                 let packed: u64 = game.message.words[3];
                 let clicked: bool = match {
                     kind == 256 -> |rewards_menu|::key(@game.experience.victory, key, (packed & 1073741824) != 0),
@@ -2687,10 +2751,23 @@ machine launch(
                     false -> {}
                 };
                 transition {
-                    _ -> blocks? pump(game)
+                    _ -> InputResult::Handled
                 }
             },
-            event && game.playing && !game.potion.open && !game.pause_menu.open && uses_choices(@game.zones[zone_index(game.zone)]) && kind >= 512 && kind <= 514 -> {
+            _ -> blocks? dispatch_inventory(game, kind, key)
+        }
+    }
+
+    machine dispatch_inventory(
+        game: @mutable Game,
+        kind: u64,
+        key: u64
+    ) -> InputResult
+        blocks?
+        terminates?
+    {
+        transition {
+            game.playing && !game.potion.open && !game.pause_menu.open && uses_choices(@game.zones[zone_index(game.zone)]) && kind >= 512 && kind <= 514 -> {
                 let current: u64 = zone_index(game.zone);
                 let x: u64 = game.message.words[3] & 65535;
                 let y: u64 = (game.message.words[3] / 65536) & 65535;
@@ -2709,10 +2786,10 @@ machine launch(
                     false -> |forest_combat|::pointer(@mutable game.combat_menu, @mutable game.zones[current], |choices|::NO_HIT, kind == 513, kind == 514)
                 };
                 transition {
-                    _ -> blocks? pump(game)
+                    _ -> InputResult::Handled
                 }
             },
-            event && game.playing && !game.potion.open && !game.pause_menu.open && uses_choices(@game.zones[zone_index(game.zone)]) && (kind == 256 || kind == 257 || kind == 522) -> {
+            game.playing && !game.potion.open && !game.pause_menu.open && uses_choices(@game.zones[zone_index(game.zone)]) && (kind == 256 || kind == 257 || kind == 522) -> {
                 let current: u64 = zone_index(game.zone);
                 let scroll: bool = kind == 522 && (key & 4294901760) != 0 && (game.combat_menu.menu == |choices|::CHOICES || game.combat_menu.menu == |choices|::ITEMS
                     || game.combat_menu.menu == |choices|::DEFEND || game.combat_menu.menu == |choices|::ATTACK) && !game.zones[current].battle.open
@@ -2724,29 +2801,29 @@ machine launch(
                 };
                 let pressed: bool = scroll || kind == 256 && (game.message.words[3] & 1073741824) == 0;
                 transition {
-                    !pressed || !|combat|::visible(@game.zones[current].formation) -> blocks? pump(game),
+                    !pressed || !|combat|::visible(@game.zones[current].formation) -> InputResult::Handled,
                     command == 27 && !game.experience.victory.active && |forest_combat|::can_pause(@game.combat_menu, @game.zones[current]) -> {
                         |forest_combat|::clear_pointer(@mutable game.combat_menu);
                         |pause_menu|::show_combat(@mutable game.pause_menu);
                         transition {
-                            _ -> blocks? redraw(game)
+                            _ -> InputResult::Redraw
                         }
                     },
                     _ -> {
                         |forest_combat|::input(@mutable game.combat_menu, @mutable game.zones[current], command);
                         transition {
-                            _ -> blocks? pump(game)
+                            _ -> InputResult::Handled
                         }
                     }
                 }
             },
-            event && game.playing && (game.swap.open || swap_event(game, kind)) -> {
+            game.playing && (game.swap.open || swap_event(game, kind)) -> {
                 handle_swap(game, kind, key);
                 transition {
-                    _ -> blocks? pump(game)
+                    _ -> InputResult::Handled
                 }
             },
-            event && game.playing && (game.inventory_menu.open || game.party.open) && (kind == 256 || kind == 257 || kind == 512 || kind == 514 || kind == 522) -> {
+            game.playing && (game.inventory_menu.open || game.party.open) && (kind == 256 || kind == 257 || kind == 512 || kind == 514 || kind == 522) -> {
                 let party_open: bool = game.party.open;
                 match game.party.open {
                     true -> {
@@ -2806,10 +2883,23 @@ machine launch(
                     false -> {}
                 };
                 transition {
-                    _ -> blocks? pump(game)
+                    _ -> InputResult::Handled
                 }
             },
-            event && game.playing && (game.cards_menu.open || game.cards_menu.help) && (kind == 256 || kind == 257 || (kind >= 512 && kind <= 522)) -> {
+            _ -> blocks? dispatch_cards_and_pause(game, kind, key)
+        }
+    }
+
+    machine dispatch_cards_and_pause(
+        game: @mutable Game,
+        kind: u64,
+        key: u64
+    ) -> InputResult
+        blocks?
+        terminates?
+    {
+        transition {
+            game.playing && (game.cards_menu.open || game.cards_menu.help) && (kind == 256 || kind == 257 || (kind >= 512 && kind <= 522)) -> {
                 match kind == 512 && game.cards_menu.help {
                     true -> |examples|::hover(@mutable game.cards_menu.example, game.message.words[3] & 65535, (game.message.words[3] / 65536) & 65535),
                     false -> {}
@@ -2835,10 +2925,10 @@ machine launch(
                     false -> {}
                 };
                 transition {
-                    _ -> blocks? pump(game)
+                    _ -> InputResult::Handled
                 }
             },
-            event && game.playing && (game.zones[zone_index(game.zone)].table.active || game.zones[zone_index(game.zone)].challenge.active) && (kind == 512 || (kind == 514 && |cards_art|::help_hit(game.message.words[3] & 65535, (game.message.words[3] / 65536) & 65535) && |cards_menu|::has_help(match_preview(game).id))) -> {
+            game.playing && (game.zones[zone_index(game.zone)].table.active || game.zones[zone_index(game.zone)].challenge.active) && (kind == 512 || (kind == 514 && |cards_art|::help_hit(game.message.words[3] & 65535, (game.message.words[3] / 65536) & 65535) && |cards_menu|::has_help(match_preview(game).id))) -> {
                 let zone: u64 = zone_index(game.zone);
                 let x: u64 = game.message.words[3] & 65535;
                 let y: u64 = (game.message.words[3] / 65536) & 65535;
@@ -2858,10 +2948,10 @@ machine launch(
                     }
                 };
                 transition {
-                    _ -> blocks? pump(game)
+                    _ -> InputResult::Handled
                 }
             },
-            event && game.playing && game.pause_menu.open && (kind == 256 || kind == 257 || (kind >= 512 && kind <= 522)) -> {
+            game.playing && game.pause_menu.open && (kind == 256 || kind == 257 || (kind >= 512 && kind <= 522)) -> {
                 let action: u8 = match {
                     kind == 256 && (game.message.words[3] & 1073741824) == 0 -> |pause_menu|::input(@mutable game.pause_menu, key),
                     kind == 512 || kind == 514 ->
@@ -2882,31 +2972,31 @@ machine launch(
                     action == |pause_menu|::LEXICON -> {
                         |book|::show(@mutable game.lexicon, game.resources.canvas.language);
                         transition {
-                            _ -> blocks? redraw(game)
+                            _ -> InputResult::Redraw
                         }
                     },
-                    action == |pause_menu|::OPTIONS -> blocks? open_options(game),
+                    action == |pause_menu|::OPTIONS -> InputResult::Options,
                     action == |pause_menu|::QUIT_TO_TITLE -> {
                         let saved: bool = blocks? save(game);
                         game.save_failed = !saved;
                         |pause_menu|::close(@mutable game.pause_menu);
                         transition saved {
-                            true -> blocks? navigate(game, false),
-                            false -> blocks? redraw(game)
+                            true -> InputResult::Title,
+                            false -> InputResult::Redraw
                         }
                     },
-                    _ -> blocks? pump(game)
+                    _ -> InputResult::Handled
                 }
             },
-            event && game.playing && kind == 256 && key == 73 && (game.message.words[3] & 1073741824) == 0 && !game.crafting.open && !game.warp.open && !game.potion.open && !game.swim.editing && game.pursuit.page == 0 && !|shop|::busy(@game.zones[zone_index(game.zone)].shop) && free(@game.zones[zone_index(game.zone)]) -> {
+            game.playing && kind == 256 && key == 73 && (game.message.words[3] & 1073741824) == 0 && !game.crafting.open && !game.warp.open && !game.potion.open && !game.swim.editing && game.pursuit.page == 0 && !|shop|::busy(@game.zones[zone_index(game.zone)].shop) && free(@game.zones[zone_index(game.zone)]) -> {
                 let zone: u64 = zone_index(game.zone);
                 |inventory_menu|::show(@mutable game.inventory_menu, @game.zones[4].rewards);
                 stop_movement(game, zone);
                 transition {
-                    _ -> blocks? pump(game)
+                    _ -> InputResult::Handled
                 }
             },
-            event && game.playing && game.crafting.open && (kind == 256 || kind == 257 || kind == 512 || kind == 514 || kind == 522) -> {
+            game.playing && game.crafting.open && (kind == 256 || kind == 257 || kind == 512 || kind == 514 || kind == 522) -> {
                 match {
                     kind == 522 ->
                         |crafting_menu|::input(
@@ -2928,19 +3018,32 @@ machine launch(
                     _ -> {}
                 };
                 transition {
-                    _ -> blocks? pump(game)
+                    _ -> InputResult::Handled
                 }
             },
-            event && game.playing && game.lesson.active && kind == 256 && key == 86 && (game.message.words[3] & 1073741824) == 0 && |tutorial_map|::interact(@mutable game.lesson, @game.zones[|zones|::DEVELOPER]) -> {
+            _ -> blocks? dispatch_dialogue(game, kind, key)
+        }
+    }
+
+    machine dispatch_dialogue(
+        game: @mutable Game,
+        kind: u64,
+        key: u64
+    ) -> InputResult
+        blocks?
+        terminates?
+    {
+        transition {
+            game.playing && game.lesson.active && kind == 256 && key == 86 && (game.message.words[3] & 1073741824) == 0 && |tutorial_map|::interact(@mutable game.lesson, @game.zones[|zones|::DEVELOPER]) -> {
                 match game.lesson.lesson != |tutorial_bars|::ADVANCED {
                     true -> |effects|::tutorial_lever(@mutable game.sounds),
                     false -> {}
                 };
                 transition {
-                    _ -> blocks? redraw(game)
+                    _ -> InputResult::Redraw
                 }
             },
-            event && game.playing && kind == 256 && key == 86 && (game.message.words[3] & 1073741824) == 0 && near_crafting_station(game) -> {
+            game.playing && kind == 256 && key == 86 && (game.message.words[3] & 1073741824) == 0 && near_crafting_station(game) -> {
                 let zone: u64 = zone_index(game.zone);
                 match zone == |zones|::MINES_2_5 {
                     true -> |crafting_menu|::show_ancient(@mutable game.crafting),
@@ -2948,43 +3051,43 @@ machine launch(
                 };
                 stop_movement(game, zone);
                 transition {
-                    _ -> blocks? pump(game)
+                    _ -> InputResult::Handled
                 }
             },
-            event && game.playing && game.zones[zone_index(game.zone)].table.offering && (kind == 256 || kind == 257 || kind == 514) -> {
+            game.playing && game.zones[zone_index(game.zone)].table.offering && (kind == 256 || kind == 257 || kind == 514) -> {
                 match kind == 256 && (game.message.words[3] & 1073741824) == 0 {
                     true -> |sarude|::offer_input(@mutable game.zones[zone_index(game.zone)].table, key),
                     false -> {}
                 };
                 transition {
-                    _ -> blocks? pump(game)
+                    _ -> InputResult::Handled
                 }
             },
-            event && game.playing && |keeper|::busy(@game.zones[zone_index(game.zone)].shopkeeper) && (kind == 256 || kind == 257 || kind == 514) -> {
+            game.playing && |keeper|::busy(@game.zones[zone_index(game.zone)].shopkeeper) && (kind == 256 || kind == 257 || kind == 514) -> {
                 match kind == 256 && (game.message.words[3] & 1073741824) == 0 {
                     true -> |keeper|::input(@mutable game.zones[zone_index(game.zone)].shopkeeper, key),
                     false -> {}
                 };
                 transition {
-                    _ -> blocks? pump(game)
+                    _ -> InputResult::Handled
                 }
             },
-            event && game.playing && |shop|::busy(@game.zones[zone_index(game.zone)].shop) && (kind == 256 || kind == 257 || kind == 514) -> {
+            game.playing && |shop|::busy(@game.zones[zone_index(game.zone)].shop) && (kind == 256 || kind == 257 || kind == 514) -> {
                 shop_dialog(game, kind, key);
                 transition {
-                    _ -> blocks? pump(game)
+                    _ -> InputResult::Handled
                 }
             },
-            event && game.playing && game.zone == |sea|::ZONE_1_4 && game.zones[|sea|::ZONE_1_4].gauntlet.phase == |win_gauntlet|::RUNNING && (kind == 256 || kind == 257 || kind == 514) -> {
+            game.playing && game.zone == |sea|::ZONE_1_4 && game.zones[|sea|::ZONE_1_4].gauntlet.phase == |win_gauntlet|::RUNNING && (kind == 256 || kind == 257 || kind == 514) -> {
                 match kind == 256 && (game.message.words[3] & 1073741824) == 0 && !game.zones[|sea|::ZONE_1_4].fallen {
                     true -> |win_gauntlet|::input(@mutable game.zones[|sea|::ZONE_1_4].gauntlet, key, game.last_ms),
                     false -> {}
                 };
                 transition {
-                    _ -> blocks? pump(game)
+                    _ -> InputResult::Handled
                 }
             },
-            event && game.playing && game.zone == |sea|::ATHENS && |athens|::busy(@game.zones[|sea|::ATHENS].athens) && (kind == 256 || kind == 257 || kind == 514) -> {
+            game.playing && game.zone == |sea|::ATHENS && |athens|::busy(@game.zones[|sea|::ATHENS].athens) && (kind == 256 || kind == 257 || kind == 514) -> {
                 match kind == 256 && (key == 13 || key == 32) && (game.message.words[3] & 1073741824) == 0 && |athens|::confirm(@mutable game.zones[|sea|::ATHENS].athens) {
                     true -> {
                         game.zones[|sea|::ATHENS].passage.pending = true;
@@ -2992,10 +3095,10 @@ machine launch(
                     false -> {}
                 };
                 transition {
-                    _ -> blocks? pump(game)
+                    _ -> InputResult::Handled
                 }
             },
-            event && game.playing && |forest|::cinematic(@game.zones[zone_index(game.zone)]) && (kind == 256 || kind == 257 || kind == 514) -> {
+            game.playing && |forest|::cinematic(@game.zones[zone_index(game.zone)]) && (kind == 256 || kind == 257 || kind == 514) -> {
                 match kind == 256 && (key == 13 || key == 32) && (game.message.words[3] & 1073741824) == 0 {
                     true -> {
                         match game.zones[|sea|::ZONE_1_4].cleopatra.page != 0 {
@@ -3014,21 +3117,34 @@ machine launch(
                     false -> {}
                 };
                 transition {
-                    _ -> blocks? pump(game)
+                    _ -> InputResult::Handled
                 }
             },
-            event && game.playing && game.pursuit.page != 0 && (kind == 256 || kind == 257 || kind == 514) -> {
+            game.playing && game.pursuit.page != 0 && (kind == 256 || kind == 257 || kind == 514) -> {
                 transition kind == 256 && (key == 13 || key == 32) && (game.message.words[3] & 1073741824) == 0 {
                     true -> {
                         |gauntlet|::confirm(@mutable game.pursuit, @game.zones[33].course);
                         transition {
-                            _ -> blocks? pump(game)
+                            _ -> InputResult::Handled
                         }
                     },
-                    false -> blocks? pump(game)
+                    false -> InputResult::Handled
                 }
             },
-            event && game.playing && (game.zones[zone_index(game.zone)].mine_cart.editing || game.zones[zone_index(game.zone)].upper_cart.editing) && (kind == 256 || kind == 257) -> {
+            _ -> blocks? dispatch_hacking(game, kind, key)
+        }
+    }
+
+    machine dispatch_hacking(
+        game: @mutable Game,
+        kind: u64,
+        key: u64
+    ) -> InputResult
+        blocks?
+        terminates?
+    {
+        transition {
+            game.playing && (game.zones[zone_index(game.zone)].mine_cart.editing || game.zones[zone_index(game.zone)].upper_cart.editing) && (kind == 256 || kind == 257) -> {
                 keyboard(
                     @mutable game.zones[zone_index(game.zone)],
                     @mutable game.runes,
@@ -3038,78 +3154,91 @@ machine launch(
                     (game.message.words[3] & 1073741824) != 0
                 );
                 transition {
-                    _ -> blocks? pump(game)
+                    _ -> InputResult::Handled
                 }
             },
-            event && game.playing && game.zones[zone_index(game.zone)].rails.editing && (kind == 256 || kind == 257) -> {
+            game.playing && game.zones[zone_index(game.zone)].rails.editing && (kind == 256 || kind == 257) -> {
                 transition kind == 256 && (game.message.words[3] & 1073741824) == 0 {
                     true -> {
                         |rails|::input(@mutable game.zones[zone_index(game.zone)].rails, key);
                         transition {
-                            _ -> blocks? pump(game)
+                            _ -> InputResult::Handled
                         }
                     },
-                    false -> blocks? pump(game)
+                    false -> InputResult::Handled
                 }
             },
-            event && game.playing && (game.warp.open || warp_event(game, kind, key)) -> {
+            game.playing && (game.warp.open || warp_event(game, kind, key)) -> {
                 transition (kind == 256 && (game.message.words[3] & 1073741824) == 0) || kind == 514 || kind == 512 {
                     true -> {
                         handle_warp(game, kind, key);
                         transition {
-                            _ -> blocks? pump(game)
+                            _ -> InputResult::Handled
                         }
                     },
-                    false -> blocks? pump(game)
+                    false -> InputResult::Handled
                 }
             },
-            event && game.playing && (game.zones[zone_index(game.zone)].wind.control.editing || (kind == 256 && key == 71 && game.zones[15].spellbook.acquired && game.zones[zone_index(game.zone)].wind.count > 0 && !game.swim.editing && !game.potion.open && free(@game.zones[zone_index(game.zone)]))) -> {
+            game.playing && (game.zones[zone_index(game.zone)].wind.control.editing || (kind == 256 && key == 71 && game.zones[15].spellbook.acquired && game.zones[zone_index(game.zone)].wind.count > 0 && !game.swim.editing && !game.potion.open && free(@game.zones[zone_index(game.zone)]))) -> {
                 transition kind == 256 && (game.message.words[3] & 1073741824) == 0 {
                     true -> {
                         let zone: u64 = zone_index(game.zone);
                         wind_input(game, zone, key);
                         stop_movement(game, zone);
                         transition {
-                            _ -> blocks? pump(game)
+                            _ -> InputResult::Handled
                         }
                     },
-                    false -> blocks? pump(game)
+                    false -> InputResult::Handled
                 }
             },
-            event && game.playing && game.zone == 22 && game.zones[22].addition.editing && kind == 256 -> {
+            game.playing && game.zone == 22 && game.zones[22].addition.editing && kind == 256 -> {
                 transition (game.message.words[3] & 1073741824) == 0 {
                     true -> {
                         |addition|::input(@mutable game.zones[22].addition, key);
                         transition {
-                            _ -> blocks? pump(game)
+                            _ -> InputResult::Handled
                         }
                     },
-                    false -> blocks? pump(game)
+                    false -> InputResult::Handled
                 }
             },
-            event && game.playing && (game.swim.editing || (kind == 256 && key == 66 && game.swim.cooldown <= 0.0 && game.zones[24].greeting.completed && !game.potion.open && !game.zones[zone_index(game.zone)].table.active && free(@game.zones[zone_index(game.zone)]))) -> {
+            game.playing && (game.swim.editing || (kind == 256 && key == 66 && game.swim.cooldown <= 0.0 && game.zones[24].greeting.completed && !game.potion.open && !game.zones[zone_index(game.zone)].table.active && free(@game.zones[zone_index(game.zone)]))) -> {
                 transition kind == 256 && (game.message.words[3] & 1073741824) == 0 {
                     true -> {
                         |water_spell|::input(@mutable game.swim, key);
                         let zone: u64 = zone_index(game.zone);
                         stop_movement(game, zone);
                         transition {
-                            _ -> blocks? pump(game)
+                            _ -> InputResult::Handled
                         }
                     },
-                    false -> blocks? pump(game)
+                    false -> InputResult::Handled
                 }
             },
-            event && game.playing && game.zone == |sea|::MINES_2_3 && game.zones[|sea|::MINES_2_3].crack.active && kind == 256 && key == 27 -> {
+            game.playing && game.zone == |sea|::MINES_2_3 && game.zones[|sea|::MINES_2_3].crack.active && kind == 256 && key == 27 -> {
                 |crack|::close(@mutable game.zones[|sea|::MINES_2_3].crack);
                 transition {
-                    _ -> blocks? pump(game)
+                    _ -> InputResult::Handled
                 }
             },
-            event && kind == 256 && !game.playing && game.selecting && game.selector.menu.confirming > 0 && (key == 13 || key == 32) && (game.message.words[3] & 1073741824) == 0 ->
-                blocks? accept_delete(game),
-            event && kind == 256 && key == 27 -> blocks? back(game),
-            event && game.playing && (game.potion.open || potion_available(game)) && ((kind == 256 && (game.potion.open || (game.zones[zone_index(game.zone)].formation.engaged && key == 72) || (!game.zones[zone_index(game.zone)].formation.engaged && key == 80))) || kind == 512 || (kind == 514 && (game.potion.open || |quick|::icon(game.message.words[3] & 65535, (game.message.words[3] / 65536) & 65535, game.zones[zone_index(game.zone)].battle.active || game.zones[zone_index(game.zone)].formation.engaged)))) -> {
+            _ -> blocks? dispatch_shortcuts(game, kind, key)
+        }
+    }
+
+    machine dispatch_shortcuts(
+        game: @mutable Game,
+        kind: u64,
+        key: u64
+    ) -> InputResult
+        blocks?
+        terminates?
+    {
+        transition {
+            kind == 256 && !game.playing && game.selecting && game.selector.menu.confirming > 0 && (key == 13 || key == 32) && (game.message.words[3] & 1073741824) == 0 ->
+                InputResult::AcceptDelete,
+            kind == 256 && key == 27 -> InputResult::Back,
+            game.playing && (game.potion.open || potion_available(game)) && ((kind == 256 && (game.potion.open || (game.zones[zone_index(game.zone)].formation.engaged && key == 72) || (!game.zones[zone_index(game.zone)].formation.engaged && key == 80))) || kind == 512 || (kind == 514 && (game.potion.open || |quick|::icon(game.message.words[3] & 65535, (game.message.words[3] / 65536) & 65535, game.zones[zone_index(game.zone)].battle.active || game.zones[zone_index(game.zone)].formation.engaged)))) -> {
                 let point: u64 = game.message.words[3];
                 let zone: u64 = zone_index(game.zone);
                 match !game.zones[zone].battle.active && !game.zones[zone].formation.engaged && !game.potion.open && (kind == 514 || (kind == 256
@@ -3121,57 +3250,70 @@ machine launch(
                     false -> potion_event(game, kind, key, point)
                 };
                 transition {
-                    _ -> blocks? pump(game)
+                    _ -> InputResult::Handled
                 }
             },
-            event && game.playing && kind == 514 && (key & 4) == 0 && game.zones[zone_index(game.zone)].shop.count > 0 && !game.inventory_menu.open && free(@game.zones[zone_index(game.zone)]) -> {
+            game.playing && kind == 514 && (key & 4) == 0 && game.zones[zone_index(game.zone)].shop.count > 0 && !game.inventory_menu.open && free(@game.zones[zone_index(game.zone)]) -> {
                 shop_click(game);
                 transition {
-                    _ -> blocks? pump(game)
+                    _ -> InputResult::Handled
                 }
             },
-            event && game.playing && game.potion.open && kind == 257 -> blocks? pump(game),
-            event && game.playing && game.zone == 35 && kind == 256 && key == 82 && (game.message.words[3] & 1073741824) == 0 && game.zones[33].life.checkpoint > 0 && game.zones[33].life.checkpoint < 3 -> {
+            game.playing && game.potion.open && kind == 257 -> InputResult::Handled,
+            game.playing && game.zone == 35 && kind == 256 && key == 82 && (game.message.words[3] & 1073741824) == 0 && game.zones[33].life.checkpoint > 0 && game.zones[33].life.checkpoint < 3 -> {
                 let x: u16 in |numeric|::Saturating = |floats|::U16::from_f32(game.zones[33].life.stones[game.zones[33].life.checkpoint].spawn_x);
                 game.zones[35].requested = 33;
                 game.zones[35].requested_x = x as - |numeric|::Saturating;
                 transition {
-                    _ -> blocks? pump(game)
+                    _ -> InputResult::Handled
                 }
             },
-            event && game.playing && game.zone == 29 && kind == 256 && key == 82 && (game.message.words[3] & 1073741824) == 0 && game.zones[28].life.checkpoint > 0 && game.zones[28].life.checkpoint < 3 -> {
+            game.playing && game.zone == 29 && kind == 256 && key == 82 && (game.message.words[3] & 1073741824) == 0 && game.zones[28].life.checkpoint > 0 && game.zones[28].life.checkpoint < 3 -> {
                 let x: u16 in |numeric|::Saturating = |floats|::U16::from_f32(game.zones[28].life.stones[game.zones[28].life.checkpoint].spawn_x);
                 game.zones[29].requested = 28;
                 game.zones[29].requested_x = x as - |numeric|::Saturating;
                 transition {
-                    _ -> blocks? pump(game)
+                    _ -> InputResult::Handled
                 }
             },
-            event && game.playing && (game.zone == 22 || game.zone == 23 || game.zone == 25) && kind == 256 && key == 82 && !game.zones[22].challenge.active && !game.zones[23].challenge.active && !game.zones[22].battle.active && !game.zones[23].battle.active && (game.message.words[3] & 1073741824) == 0 && game.zones[21].life.checkpoint == 1 -> {
+            game.playing && (game.zone == 22 || game.zone == 23 || game.zone == 25) && kind == 256 && key == 82 && !game.zones[22].challenge.active && !game.zones[23].challenge.active && !game.zones[22].battle.active && !game.zones[23].battle.active && (game.message.words[3] & 1073741824) == 0 && game.zones[21].life.checkpoint == 1 -> {
                 let x: u16 in |numeric|::Saturating = |floats|::U16::from_f32(game.zones[21].life.stones[1].spawn_x);
                 game.zones[zone_index(game.zone)].requested = 21;
                 game.zones[zone_index(game.zone)].requested_x = x as - |numeric|::Saturating;
                 transition {
-                    _ -> blocks? pump(game)
+                    _ -> InputResult::Handled
                 }
             },
-            event && game.playing && (game.zone == 19 || game.zone == 20 || ((game.zone == 21 || game.zone == 22 || game.zone == 23 || game.zone == 25) && game.zones[21].life.checkpoint == 0 && !game.zones[21].table.active && game.zones[21].greeting.page == 0)) && kind == 256 && key == 82 && !game.zones[22].challenge.active && !game.zones[23].challenge.active && !game.zones[22].battle.active && !game.zones[23].battle.active && (game.message.words[3] & 1073741824) == 0 && game.zones[18].life.checkpoint > 0 && game.zones[18].life.checkpoint < 3 -> {
+            game.playing && (game.zone == 19 || game.zone == 20 || ((game.zone == 21 || game.zone == 22 || game.zone == 23 || game.zone == 25) && game.zones[21].life.checkpoint == 0 && !game.zones[21].table.active && game.zones[21].greeting.page == 0)) && kind == 256 && key == 82 && !game.zones[22].challenge.active && !game.zones[23].challenge.active && !game.zones[22].battle.active && !game.zones[23].battle.active && (game.message.words[3] & 1073741824) == 0 && game.zones[18].life.checkpoint > 0 && game.zones[18].life.checkpoint < 3 -> {
                 let x: u16 in |numeric|::Saturating = |floats|::U16::from_f32(game.zones[18].life.stones[game.zones[18].life.checkpoint].spawn_x);
                 game.zones[zone_index(game.zone)].requested = 18;
                 game.zones[zone_index(game.zone)].requested_x = x as - |numeric|::Saturating;
                 transition {
-                    _ -> blocks? pump(game)
+                    _ -> InputResult::Handled
                 }
             },
-            event && game.playing && (game.zone == 13 || game.zone == 16 || game.zone == 17) && !game.zones[zone_index(game.zone)].passage.navigation.business.speaking && !game.zones[|zones|::EAST_SLOPE].guard.speaking && kind == 256 && key == 82 && game.zones[zone_index(game.zone)].greeting.page == 0 && (game.message.words[3] & 1073741824) == 0 && game.zones[11].life.checkpoint == 1 -> {
+            game.playing && (game.zone == 13 || game.zone == 16 || game.zone == 17) && !game.zones[zone_index(game.zone)].passage.navigation.business.speaking && !game.zones[|zones|::EAST_SLOPE].guard.speaking && kind == 256 && key == 82 && game.zones[zone_index(game.zone)].greeting.page == 0 && (game.message.words[3] & 1073741824) == 0 && game.zones[11].life.checkpoint == 1 -> {
                 let x: u16 in |numeric|::Saturating = |floats|::U16::from_f32(game.zones[11].life.stones[1].spawn_x);
                 game.zones[zone_index(game.zone)].requested = 11;
                 game.zones[zone_index(game.zone)].requested_x = x as - |numeric|::Saturating;
                 transition {
-                    _ -> blocks? pump(game)
+                    _ -> InputResult::Handled
                 }
             },
-            event && game.playing && (kind == 256 || kind == 257) -> {
+            _ -> blocks? dispatch_keyboard(game, kind, key)
+        }
+    }
+
+    machine dispatch_keyboard(
+        game: @mutable Game,
+        kind: u64,
+        key: u64
+    ) -> InputResult
+        blocks?
+        terminates?
+    {
+        transition {
+            game.playing && (kind == 256 || kind == 257) -> {
                 game.zones[zone_index(game.zone)].seed = game.last_ms;
                 game.zones[39].ram.collected = |profiles|::wheels(
                     game.zones[40].chest.loot == 1,
@@ -3211,10 +3353,23 @@ machine launch(
                     _ -> {}
                 };
                 transition {
-                    _ -> blocks? pump(game)
+                    _ -> InputResult::Handled
                 }
             },
-            event && game.playing && kind == 514 && (key & 4) != 0 && |zones|::haunted_zone(game.zone) && free(@game.zones[zone_index(game.zone)]) -> {
+            _ -> blocks? dispatch_pointer(game, kind, key)
+        }
+    }
+
+    machine dispatch_pointer(
+        game: @mutable Game,
+        kind: u64,
+        key: u64
+    ) -> InputResult
+        blocks?
+        terminates?
+    {
+        transition {
+            game.playing && kind == 514 && (key & 4) != 0 && |zones|::haunted_zone(game.zone) && free(@game.zones[zone_index(game.zone)]) -> {
                 let zone: u64 = zone_index(game.zone);
                 let packed: u64 = game.message.words[3];
                 let active: bool = game.zones[zone].party.current in |recruitable|::Helper::Grim;
@@ -3235,10 +3390,10 @@ machine launch(
                     defeated
                 );
                 transition {
-                    _ -> blocks? pump(game)
+                    _ -> InputResult::Handled
                 }
             },
-            event && game.playing && kind == 514 && (key & 4) != 0 && game.zones[zone_index(game.zone)].repairable.object_id > 0 && (game.zone != |sea|::CASTLE_STUDY || game.zones[|sea|::CASTLE_STUDY].mabel.completed) && free(@game.zones[zone_index(game.zone)]) -> {
+            game.playing && kind == 514 && (key & 4) != 0 && game.zones[zone_index(game.zone)].repairable.object_id > 0 && (game.zone != |sea|::CASTLE_STUDY || game.zones[|sea|::CASTLE_STUDY].mabel.completed) && free(@game.zones[zone_index(game.zone)]) -> {
                 let zone: u64 = zone_index(game.zone);
                 let packed: u64 = game.message.words[3];
                 let eye: |nodes|::NodeHandle = game.zones[zone].eye;
@@ -3271,50 +3426,49 @@ machine launch(
                     helper_x
                 );
                 transition {
-                    _ -> blocks? pump(game)
+                    _ -> InputResult::Handled
                 }
             },
-            event && game.playing && game.zone == |sea|::CASTLE_THRONE_ROOM && kind == 514 && (key & 4) != 0 && game.zones[10].cell.joined && free(@game.zones[|sea|::CASTLE_THRONE_ROOM]) -> {
+            game.playing && game.zone == |sea|::CASTLE_THRONE_ROOM && kind == 514 && (key & 4) != 0 && game.zones[10].cell.joined && free(@game.zones[|sea|::CASTLE_THRONE_ROOM]) -> {
                 let packed: u64 = game.message.words[3];
                 court_click(@mutable game.zones[|sea|::CASTLE_THRONE_ROOM], packed & 65535, (packed / 65536) & 65535, game.last_ms);
                 transition {
-                    _ -> blocks? pump(game)
+                    _ -> InputResult::Handled
                 }
             },
-            event && game.playing && game.zone == |sea|::CRYPTS_CHURCH_UPSTAIRS && kind == 514 && (key & 4) != 0 && game.zones[10].cell.joined && free(@game.zones[|sea|::CRYPTS_CHURCH_UPSTAIRS]) -> {
+            game.playing && game.zone == |sea|::CRYPTS_CHURCH_UPSTAIRS && kind == 514 && (key & 4) != 0 && game.zones[10].cell.joined && free(@game.zones[|sea|::CRYPTS_CHURCH_UPSTAIRS]) -> {
                 let packed: u64 = game.message.words[3];
                 upstairs_click(@mutable game.zones[|sea|::CRYPTS_CHURCH_UPSTAIRS], packed & 65535, (packed / 65536) & 65535, game.last_ms);
                 transition {
-                    _ -> blocks? pump(game)
+                    _ -> InputResult::Handled
                 }
             },
-            event && game.playing && game.zones[zone_index(game.zone)].pocket.root.index > 0 && (game.zone != |sea|::CASTLE_2_1 || |forest|::near_tyracius(@game.zones[|sea|::CASTLE_2_1])) && (game.zone != |sea|::CRYPTS_4_0 || |forest|::near_roger(@game.zones[|sea|::CRYPTS_4_0])) && (game.zone != |sea|::CRYPTS_3_0 || |forest|::near_zelina(@game.zones[|sea|::CRYPTS_3_0])) && (game.zone != |sea|::CRYPTS_TOWN || |forest|::near_thion(@game.zones[|sea|::CRYPTS_TOWN])) && (game.zone != |sea|::CRYPTS_CHURCH || near_amelia(@game.zones[|sea|::CRYPTS_CHURCH])) && (game.zone != |sea|::CRYPTS_2_0 || near_elric(@game.zones[|sea|::CRYPTS_2_0])) && (game.zone != |sea|::CRYPTS_1_1_A || |forest|::near_ursula(@game.zones[|sea|::CRYPTS_1_1_A])) && kind == 514 && (key & 4) != 0 && game.zones[10].cell.joined && free(@game.zones[zone_index(game.zone)]) -> {
+            game.playing && game.zones[zone_index(game.zone)].pocket.root.index > 0 && (game.zone != |sea|::CASTLE_2_1 || |forest|::near_tyracius(@game.zones[|sea|::CASTLE_2_1])) && (game.zone != |sea|::CRYPTS_4_0 || |forest|::near_roger(@game.zones[|sea|::CRYPTS_4_0])) && (game.zone != |sea|::CRYPTS_3_0 || |forest|::near_zelina(@game.zones[|sea|::CRYPTS_3_0])) && (game.zone != |sea|::CRYPTS_TOWN || |forest|::near_thion(@game.zones[|sea|::CRYPTS_TOWN])) && (game.zone != |sea|::CRYPTS_CHURCH || near_amelia(@game.zones[|sea|::CRYPTS_CHURCH])) && (game.zone != |sea|::CRYPTS_2_0 || near_elric(@game.zones[|sea|::CRYPTS_2_0])) && (game.zone != |sea|::CRYPTS_1_1_A || |forest|::near_ursula(@game.zones[|sea|::CRYPTS_1_1_A])) && kind == 514 && (key & 4) != 0 && game.zones[10].cell.joined && free(@game.zones[zone_index(game.zone)]) -> {
                 let zone: u64 = zone_index(game.zone);
                 let packed: u64 = game.message.words[3];
                 let eye: |nodes|::NodeHandle = game.zones[zone].eye;
                 |pocket|::click(@mutable game.zones[zone].pocket, @game.zones[zone].scene, eye, packed & 65535, (packed / 65536) & 65535, game.last_ms);
                 transition {
-                    _ -> blocks? pump(game)
+                    _ -> InputResult::Handled
                 }
             },
-            event && game.playing && kind == 514 && game.zones[zone_index(game.zone)].table.active -> {
+            game.playing && kind == 514 && game.zones[zone_index(game.zone)].table.active -> {
                 let packed: u64 = game.message.words[3];
                 |sarude|::click(@mutable game.zones[zone_index(game.zone)].table, packed & 65535, (packed / 65536) & 65535);
                 transition {
-                    _ -> blocks? pump(game)
+                    _ -> InputResult::Handled
                 }
             },
-            event && game.playing && kind == 514 && game.zones[zone_index(game.zone)].challenge.active -> {
+            game.playing && kind == 514 && game.zones[zone_index(game.zone)].challenge.active -> {
                 let packed: u64 = game.message.words[3];
                 |hexus|::click(@mutable game.zones[zone_index(game.zone)].challenge, packed & 65535, (packed / 65536) & 65535);
                 transition {
-                    _ -> blocks? pump(game)
+                    _ -> InputResult::Handled
                 }
             },
-            event && game.developer_open && ((kind >= 512 && kind <= 514) || kind == 522) -> blocks? developer_input(game, kind, key),
-            event && !game.playing && kind >= 512 && kind <= 514 -> blocks? pointer(game, kind),
-            event && kind == 256 && (key == 13 || key == 32) && !game.selecting && !game.developer_open -> blocks? show_selector(game),
-            event && kind == 8 -> {
+            game.developer_open && ((kind >= 512 && kind <= 514) || kind == 522) -> InputResult::Developer,
+            !game.playing && kind >= 512 && kind <= 514 -> InputResult::MenuPointer,
+            kind == 8 -> {
                 let zone: u64 = zone_index(game.zone);
                 game.zones[zone].left = false;
                 game.zones[zone].right = false;
@@ -3324,11 +3478,10 @@ machine launch(
                 game.title.menu.pressed = 0;
                 game.selector.menu.pressed = 0;
                 transition {
-                    _ -> blocks? pump(game)
+                    _ -> InputResult::Handled
                 }
             },
-            event -> blocks? pump(game),
-            _ -> blocks? wait_frame(game)
+            _ -> InputResult::Handled
         }
     }
 
@@ -5090,7 +5243,7 @@ machine launch(
             },
             game.selector.menu.confirming != 0 -> blocks? cancel_delete(game),
             game.selecting || game.developer_open -> blocks? navigate(game, false),
-            _ -> blocks? finish(game, 0)
+            _ -> blocks? pump(game)
         }
     }
 
