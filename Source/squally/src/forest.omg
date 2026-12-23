@@ -229,6 +229,7 @@ use src/scrappy.omg;
 use src/Objects/Platformer/Breakables/CagedAnimals/CagedAnimal.omg as animals;
 use src/Objects/Platformer/Projectiles/PlayerProjectile.omg as projectile;
 use src/interactions.omg;
+use src/Menus/Interact/InteractMenu.omg as interact_menu;
 use src/Scenes/Platformer/Quests/EndianForest/FindElriel/WindSpellbook.omg as spellbook;
 use src/Scenes/Platformer/Quests/EndianForest/FindElriel/ReturnToQueen.omg as liana;
 use src/Scenes/Platformer/Quests/EndianForest/SkyShipToTemple/SkyShipUnlocked.omg as sky;
@@ -505,8 +506,11 @@ public data Level {
     warps: |warps|::Arena;
     pending_warp: |warps|::Handle;
     warp_prompt: |sprites|::SpriteHandle;
-    front_layer: |nodes|::NodeHandle;
-    rear_layer: |nodes|::NodeHandle;
+    warp_menu: |interact_menu|::Menu;
+    portal_menu: |interact_menu|::Menu;
+    spawn_layer: |nodes|::NodeHandle;
+    warp_layers: [|nodes|::NodeHandle; |warps|::CAPACITY];
+    warp_layer_count: u64;
     player_parts: |nodes|::HandleSpan;
     warp_cooldown: f32;
     warp_offset_y: f32;
@@ -665,6 +669,7 @@ public machine finish_map(
         (event.count == 0 && event.right == 0.0) || (event.actor.index > 0 && event.count == 6 && event.right > event.left && event.top > event.bottom)
     }
 }
+
 public machine place_image(
     level: @mutable Level,
     kind: u16,
@@ -716,6 +721,7 @@ public machine place_oriented_image(
             ))
     }
 }
+
 public machine place_resident(
     level: @mutable Level,
     bytes: @[u8],
@@ -769,6 +775,7 @@ public machine place_resident(
         _ -> false
     }
 }
+
 public machine apply_record(
     level: @mutable Level,
     bytes: @[u8],
@@ -1597,6 +1604,7 @@ public machine restore_crypt_puzzle(
     level.challenge.pending = false;
     level.challenge.first_win = false;
 }
+
 public machine restore_puzzle(
     level: @mutable Level,
     reward: u8
@@ -1960,10 +1968,11 @@ public machine tick(
     };
     |dispel|::tick(@mutable level.illusion, @mutable level.scene, @mutable level.wall, dt);
     |magic|::tick(@mutable level.wall, dt);
-    match level.front_layer.index != 0 {
+    match level.spawn_layer.index != 0 {
         true -> |warps|::tick(@mutable level.warps, dt),
         false -> {}
     };
+    update_interact_menus(level, dt);
     level.warp_cooldown = match level.warp_cooldown > dt {
         true -> level.warp_cooldown - dt,
         false -> 0.0
@@ -2429,6 +2438,9 @@ machine respawn(
 {
     let id: u64 = level.life.checkpoint;
     match {
+        level.passage.zone == |zones|::DEVELOPER -> {
+            level.passage.warp_depth = 0.0;
+        },
         level.passage.zone == |sea|::MINES_4_0 -> |sea|::restore(@mutable level.passage, false),
         id == 1 && level.passage.zone == |sea|::CRYPTS_4_0 -> {
             let restored: bool = |sea|::select_ruins(@mutable level.passage, |crypts|::GREATER_CRYPT_STONE);
@@ -2563,10 +2575,11 @@ machine place_party(
     };
     level.recall = false;
     level.pending_warp.generation = 0;
-    match level.front_layer.index != 0 {
+    match level.spawn_layer.index != 0 {
         true -> {
             |warps|::reset(@mutable level.warps);
-            move_to_layer(level);
+            let marker: |nodes|::NodeHandle = level.spawn_layer;
+            move_to_layer(level, marker);
         },
         false -> {}
     };
@@ -3798,9 +3811,36 @@ machine nearby(
     transition {
         level.encounter.active || level.battle.active || level.life.health == 0 || |prison|::locked(@level.warning) || level.warp_cooldown > 0.0 || (level.challenge.opponent != 0 && !level.challenge.won) ->
             none,
-        level.front_layer.index != 0 -> |warps|::near_layer(@level.warps, level.position.x, level.position.y, |sea|::depth(@level.passage)),
+        level.spawn_layer.index != 0 -> |warps|::near_layer(@level.warps, level.position.x, level.position.y, |sea|::depth(@level.passage)),
         _ -> |warps|::near(@level.warps, level.position.x, level.position.y)
     }
+}
+
+machine update_interact_menus(
+    level: @mutable Level,
+    dt: f32
+)
+    terminates?
+{
+    match level.warp_menu.sprite.index > 0 {
+        true -> {
+            let handle: |warps|::Handle = nearby(level);
+            let warp: |warps|::Endpoint = |warps|::get(@level.warps, handle);
+            let visible: bool = |warps|::valid(@level.warps, handle) && !locked_warp(level, handle);
+            |interact_menu|::update(@mutable level.warp_menu, visible, warp.x, warp.y, dt);
+        },
+        false -> {}
+    };
+    match level.portal_menu.sprite.index > 0 {
+        true -> {
+            let depth: f32 = |sea|::depth(@level.passage);
+            let handle: |portal|::Handle = |portal|::near(@level.passage.navigation.portals, level.position.x, level.position.y, depth, false);
+            let door: |portal|::Portal = |portal|::get(@level.passage.navigation.portals, handle);
+            let visible: bool = |portal|::valid(@level.passage.navigation.portals, handle) && !level.fallen;
+            |interact_menu|::update(@mutable level.portal_menu, visible, door.x, door.y, dt);
+        },
+        false -> {}
+    };
 }
 
 machine locked_warp(
@@ -3810,6 +3850,7 @@ machine locked_warp(
     let endpoint: |warps|::Endpoint = |warps|::get(@level.warps, handle);
     endpoint.gated && (!level.bridge.raised || |warps|::listen_event(@level.warps, handle) != "bridge-group-A" || endpoint.save.length != 0)
 }
+
 machine can_talk(
     level: @Level
 ) -> bool {
@@ -3829,11 +3870,13 @@ machine near_raka(
     level.raka.resident > 0 && !level.passage.rear && level.grounded && level.pocket.remaining <= 0.0 && level.position.x >= level.pocket.x - 144.0
         && level.position.x <= level.pocket.x + 144.0
 }
+
 machine near_burch(
     level: @Level
 ) -> bool {
     level.burch.resident > 0 && level.grounded && level.pocket.remaining <= 0.0 && level.position.x >= level.pocket.x - 144.0 && level.position.x <= level.pocket.x + 144.0
 }
+
 public machine on_thion_layer(
     level: @Level
 ) -> bool {
@@ -3857,11 +3900,13 @@ public machine near_thion(
 ) -> bool {
     on_thion_layer(level) && near_guard(level, |thion|::WIDTH, |thion|::HEIGHT)
 }
+
 public machine near_roger(
     level: @Level
 ) -> bool {
     level.passage.zone == |sea|::CRYPTS_4_0 && level.passage.ruins.layer == |crypts|::FRONT && near_guard(level, |roger|::WIDTH, |roger|::HEIGHT)
 }
+
 public machine near_zelina(
     level: @Level
 ) -> bool {
@@ -3873,16 +3918,19 @@ public machine near_ursula(
 ) -> bool {
     level.passage.zone == |sea|::CRYPTS_1_1_A && near_guard(level, |ursula|::WIDTH, |ursula|::HEIGHT)
 }
+
 public machine near_tyracius(
     level: @Level
 ) -> bool {
     level.passage.zone == |sea|::CASTLE_2_1 && near_guard(level, |tyracius|::WIDTH, |tyracius|::HEIGHT)
 }
+
 machine near_zana(
     level: @Level
 ) -> bool {
     level.passage.zone == |sea|::CASTLE_1_2 && level.grounded && level.pocket.remaining <= 0.0 && near_guard(level, |zana|::WIDTH, |zana|::HEIGHT)
 }
+
 machine near_guard(
     level: @Level,
     width: f32,
@@ -4013,6 +4061,7 @@ machine start_match(
     level.requested = 0;
     |sarude|::begin(@mutable level.table);
 }
+
 public machine challenge_opponent(
     level: @mutable Level
 )
@@ -4025,6 +4074,7 @@ public machine challenge_opponent(
         false -> {}
     }
 }
+
 // Commit the roll before showing the result so Escape and autosave agree.
 machine rewarded(
     level: @Level
@@ -4276,6 +4326,7 @@ public machine heaven_hug_visible(
         |sea|::depth(@level.passage)
     )
 }
+
 machine near_mabel(
     level: @Level
 ) -> bool {
@@ -4336,6 +4387,7 @@ machine update_mines(
         false -> {}
     };
 }
+
 public machine leave_boss(
     level: @mutable Level
 ) {
@@ -4686,14 +4738,11 @@ public machine use_action(
 
 // Move the existing handles together. Animation still addresses the same arena slots.
 machine move_to_layer(
-    level: @mutable Level
+    level: @mutable Level,
+    marker: |nodes|::NodeHandle
 )
     terminates?
 {
-    let marker: |nodes|::NodeHandle = match level.passage.rear {
-        true -> level.rear_layer,
-        false -> level.front_layer
-    };
     let root: |nodes|::HandleSpan = |nodes|::HandleSpan { first: level.player, length: 1 };
     let scrappy: |nodes|::HandleSpan = |nodes|::HandleSpan { first: level.encounter.actor, length: 1 };
     |nodes|::move_span(@mutable level.scene, root, marker, true);
@@ -4718,9 +4767,17 @@ machine cross_warp(
             level.position = Point { x: endpoint.x, y: endpoint.y };
             level.grounded = false;
             level.velocity_y = 0.0;
-            |sea|::restore(@mutable level.passage, endpoint.z != 0.0);
-            match endpoint.relayer {
-                true -> move_to_layer(level),
+            match level.passage.zone == |zones|::DEVELOPER {
+                true -> {
+                    level.passage.warp_depth = endpoint.z;
+                },
+                false -> |sea|::restore(@mutable level.passage, endpoint.z != 0.0)
+            };
+            match endpoint.relayer && destination.index < level.warp_layers.length {
+                true -> {
+                    let marker: |nodes|::NodeHandle = level.warp_layers[destination.index];
+                    move_to_layer(level, marker);
+                },
                 false -> {}
             };
             arrive_warp(level, previous_y, endpoint.no_warp_camera, true);
@@ -4740,7 +4797,7 @@ public machine enter_door(
         true -> handle,
         false -> none
     };
-    match level.front_layer.index != 0 && |warps|::valid(@level.warps, level.pending_warp) {
+    match level.spawn_layer.index != 0 && |warps|::valid(@level.warps, level.pending_warp) {
         true -> {
             level.pending_warp = none;
             cross_warp(level, handle);
@@ -4750,6 +4807,7 @@ public machine enter_door(
     level.requested = 0;
     level.requested_x = 0;
 }
+
 public machine crossing(
     level: @Level
 ) -> u16
@@ -4790,6 +4848,7 @@ public machine confirm_medusa(
         false -> {}
     }
 }
+
 public machine engage_desert(
     level: @mutable Level
 ) {
@@ -5056,7 +5115,7 @@ machine sync(
     let eye: u64 = level.eye.index;
     transition player > 0 && player < 4096 && eye > 0 && eye < 4096 {
         true -> {
-            match level.front_layer.index != 0 || |sea|::layered(@level.passage) {
+            match level.spawn_layer.index != 0 || |sea|::layered(@level.passage) {
                 true -> {
                     let depth: f32 = |sea|::depth(@level.passage);
                     level.scene.nodes[player].position.z = depth * 0.5;
@@ -5151,6 +5210,7 @@ machine sync(
 use src/Menus/Dialogue/PlatformerDialogueBox.omg as dialogue_box;
 use src/Engine/Dialogue/SpeechBubble.omg as speech_bubble;
 use src/Scenes/Platformer/Level/Huds/NotificationHud.omg as notification_hud;
+
 machine screen_coordinate(
     value: f32
 ) -> u16 {
@@ -5160,6 +5220,7 @@ machine screen_coordinate(
 }
 
 use src/Engine/UI/FX/TypeWriterEffect.omg as writer;
+
 machine opening_opacity(
     page: u64,
     elapsed: f32,
@@ -5395,6 +5456,8 @@ public machine render(
     match wall_eye > 0 && wall_eye < level.scene.nodes.length {
         true -> {
             let eye: |nodes|::Vec3 = level.scene.nodes[wall_eye].position;
+            |interact_menu|::draw(@level.warp_menu, eye.x, eye.y, lens.zoom, pixels, arena, pool);
+            |interact_menu|::draw(@level.portal_menu, eye.x, eye.y, lens.zoom, pixels, arena, pool);
             |interactions|::hints(@level.objects, @level.scene, eye, lens.zoom, pixels, arena, pool, 0);
             match level.corridor.speech_fade > 0.0 {
                 true -> {
@@ -5623,7 +5686,7 @@ public machine overlay(
                 376,
                 36
             ),
-        !|prison|::locked(@level.warning) && |platformer_map|::near(@level.passage.navigation, level.position.x, level.position.y, |sea|::depth(@level.passage)) ->
+        level.portal_menu.sprite.index == 0 && !|prison|::locked(@level.warning) && |platformer_map|::near(@level.passage.navigation, level.position.x, level.position.y, |sea|::depth(@level.passage)) ->
             |hacking|::draw(pixels, arena, pool, level.passage.navigation.prompt, 376, 36),
         level.horus.page != 0 -> |hacking|::draw(pixels, arena, pool, |horus|::panel(@level.horus), 88, 12),
         level.cure.page != 0 -> |hacking|::draw(pixels, arena, pool, |cure|::panel(@level.cure), 88, 356),
@@ -5752,7 +5815,7 @@ public machine overlay(
         level.puzzle.page > 0 && level.puzzle.page <= 3 -> |hacking|::draw(pixels, arena, pool, level.puzzle.hints[3 + level.puzzle.page], 88, 374),
         door_hint.index > 0 -> |hacking|::draw(pixels, arena, pool, door_hint, 376, 36),
         torch_hint.index > 0 -> |hacking|::draw(pixels, arena, pool, torch_hint, 376, 36),
-        |warps|::valid(@level.warps, door) -> {
+        level.warp_menu.sprite.index == 0 && |warps|::valid(@level.warps, door) -> {
             mutable hint: |renderer|::Draw;
             hint.sprite = match {
                 locked_warp(level, door) -> level.bridge.closed,
@@ -5840,6 +5903,7 @@ public machine bind_grim(
             |nodes|::valid(@level.scene, level.helper.root) && |animation|::bind_parts(rig, @mutable level.scene, @mutable level.grim, level.helper.root, false)
     }
 }
+
 public machine bind_gecky(
     level: @mutable Level,
     rig: @|animation|::Rig
@@ -6264,6 +6328,7 @@ public machine debris_physics(
         dt > 0.0 -> cages(level, dt, 0),
         _ -> {}
     }
+
     machine vases(
         level: @mutable Level,
         dt: f32,
@@ -6285,6 +6350,7 @@ public machine debris_physics(
             _ -> vases(level, dt, i + 1)
         }
     }
+
     machine cages(
         level: @mutable Level,
         dt: f32,
@@ -6317,6 +6383,7 @@ public machine debris_physics(
             _ -> cages(level, dt, i + 1)
         }
     }
+
     machine part(
         level: @mutable Level,
         i: u64,
