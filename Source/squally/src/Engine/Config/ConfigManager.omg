@@ -1,0 +1,183 @@
+use src/Resources/xml.omg;
+use {omega}/language/core/numeric/numeric_policy.omg as numeric;
+use src/Menus/Options/OptionsMenu.omg as options;
+use src/Menus/Options/LanguageTab.omg as languages;
+use src/Menus/Options/VideoTab.omg as video;
+use {omega}/language/core/float/float_operations.omg as floats;
+
+public data Document {
+    bytes: [u8; 4096];
+    length: u64;
+}
+
+public machine defaults(
+    settings: @mutable |options|::State
+) {
+    settings.sound = 0.5;
+    settings.music = 0.5;
+    |video|::show(@mutable settings.video, false, 0);
+    settings.language = 0;
+    settings.graphics = 0;
+}
+
+machine field(
+    bytes: @[u8],
+    key: @[u8]
+) -> |xml|::Span
+    terminates?
+{
+    let pos: u64 = |xml|::find(bytes, 0, bytes.length, key);
+    transition pos < bytes.length && key.length <= bytes.length - pos {
+        true -> {
+            let tag: |xml|::Span = |xml|::tag(bytes, pos + key.length, bytes.length, "<");
+            let end: u64 = |xml|::find(bytes, tag.end, bytes.length, "<");
+            transition {
+                |xml|::equals(bytes, tag, "<true/>") || |xml|::equals(bytes, tag, "<true />") -> tag,
+                |xml|::equals(bytes, tag, "<real>") || |xml|::equals(bytes, tag, "<integer>") || |xml|::equals(bytes, tag, "<string>") ->
+                    |xml|::Span { start: tag.end, end: end },
+                _ -> |xml|::Span { start: 0, end: 0 }
+            }
+        },
+        false -> |xml|::Span { start: 0, end: 0 }
+    }
+}
+machine volume(
+    bytes: @[u8],
+    key: @[u8]
+) -> f32
+    terminates?
+{
+    let gain: f64 = |xml|::value(bytes, field(bytes, key), 0.5);
+    match {
+        gain >= 0.0 && gain <= 1.0 -> |floats|::F32::from_f64(gain),
+        _ -> 0.5
+    }
+}
+public machine decode(
+    settings: @mutable |options|::State,
+    bytes: @[u8]
+) -> bool
+    terminates?
+{
+    let root: u64 = |xml|::find(bytes, 0, bytes.length, "<dict>");
+    transition root < bytes.length && |xml|::find(bytes, root, bytes.length, "</dict>") < bytes.length {
+        true -> {
+            let resolution: f64 = |xml|::value(bytes, field(bytes, "<key>resolution</key>"), 0.0);
+            let fullscreen: |xml|::Span = field(bytes, "<key>fullscreen</key>");
+            let language: |xml|::Span = field(bytes, "<key>language</key>");
+            let converted: u16 in |numeric|::Saturating = |floats|::U16::from_f32(|floats|::F32::from_f64(resolution));
+            let number: u16 = converted as - |numeric|::Saturating;
+            let index: u8 = match number <= 10 && resolution >= 0.0 && resolution <= 10.0 {
+                true -> number as u8,
+                false -> 0
+            };
+            |video|::show(
+                @mutable settings.video,
+                |xml|::equals(bytes, fullscreen, "<true/>") || |xml|::equals(bytes, fullscreen, "<true />") || |xml|::equals(bytes, fullscreen, "1"),
+                index
+            );
+            settings.graphics = match |xml|::equals(bytes, field(bytes, "<key>graphics</key>"), "1") {
+                true -> 1,
+                false -> 0
+            };
+            settings.sound = volume(bytes, "<key>sound</key>");
+            settings.music = volume(bytes, "<key>music</key>");
+            settings.language = match language.start < language.end && language.end <= bytes.length {
+                true -> |languages|::index(@bytes[language.start..language.end]),
+                false -> 0
+            };
+            transition {
+                _ -> true
+            }
+        },
+        false -> false
+    }
+}
+
+machine append(
+    doc: @mutable Document,
+    text: @[u8],
+    i: u64
+)
+    terminates?
+{
+    transition i < text.length && doc.length < doc.bytes.length {
+        true -> {
+            let at: u64 = doc.length;
+            doc.bytes[at] = text[i];
+            doc.length = at + 1;
+            transition {
+                _ -> append(doc, text, i + 1)
+            }
+        },
+        false -> {}
+    }
+}
+machine digit(
+    doc: @mutable Document,
+    n: u64
+) {
+    let at: u64 = doc.length;
+    match at < doc.bytes.length && n < 10 {
+        true -> {
+            doc.bytes[at] = 48 + (n as u8);
+            doc.length = at + 1;
+        },
+        false -> {}
+    };
+}
+machine gain(
+    doc: @mutable Document,
+    value: f32
+)
+    terminates?
+{
+    let scaled: f32 = value * 1000000.0 + 0.5;
+    let converted: u32 in |numeric|::Saturating = |floats|::U32::from_f32(scaled);
+    let number: u32 = converted as - |numeric|::Saturating;
+    let fixed: u64 = match {
+        scaled >= 1000000.0 -> 1000000,
+        scaled >= 0.0 && scaled < 1000000.0 -> number as u64,
+        _ -> 0
+    };
+    digit(doc, fixed / 1000000);
+    append(doc, ".", 0);
+    digit(doc, (fixed / 100000) % 10);
+    digit(doc, (fixed / 10000) % 10);
+    digit(doc, (fixed / 1000) % 10);
+    digit(doc, (fixed / 100) % 10);
+    digit(doc, (fixed / 10) % 10);
+    digit(doc, fixed % 10);
+}
+public machine encode(
+    settings: @|options|::State,
+    doc: @mutable Document
+)
+    terminates?
+{
+    doc.length = 0;
+    append(doc, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\n<key>resolution</key><integer>", 0);
+    match settings.video.resolution == 10 {
+        true -> digit(doc, 1),
+        false -> {}
+    };
+    digit(doc, (settings.video.resolution as u64) % 10);
+    append(doc, "</integer>\n<key>graphics</key><integer>", 0);
+    digit(doc, settings.graphics as u64);
+    append(doc, "</integer>\n<key>fullscreen</key>", 0);
+    append(
+        doc,
+        match settings.video.fullscreen {
+            true -> "<true/>",
+            false -> "<false/>"
+        },
+        0
+    );
+    append(doc, "\n<key>sound</key><real>", 0);
+    gain(doc, settings.sound);
+    append(doc, "</real>\n<key>music</key><real>", 0);
+    gain(doc, settings.music);
+    append(doc, "</real>\n<key>language</key><string>", 0);
+    append(doc, |languages|::code(settings.language), 0);
+    append(doc, "</string>\n</dict></plist>\n", 0);
+}
