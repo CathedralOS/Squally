@@ -1,0 +1,591 @@
+use src/Resources/drawing.omg;
+use src/Menus/Dialogue/PlatformerDialogueBox.omg as typography;
+use src/Resources/HelperNotificationResources.omg as strings;
+use {omega}/language/core/authority/filesystem_authority.omg as fs;
+use {omega}/language/core/authority/presentation_authority.omg as presentation;
+use {omega}/language/core/float/float_operations.omg as floats;
+use src/Engine/Hackables/Menus/CodeEditor/Lexicon/Components/RegisterBlock.omg as registers;
+
+// ControlFlowSelectPage order, down each column.
+public const NOP: u8 = 1;
+public const CALL: u8 = 2;
+public const RET: u8 = 3;
+public const LOOP: u8 = 4;
+public const JMP: u8 = 5;
+public const JNE: u8 = 6;
+public const JNZ: u8 = 7;
+public const JNGLE: u8 = 8;
+public const JNABE: u8 = 9;
+public const JNS: u8 = 10;
+public const JNO: u8 = 11;
+public const JNP: u8 = 12;
+public const JZCXZ: u8 = 13;
+const RAX: u64 = 0;
+const RBX: u64 = 1;
+const RCX: u64 = 2;
+const RSP: u64 = 7;
+const RIP: u64 = 8;
+const SIGN_BIT: u64 = 0x8000000000000000;
+const MAX_SIGNED: u64 = 0x7FFFFFFFFFFFFFFF;
+
+public data State {
+    operation: u8;
+    hover: u8;
+    pressed: u8;
+    selected: u8;
+    executed: bool;
+    initial: [u64; 9];
+    values: [u64; 9];
+    stack: [u64; 7];
+    depth: u64;
+}
+
+// The reference examples use the "below" and "greater" spellings for
+// Jnabe and Jngle, respectively.
+public machine jumps(
+    operation: u8,
+    example: u8
+) -> bool {
+    match {
+        operation == JNABE -> example == 2,
+        operation == JNE || operation == JNZ -> example != 0,
+        operation == JNGLE -> example == 1,
+        operation == JNO -> example != 1,
+        operation == JNS -> example != 2,
+        operation == JNP || operation == JZCXZ -> example == 0,
+        _ -> false
+    }
+}
+
+machine set_example(
+    state: @mutable State,
+    example: u8,
+    execute: bool
+) {
+    let op: u8 = state.operation;
+    let result: u64 = match {
+        !execute -> 7,
+        jumps(op, example) -> 8,
+        _ -> 1
+    };
+    state.selected = example;
+    state.executed = execute;
+    state.values[RAX] = match {
+        op == JZCXZ -> result,
+        op == JNO && example == 0 && execute -> 13,
+        op == JNO && example == 1 && execute -> SIGN_BIT,
+        op == JNO && example != 0 -> MAX_SIGNED,
+        op == JNP ->
+            match example {
+                0 -> 7,
+                1 -> 3,
+                _ -> 0
+            },
+        op == JNS ->
+            match example {
+                0 -> 5,
+                1 -> 0,
+                _ -> SIGN_BIT
+            },
+        example == 2 -> 5,
+        _ -> 8
+    };
+    state.values[RBX] = match {
+        op == JNO ->
+            match example {
+                0 -> 5,
+                1 -> 1,
+                _ -> 0
+            },
+        op == JZCXZ || op == JNP || op == JNS -> 0,
+        example == 1 -> 5,
+        _ -> 8
+    };
+    state.values[RCX] = match {
+        op == JZCXZ ->
+            match example {
+                0 -> 0,
+                1 -> 3,
+                _ -> 1
+            },
+        _ -> result
+    };
+    state.values[RIP] = match {
+        !execute -> 100,
+        op == JZCXZ -> 116,
+        _ -> 120
+    };
+}
+
+public machine initialize(
+    state: @mutable State,
+    instruction: u8
+) {
+    state.operation = instruction;
+    state.depth = 0;
+    state.hover = 0;
+    state.pressed = 0;
+    state.values = [420, 256, 100, 512, 768, 1024, 0x0E20000, 0x0E20008, 100];
+    match {
+        instruction >= JNE -> {
+            state.values[3] = 0;
+            state.values[4] = 0;
+            state.values[5] = 0;
+            set_example(state, 0, false);
+        },
+        instruction == RET -> {
+            state.stack[0] = 240;
+            state.stack[1] = 320;
+            state.stack[2] = 400;
+            state.depth = 3;
+        },
+        instruction == LOOP -> {
+            state.values[RCX] = 3;
+        },
+        _ -> {}
+    };
+    state.initial = state.values;
+}
+
+machine target(
+    operation: u8,
+    example: u8
+) -> u64 {
+    match operation == LOOP {
+        true ->
+            match example {
+                0 -> 80,
+                1 -> 120,
+                _ -> 160
+            },
+        false ->
+            match example {
+                0 -> 240,
+                1 -> 320,
+                _ -> 400
+            }
+    }
+}
+
+machine activate(
+    state: @mutable State,
+    button: u8
+) {
+    let op: u8 = state.operation;
+    let ip: u64 = state.values[RIP];
+    let sp: u64 = state.values[RSP];
+    let count: u64 = state.values[RCX];
+    let depth: u64 = state.depth;
+    transition {
+        button == 0 || button > 4 -> {},
+        button == 4 && op >= JNE -> set_example(state, state.selected, true),
+        button == 4 -> initialize(state, op),
+        op >= JNE -> set_example(state, button - 1, false),
+        op == NOP && ip < 18446744073709551615 -> {
+            state.values[RIP] = ip + 1;
+        },
+        op == JMP -> {
+            state.values[RIP] = target (op, button - 1);
+        },
+        op == CALL && sp <= 18446744073709551607 && ip <= 18446744073709551610 -> {
+            match depth < 7 {
+                true -> {
+                    state.stack[depth] = ip + 5;
+                    state.depth = depth + 1;
+                },
+                false -> {}
+            };
+            state.values[RSP] = sp + 8;
+            state.values[RIP] = target (op, button - 1);
+        },
+        op == RET && sp >= 8 -> {
+            state.values[RSP] = sp - 8;
+            transition depth > 0 && depth <= 7 {
+                true -> {
+                    state.depth = depth - 1;
+                    state.values[RIP] = state.stack[depth - 1];
+                },
+                false -> {
+                    state.values[RIP] = 0;
+                }
+            }
+        },
+        op == LOOP && ip <= 18446744073709551613 -> {
+            state.values[RCX] = match count > 0 {
+                true -> count - 1,
+                false -> 0
+            };
+            state.values[RIP] = match count <= 1 {
+                true -> ip + 2,
+                false -> target (op, button - 1)
+            };
+        },
+        _ -> {}
+    }
+}
+
+machine hit(
+    op: u8,
+    x: u64,
+    y: u64
+) -> u8 {
+    match {
+        op >= JNE && x >= 644 && x < 728 && y >= 171 && y < 271 && (y - 171) % 25 < 24 -> 1 + ((y - 171) / 25) as u8,
+        op >= JNE -> 0,
+        x >= 616 && x < 700 && y >= 420 && y < 444 -> 4,
+        op == RET && y >= 344 -> 0,
+        x >= 526 && x < 610 && y >= 280 && y < 376 && (y - 280) % 32 < 24 -> 1 + ((y - 280) / 32) as u8,
+        _ -> 0
+    }
+}
+
+public machine pointer(
+    state: @mutable State,
+    x: u64,
+    y: u64,
+    down: bool,
+    up: bool
+) {
+    let button: u8 = hit(state.operation, x, y);
+    let clicked: bool = up && button != 0 && button == state.pressed;
+    state.hover = button;
+    state.pressed = match {
+        up -> 0,
+        down -> button,
+        _ -> state.pressed
+    };
+    transition clicked {
+        true -> {
+            activate(state, button);
+            state.hover = button;
+        },
+        false -> {}
+    }
+}
+
+machine action_label(
+    op: u8,
+    example: u8
+) -> @[u8] {
+    match {
+        op == NOP -> "nop",
+        op == RET -> "ret",
+        op == CALL ->
+            match example {
+                0 -> "call 240",
+                1 -> "call 320",
+                _ -> "call 400"
+            },
+        op == LOOP ->
+            match example {
+                0 -> "loop 80",
+                1 -> "loop 120",
+                _ -> "loop 160"
+            },
+        _ ->
+            match example {
+                0 -> "jmp 240",
+                1 -> "jmp 320",
+                _ -> "jmp 400"
+            }
+    }
+}
+
+machine condition(
+    op: u8,
+    example: u8
+) -> @[u8] {
+    let taken: bool = jumps(op, example);
+    match {
+        op == JZCXZ ->
+            match example {
+                0 -> "rcx = 0",
+                1 -> "rcx = 3",
+                _ -> "rcx = 1"
+            },
+        op == JNABE ->
+            match taken {
+                true -> "CF = 1",
+                false -> "CF = 0"
+            },
+        op == JNGLE ->
+            match example {
+                0 -> "ZF = 1",
+                1 -> "ZF = 0, SF = OF",
+                _ -> "SF != OF"
+            },
+        op == JNO ->
+            match taken {
+                true -> "OF = 0",
+                false -> "OF = 1"
+            },
+        op == JNS ->
+            match taken {
+                true -> "SF = 0",
+                false -> "SF = 1"
+            },
+        op == JNP ->
+            match taken {
+                true -> "PF = 0",
+                false -> "PF = 1"
+            },
+        _ ->
+            match taken {
+                true -> "ZF = 0",
+                false -> "ZF = 1"
+            }
+    }
+}
+
+machine setup_label(
+    op: u8,
+    example: u8
+) -> @[u8] {
+    match {
+        op == JZCXZ || op == JNS || op == JNP -> condition(op, example),
+        op == JNO ->
+            match example {
+                0 -> "rax = 8, rbx = 5",
+                1 -> "rax = 9223372036854775807, rbx = 1",
+                _ -> "rax = 9223372036854775807, rbx = 0"
+            },
+        _ ->
+            match example {
+                0 -> "rax = 8, rbx = 8",
+                1 -> "rax = 8, rbx = 5",
+                _ -> "rax = 5, rbx = 8"
+            }
+    }
+}
+
+machine instruction(
+    op: u8,
+    row: u8
+) -> @[u8] {
+    transition {
+        op == JZCXZ ->
+            match row {
+                0 -> "100: jrcxz target",
+                1 -> "104: mov rax, 0",
+                2 -> "108: target:",
+                _ -> "112: add rax, 1"
+            },
+        row == 0 ->
+            match {
+                op == JNO -> "100: add rax, rbx",
+                op == JNP || op == JNS -> "100: test rax, rax",
+                _ -> "100: cmp rax, rbx"
+            },
+        row == 1 ->
+            match {
+                op == JNABE -> "104: jb target",
+                op == JNE -> "104: jne target",
+                op == JNGLE -> "104: jg target",
+                op == JNO -> "104: jno target",
+                op == JNP -> "104: jnp target",
+                op == JNS -> "104: jns target",
+                _ -> "104: jnz target"
+            },
+        row == 2 -> "108: mov rcx, 0",
+        row == 3 -> "112: target:",
+        _ -> "116: add rcx, 1"
+    }
+}
+
+machine code(
+    canvas: @mutable |drawing|::Canvas,
+    state: @State,
+    row: u8
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let counter: bool = state.operation == JZCXZ;
+    let fallthrough: u8 = match counter {
+        true -> 1,
+        false -> 2
+    };
+    let active: bool = state.executed && (row != fallthrough || !jumps(state.operation, state.selected));
+    let ink: u32 = match active {
+        true -> |registers|::CHANGED,
+        false -> |registers|::INK
+    };
+    let top: f32 = 224.0 + |floats|::F32::from_u64(row as u64) * 19.0;
+    transition {
+        row >= 5 || (counter && row == 4) -> true,
+        |drawing|::text(canvas.context, instruction(state.operation, row), "Consolas", 11.0, 0, ink, 43.0, top, 220.0, 18.0, 0) -> code(canvas, state, row + 1),
+        _ -> false
+    }
+}
+
+machine arrows(
+    canvas: @|drawing|::Canvas,
+    counter: bool,
+    taken: bool
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let y: i32 = match counter {
+        true -> 233,
+        false -> 252
+    };
+    let straight: u32 = match taken {
+        true -> 0x78787878,
+        false -> |registers|::CHANGED
+    };
+    let jump: u32 = match taken {
+        true -> |registers|::CHANGED,
+        false -> 0x78787878
+    };
+    |drawing|::box(canvas, straight, 29, y, 2, 19) && |drawing|::box(canvas, straight, 27, y + 13, 6, 2) && |drawing|::box(canvas, straight, 28, y + 15, 4, 2)
+        && |drawing|::box(canvas, jump, 183, y - 1, 72, 2) && |drawing|::box(canvas, jump, 254, y, 2, 38) && |drawing|::box(canvas, jump, 222, y + 37, 34, 2)
+        && |drawing|::box(canvas, jump, 224, y + 36, 2, 4) && |drawing|::box(canvas, jump, 226, y + 35, 2, 6)
+}
+
+machine buttons(
+    canvas: @mutable |drawing|::Canvas,
+    state: @State,
+    example: u8
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let op: u8 = state.operation;
+    let index: i32 = example as i32;
+    let selected: bool = state.hover as i32 == index + 1;
+    transition {
+        example >= 3 || (op == RET && example == 2) -> true,
+        op >= JNE -> {
+            let y: i32 = 115 + index * 25;
+            let size: f32 = match op == JNO && example != 0 {
+                true -> 7.0,
+                false -> 8.0
+            };
+            transition {
+                |registers|::button(canvas, 173, y, selected, |registers|::SET_AND_RESET) && |typography|::label(canvas, setup_label(op, example), size, 216.0, |floats|::F32::from_i32(y) - 12.0, 74.0, 24.0, 0, true, |registers|::INK) ->
+                    buttons(canvas, state, example + 1),
+                _ -> false
+            }
+        },
+        _ -> {
+            let y: i32 = 224 + index * 32;
+            transition {
+                |registers|::button(canvas, 55, y, selected, |registers|::EXECUTE) && |drawing|::text(canvas.context, action_label(op, example), "Consolas", 10.0, 0, |registers|::INK, 109.0, |floats|::F32::from_i32(y) - 9.0, 90.0, 18.0, 0) ->
+                    buttons(canvas, state, example + 1),
+                _ -> false
+            }
+        }
+    }
+}
+
+machine conditional(
+    canvas: @mutable |drawing|::Canvas,
+    state: @State
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let op: u8 = state.operation;
+    let counter: bool = op == JZCXZ;
+    let selecting: bool = state.hover > 0 && state.hover <= 3;
+    let source: u64 = match {
+        !selecting -> 9,
+        counter -> RCX,
+        _ -> RAX
+    };
+    let destination: u64 = match
+    state.hover == 4 {
+        true -> RIP, false -> 9
+    }
+    ;
+    let taken: bool = jumps(op, state.selected);
+    let flag: @[u8] = condition(op, state.selected);
+    let path: @[u8] = match taken {
+        true -> "../Menus/Hacking/Lexicon/Pages/ControlFlow/ConditionalJump/JumpTaken.json",
+        false -> "../Menus/Hacking/Lexicon/Pages/ControlFlow/ConditionalJump/JumpNotTaken.json"
+    };
+    mutable text: [u8; 256];
+    let length: u64 = |strings|::formatted(canvas, path, flag, @mutable text[..]);
+    length > 0 && length <= text.length && |registers|::paint(
+        canvas,
+        @state.values[..],
+        @state.initial[..],
+        71,
+        133,
+        op == JNO || op == JNS,
+        source,
+        destination
+    ) && (!selecting || counter || op == JNP || op == JNS || |registers|::selector(canvas, 71, 133, RBX, false)) && |registers|::caption(
+        canvas,
+        "../Menus/Hacking/Lexicon/Flags.json",
+        135.0,
+        41.0,
+        150.0,
+        12.0,
+        0
+    ) && |drawing|::text(canvas.context, flag, "Consolas", 10.0, 0, |registers|::INK, 135.0, 62.0, 154.0, 18.0, 0) && |typography|::label(
+        canvas,
+        @text[0..length],
+        8.0,
+        135.0,
+        76.0,
+        154.0,
+        24.0,
+        0,
+        true,
+        |registers|::INK
+    ) && |drawing|::picture(canvas, "../UI/Menus/LexiconMenu/RegisterBlockBinary.png", 21, 216, 248, 134) && arrows(canvas, counter, taken) && code(
+        canvas,
+        state,
+        0
+    ) && |registers|::button(canvas, 173, 190, state.hover == 4, |registers|::EXECUTE)
+}
+
+machine basic(
+    canvas: @mutable |drawing|::Canvas,
+    state: @State
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let op: u8 = state.operation;
+    let highlight: bool = state.hover > 0 && state.hover <= 3;
+    let source: u64 = match highlight && op == LOOP {
+        true -> RIP,
+        false -> 9
+    };
+    let destination: u64 = match {
+        !highlight -> 9,
+        op == LOOP -> RCX,
+        _ -> RIP
+    };
+    let slot: u64 = match {
+        !highlight -> 7,
+        op == RET && state.depth > 0 -> state.depth - 1,
+        op == RET -> 0,
+        state.depth >= 7 -> 6,
+        _ -> state.depth
+    };
+    |registers|::paint(canvas, @state.values[..], @state.initial[..], 65, 128, false, source, destination) && ((op != CALL && op != RET) || |registers|::stack(
+        canvas,
+        @state.stack,
+        state.depth,
+        slot
+    )) && |registers|::button(canvas, 145, 364, state.hover == 4, |registers|::RESET)
+}
+
+public machine paint(
+    canvas: @mutable |drawing|::Canvas,
+    state: @State
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    |drawing|::begin(canvas, 290, 416, 0) && |registers|::caption(canvas, "../Menus/Hacking/Lexicon/Examples.json", 0.0, 12.0, 290.0, 16.0, 1)
+        && match
+    state.operation >= JNE {
+        true -> conditional(canvas, state), false -> basic(canvas, state)
+    }
+    && buttons(canvas, state, 0)
+}
