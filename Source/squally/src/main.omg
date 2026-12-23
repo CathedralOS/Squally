@@ -352,6 +352,10 @@ data Game {
     developer_pixels: u64;
     experience: |rewards_menu|::Progress;
     battle_camera: BattleCamera;
+    guard_aura: |sprites|::SpriteHandle;
+    distract_bell: |sprites|::SpriteHandle;
+    combat_ready: bool;
+    combat_zone: u64;
     rewards_art: |rewards_art|::Art;
     exp_bars: |exp_bar|::Art;
     crafting_art: |crafting_art|::Art;
@@ -386,7 +390,7 @@ data Game {
     hacker: |hacker_hud|::Hud;
     runes: |runes|::State;
     bar: |timeline_bar|::Art;
-    opening_combat: |forest_combat|::State;
+    combat_menu: |forest_combat|::State;
     forest_fields: |map_loader|::ForestFields;
     lazarus_battle: |battlefield|::Scene;
     king_zul_first: bool;
@@ -603,7 +607,7 @@ machine launch(
                     !|game_hud|::load(@mutable game.resources.canvas, @mutable game.hud, @mutable game.sprites, @mutable game.pool[..]) -> 802,
                     !|timeline_bar|::load(@mutable game.bar, @mutable game.resources.canvas, @mutable game.sprites, @mutable game.pool[..]) -> 803,
                     !|choices|::load(@mutable game.resources, @mutable game.choices_art, @mutable game.sprites, @mutable game.pool[..]) -> 800,
-                    !|heal_tutorial|::load(@mutable game.opening_combat.tutorial, @mutable game.resources.canvas, @mutable game.sprites, @mutable game.pool[..], @game.scrappy_rig, @game.rigs[|actor_rigs|::SQUALLY]) ->
+                    !|heal_tutorial|::load(@mutable game.combat_menu.tutorial, @mutable game.resources.canvas, @mutable game.sprites, @mutable game.pool[..], @game.scrappy_rig, @game.rigs[|actor_rigs|::SQUALLY]) ->
                         801,
                     _ -> 0
                 }
@@ -2167,40 +2171,40 @@ machine launch(
                     _ -> blocks? pump(game)
                 }
             },
-            event && game.playing && !game.potion.open && |combat|::opening_encounter(@game.zones[zone_index(game.zone)].formation) && game.zones[zone_index(game.zone)].battle.active && kind >= 512 && kind <= 514 -> {
+            event && game.playing && !game.potion.open && !game.pause_menu.open && uses_choices(@game.zones[zone_index(game.zone)]) && kind >= 512 && kind <= 514 -> {
                 let current: u64 = zone_index(game.zone);
                 let x: u64 = game.message.words[3] & 65535;
                 let y: u64 = (game.message.words[3] / 65536) & 65535;
                 match x < 960 && y < 540 && |combat|::visible(@game.zones[current].formation) {
                     true -> {
-                        let hit: u8 = |choices|::hit(
-                            game.opening_combat.menu,
-                            game.opening_combat.selected,
+                        let hit: u8 = |choices|::hit_view(
+                            game.combat_menu.menu,
+                            game.combat_menu.selected,
                             @game.zones[current].formation,
-                            @game.forest_stage.scene,
+                            game.battle_camera.view,
                             x as i32,
                             y as i32
                         );
-                        |forest_combat|::pointer(@mutable game.opening_combat, @mutable game.zones[current], hit, kind == 513, kind == 514);
+                        |forest_combat|::pointer(@mutable game.combat_menu, @mutable game.zones[current], hit, kind == 513, kind == 514);
                     },
-                    false -> |forest_combat|::pointer(@mutable game.opening_combat, @mutable game.zones[current], |choices|::NO_HIT, kind == 513, kind == 514)
+                    false -> |forest_combat|::pointer(@mutable game.combat_menu, @mutable game.zones[current], |choices|::NO_HIT, kind == 513, kind == 514)
                 };
                 transition {
                     _ -> blocks? pump(game)
                 }
             },
-            event && game.playing && !game.potion.open && |combat|::opening_encounter(@game.zones[zone_index(game.zone)].formation) && game.zones[zone_index(game.zone)].battle.active && (kind == 256 || kind == 257 || kind == 522) -> {
+            event && game.playing && !game.potion.open && !game.pause_menu.open && uses_choices(@game.zones[zone_index(game.zone)]) && (kind == 256 || kind == 257 || kind == 522) -> {
                 let current: u64 = zone_index(game.zone);
-                let scroll: bool = kind == 522 && (key & 4294901760) != 0 && (game.opening_combat.menu == |choices|::CHOICES || game.opening_combat.menu == |choices|::ITEMS
-                    || game.opening_combat.menu == |choices|::DEFEND || game.opening_combat.menu == |choices|::ATTACK) && !game.zones[current].battle.open
-                    && !game.opening_combat.tutorial.open;
+                let scroll: bool = kind == 522 && (key & 4294901760) != 0 && (game.combat_menu.menu == |choices|::CHOICES || game.combat_menu.menu == |choices|::ITEMS
+                    || game.combat_menu.menu == |choices|::DEFEND || game.combat_menu.menu == |choices|::ATTACK) && !game.zones[current].battle.open
+                    && !game.combat_menu.tutorial.open;
                 let command: u64 = match {
                     !scroll -> key,
                     (key & 2147483648) != 0 -> 40,
                     _ -> 38
                 };
                 match (scroll || kind == 256 && (game.message.words[3] & 1073741824) == 0) && |combat|::visible(@game.zones[current].formation) {
-                    true -> |forest_combat|::input(@mutable game.opening_combat, @mutable game.zones[current], command),
+                    true -> |forest_combat|::input(@mutable game.combat_menu, @mutable game.zones[current], command),
                     false -> {}
                 };
                 transition {
@@ -4574,6 +4578,7 @@ machine launch(
         let now: u64 = Clock::milliseconds();
         let current: u64 = zone_index(game.zone);
         transition {
+            !prepare_combat_hud(game, current) -> blocks? finish(game, 803),
             game.playing && game.zones[current].battle.active && !game.zones[current].formation.engaged && !prepare_forest_battle(game, current) ->
                 map_failed(game),
             game.playing && game.zones[current].battle.active && !game.zones[current].formation.engaged -> {
@@ -4601,7 +4606,7 @@ machine launch(
                         |forest|::pause_for_dialogue(@mutable game.zones[current]);
                         match |combat|::opening_encounter(@game.zones[current].formation) {
                             true -> {
-                                |forest_combat|::begin(@mutable game.opening_combat, @mutable game.zones[current]);
+                                |forest_combat|::begin(@mutable game.combat_menu, @mutable game.zones[current]);
                                 refresh_combat_items(game, current);
                             },
                             false -> {}
@@ -5347,6 +5352,178 @@ machine draw_rewards(
     }
 }
 
+// Opening and later encounters share the same combat controls and HUD.
+// Legacy scripted fights still use their own battle controller.
+machine uses_choices(
+    level: @|forest|::Level
+) -> bool {
+    level.formation.engaged && (!level.battle.active || |combat|::opening_encounter(@level.formation))
+}
+
+machine prepare_guards(
+    game: @mutable Game,
+    zone: u64
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+    requires zone < |zones|::ZONE_COUNT
+{
+    game.zones[zone].formation.guard_glow = game.hud.stats.glow;
+    game.zones[zone].formation.guard_shield = game.bar.defend;
+    match game.guard_aura.index == 0 {
+        true -> {
+            game.guard_aura = match game.zones[zone].formation.defend_aura.index > 0 {
+                true -> game.zones[zone].formation.defend_aura,
+                false -> |desert_resources|::image(@mutable game.resources, @mutable game.sprites, @mutable game.pool[..], "FX/Auras/DefendAura.png", 512, 512)
+            };
+        },
+        false -> {}
+    };
+    game.zones[zone].formation.defend_aura = game.guard_aura;
+    match game.zones[zone].formation.timeline.has_guano && game.distract_bell.index == 0 {
+        true -> {
+            game.distract_bell = |desert_resources|::image(@mutable game.resources, @mutable game.sprites, @mutable game.pool[..], "FX/Bell/Bell.png", 153, 163);
+        },
+        false -> {}
+    };
+    game.zones[zone].formation.distract_bell = game.distract_bell;
+    game.guard_aura.index > 0 && (!game.zones[zone].formation.timeline.has_guano || game.distract_bell.index > 0)
+}
+
+machine prepare_combat_hud(
+    game: @mutable Game,
+    zone: u64
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+    requires zone < |zones|::ZONE_COUNT
+{
+    transition {
+        !game.playing || !uses_choices(@game.zones[zone]) -> {
+            game.combat_ready = false;
+            transition {
+                _ -> true
+            }
+        },
+        game.combat_ready && game.combat_zone == zone -> true,
+        !|combat|::opening_encounter(@game.zones[zone].formation) && !prepare_guards(game, zone) -> false,
+        !|timeline_bar|::prepare(@mutable game.bar, @game.zones[zone].formation, @mutable game.resources.canvas, @mutable game.sprites, @mutable game.pool[..]) ->
+            false,
+        _ -> {
+            match !|combat|::opening_encounter(@game.zones[zone].formation) {
+                true -> {
+                    |forest_combat|::reset_choices(@mutable game.combat_menu);
+                    refresh_combat_items(game, zone);
+                },
+                false -> {}
+            };
+            game.combat_ready = true;
+            game.combat_zone = zone;
+            transition {
+                _ -> true
+            }
+        }
+    }
+}
+
+machine draw_combat_hud(
+    game: @mutable Game,
+    zone: u64
+)
+    terminates?
+    requires zone < |zones|::ZONE_COUNT
+{
+    let formation: @|combat|::Formation = @game.zones[zone].formation;
+    let editing: bool = formation.timeline.editing || |fireball|::paused(@formation.timeline.fire);
+    let menu: u8 = match editing {
+        true -> |choices|::CLOSED,
+        false -> game.combat_menu.menu
+    };
+    let selected: u64 = match {
+        menu == |choices|::TARGET || menu == |choices|::ITEM_TARGET -> formation.timeline.target,
+        menu == |choices|::CLOSED -> formation.timeline.entries.length,
+        _ -> formation.timeline.actor
+    };
+    |combat_hud|::draw(
+        @game.hud.stats,
+        @formation.fighters,
+        @formation.timeline.limits,
+        formation.timeline.rank,
+        selected,
+        @formation.timeline,
+        @mutable game.pixels[..],
+        @game.sprites,
+        @game.pool[..],
+        @game.bar
+    );
+    |rune_bar|::draw(@game.hud.eyes, @game.runes, 169, 30, @mutable game.pixels[..], @game.sprites, @game.pool[..]);
+    |timeline_bar|::draw(@game.bar, @formation.timeline, @formation.fighters, @mutable game.pixels[..], @game.sprites, @game.pool[..]);
+    |choices|::draw_hover_view(
+        @game.choices_art,
+        menu,
+        game.combat_menu.selected,
+        game.combat_menu.hover,
+        formation,
+        game.battle_camera.view,
+        @mutable game.pixels[..],
+        @game.sprites,
+        @game.pool[..]
+    );
+}
+
+machine tick_combat(
+    game: @mutable Game,
+    zone: u64,
+    seconds: f32
+)
+    terminates?
+    requires zone < |zones|::ZONE_COUNT
+{
+    |combat|::tick(@mutable game.zones[zone].formation, seconds);
+    |forest_combat|::sync_choices(@mutable game.combat_menu, @game.zones[zone].formation);
+    match game.zones[zone].formation.timeline.potion_spent {
+        true -> {
+            settle_potion(game, zone);
+            refresh_combat_items(game, zone);
+        },
+        false -> {}
+    };
+}
+
+machine draw_later_combat(
+    game: @mutable Game
+)
+    terminates?
+{
+    let zone: u64 = zone_index(game.zone);
+    transition !game.experience.victory.active {
+        true -> {
+            draw_combat_hud(game, zone);
+            match game.zones[zone].formation.timeline.editing || !game.zones[zone].formation.timeline.choosing {
+                true -> {
+                    let support: u64 = match zone == |zones|::TEMPLE_7 {
+                        true -> |zones|::TEMPLE_5,
+                        false -> |zones|::LAKE
+                    };
+                    transition support < |zones|::ZONE_COUNT {
+                        true ->
+                            |timeline_hud|::draw_effects(
+                                @game.zones[zone].formation,
+                                @game.zones[support].battle.textures,
+                                @mutable game.pixels[..],
+                                @game.sprites,
+                                @game.pool[..]
+                            ),
+                        false -> {}
+                    }
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    }
+}
+
 machine render_screen(
     game: @mutable Game
 )
@@ -5365,14 +5542,7 @@ machine render_screen(
                 @game.sprites,
                 @game.pool[..]
             );
-            |timeline_hud|::draw(
-                @game.zones[|sea|::ZONE_1_2].formation,
-                @game.zones[36].battle.textures,
-                @mutable game.pixels[..],
-                @game.sprites,
-                @game.pool[..]
-            );
-            potion_hud(game);
+            draw_later_combat(game);
         },
         game.playing && game.zone == |sea|::MINES_1_0 && |combat|::visible(@game.zones[|sea|::MINES_1_0].formation) -> {
             render_stage(
@@ -5383,14 +5553,7 @@ machine render_screen(
                 @game.sprites,
                 @game.pool[..]
             );
-            |timeline_hud|::draw(
-                @game.zones[|sea|::MINES_1_0].formation,
-                @game.zones[36].battle.textures,
-                @mutable game.pixels[..],
-                @game.sprites,
-                @game.pool[..]
-            );
-            potion_hud(game);
+            draw_later_combat(game);
         },
         game.playing && game.zone == |sea|::MINES_1_1 && |combat|::visible(@game.zones[|sea|::MINES_1_1].formation) -> {
             render_stage(
@@ -5401,14 +5564,7 @@ machine render_screen(
                 @game.sprites,
                 @game.pool[..]
             );
-            |timeline_hud|::draw(
-                @game.zones[|sea|::MINES_1_1].formation,
-                @game.zones[36].battle.textures,
-                @mutable game.pixels[..],
-                @game.sprites,
-                @game.pool[..]
-            );
-            potion_hud(game);
+            draw_later_combat(game);
         },
         game.playing && game.zone == |sea|::MINES_2_0 && game.zones[|sea|::MINES_2_0].formation.forest_golems && |combat|::visible(@game.zones[|sea|::MINES_2_0].formation) -> {
             render_stage(
@@ -5419,14 +5575,7 @@ machine render_screen(
                 @game.sprites,
                 @game.pool[..]
             );
-            |timeline_hud|::draw(
-                @game.zones[|sea|::MINES_2_0].formation,
-                @game.zones[36].battle.textures,
-                @mutable game.pixels[..],
-                @game.sprites,
-                @game.pool[..]
-            );
-            potion_hud(game);
+            draw_later_combat(game);
         },
         game.playing && game.zone == |sea|::MINES_2_0 && game.zones[|sea|::MINES_2_0].formation.earth_golems && |combat|::visible(@game.zones[|sea|::MINES_2_0].formation) -> {
             render_stage(
@@ -5437,14 +5586,7 @@ machine render_screen(
                 @game.sprites,
                 @game.pool[..]
             );
-            |timeline_hud|::draw(
-                @game.zones[|sea|::MINES_2_0].formation,
-                @game.zones[36].battle.textures,
-                @mutable game.pixels[..],
-                @game.sprites,
-                @game.pool[..]
-            );
-            potion_hud(game);
+            draw_later_combat(game);
         },
         game.playing && game.zone == |sea|::MINES_2_0 && game.zones[|sea|::MINES_2_0].formation.earth_elementals && |combat|::visible(@game.zones[|sea|::MINES_2_0].formation) -> {
             render_stage(
@@ -5455,14 +5597,7 @@ machine render_screen(
                 @game.sprites,
                 @game.pool[..]
             );
-            |timeline_hud|::draw(
-                @game.zones[|sea|::MINES_2_0].formation,
-                @game.zones[36].battle.textures,
-                @mutable game.pixels[..],
-                @game.sprites,
-                @game.pool[..]
-            );
-            potion_hud(game);
+            draw_later_combat(game);
         },
         game.playing && |zones|::haunted_zone(game.zone) && |combat|::visible(@game.zones[zone_index(game.zone)].formation) -> {
             match game.zones[zone_index(game.zone)].formation.spirit {
@@ -5522,14 +5657,7 @@ machine render_screen(
                     ),
                 _ -> {}
             };
-            |timeline_hud|::draw(
-                @game.zones[zone_index(game.zone)].formation,
-                @game.zones[36].battle.textures,
-                @mutable game.pixels[..],
-                @game.sprites,
-                @game.pool[..]
-            );
-            potion_hud(game);
+            draw_later_combat(game);
         },
         game.playing && game.zone == |sea|::CASTLE_THRONE_ROOM && |combat|::visible(@game.zones[|sea|::CASTLE_THRONE_ROOM].formation) -> {
             render_stage(
@@ -5540,14 +5668,7 @@ machine render_screen(
                 @game.sprites,
                 @game.pool[..]
             );
-            |timeline_hud|::draw(
-                @game.zones[|sea|::CASTLE_THRONE_ROOM].formation,
-                @game.zones[36].battle.textures,
-                @mutable game.pixels[..],
-                @game.sprites,
-                @game.pool[..]
-            );
-            potion_hud(game);
+            draw_later_combat(game);
         },
         game.playing && game.hacker.combat_open && |hacker_hud|::ready(@game.hacker) -> {
             |hacker_hud|::backdrop(@game.hacker, @mutable game.pixels[..], @game.sprites, @game.pool[..]);
@@ -5632,14 +5753,7 @@ machine render_screen(
                         @game.pool[..]
                     )
             };
-            |timeline_hud|::draw(
-                @game.zones[|sea|::CRYPTS_4_0].formation,
-                @game.zones[36].battle.textures,
-                @mutable game.pixels[..],
-                @game.sprites,
-                @game.pool[..]
-            );
-            potion_hud(game);
+            draw_later_combat(game);
         },
         game.playing && game.zone == |sea|::CRYPTS_4_1 && |combat|::visible(@game.zones[|sea|::CRYPTS_4_1].formation) -> {
             render_stage(
@@ -5650,14 +5764,7 @@ machine render_screen(
                 @game.sprites,
                 @game.pool[..]
             );
-            |timeline_hud|::draw(
-                @game.zones[|sea|::CRYPTS_4_1].formation,
-                @game.zones[36].battle.textures,
-                @mutable game.pixels[..],
-                @game.sprites,
-                @game.pool[..]
-            );
-            potion_hud(game);
+            draw_later_combat(game);
         },
         game.playing && game.zone == |sea|::CRYPTS_3_0 && |combat|::visible(@game.zones[|sea|::CRYPTS_3_0].formation) -> {
             render_stage(
@@ -5668,14 +5775,7 @@ machine render_screen(
                 @game.sprites,
                 @game.pool[..]
             );
-            |timeline_hud|::draw(
-                @game.zones[|sea|::CRYPTS_3_0].formation,
-                @game.zones[36].battle.textures,
-                @mutable game.pixels[..],
-                @game.sprites,
-                @game.pool[..]
-            );
-            potion_hud(game);
+            draw_later_combat(game);
         },
         game.playing && game.zone == |sea|::CRYPTS_2_0 && |combat|::visible(@game.zones[|sea|::CRYPTS_2_0].formation) -> {
             match {
@@ -5716,14 +5816,7 @@ machine render_screen(
                         @game.pool[..]
                     )
             };
-            |timeline_hud|::draw(
-                @game.zones[|sea|::CRYPTS_2_0].formation,
-                @game.zones[36].battle.textures,
-                @mutable game.pixels[..],
-                @game.sprites,
-                @game.pool[..]
-            );
-            potion_hud(game);
+            draw_later_combat(game);
         },
         game.playing && game.zone == |sea|::CRYPTS_1_1 && |combat|::visible(@game.zones[|sea|::CRYPTS_1_1].formation) -> {
             match game.zones[|sea|::CRYPTS_1_1].formation.mystics {
@@ -5746,14 +5839,7 @@ machine render_screen(
                         @game.pool[..]
                     )
             };
-            |timeline_hud|::draw(
-                @game.zones[|sea|::CRYPTS_1_1].formation,
-                @game.zones[36].battle.textures,
-                @mutable game.pixels[..],
-                @game.sprites,
-                @game.pool[..]
-            );
-            potion_hud(game);
+            draw_later_combat(game);
         },
         game.playing && game.zone == |sea|::CRYPTS_1_0 && |combat|::visible(@game.zones[|sea|::CRYPTS_1_0].formation) -> {
             render_stage(
@@ -5764,14 +5850,7 @@ machine render_screen(
                 @game.sprites,
                 @game.pool[..]
             );
-            |timeline_hud|::draw(
-                @game.zones[|sea|::CRYPTS_1_0].formation,
-                @game.zones[36].battle.textures,
-                @mutable game.pixels[..],
-                @game.sprites,
-                @game.pool[..]
-            );
-            potion_hud(game);
+            draw_later_combat(game);
         },
         game.playing && game.zone == |sea|::CASTLE_2_0 && |combat|::visible(@game.zones[|sea|::CASTLE_2_0].formation) -> {
             render_stage(
@@ -5782,14 +5861,7 @@ machine render_screen(
                 @game.sprites,
                 @game.pool[..]
             );
-            |timeline_hud|::draw(
-                @game.zones[|sea|::CASTLE_2_0].formation,
-                @game.zones[36].battle.textures,
-                @mutable game.pixels[..],
-                @game.sprites,
-                @game.pool[..]
-            );
-            potion_hud(game);
+            draw_later_combat(game);
         },
         game.playing && game.zone == |sea|::CASTLE_1_3 && |combat|::visible(@game.zones[|sea|::CASTLE_1_3].formation) -> {
             render_stage(
@@ -5800,14 +5872,7 @@ machine render_screen(
                 @game.sprites,
                 @game.pool[..]
             );
-            |timeline_hud|::draw(
-                @game.zones[|sea|::CASTLE_1_3].formation,
-                @game.zones[36].battle.textures,
-                @mutable game.pixels[..],
-                @game.sprites,
-                @game.pool[..]
-            );
-            potion_hud(game);
+            draw_later_combat(game);
         },
         game.playing && game.zone == |sea|::CASTLE_1_1 && |combat|::visible(@game.zones[|sea|::CASTLE_1_1].formation) -> {
             render_stage(
@@ -5818,14 +5883,7 @@ machine render_screen(
                 @game.sprites,
                 @game.pool[..]
             );
-            |timeline_hud|::draw(
-                @game.zones[|sea|::CASTLE_1_1].formation,
-                @game.zones[36].battle.textures,
-                @mutable game.pixels[..],
-                @game.sprites,
-                @game.pool[..]
-            );
-            potion_hud(game);
+            draw_later_combat(game);
         },
         game.playing && game.zone == |sea|::CASTLE_1_0 && |combat|::visible(@game.zones[|sea|::CASTLE_1_0].formation) -> {
             render_stage(
@@ -5836,14 +5894,7 @@ machine render_screen(
                 @game.sprites,
                 @game.pool[..]
             );
-            |timeline_hud|::draw(
-                @game.zones[|sea|::CASTLE_1_0].formation,
-                @game.zones[36].battle.textures,
-                @mutable game.pixels[..],
-                @game.sprites,
-                @game.pool[..]
-            );
-            potion_hud(game);
+            draw_later_combat(game);
         },
         game.playing && game.zone == |sea|::CHARTER_CAPTAIN && |combat|::visible(@game.zones[|sea|::CHARTER_CAPTAIN].formation) -> {
             render_stage(
@@ -5854,14 +5905,7 @@ machine render_screen(
                 @game.sprites,
                 @game.pool[..]
             );
-            |timeline_hud|::draw(
-                @game.zones[|sea|::CHARTER_CAPTAIN].formation,
-                @game.zones[36].battle.textures,
-                @mutable game.pixels[..],
-                @game.sprites,
-                @game.pool[..]
-            );
-            potion_hud(game);
+            draw_later_combat(game);
         },
         game.playing && (game.zone == |sea|::MINES_3_4 || game.zone == |sea|::MINES_3_5) && |combat|::visible(@game.zones[zone_index(game.zone)].formation) -> {
             render_stage(
@@ -5872,14 +5916,7 @@ machine render_screen(
                 @game.sprites,
                 @game.pool[..]
             );
-            |timeline_hud|::draw(
-                @game.zones[zone_index(game.zone)].formation,
-                @game.zones[36].battle.textures,
-                @mutable game.pixels[..],
-                @game.sprites,
-                @game.pool[..]
-            );
-            potion_hud(game);
+            draw_later_combat(game);
         },
         game.playing && game.zone == |sea|::MINES_1_2 && |combat|::visible(@game.zones[|sea|::MINES_1_2].formation) -> {
             render_stage(
@@ -5890,14 +5927,7 @@ machine render_screen(
                 @game.sprites,
                 @game.pool[..]
             );
-            |timeline_hud|::draw(
-                @game.zones[|sea|::MINES_1_2].formation,
-                @game.zones[36].battle.textures,
-                @mutable game.pixels[..],
-                @game.sprites,
-                @game.pool[..]
-            );
-            potion_hud(game);
+            draw_later_combat(game);
         },
         game.playing && game.zone == |sea|::ZONE_3_8 && |combat|::visible(@game.zones[|sea|::ZONE_3_8].formation) -> {
             render_stage(
@@ -5908,14 +5938,7 @@ machine render_screen(
                 @game.sprites,
                 @game.pool[..]
             );
-            |timeline_hud|::draw(
-                @game.zones[|sea|::ZONE_3_8].formation,
-                @game.zones[36].battle.textures,
-                @mutable game.pixels[..],
-                @game.sprites,
-                @game.pool[..]
-            );
-            potion_hud(game);
+            draw_later_combat(game);
         },
         game.playing && game.zone == |sea|::ZONE_3_4 && |combat|::visible(@game.zones[|sea|::ZONE_3_4].formation) -> {
             render_stage(
@@ -5926,14 +5949,7 @@ machine render_screen(
                 @game.sprites,
                 @game.pool[..]
             );
-            |timeline_hud|::draw(
-                @game.zones[|sea|::ZONE_3_4].formation,
-                @game.zones[36].battle.textures,
-                @mutable game.pixels[..],
-                @game.sprites,
-                @game.pool[..]
-            );
-            potion_hud(game);
+            draw_later_combat(game);
         },
         game.playing && (game.zone == |sea|::ZONE_3_3 || game.zone == |sea|::ZONE_3_6) && |combat|::visible(@game.zones[zone_index(game.zone)].formation) -> {
             render_stage(
@@ -5944,14 +5960,7 @@ machine render_screen(
                 @game.sprites,
                 @game.pool[..]
             );
-            |timeline_hud|::draw(
-                @game.zones[zone_index(game.zone)].formation,
-                @game.zones[36].battle.textures,
-                @mutable game.pixels[..],
-                @game.sprites,
-                @game.pool[..]
-            );
-            potion_hud(game);
+            draw_later_combat(game);
         },
         game.playing && game.zone == |sea|::ZONE_2_5 && |combat|::visible(@game.zones[|sea|::ZONE_2_5].formation) -> {
             render_stage(
@@ -5962,14 +5971,7 @@ machine render_screen(
                 @game.sprites,
                 @game.pool[..]
             );
-            |timeline_hud|::draw(
-                @game.zones[|sea|::ZONE_2_5].formation,
-                @game.zones[36].battle.textures,
-                @mutable game.pixels[..],
-                @game.sprites,
-                @game.pool[..]
-            );
-            potion_hud(game);
+            draw_later_combat(game);
         },
         game.playing && game.zone == |sea|::ZONE_2_2 && |combat|::visible(@game.zones[|sea|::ZONE_2_2].formation) -> {
             render_stage(
@@ -5980,14 +5982,7 @@ machine render_screen(
                 @game.sprites,
                 @game.pool[..]
             );
-            |timeline_hud|::draw(
-                @game.zones[|sea|::ZONE_2_2].formation,
-                @game.zones[36].battle.textures,
-                @mutable game.pixels[..],
-                @game.sprites,
-                @game.pool[..]
-            );
-            potion_hud(game);
+            draw_later_combat(game);
         },
         game.playing && (game.zone == |sea|::ZONE_2_1 || game.zone == |sea|::ZONE_2_4) && |combat|::visible(@game.zones[zone_index(game.zone)].formation) -> {
             render_stage(
@@ -5998,14 +5993,7 @@ machine render_screen(
                 @game.sprites,
                 @game.pool[..]
             );
-            |timeline_hud|::draw(
-                @game.zones[zone_index(game.zone)].formation,
-                @game.zones[36].battle.textures,
-                @mutable game.pixels[..],
-                @game.sprites,
-                @game.pool[..]
-            );
-            potion_hud(game);
+            draw_later_combat(game);
         },
         game.playing && game.zone == |sea|::ZONE_1_3 && |combat|::visible(@game.zones[|sea|::ZONE_1_3].formation) -> {
             render_stage(
@@ -6016,14 +6004,7 @@ machine render_screen(
                 @game.sprites,
                 @game.pool[..]
             );
-            |timeline_hud|::draw(
-                @game.zones[|sea|::ZONE_1_3].formation,
-                @game.zones[36].battle.textures,
-                @mutable game.pixels[..],
-                @game.sprites,
-                @game.pool[..]
-            );
-            potion_hud(game);
+            draw_later_combat(game);
         },
         game.playing && game.zone == |sea|::ZONE_1_1 && |combat|::visible(@game.zones[|sea|::ZONE_1_1].formation) -> {
             render_stage(
@@ -6034,14 +6015,7 @@ machine render_screen(
                 @game.sprites,
                 @game.pool[..]
             );
-            |timeline_hud|::draw(
-                @game.zones[|sea|::ZONE_1_1].formation,
-                @game.zones[36].battle.textures,
-                @mutable game.pixels[..],
-                @game.sprites,
-                @game.pool[..]
-            );
-            potion_hud(game);
+            draw_later_combat(game);
         },
         game.playing && game.zone == |sea|::ZONE_1_0 && |combat|::visible(@game.zones[|sea|::ZONE_1_0].formation) -> {
             match game.zones[|sea|::ZONE_1_0].formation.tigress {
@@ -6064,14 +6038,7 @@ machine render_screen(
                         @game.pool[..]
                     )
             };
-            |timeline_hud|::draw(
-                @game.zones[|sea|::ZONE_1_0].formation,
-                @game.zones[36].battle.textures,
-                @mutable game.pixels[..],
-                @game.sprites,
-                @game.pool[..]
-            );
-            potion_hud(game);
+            draw_later_combat(game);
         },
         game.playing && game.zone == 38 && |combat|::visible(@game.zones[38].formation) -> {
             render_stage(
@@ -6082,8 +6049,7 @@ machine render_screen(
                 @game.sprites,
                 @game.pool[..]
             );
-            |timeline_hud|::draw(@game.zones[38].formation, @game.zones[36].battle.textures, @mutable game.pixels[..], @game.sprites, @game.pool[..]);
-            potion_hud(game);
+            draw_later_combat(game);
         },
         game.playing && game.zone == 30 && |combat|::visible(@game.zones[30].formation) -> {
             render_stage(
@@ -6094,15 +6060,7 @@ machine render_screen(
                 @game.sprites,
                 @game.pool[..]
             );
-            |timeline_hud|::draw_with_support(
-                @game.zones[30].formation,
-                @game.zones[27].battle.textures,
-                @game.zones[36].battle.textures,
-                @mutable game.pixels[..],
-                @game.sprites,
-                @game.pool[..]
-            );
-            potion_hud(game);
+            draw_later_combat(game);
         },
         game.playing && (game.zones[zone_index(game.zone)].battle.active || (game.experience.victory.active && game.experience.victory.forest)) && |combat|::visible(@game.zones[zone_index(game.zone)].formation) -> {
             render_stage(
@@ -6117,44 +6075,8 @@ machine render_screen(
             match {
                 game.experience.victory.active -> {},
                 |combat|::opening_encounter(@game.zones[current].formation) -> {
-                    let selected: u64 = match {
-                        game.opening_combat.menu == |choices|::TARGET || game.opening_combat.menu == |choices|::ITEM_TARGET ->
-                            game.zones[current].formation.timeline.target,
-                        game.opening_combat.menu == |choices|::CLOSED -> 5,
-                        _ -> game.zones[current].formation.timeline.actor
-                    };
-                    |combat_hud|::draw(
-                        @game.hud.stats,
-                        @game.zones[current].formation.fighters,
-                        @game.zones[current].formation.timeline.limits,
-                        game.zones[current].formation.timeline.rank,
-                        selected,
-                        @game.zones[current].formation.timeline,
-                        @mutable game.pixels[..],
-                        @game.sprites,
-                        @game.pool[..]
-                    );
-                    |rune_bar|::draw(@game.hud.eyes, @game.runes, 169, 30, @mutable game.pixels[..], @game.sprites, @game.pool[..]);
-                    |timeline_bar|::draw(
-                        @game.bar,
-                        @game.zones[current].formation.timeline,
-                        @game.zones[current].formation.fighters,
-                        @mutable game.pixels[..],
-                        @game.sprites,
-                        @game.pool[..]
-                    );
-                    |choices|::draw_hover(
-                        @game.choices_art,
-                        game.opening_combat.menu,
-                        game.opening_combat.selected,
-                        game.opening_combat.hover,
-                        @game.zones[current].formation,
-                        @game.forest_stage.scene,
-                        @mutable game.pixels[..],
-                        @game.sprites,
-                        @game.pool[..]
-                    );
-                    |heal_tutorial|::draw(@mutable game.opening_combat.tutorial, @mutable game.pixels[..], @game.sprites, @game.pool[..]);
+                    draw_combat_hud(game, current);
+                    |heal_tutorial|::draw(@mutable game.combat_menu.tutorial, @mutable game.pixels[..], @game.sprites, @game.pool[..]);
                     let typed: u64 = game.zones[current].battle.typed;
                     match {
                         game.zones[current].battle.open && typed < 5 && (|forest_combat|::editing_fortitude(@game.zones[current]) || |forest_combat|::editing_strength(@game.zones[current])) -> {
@@ -10125,14 +10047,14 @@ machine forest_battle_frame(
             match game.zones[zone].formation.training_heal_tutorial {
                 true ->
                     |heal_tutorial|::tick(
-                        @mutable game.opening_combat.tutorial,
+                        @mutable game.combat_menu.tutorial,
                         @game.scrappy_rig,
                         @game.rigs[|actor_rigs|::SQUALLY],
                         |floats|::F32::from_u64(budget)
                     ),
                 false -> {}
             };
-            advance_forest_battle(@mutable game.zones[zone], @mutable game.opening_combat, budget);
+            advance_forest_battle(@mutable game.zones[zone], @mutable game.combat_menu, budget);
             match |combat|::opening_encounter(@game.zones[zone].formation) && game.zones[zone].formation.timeline.potion_spent {
                 true -> {
                     settle_potion(game, zone);
@@ -10223,8 +10145,7 @@ machine combat_frame(
             update_actor(game, ms);
         },
         i < 8 -> {
-            |combat|::tick(@mutable game.zones[30].formation, ms * 0.001);
-            settle_potion(game, 30);
+            tick_combat(game, |zones|::TEMPLE_7, ms * 0.001);
             |forest|::settle_boss(@mutable game.zones[30]);
             apply_level(game, 30);
             |battlefield|::animate(@mutable game.temple, @game.zones[30].formation, @game.rigs, @game.zones[30].residents[i].rig, ms);
@@ -10252,8 +10173,7 @@ machine siege_frame(
             update_actor(game, ms);
         },
         resident < 8 -> {
-            |combat|::tick(@mutable game.zones[38].formation, ms * 0.001);
-            settle_potion(game, 38);
+            tick_combat(game, |zones|::GORGON_PASS, ms * 0.001);
             |forest|::settle_boss(@mutable game.zones[38]);
             apply_level(game, 38);
             |battlefield|::animate(@mutable game.siege_battle, @game.zones[38].formation, @game.rigs, @game.zones[38].residents[resident].rig, ms);
@@ -10275,8 +10195,7 @@ machine desert_frame(
     transition !|combat|::visible(@game.zones[zone].formation) {
         true -> update_actor(game, ms),
         false -> {
-            |combat|::tick(@mutable game.zones[zone].formation, ms * 0.001);
-            settle_potion(game, zone);
+            tick_combat(game, zone, ms * 0.001);
             let earlier: u8 = match {
                 game.zones[|sea|::ZONE_1_0].lioness_loot != 0 && game.zones[|sea|::ZONE_1_0].tigress_loot != 0 -> 2,
                 game.zones[|sea|::ZONE_1_0].lioness_loot != 0 || game.zones[|sea|::ZONE_1_0].tigress_loot != 0 -> 1,

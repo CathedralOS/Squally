@@ -1,3 +1,4 @@
+use src/Scenes/Platformer/Components/Entities/Combat/CombatEntitySize.omg as entity_size;
 use src/Engine/Camera/GameCamera.omg as game_camera;
 use src/Scenes/Platformer/Level/Combat/Attacks/Debuffs/CursedSwings/CursedSwings.omg as swings;
 use src/Scenes/Platformer/Level/Combat/Attacks/Debuffs/Hex/Hex.omg as hex;
@@ -70,7 +71,18 @@ const HIDE_SHIELD: u64 = HIDE_CHANT + 1;
 const EFFECT_COUNT: u64 = HIDE_SHIELD + 1;
 use src/Objects/Platformer/Combat/Abilities/FogOfWar/FogOfWar.omg as fog;
 const MIST_START: u64 = 4;
+public data GuardVisual {
+    glow: |nodes|::NodeHandle;
+    shield: |nodes|::NodeHandle;
+    aura: |nodes|::NodeHandle;
+    age: f32;
+    bell_age: f32;
+    bell: |nodes|::NodeHandle;
+}
+
 public data Scene {
+    defend: GuardVisual;
+    helper_defend: GuardVisual;
     ghost_bolts: |ghost_bolt|::State;
     fog_age: f32;
     fog_offset: [f32; 8];
@@ -289,6 +301,10 @@ public machine bind_party(
 ) -> bool
     terminates?
 {
+    mutable squally_guard: GuardVisual;
+    mutable helper_guard: GuardVisual;
+    s.defend = squally_guard;
+    s.helper_defend = helper_guard;
     mutable eye: |nodes|::Node;
     eye.position = f.focus;
     // CameraFocus zoom changes camera distance in the original engine.
@@ -304,6 +320,158 @@ public machine bind_party(
             f.loaded > 0 && f.zoom > 0.0 && handle.index > 0 && layers(s, f, 0) && actor(s, f.points[0], @rigs[|actor_rigs|::SQUALLY], 0, 0.46)
                 && actor(s, f.points[1], @rigs[|actor_rigs|::GUANO], 1, 0.5)
     }
+}
+
+// EntityBuffBehavior places the buff at the actor's center. Buff positions
+// the icon 32 world units above the head, independently of the pulsing aura.
+public machine bind_guard(
+    arena: @mutable |nodes|::NodeArena,
+    visual: @mutable GuardVisual,
+    formation: @|combat|::Formation,
+    actor: u64
+) -> bool
+    requires actor < 2
+{
+    let point: |combat|::Spawn = formation.points[actor];
+    let height: f32 = |entity_size|::height(formation, actor);
+    mutable node: |nodes|::Node;
+    node.position = |nodes|::Vec3 {
+        x: point.x * 0.5,
+        y: (point.floor + height + 32.0) * 0.5,
+        z: point.depth * 0.5
+    };
+    visual.glow = |nodes|::insert(arena, node);
+    visual.shield = |nodes|::insert(arena, node);
+    node.position.y = (point.floor + height * 0.5) * 0.5;
+    visual.aura = |nodes|::insert(arena, node);
+    match actor == 1 {
+        true -> {
+            node.sprite_scale = 0.375;
+            node.position.y = point.floor * 0.5 + 96.0;
+            visual.bell = |nodes|::insert(arena, node);
+        },
+        false -> {}
+    };
+    transition {
+        _ -> visual.glow.index > 0 && visual.shield.index > 0 && visual.aura.index > 0 && (actor == 0 || visual.bell.index > 0)
+    }
+}
+
+machine show_guard(
+    arena: @mutable |nodes|::NodeArena,
+    handle: |nodes|::NodeHandle,
+    sprite: |sprites|::SpriteHandle,
+    opacity: u8
+) {
+    transition |nodes|::valid(arena, handle) && handle.index < arena.nodes.length {
+        true -> {
+            arena.nodes[handle.index].sprite = sprite;
+            arena.nodes[handle.index].opacity = opacity;
+        },
+        false -> {}
+    }
+}
+
+// Defend.cpp pulses the aura between full scale and 95% over two half seconds.
+machine guard(
+    arena: @mutable |nodes|::NodeArena,
+    visual: @mutable GuardVisual,
+    formation: @|combat|::Formation,
+    active: bool,
+    ms: f32
+) {
+    let index: u64 = visual.aura.index;
+    let age: f32 = visual.age + ms * 0.001;
+    let current: f32 = match {
+        !active -> 0.0,
+        age >= 1.0 -> age - 1.0,
+        _ -> age
+    };
+    visual.age = current;
+    let opacity: u8 = match active {
+        true -> 255,
+        false -> 0
+    };
+    show_guard(arena, visual.glow, formation.guard_glow, opacity);
+    show_guard(arena, visual.shield, formation.guard_shield, opacity);
+    transition |nodes|::valid(arena, visual.aura) && index < arena.nodes.length {
+        true -> {
+            arena.nodes[index].sprite = formation.defend_aura;
+            arena.nodes[index].opacity = opacity;
+            let pulse: f32 = match current < 0.5 {
+                true -> 1.0 - current * 0.1,
+                false -> 0.9 + current * 0.1
+            };
+            // DefendAura is loaded at its full 512px size. The combat arena uses half-size units.
+            arena.nodes[index].sprite_scale = 0.5 * pulse;
+        },
+        false -> {}
+    }
+}
+
+// DistractVfx::applyDistractVfx makes one short linear turn followed by
+// four EaseSineInOut rotations and a quarter-second fade.
+machine swing(
+    start: f32,
+    end: f32,
+    elapsed: f32
+) -> f32 {
+    let progress: f64 = |floats|::F64::from_f32(elapsed / 0.15);
+    let eased: f32 = |floats|::F32::from_f64((1.0f64 - |math|::cos(3.141592653589793f64 * progress)) * 0.5f64);
+    start + (end - start) * eased
+}
+
+machine bell_angle(
+    age: f32
+) -> f32 {
+    match {
+        age < 0.075 -> 15.0 * age / 0.075,
+        age < 0.225 -> swing(15.0, -30.0, age - 0.075),
+        age < 0.375 -> swing(-30.0, 30.0, age - 0.225),
+        age < 0.525 -> swing(30.0, -30.0, age - 0.375),
+        age < 0.675 -> swing(-30.0, 30.0, age - 0.525),
+        _ -> 30.0
+    }
+}
+
+machine distract(
+    arena: @mutable |nodes|::NodeArena,
+    visual: @mutable GuardVisual,
+    sprite: |sprites|::SpriteHandle,
+    active: bool,
+    ms: f32
+) {
+    let age: f32 = match {
+        !active -> 0.0,
+        visual.bell_age >= 0.925 -> 0.925,
+        _ -> visual.bell_age + ms * 0.001
+    };
+    visual.bell_age = age;
+    let index: u64 = visual.bell.index;
+    transition |nodes|::valid(arena, visual.bell) && index < arena.nodes.length {
+        true -> {
+            arena.nodes[index].sprite = sprite;
+            arena.nodes[index].rotation_deg = bell_angle(age);
+            arena.nodes[index].opacity = match active {
+                true -> fade_in(0.925 - age),
+                false -> 0
+            };
+        },
+        false -> {}
+    }
+}
+
+// Late encounters prepare their sprites after building the arena.
+public machine animate_guards(
+    scene: @mutable Scene,
+    formation: @|combat|::Formation,
+    ms: f32
+) {
+    let turns: @|timeline|::Timeline = @formation.timeline;
+    let helper: bool = turns.has_helper && formation.fighters[1].health > 0;
+    guard(@mutable scene.arena, @mutable scene.defend, formation, formation.fighters[0].health > 0 && turns.guard.resets_left > 0, ms);
+    guard(@mutable scene.arena, @mutable scene.helper_defend, formation, helper && turns.helper_guard.resets_left > 0, ms);
+    distract(@mutable scene.arena, @mutable scene.helper_defend, formation.distract_bell, helper && turns.has_guano && turns.distract, ms);
 }
 
 machine build_group(
@@ -323,7 +491,7 @@ machine build_group(
         false -> |actor_rigs|::GOBLIN_SHAMAN
     };
     transition {
-        support < rigs.length && f.camera_count == 5 && |combat|::complete(f) && f.panel_count == 38 && rigs[|actor_rigs|::GUANO].clip_count >= 5 && bind_party(s, f, lights, rigs) && (!alternate_party(f) || bind_helpers(s, f.points[1], rigs)) && actor(s, f.points[2], boss, 2, scale) && supports(s, f, rigs, boss, ally, second_ally, scale, support) -> {
+        support < rigs.length && f.camera_count == 5 && |combat|::complete(f) && f.panel_count == 38 && rigs[|actor_rigs|::GUANO].clip_count >= 5 && bind_party(s, f, lights, rigs) && (!alternate_party(f) || bind_helpers(s, f.points[1], rigs)) && actor(s, f.points[2], boss, 2, scale) && supports(s, f, rigs, boss, ally, second_ally, scale, support) && bind_guard(@mutable s.arena, @mutable s.defend, f, 0) && bind_guard(@mutable s.arena, @mutable s.helper_defend, f, 1) -> {
             sort(@mutable s.arena, 1);
             mutable fx: |nodes|::Node;
             fx.sprite_scale = 0.5;
@@ -1427,6 +1595,7 @@ machine animate_group(
 {
     track(s, f, ms);
     potion_flight(s, f, f.flask);
+    animate_guards(s, f, ms);
     match f.lazarus {
         true -> {
             |ghost_bolt|::update(@mutable s.ghost_bolts, @mutable s.arena, @f.timeline.ghosts, @f.fire_breath, @f.ghost_bolt, @f.shadow_impact);

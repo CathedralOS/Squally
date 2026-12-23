@@ -27,17 +27,39 @@ public data State {
     mouse_down: bool;
 }
 
+public machine reset_choices(
+    state: @mutable State
+) {
+    |tutorial|::reset(@mutable state.tutorial);
+    clear_pointer(state);
+    state.menu = |choices|::CLOSED;
+    state.selected = |choices|::ATTACK_INDEX;
+}
+
+public machine sync_choices(
+    state: @mutable State,
+    formation: @|combat|::Formation
+) {
+    transition {
+        !formation.timeline.choosing || formation.timeline.won || formation.timeline.lost -> {
+            state.menu = |choices|::CLOSED;
+        },
+        state.menu == |choices|::CLOSED -> {
+            state.hover = |choices|::NO_HIT;
+            state.pressed = |choices|::NO_HIT;
+            state.mouse_down = false;
+            state.menu = |choices|::CHOICES;
+            state.selected = |choices|::ATTACK_INDEX;
+        },
+        _ -> {}
+    }
+}
+
 public machine begin(
     state: @mutable State,
     level: @mutable |forest|::Level
 ) {
-    |tutorial|::reset(@mutable state.tutorial);
-    state.hover = |choices|::NO_HIT;
-    state.pressed = |choices|::NO_HIT;
-    state.dragged = false;
-    state.mouse_down = false;
-    state.menu = |choices|::CLOSED;
-    state.selected = |choices|::ATTACK_INDEX;
+    reset_choices(state);
     level.formation.timeline.equipment = level.life.equipment;
     let has_guano: bool = level.party.guano_found && (level.party.current in |recruitable|::Helper::Guano);
     match {
@@ -122,38 +144,42 @@ machine edit(
 
 // TargetSelectionMenu wraps to the right. Left on the first living
 // target returns to the parent menu.
+// TargetSelectionMenu cycles right through live entries. Left from the
+// first live entry returns to the menu that opened the selection.
 machine select_next(
     state: @mutable State,
     level: @mutable |forest|::Level,
     left: bool
 ) {
     let friendly: bool = state.menu == |choices|::ITEM_TARGET;
-    let first: u64 = match friendly {
-        true -> 0,
-        false -> 2
-    };
-    let second: u64 = match friendly {
-        true -> 1,
-        false -> 3
-    };
     let current: u64 = level.formation.timeline.target;
+    let first: u64 = match {
+        !friendly -> |timeline|::first_enemy(@level.formation.fighters),
+        level.formation.fighters[0].health > 0 -> 0,
+        _ -> 1
+    };
     transition {
-        left && current == second && first < 5 && level.formation.fighters[first].health > 0 -> {
-            level.formation.timeline.target = first;
-        },
-        left -> {
+        left && current == first -> {
             state.menu = match friendly {
                 true -> |choices|::ITEMS,
                 false -> |choices|::ATTACK
             };
         },
-        current == first && second < 5 && level.formation.fighters[second].health > 0 -> {
-            level.formation.timeline.target = second;
+        left && !friendly && current == 4 && level.formation.fighters[3].health > 0 -> {
+            level.formation.timeline.target = 3;
         },
-        first < 5 && level.formation.fighters[first].health > 0 -> {
+        !left && friendly && current == 0 && level.formation.fighters[1].health > 0 -> {
+            level.formation.timeline.target = 1;
+        },
+        !left && !friendly && current == 2 && level.formation.fighters[3].health > 0 -> {
+            level.formation.timeline.target = 3;
+        },
+        !left && !friendly && current < 4 && level.formation.fighters[4].health > 0 -> {
+            level.formation.timeline.target = 4;
+        },
+        _ -> {
             level.formation.timeline.target = first;
-        },
-        _ -> {}
+        }
     }
 }
 
@@ -196,7 +222,7 @@ machine button_enabled(
         menu == |choices|::ATTACK && button == |choices|::SPECIAL_INDEX -> |choices|::has_special(formation) && |choices|::can_pay_special(formation),
         menu == |choices|::DEFEND && button == |choices|::GUARD_INDEX -> !formation.no_defend,
         menu == |choices|::DEFEND && button == |choices|::DISTRACT_INDEX ->
-            !formation.no_defend && formation.timeline.actor == 1 && formation.fighters[1].mana >= |distract|::COST,
+            !formation.no_defend && |timeline|::has_distract(@formation.timeline) && formation.fighters[1].mana >= |distract|::COST,
         menu == |choices|::ITEMS && button >= |choices|::FIRST_ITEM_INDEX -> !formation.no_items && button - |choices|::FIRST_ITEM_INDEX < formation.items.count,
         _ -> false
     }
@@ -221,6 +247,10 @@ public machine input(
         false -> {}
     };
     handle_key(state, level, key, confirm, forward);
+    match level.formation.timeline.editing || |fireball|::paused(@level.formation.timeline.fire) {
+        true -> clear_pointer(state),
+        false -> {}
+    };
     // RadialScrollMenu clamps at each end. Only an actual index change
     // plays the rollover, including when the new selection is disabled.
     transition {
@@ -253,6 +283,8 @@ machine handle_key(
     let back: bool = key == 27 || key == 8 || key == 65 || key == 37;
     transition {
         speaking && (state.tutorial.open || key != 9) -> {},
+        !|combat|::opening_encounter(@level.formation) && (key == 9 || level.formation.timeline.editing || |fireball|::active(@level.formation.timeline.fire)) ->
+            |timeline|::input(@mutable level.formation.timeline, @level.formation.fighters, key),
         level.battle.open -> edit(level, key),
         key == 9 && ((state.tutorial.allowed && level.formation.timeline.training_heal.remaining > 0) || editing_fortitude(level) || editing_strength(level) || level.formation.timeline.healing[2].ticks > 0 || level.formation.timeline.healing[3].ticks > 0) -> {
             level.formation.timeline.camera_target = |timeline|::MAP_FOCUS;
@@ -314,7 +346,7 @@ machine handle_key(
             };
             state.menu = |choices|::CLOSED;
         },
-        state.menu == |choices|::DEFEND && level.formation.timeline.actor == 1 && (key == 87 || key == 38 || key == 83 || key == 40) -> {
+        state.menu == |choices|::DEFEND && |timeline|::has_distract(@level.formation.timeline) && (key == 87 || key == 38 || key == 83 || key == 40) -> {
             level.formation.select_distract = key == 83 || key == 40;
         },
         state.menu == |choices|::DEFEND && forward && !level.formation.no_defend && level.formation.timeline.actor == 1 -> {
@@ -348,10 +380,7 @@ machine handle_key(
             };
         },
         state.menu == |choices|::ATTACK && forward -> {
-            level.formation.timeline.target = match level.formation.fighters[2].health > 0 {
-                true -> 2,
-                false -> 3
-            };
+            level.formation.timeline.target = |timeline|::first_enemy(@level.formation.fighters);
             state.menu = |choices|::TARGET;
         },
         state.menu != |choices|::CHOICES -> {},
@@ -378,6 +407,15 @@ machine handle_key(
     }
 }
 
+machine clear_pointer(
+    state: @mutable State
+) {
+    state.mouse_down = false;
+    state.hover = |choices|::NO_HIT;
+    state.pressed = |choices|::NO_HIT;
+    state.dragged = false;
+}
+
 public machine pointer(
     state: @mutable State,
     level: @mutable |forest|::Level,
@@ -397,7 +435,8 @@ public machine pointer(
     state.mouse_down = down || (state.mouse_down && !up);
     state.hover = hit;
     transition {
-        state.tutorial.open || level.battle.open || !level.formation.timeline.choosing -> {},
+        state.tutorial.open || level.battle.open || !level.formation.timeline.choosing || level.formation.timeline.editing || |fireball|::paused(@level.formation.timeline.fire) ->
+            clear_pointer(state),
         down -> {
             state.pressed = hit;
             state.dragged = false;
@@ -407,11 +446,12 @@ public machine pointer(
             state.pressed = |choices|::NO_HIT;
             state.hover = |choices|::NO_HIT;
             transition {
-                (state.menu == |choices|::TARGET || state.menu == |choices|::ITEM_TARGET) && (clicked == |choices|::TARGET_INDEX || clicked == |choices|::SECOND_TARGET_INDEX) -> {
+                (state.menu == |choices|::TARGET || state.menu == |choices|::ITEM_TARGET) && (clicked == |choices|::TARGET_INDEX || clicked == |choices|::SECOND_TARGET_INDEX || (state.menu == |choices|::TARGET && clicked == |choices|::THIRD_TARGET_INDEX)) -> {
                     level.formation.timeline.target = match {
                         state.menu == |choices|::ITEM_TARGET && clicked == |choices|::TARGET_INDEX -> 0,
                         state.menu == |choices|::ITEM_TARGET -> 1,
                         clicked == |choices|::TARGET_INDEX -> 2,
+                        clicked == |choices|::THIRD_TARGET_INDEX -> 4,
                         _ -> 3
                     };
                     input(state, level, 13)
@@ -464,13 +504,7 @@ public machine tick(
                 },
                 false -> {}
             };
-            match state.menu == |choices|::CLOSED && level.formation.timeline.choosing {
-                true -> {
-                    state.menu = |choices|::CHOICES;
-                    state.selected = |choices|::ATTACK_INDEX;
-                },
-                false -> {}
-            };
+            sync_choices(state, @level.formation);
             let uses_flask: bool = level.formation.timeline.orc_grunt || level.formation.timeline.troll || |combat|::forest_party(@level.formation);
             let healing_ally: bool = level.formation.timeline.healing[3].ticks > 0;
             let remaining: u8 = match {
