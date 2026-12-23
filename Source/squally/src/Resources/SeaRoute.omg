@@ -34,7 +34,6 @@ use src/Resources/tmx.omg;
 use src/Resources/xml.omg;
 use src/Resources/Shoreline.omg as coast;
 use {omega}/language/core/float/float_operations.omg as floats;
-use {squally_engine}/src/rendering/sprites.omg;
 
 public const MAGES_GUILD: u64 = |zones|::MAGES_GUILD;
 public const GAUNTLET_ENTRANCE: u64 = |zones|::GAUNTLET_ENTRANCE;
@@ -193,8 +192,6 @@ public data Passage {
     navigation: |platformer_map|::Navigation;
     guild_gate: |portal|::Handle;
     rope: |nodes|::NodeHandle;
-    locked_prompt: |sprites|::SpriteHandle;
-    unlock_prompt: |sprites|::SpriteHandle;
     zone: u64;
     rear: bool;
     warp_depth: f32;
@@ -211,7 +208,6 @@ public data Passage {
     introduction_left: f32;
     introduction_right: f32;
     introduction_bottom: f32;
-    bridge_prompt: |sprites|::SpriteHandle;
     west: f32;
     east: f32;
 }
@@ -1039,6 +1035,78 @@ machine bridge_enabled(
         && (!route.mine.ticket_required || route.rear || route.mine.train_ticket)
 }
 
+public data BridgeContact [copy] {
+    active: bool;
+    x: f32;
+    y: f32;
+}
+
+public machine has_bridges(
+    route: @Passage
+) -> bool
+    terminates?
+{
+    route.zone == SHORELINE || (ruins_path(route.zone) && has_pair(@route.ruins, 0))
+}
+
+machine has_pair(
+    path: @|ruins|::Path,
+    index: u64
+) -> bool
+    terminates?
+{
+    transition {
+        index >= path.bridges.length -> false,
+        index < path.bridges.length && path.bridges[index].source != path.bridges[index].destination -> true,
+        _ -> has_pair(path, index + 1)
+    }
+}
+
+// The source rectangle anchors the menu. Arrival coordinates belong to the
+// listener at the other end and can differ on both axes.
+public machine bridge_contact(
+    route: @Passage,
+    x: f32,
+    y: f32
+) -> BridgeContact
+    terminates?
+{
+    mutable none: BridgeContact;
+    transition {
+        route.zone == SHORELINE -> {
+            let side: |coast|::Crossing = crossing(route, route.rear);
+            let px: f64 = |floats|::F64::from_f32(x);
+            let py: f64 = |floats|::F64::from_f32(y);
+            transition {
+                px >= side.bridge.left && px <= side.bridge.right && py >= side.bridge.bottom && py <= side.bridge.top ->
+                    BridgeContact {
+                        active: true,
+                        x: |floats|::F32::from_f64(|coast|::bridge_arrival(@side)),
+                        y: |floats|::F32::from_f64((side.bridge.bottom + side.bridge.top) * 0.5)
+                    },
+                _ -> none
+            }
+        },
+        bridge_enabled(route) && ruins_path(route.zone) -> {
+            let index: u64 = |ruins|::bridge(@route.ruins, x, y, 0);
+            transition index < route.ruins.bridges.length {
+                true -> {
+                    let gate: |ruins|::Bridge = route.ruins.bridges[index];
+                    transition {
+                        _ -> BridgeContact {
+                                active: true,
+                                x: (gate.left + gate.right) * 0.5,
+                                y: (gate.bottom + gate.top) * 0.5
+                            }
+                    }
+                },
+                false -> none
+            }
+        },
+        _ -> none
+    }
+}
+
 public machine bridge_near(
     route: @Passage,
     x: f32,
@@ -1046,11 +1114,8 @@ public machine bridge_near(
 ) -> bool
     terminates?
 {
-    let side: |coast|::Crossing = crossing(route, route.rear);
-    let px: f64 = |floats|::F64::from_f32(x);
-    let py: f64 = |floats|::F64::from_f32(y);
-    (bridge_enabled(route) && ruins_path(route.zone) && |ruins|::bridge(@route.ruins, x, y, 0) < route.ruins.bridges.length) || route.zone == SHORELINE
-        && px >= side.bridge.left && px <= side.bridge.right && py >= side.bridge.bottom && py <= side.bridge.top
+    let contact: BridgeContact = bridge_contact(route, x, y);
+    contact.active
 }
 
 public machine cross_bridge(
@@ -1300,12 +1365,31 @@ public machine well_near(
     |locked|::near(@route.fountain, @route.navigation.portals, x, y, depth(route))
 }
 
-public machine well_prompt(
+public machine has_keyed_door(
     route: @Passage
-) -> |sprites|::SpriteHandle {
-    match route.fountain.unlockable {
-        true -> route.unlock_prompt,
-        false -> route.locked_prompt
+) -> bool {
+    |portal|::valid(@route.navigation.portals, route.hell_gate.handle) || |portal|::valid(@route.navigation.portals, route.greater_crypt.handle)
+        || |portal|::valid(@route.navigation.portals, route.crypt.handle) || |portal|::valid(@route.navigation.portals, route.town_lock.handle)
+        || |portal|::valid(@route.navigation.portals, route.prison.handle) || |portal|::valid(@route.navigation.portals, route.fountain.handle)
+}
+
+// Match the interaction order when several doors occupy different depths.
+public machine nearby_lock(
+    route: @Passage,
+    x: f32,
+    y: f32
+) -> |locked|::LockedPortal
+    terminates?
+{
+    mutable none: |locked|::LockedPortal;
+    transition {
+        hell_gate_near(route, x, y) -> route.hell_gate,
+        greater_crypt_near(route, x, y) -> route.greater_crypt,
+        crypt_near(route, x, y) -> route.crypt,
+        town_near(route, x, y) -> route.town_lock,
+        prison_near(route, x, y) -> route.prison,
+        well_near(route, x, y) -> route.fountain,
+        _ -> none
     }
 }
 
