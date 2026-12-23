@@ -23,6 +23,7 @@ use src/Scenes/Platformer/Components/Entities/Enemies/Combat/EndianForest/OgreCo
 use src/Scenes/Platformer/Components/Entities/Enemies/Combat/EndianForest/OrcWarriorCombatBehavior.omg as orc_warrior;
 use src/Scenes/Platformer/Level/Combat/Attacks/Buffs/Strength/Strength.omg as strength;
 use src/Scenes/Platformer/Components/Entities/Helpers/Combat/Guano/GuanoAttackBehavior.omg as guano_attack;
+use src/Scenes/Platformer/Components/Entities/Helpers/Recruitable/RecruitableBehavior.omg as recruitable;
 use src/Scenes/Platformer/Level/Combat/Buffs/Distract/CastDistract.omg as distract;
 use src/Scenes/Platformer/Components/Entities/Enemies/Combat/EndianForest/TrollCombatBehavior.omg as troll;
 use src/Scenes/Platformer/Level/Combat/Buffs/Defend/Defend.omg as defend;
@@ -147,7 +148,7 @@ public const POUND_PERCENT: u16 = 150;
 public const PUNCH: u64 = 9;
 public const POUND: u64 = 10;
 public const HELPER_SLASH: u64 = 11;
-const DROP_TIME_BOMB: u64 = 14;
+public const DROP_TIME_BOMB: u64 = 14;
 const THROW_FLAMING_WEAPON: u64 = 15;
 const WEAVE_DELAY: f32 = 0.25;
 const EDIT_HASTE: u64 = 2;
@@ -255,6 +256,7 @@ public data Timeline {
     ogre_party: bool;
     warrior_party: bool;
     has_guano: bool;
+    has_helper: bool;
     distract: bool;
     helper_guard: |defend|::Guard;
     strength: |strength|::Buff;
@@ -398,6 +400,21 @@ public machine start(
     t.limits[4] = |stats|::goblin_shaman();
 }
 
+public machine set_helper(
+    battle: @mutable Timeline,
+    joined: bool,
+    helper: |recruitable|::Helper
+) {
+    battle.has_helper = joined;
+    battle.has_guano = joined && (helper in |recruitable|::Helper::Guano);
+}
+
+public machine has_distract(
+    battle: @Timeline
+) -> bool {
+    battle.actor == 1 && battle.has_guano
+}
+
 public machine set_helper_rank(
     t: @mutable Timeline,
     rank: u16
@@ -420,6 +437,7 @@ public machine start_ogre_party(
     initialize(t, rank, first_strike);
     t.ogre_party = true;
     t.has_guano = has_guano;
+    t.has_helper = has_guano;
     t.limits[2] = |stats|::ogre();
     t.limits[3] = |stats|::orc_grunt();
     forest_entries(t, first_strike, |ogre|::SPEED, |grunt|::SPEED);
@@ -434,6 +452,7 @@ public machine start_warrior_party(
     initialize(t, rank, first_strike);
     t.warrior_party = true;
     t.has_guano = has_guano;
+    t.has_helper = has_guano;
     t.limits[2] = |stats|::orc_warrior();
     t.limits[3] = |stats|::troll();
     forest_entries(t, first_strike, |orc_warrior|::SPEED, |troll|::SPEED);
@@ -1056,6 +1075,7 @@ machine initialize(
     t.ogre_party = false;
     t.warrior_party = false;
     t.has_guano = false;
+    t.has_helper = false;
     t.distract = false;
     t.helper_guard.resets_left = 0;
     mutable fresh_strength: |strength|::Buff;
@@ -2625,7 +2645,8 @@ public machine guard_helper(
     use_distract: bool
 ) {
     let mana: u16 = fighters[1].mana;
-    transition turns.choosing && turns.actor == 1 && !turns.casting && turns.has_guano && (!use_distract || mana >= |distract|::COST) {
+    transition turns.choosing && turns.actor == 1 && !turns.casting && turns.has_helper && fighters[1].health > 0 && (!use_distract || (has_distract(turns)
+            && mana >= |distract|::COST)) {
         true -> {
             mutable action: Cast;
             action.target = 1;
@@ -2913,6 +2934,17 @@ machine move(
     }
 }
 
+public machine first_enemy(
+    fighters: @[|stats|::Vitals; 5]
+) -> u64 {
+    match {
+        fighters[2].health > 0 -> 2,
+        fighters[3].health > 0 -> 3,
+        fighters[4].health > 0 -> 4,
+        _ -> NO_TARGET
+    }
+}
+
 machine ready(
     t: @mutable Timeline,
     v: @[|stats|::Vitals; 5],
@@ -2929,9 +2961,7 @@ machine ready(
             t.choosing = true;
             t.target = match {
                 t.target >= 2 && t.target < 5 && v[t.target].health > 0 -> t.target,
-                v[2].health > 0 -> 2,
-                v[3].health > 0 -> 3,
-                _ -> 4
+                _ -> first_enemy(v)
             };
         },
         i >= 2 && i < 5 && !t.entries[i].staged -> {
@@ -2939,6 +2969,10 @@ machine ready(
             let action: Cast = enemy(t, v, i);
             t.entries[i].staged = true;
             t.entries[i].action = action;
+            match t.distract && !forest_party(t) {
+                true -> reevaluate(t, v, i),
+                false -> {}
+            };
             transition {
                 _ -> ready(t, v, i + 1)
             }
@@ -2964,9 +2998,7 @@ machine ready(
                 (forest_party(t) || t.minotaur) && i >= 2 && t.entries[i].action.label == THROW_FLASK -> i,
                 i >= 2 && v[0].health > 0 -> 0,
                 i >= 2 -> 1,
-                v[2].health > 0 -> 2,
-                v[3].health > 0 -> 3,
-                _ -> 4
+                _ -> first_enemy(v)
             };
             t.actor = i;
             t.camera_target = t.actor;
@@ -3024,9 +3056,13 @@ machine block(
         true -> |overlay|::blocked(@mutable battle.overlays, target),
         false -> {}
     };
-    match target == 1 {
-        true -> |defend|::block(@mutable battle.helper_guard, damage),
-        false -> |defend|::block(@mutable battle.guard, damage)
+    match {
+        target == 1 -> {
+            battle.distract = false;
+            |defend|::block(@mutable battle.helper_guard, damage)
+        },
+        target == 0 -> |defend|::block(@mutable battle.guard, damage),
+        _ -> damage
     }
 }
 
@@ -3061,18 +3097,37 @@ machine reevaluate(
     fighters: @[|stats|::Vitals; 5],
     enemy_index: u64
 )
-    requires enemy_index >= 2 && enemy_index < 4
+    requires enemy_index >= 2 && enemy_index < 5
 {
-    transition t.entries[enemy_index].staged && (t.entries[enemy_index].action.label == SLASH || t.entries[enemy_index].action.label == THROW_WEAPON) {
-        true -> {
+    let action: Cast = t.entries[enemy_index].action;
+    // DoubleSlash attacks both party members. Buffs and debuffs choose their own recipients.
+    let double_slash: bool = action.label == SLASH && ((t.gorgon && enemy_index == GORGON) || (t.medusa && enemy_index == MEDUSA));
+    let damage_attack: bool = action.label == SLASH || action.label == THROW_WEAPON || (action.launch > 0.0 && action.damage > 0) || (t.shaman
+        && action.label == CAST_SHADOW_BOMB);
+    transition {
+        !t.entries[enemy_index].staged || action.target >= 2 || double_slash -> {},
+        t.gorgon && action.label == DROP_TIME_BOMB && enemy_index >= FIRST_BOMBER -> {
+            // DropTimeBomb scores every unbombed target equally before Distract doubles Guano's score.
+            let partner: u64 = match enemy_index == FIRST_BOMBER {
+                true -> SECOND_BOMBER,
+                false -> FIRST_BOMBER
+            };
+            match partner < 5 && fighters[1].health > 0 && t.bombs.helper.seconds == 0 && (fighters[partner].health == 0 || !bomb_pending(t.entries[partner], 1)) {
+                true -> {
+                    t.entries[enemy_index].action.target = 1;
+                },
+                false -> {}
+            };
+        },
+        damage_attack -> {
             let seed: u64 = roll(t);
             t.entries[enemy_index].action.target = |distract|::target (fighters, @t.limits, t.rank, t.helper_rank, true, seed);
         },
-        false -> {}
+        _ -> {}
     }
 }
 
-machine forest_damage(
+machine party_damage(
     t: @mutable Timeline,
     fighters: @mutable [|stats|::Vitals; 5],
     recipient: u64,
@@ -3084,9 +3139,10 @@ machine forest_damage(
         true -> |equipment|::mitigate(t.equipment, incoming),
         false -> incoming
     };
-    let modified: i32 = match t.ogre_party && t.actor == 2 {
-        true -> |strength|::damage(t.strength, base),
-        false -> base as i32
+    let modified: i32 = match {
+        t.ogre_party && t.actor == 2 -> |strength|::damage(t.strength, base),
+        t.thugs && t.actor >= 2 && t.actor < 5 -> |heavy_blade|::damage(t.heavy_blade[t.actor], base),
+        _ -> base as i32
     };
     let magnitude: i64 = match modified < 0 {
         true -> -(modified as i64),
@@ -3097,7 +3153,6 @@ machine forest_damage(
         false -> 65535
     };
     let hit: u16 = block(t, recipient, bounded);
-    t.distract = t.distract && t.helper_guard.resets_left > 0;
     let hp: u16 = fighters[recipient].health;
     let restored: u32 = (hp as u32) + (hit as u32);
     let maximum: u16 = t.limits[recipient].health;
@@ -3153,13 +3208,14 @@ machine apply(
         t.actor == 0 && a.label == DEFEND -> {
             t.guard = |defend|::cast();
         },
-        forest_party(t) && t.actor == 1 && (a.label == DEFEND || a.label == DISTRACT) -> {
+        t.actor == 1 && (a.label == DEFEND || a.label == DISTRACT) -> {
             t.helper_guard = |defend|::cast();
             t.distract = a.label == DISTRACT;
             match t.distract {
                 true -> {
                     reevaluate(t, v, 2);
                     reevaluate(t, v, 3);
+                    reevaluate(t, v, 4);
                 },
                 false -> {}
             };
@@ -3172,7 +3228,7 @@ machine apply(
             t.spent_flask[caster] = true;
             t.healing[j] = |increment|::start();
         },
-        forest_party(t) && t.actor >= 2 && (a.label == SLASH || a.label == THROW_WEAPON) && j < 2 -> forest_damage(t, v, j, a.damage),
+        (forest_party(t) || t.thugs) && t.actor >= 2 && (a.label == SLASH || a.label == THROW_WEAPON) && j < 2 -> party_damage(t, v, j, a.damage),
         ((t.troll && t.actor == 2) || (t.warrior_party && t.actor == 3)) && a.label == CAST_FORTITUDE -> {
             t.fortitude = |fortitude|::cast();
         },
@@ -3260,19 +3316,6 @@ machine apply(
         },
         t.thugs && j >= 2 && j < 5 && t.actor == j && a.label == CAST_HEAVY_BLADE -> {
             t.heavy_blade[j] = |heavy_blade|::cast();
-        },
-        t.thugs && t.actor >= 2 && t.actor < 5 && j < 2 && a.label == SLASH -> {
-            let base: u16 = match j == 0 {
-                true -> |equipment|::mitigate(t.equipment, a.damage),
-                false -> a.damage
-            };
-            let damage: i32 = |heavy_blade|::damage(t.heavy_blade[t.actor], base);
-            v[j].health = |heavy_blade|::apply(v[j].health, t.limits[j].health, damage);
-            match damage > 0 {
-                true -> interrupt(t, j, v[j].health),
-                false -> {}
-            };
-            report_damage(t, j, damage as i64);
         },
         t.krampus && t.actor == |crew|::BOSS && a.label == CAST_FURY && j == |crew|::BOSS -> {
             t.crew_effects[|crew|::BOSS] = |crew|::Effect { remaining: |fury|::DURATION, edited: false, replacement: 0 };
@@ -3376,10 +3419,10 @@ machine apply(
             // Armor belongs to the recipient, never the attacker.
             let mitigated: u16 = |equipment|::mitigate(t.equipment, a.damage);
             let base_damage: u16 = match j == 0 {
-                true -> block(t, j, mitigated),
+                true -> mitigated,
                 false -> a.damage
             };
-            let damage: u16 = match {
+            let outgoing: u16 = match {
                 t.spirit == |spirits|::SKELETAL_BARON && j >= 2 && j < 5 -> |parry|::damage(t.spirit_effects[j], base_damage),
                 t.spirit == |spirits|::WRAITH && t.actor < 2 -> |manifest|::damage(t.spirit_effects[t.actor], base_damage),
                 t.bone_fiends && t.actor < 2 -> |swings|::damage(t.cursed_swings[t.actor], base_damage),
@@ -3406,6 +3449,7 @@ machine apply(
                 t.gorgon && j == GORGON -> |stone_skin|::damage(a.damage, t.stone_skin, t.stone_skin_bypassed, t.multiply),
                 _ -> base_damage
             };
+            let damage: u16 = block(t, j, outgoing);
             mutable dealt: i64 = damage as i64;
             match {
                 (t.skeletal_cleavers || t.skeletal_knights || (t.king_zul && t.actor < 2 && t.daze[t.actor].remaining > 0.0)) && t.actor < 2 && j >= 2 && j < 5 -> {
@@ -3712,7 +3756,7 @@ machine resolve(
             t.casting = false;
             match {
                 i < 2 && (a.label == DEFEND || a.label == DISTRACT) -> {},
-                i == 1 && forest_party(t) -> reset_helper(t),
+                i == 1 -> reset_helper(t),
                 i == 0 -> reset_player(t),
                 _ -> {
                     t.entries[i].progress = 0.0;
@@ -3735,18 +3779,9 @@ machine expire_bomb(
     requires target < 2
 {
     let explosion: u16 = |bombers|::damage(@mutable t.bombs, true);
-    let damage: u16 = match target == 0 {
-        true -> |equipment|::mitigate(t.equipment, explosion),
-        false -> explosion
-    };
-    let health: u16 = fighters[target].health;
-    match health > 0 && damage > 0 {
-        true -> report_damage(t, target, damage as i64),
+    match fighters[target].health > 0 && explosion > 0 {
+        true -> party_damage(t, fighters, target, explosion),
         false -> {}
-    };
-    fighters[target].health = match health > damage {
-        true -> health - damage,
-        false -> 0
     };
 }
 
@@ -3835,16 +3870,8 @@ machine debuff_hits(
                 true -> |blood|::damage(battle.bloodletting[target], chance),
                 false -> |radiation|::damage(battle.radiation[target], chance)
             };
-            let damage: u16 = match target == 0 {
-                true -> |equipment|::mitigate(battle.equipment, rolled),
-                false -> rolled
-            };
-            match damage > 0 && fighters[target].health > 0 {
-                true -> {
-                    fighters[target].health = passive_hit(fighters[target].health, damage);
-                    interrupt(battle, target, fighters[target].health);
-                    report_damage(battle, target, damage as i64);
-                },
+            match rolled > 0 && fighters[target].health > 0 {
+                true -> party_damage(battle, fighters, target, rolled),
                 false -> {}
             };
             transition {
@@ -4004,6 +4031,33 @@ machine report_golem(
     }
 }
 
+machine advance_shadow_bombs(
+    battle: @mutable Timeline,
+    fighters: @mutable [|stats|::Vitals; 5],
+    dt: f32,
+    index: u64
+)
+    terminates?
+{
+    transition index < battle.shadow_bombs.count && index < battle.shadow_bombs.events.length {
+        true -> {
+            let target: u64 = battle.shadow_bombs.events[index].target;
+            let hit: bool = |shadow_bomb|::impact(@mutable battle.shadow_bombs, dt, index);
+            match hit && target < 2 && fighters[target].health > 0 {
+                true -> {
+                    let damage: u16 = |shadow_bomb|::damage(fighters[target].health);
+                    party_damage(battle, fighters, target, damage);
+                },
+                false -> {}
+            };
+            transition {
+                _ -> advance_shadow_bombs(battle, fighters, dt, index + 1)
+            }
+        },
+        false -> {}
+    }
+}
+
 machine advance_spells(
     battle: @mutable Timeline,
     fighters: @mutable [|stats|::Vitals; 5],
@@ -4014,17 +4068,7 @@ machine advance_spells(
     let player: u16 = fighters[0].health;
     let helper: u16 = fighters[1].health;
     transition {
-        battle.shaman -> {
-            |shadow_bomb|::advance(@mutable battle.shadow_bombs, fighters, dt, 0);
-            match player > fighters[0].health {
-                true -> report_damage(battle, 0, (player - fighters[0].health) as i64),
-                false -> {}
-            };
-            match helper > fighters[1].health {
-                true -> report_damage(battle, 1, (helper - fighters[1].health) as i64),
-                false -> {}
-            };
-        },
+        battle.shaman -> advance_shadow_bombs(battle, fighters, dt, 0),
         battle.golems -> {
             let caster: u64 = battle.spell.caster;
             let health: u16 = match caster < 5 {

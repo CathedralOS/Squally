@@ -2,11 +2,13 @@ use src/Scenes/Platformer/Level/Combat/CombatMap.omg as combat;
 use src/Scenes/Platformer/Level/Combat/Timeline.omg as timeline;
 use src/Scenes/Platformer/Level/Combat/Buffs/Defend/Defend.omg as defend;
 use src/Scenes/Platformer/Level/Combat/Buffs/Distract/CastDistract.omg as distract;
+use src/Scenes/Platformer/Components/Entities/Helpers/Recruitable/RecruitableBehavior.omg as recruitable;
+use src/Objects/Platformer/Combat/Abilities/ShadowBomb/ShadowBomb.omg as shadow_bomb;
 
 const SQUALLY: u64 = 0;
 const GUANO: u64 = 1;
-const OGRE: u64 = 2;
-const GRUNT: u64 = 3;
+const FIRST_FOE: u64 = 2;
+const SECOND_FOE: u64 = 3;
 const GUANO_ATTACK_CAST: u64 = 5;
 
 public trait Defend {
@@ -49,6 +51,20 @@ machine cast(
 {
     formation.ogre_party = true;
     |timeline|::start_ogre_party(@mutable formation.timeline, 1, false, true);
+    transition {
+        _ -> cast_guard(formation, actor, use_distract)
+    }
+}
+
+machine cast_guard(
+    formation: @mutable |combat|::Formation,
+    actor: u64,
+    use_distract: bool
+)
+    terminates?
+    crashes? Trap
+    requires actor < 2
+{
     formation.fighters = formation.timeline.limits;
     formation.timeline.entries[actor].progress = 0.75;
     |combat|::tick(formation, 0.01);
@@ -60,12 +76,23 @@ machine cast(
     slash.damage = 5;
     slash.impact = 0.7;
     slash.recover = 1.7;
-    formation.timeline.entries[OGRE].action = slash;
-    formation.timeline.entries[OGRE].staged = true;
-    formation.timeline.entries[OGRE].progress = 0.8;
-    formation.timeline.entries[GRUNT].action = slash;
-    formation.timeline.entries[GRUNT].staged = true;
-    formation.timeline.entries[GRUNT].progress = 0.8;
+    formation.timeline.entries[FIRST_FOE].action = slash;
+    formation.timeline.entries[FIRST_FOE].staged = true;
+    formation.timeline.entries[FIRST_FOE].progress = 0.8;
+    formation.timeline.entries[SECOND_FOE].action = slash;
+    formation.timeline.entries[SECOND_FOE].staged = true;
+    formation.timeline.entries[SECOND_FOE].progress = 0.8;
+    match formation.timeline.bone_fiends {
+        true -> {
+            formation.timeline.cursed_swings[GUANO].remaining = 5.0;
+            formation.timeline.entries[FIRST_FOE].action.label = |timeline|::CAST_CURSED_SWINGS;
+            formation.timeline.entries[FIRST_FOE].action.damage = 0;
+            formation.timeline.entries[4].action = slash;
+            formation.timeline.entries[4].staged = true;
+            formation.timeline.entries[4].progress = 0.8;
+        },
+        false -> {}
+    };
     let cost: u16 = match use_distract {
         true -> 4,
         false -> 0
@@ -98,15 +125,16 @@ machine cast(
     expect(formation.fighters[actor].mana == 0 && !formation.cues.defend);
     |combat|::tick(formation, impact - 0.001);
     expect(!formation.timeline.hit && !formation.cues.defend && !formation.timeline.distract);
-    expect(formation.timeline.entries[GRUNT].action.target == SQUALLY && resets_left(formation, actor) == 0);
+    expect(formation.timeline.entries[SECOND_FOE].action.target == SQUALLY && resets_left(formation, actor) == 0);
     let remaining: f32 = impact - formation.timeline.elapsed;
     |combat|::tick(formation, remaining);
     expect(formation.timeline.hit && formation.cues.defend && formation.timeline.camera_target == actor);
     expect(formation.cues.shake.ticks_left == 0 && !formation.cues.punch && !formation.cues.swing && !formation.cues.heavy_hit);
     expect(resets_left(formation, actor) == 2 && resets_left(formation, 1 - actor) == 0);
     expect(formation.timeline.distract == use_distract);
-    expect((formation.timeline.entries[OGRE].action.target == GUANO) == use_distract);
-    expect((formation.timeline.entries[GRUNT].action.target == GUANO) == use_distract);
+    expect((formation.timeline.entries[FIRST_FOE].action.target == GUANO) == (use_distract && !formation.timeline.bone_fiends));
+    expect(!formation.timeline.bone_fiends || (formation.timeline.entries[4].action.target == GUANO) == use_distract);
+    expect((formation.timeline.entries[SECOND_FOE].action.target == GUANO) == use_distract);
     // Keep the cue until the mixer consumes it, then do not replay it during recovery.
     |combat|::tick(formation, 0.01);
     expect(formation.cues.defend);
@@ -126,10 +154,10 @@ machine take_two_hits(
     requires actor < 2
 {
     let health: u32 = formation.fighters[actor].health as u32;
-    formation.timeline.entries[GRUNT].action.target = actor;
-    formation.timeline.entries[GRUNT].progress = 1.0;
+    formation.timeline.entries[SECOND_FOE].action.target = actor;
+    formation.timeline.entries[SECOND_FOE].progress = 1.0;
     |combat|::tick(formation, 0.01);
-    expect(formation.timeline.casting && formation.timeline.actor == GRUNT);
+    expect(formation.timeline.casting && formation.timeline.actor == SECOND_FOE);
     let progress: f32 = formation.timeline.entries[actor].progress;
     |combat|::tick(formation, 1.71);
     // Defend rounds five damage up to three and consumes the guard immediately.
@@ -137,8 +165,8 @@ machine take_two_hits(
     expect(!formation.timeline.distract && resets_left(formation, actor) == 0 && !formation.cues.defend);
     expect(!formation.timeline.entries[actor].staged && formation.timeline.entries[actor].progress == progress * 0.25);
     |combat|::tick(formation, 1.0);
-    formation.timeline.entries[GRUNT].progress = 1.0;
-    formation.timeline.entries[GRUNT].staged = true;
+    formation.timeline.entries[SECOND_FOE].progress = 1.0;
+    formation.timeline.entries[SECOND_FOE].staged = true;
     |combat|::tick(formation, 0.01);
     |combat|::tick(formation, 1.71);
     expect((formation.fighters[actor].health as u32) + 8 == health);
@@ -212,6 +240,134 @@ machine distract_expires_after_two_resets()
     |combat|::tick(@mutable formation, 1.71);
     |combat|::tick(@mutable formation, 1.01);
     expect(!formation.timeline.casting && !formation.timeline.distract && formation.timeline.helper_guard.resets_left == 0);
+}
+
+machine crypt_distract()
+    satisfies Defend::check
+    terminates?
+    crashes? Trap
+{
+    mutable formation: |combat|::Formation;
+    |timeline|::start_bone_fiends(@mutable formation.timeline, 1, false);
+    |timeline|::set_helper(@mutable formation.timeline, true, |recruitable|::Helper::Guano);
+    cast_guard(@mutable formation, GUANO, true);
+    // A new slash staged after the cast must also use the defender's doubled priority.
+    formation.timeline.entries[4].staged = false;
+    formation.fighters[4].mana = 0;
+    |combat|::tick(@mutable formation, 0.01);
+    expect(formation.timeline.entries[4].staged && formation.timeline.entries[4].action.label == |timeline|::SLASH);
+    expect(formation.timeline.entries[4].action.target == GUANO);
+    take_two_hits(@mutable formation, GUANO);
+}
+
+machine crypt_defend()
+    satisfies Defend::check
+    terminates?
+    crashes? Trap
+{
+    mutable formation: |combat|::Formation;
+    |timeline|::start_bone_fiends(@mutable formation.timeline, 1, false);
+    |timeline|::set_helper(@mutable formation.timeline, true, |recruitable|::Helper::Guano);
+    cast_guard(@mutable formation, SQUALLY, false);
+    take_two_hits(@mutable formation, SQUALLY);
+}
+
+machine crypt_helper_resets()
+    satisfies Defend::check
+    terminates?
+    crashes? Trap
+{
+    mutable formation: |combat|::Formation;
+    |timeline|::start_bone_fiends(@mutable formation.timeline, 1, false);
+    |timeline|::set_helper(@mutable formation.timeline, true, |recruitable|::Helper::Guano);
+    cast_guard(@mutable formation, GUANO, true);
+    formation.timeline.entries[GUANO].progress = 1.0;
+    |combat|::tick(@mutable formation, 0.01);
+    expect(formation.timeline.distract && formation.timeline.helper_guard.resets_left == 1);
+    formation.fighters[2].health = 0;
+    formation.fighters[3].health = 0;
+    expect(|timeline|::first_enemy(@formation.fighters) == 4);
+    formation.timeline.entries[GUANO].progress = 0.75;
+    |combat|::tick(@mutable formation, 0.01);
+    expect(formation.timeline.target == 4 && |timeline|::has_distract(@formation.timeline));
+    |timeline|::input(@mutable formation.timeline, @formation.fighters, 13);
+    let attack: |timeline|::Cast = formation.timeline.entries[GUANO].action;
+    expect(attack.label == |timeline|::HELPER_SLASH && attack.target == 4 && attack.cost == 0);
+    formation.timeline.entries[GUANO].progress = 1.0;
+    |combat|::tick(@mutable formation, 0.01);
+    |combat|::tick(@mutable formation, 1.71);
+    |combat|::tick(@mutable formation, 1.01);
+    expect(!formation.timeline.casting && !formation.timeline.distract && formation.timeline.helper_guard.resets_left == 0);
+}
+
+machine helper_eligibility()
+    satisfies Defend::check
+    terminates?
+    crashes? Trap
+{
+    mutable formation: |combat|::Formation;
+    |timeline|::start_bone_fiends(@mutable formation.timeline, 1, false);
+    formation.fighters = formation.timeline.limits;
+    formation.fighters[1].mana = |distract|::COST;
+    formation.timeline.entries[1].progress = 0.75;
+    |combat|::tick(@mutable formation, 0.01);
+    |timeline|::set_helper(@mutable formation.timeline, false, |recruitable|::Helper::Guano);
+    |timeline|::guard_helper(@mutable formation.timeline, @formation.fighters, false);
+    expect(formation.timeline.choosing && !|timeline|::has_distract(@formation.timeline));
+    |timeline|::set_helper(@mutable formation.timeline, true, |recruitable|::Helper::Gecky);
+    |timeline|::guard_helper(@mutable formation.timeline, @formation.fighters, true);
+    expect(formation.timeline.choosing && !|timeline|::has_distract(@formation.timeline));
+    |timeline|::set_helper(@mutable formation.timeline, true, |recruitable|::Helper::Grim);
+    |timeline|::guard_helper(@mutable formation.timeline, @formation.fighters, true);
+    expect(formation.timeline.choosing && !|timeline|::has_distract(@formation.timeline));
+    |timeline|::guard_helper(@mutable formation.timeline, @formation.fighters, false);
+    |combat|::tick(@mutable formation, 1.71);
+    expect(formation.timeline.helper_guard.resets_left == 2 && !formation.timeline.distract);
+    expect(formation.fighters[1].mana == |distract|::COST && formation.cues.defend);
+}
+
+machine distract_time_bomb()
+    satisfies Defend::check
+    terminates?
+    crashes? Trap
+{
+    mutable formation: |combat|::Formation;
+    |timeline|::start_gorgon(@mutable formation.timeline, 6);
+    |timeline|::set_helper(@mutable formation.timeline, true, |recruitable|::Helper::Guano);
+    formation.fighters = formation.timeline.limits;
+    formation.timeline.entries[GUANO].progress = 0.75;
+    |combat|::tick(@mutable formation, 0.01);
+    formation.timeline.entries[2].staged = true;
+    formation.timeline.entries[2].action.label = |timeline|::SLASH;
+    formation.timeline.entries[2].action.target = SQUALLY;
+    formation.timeline.entries[3].staged = true;
+    formation.timeline.entries[3].action.label = |timeline|::DROP_TIME_BOMB;
+    formation.timeline.entries[3].action.target = SQUALLY;
+    |timeline|::guard_helper(@mutable formation.timeline, @formation.fighters, true);
+    |combat|::tick(@mutable formation, 1.71);
+    expect(formation.timeline.distract && formation.timeline.entries[3].action.target == GUANO);
+    // Gorgon's DoubleSlash always visits both targets.
+    expect(formation.timeline.entries[2].action.target == SQUALLY);
+}
+
+machine shadow_bomb_guard()
+    satisfies Defend::check
+    terminates?
+    crashes? Trap
+{
+    mutable formation: |combat|::Formation;
+    |timeline|::start_shamans(@mutable formation.timeline, 6, false);
+    |timeline|::set_helper(@mutable formation.timeline, true, |recruitable|::Helper::Guano);
+    formation.fighters = formation.timeline.limits;
+    formation.fighters[1].health = 42;
+    formation.timeline.helper_guard = |defend|::cast();
+    formation.timeline.distract = true;
+    |shadow_bomb|::cast(@mutable formation.timeline.shadow_bombs, GUANO);
+    |shadow_bomb|::cast(@mutable formation.timeline.shadow_bombs, GUANO);
+    // First bomb deals 32 / 2. Second recalculates from 26 HP, dealing 16.
+    |combat|::tick(@mutable formation, |shadow_bomb|::DELAY);
+    expect(formation.fighters[1].health == 10 && formation.timeline.helper_guard.resets_left == 0);
+    expect(!formation.timeline.distract && formation.timeline.shadow_bombs.events[1].animation > 0.0);
 }
 
 machine mixed_rank_targets()
