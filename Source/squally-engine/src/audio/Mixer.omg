@@ -1,7 +1,8 @@
 use src/audio/Pcm.omg as pcm;
+use src/audio/Music.omg as music;
 use {omega}/language/core/float/float_operations.omg as floats;
 
-public const OUTPUT_RATE: u64 = 48000;
+public const OUTPUT_RATE: u64 = |music|::OUTPUT_RATE;
 // A clip occupies a contiguous range of stereo frames in the effects bank.
 public data Clip {
     start: u64;
@@ -40,7 +41,31 @@ public data Voice {
 public data Mixer {
     bank: Bank;
     voices: [Voice; 64];
+    music: |music|::Track;
+    sound_volume: f32;
+    music_volume: f32;
+    configured: bool;
     paused: bool;
+}
+
+machine clamp(
+    level: f32
+) -> f32 {
+    match {
+        level >= 1.0 -> 1.0,
+        level > 0.0 -> level,
+        _ -> 0.0
+    }
+}
+
+public machine set_volume(
+    mixer: @mutable Mixer,
+    sound: f32,
+    music_level: f32
+) {
+    mixer.sound_volume = clamp(sound);
+    mixer.music_volume = clamp(music_level);
+    mixer.configured = true;
 }
 
 // A failed load leaves the previous clips intact. Reuse the same decoder
@@ -232,6 +257,7 @@ public machine stop(
     terminates?
 {
     mixer.paused = false;
+    mixer.music.playing = false;
     transition {
         _ -> clear(mixer, 0)
     }
@@ -264,7 +290,16 @@ public machine render(
     zero(output, 0);
     transition {
         mixer.paused -> 0,
-        _ -> mix(mixer, output, 0, 0)
+        _ -> {
+            let music_level: f32 = match mixer.configured {
+                true -> mixer.music_volume,
+                false -> 0.5
+            };
+            let frames: u64 = |music|::render(@mutable mixer.music, output, music_level);
+            transition {
+                _ -> mix(mixer, output, 0, frames)
+            }
+        }
     }
 
     machine zero(
@@ -300,7 +335,12 @@ public machine render(
                 }
             },
             index < mixer.voices.length && mixer.voices[index].playing -> {
-                let written: u64 = add(@mutable mixer.voices[index], @mixer.bank, output, 0);
+                let level: f32 = match mixer.configured {
+                    true -> mixer.sound_volume,
+                    false -> 0.5
+                };
+                let gain: f32 = level * clamp(mixer.voices[index].volume);
+                let written: u64 = add(@mutable mixer.voices[index], @mixer.bank, output, gain, 0);
                 let used: u64 = match written > frames {
                     true -> written,
                     false -> frames
@@ -345,6 +385,7 @@ machine add(
     voice: @mutable Voice,
     bank: @Bank,
     output: @mutable [f32],
+    gain: f32,
     offset: u64
 ) -> u64
     terminates?
@@ -369,8 +410,8 @@ machine add(
             let fraction: f32 = |floats|::F32::from_u64(phase) / |floats|::F32::from_u64(OUTPUT_RATE);
             transition {
                 current < bank.left.length && next < bank.left.length -> {
-                    output[offset] = output[offset] + voice.volume * (bank.left[current] + (bank.left[next] - bank.left[current]) * fraction);
-                    output[offset + 1] = output[offset + 1] + voice.volume * (bank.right[current] + (bank.right[next] - bank.right[current]) * fraction);
+                    output[offset] = output[offset] + gain * (bank.left[current] + (bank.left[next] - bank.left[current]) * fraction);
+                    output[offset + 1] = output[offset + 1] + gain * (bank.right[current] + (bank.right[next] - bank.right[current]) * fraction);
                     let advanced: u64 = frame + (phase + rate) / OUTPUT_RATE;
                     voice.phase = (phase + rate) % OUTPUT_RATE;
                     match advanced >= frames && frames > 0 {
@@ -383,7 +424,7 @@ machine add(
                         }
                     };
                     transition {
-                        _ -> add(voice, bank, output, offset + 2)
+                        _ -> add(voice, bank, output, gain, offset + 2)
                     }
                 },
                 _ -> offset / 2

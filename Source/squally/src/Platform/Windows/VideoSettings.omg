@@ -1,0 +1,279 @@
+use src/Menus/Options/VideoTab.omg as video;
+use {system}/window/platforms/windows/gui_host.omg as gui;
+use {omega}/language/core/authority/presentation_authority.omg as presentation;
+
+public boundary trait Native {
+    machine MonitorFromWindow(
+        window: u64,
+        flags: u32
+    ) -> u64
+        reaches |presentation|::WindowManagement;
+    machine GetMonitorInfoW(
+        monitor: u64,
+        info: @mutable [i32; 10]
+    ) -> i32
+        reaches |presentation|::WindowManagement;
+    machine AdjustWindowRect(
+        rectangle: @mutable |gui|::WindowsRectangle,
+        style: u32,
+        menu: i32
+    ) -> i32
+        reaches |presentation|::WindowManagement;
+    machine SetWindowLongW(
+        window: u64,
+        index: i32,
+        style: u32
+    ) -> u32
+        reaches |presentation|::WindowManagement;
+    machine SetWindowPos(
+        window: u64,
+        after: u64,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        flags: u32
+    ) -> i32
+        reaches |presentation|::WindowManagement;
+    machine ScreenToClient(
+        window: u64,
+        position: @mutable [i32; 2]
+    ) -> i32
+        reaches |presentation|::WindowManagement;
+    machine PatBlt(
+        dc: u64,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        operation: u32
+    ) -> i32
+        reaches |presentation|::SurfacePresentation;
+}
+
+const MONITOR_DEFAULTTONEAREST: u32 = 2;
+const GWL_STYLE: i32 = -16;
+const WINDOWED: u32 = 0x10CA0000;
+const VISIBLE_POPUP: u32 = 0x90000000;
+const FRAME_CHANGED: u32 = 0x0020;
+const NO_Z_ORDER: u32 = 0x0004;
+const BLACKNESS: u32 = 0x00000042;
+
+machine place(
+    window: u64,
+    style: u32,
+    x: i64,
+    y: i64,
+    width: i64,
+    height: i64
+) -> bool
+    reaches Native + |presentation|::WindowManagement
+{
+    transition x >= -2147483647 && x <= 2147483647 && y >= -2147483647 && y <= 2147483647 && width > 0 && width <= 2147483647 && height > 0 && height <= 2147483647 {
+        true -> {
+            let previous: u32 = Native::SetWindowLongW(window, GWL_STYLE, style);
+            transition {
+                previous == 0 -> false,
+                Native::SetWindowPos(window, 0, x as i32, y as i32, width as i32, height as i32, FRAME_CHANGED + NO_Z_ORDER) != 0 -> true,
+                _ -> {
+                    let restored: u32 = Native::SetWindowLongW(window, GWL_STYLE, previous);
+                    transition {
+                        _ -> false
+                    }
+                }
+            }
+        },
+        false -> false
+    }
+}
+
+machine margin(
+    available: i64,
+    needed: i64
+) -> i64 {
+    match available > needed && needed > 0 {
+        true -> (available - needed) / 2,
+        false -> 0
+    }
+}
+
+// MONITORINFO contains cbSize, rcMonitor, rcWork and dwFlags. Keep the
+// window on its current display, including displays left of the primary.
+public machine apply(
+    window: u64,
+    fullscreen: bool,
+    resolution: u8
+) -> bool
+    reaches Native + |presentation|::WindowManagement
+{
+    let monitor: u64 = Native::MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+    mutable info: [i32; 10];
+    info[0] = 40;
+    transition {
+        window == 0 || monitor == 0 || Native::GetMonitorInfoW(monitor, @mutable info) == 0 -> false,
+        fullscreen -> place(window, VISIBLE_POPUP, info[1] as i64, info[2] as i64, (info[3] as i64) - (info[1] as i64), (info[4] as i64) - (info[2] as i64)),
+        resolution < |video|::COUNT -> {
+            mutable rectangle: |gui|::WindowsRectangle;
+            rectangle.right = |video|::width(resolution) as i32;
+            rectangle.bottom = |video|::height(resolution) as i32;
+            let adjusted: i32 = Native::AdjustWindowRect(@mutable rectangle, WINDOWED, 0);
+            let width: i64 = (rectangle.right as i64) - (rectangle.left as i64);
+            let height: i64 = (rectangle.bottom as i64) - (rectangle.top as i64);
+            let left: i64 = margin((info[7] as i64) - (info[5] as i64), width);
+            let top: i64 = margin((info[8] as i64) - (info[6] as i64), height);
+            transition {
+                adjusted != 0 && left >= 0 && left <= 2147483647 && top >= 0 && top <= 2147483647 ->
+                    place(window, WINDOWED, (info[5] as i64) + left, (info[6] as i64) + top, width, height),
+                _ -> false
+            }
+        },
+        _ -> false
+    }
+}
+
+public data View [copy] {
+    x: i32;
+    y: i32;
+    width: i32;
+    height: i32;
+    client_width: i32;
+    client_height: i32;
+}
+
+// ResolutionPolicy::SHOW_ALL maps the entire 16:9 framebuffer into the client.
+public machine fit(
+    width: i32,
+    height: i32
+) -> View {
+    mutable view: View;
+    match width > 0 && height > 0 && width <= 32767 && height <= 32767 {
+        true -> {
+            view.client_width = width;
+            view.client_height = height;
+            match width * 9 > height * 16 {
+                true -> {
+                    let scaled: i32 = height * 16 / 9;
+                    view.x = (width - scaled) / 2;
+                    view.width = scaled;
+                    view.height = height;
+                },
+                false -> {
+                    let scaled: i32 = width * 9 / 16;
+                    view.y = (height - scaled) / 2;
+                    view.width = width;
+                    view.height = scaled;
+                }
+            };
+        },
+        false -> {}
+    };
+    transition {
+        _ -> view
+    }
+}
+
+public machine viewport(
+    window: u64
+) -> View
+    reaches |presentation|::WindowManagement
+{
+    mutable area: |gui|::WindowsRectangle;
+    let measured: i32 = |gui|::WindowsGuiHost::client_rectangle(window, @mutable area);
+    transition {
+        measured != 0 -> fit(area.right, area.bottom),
+        _ -> fit(0, 0)
+    }
+}
+
+machine black(
+    dc: u64,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32
+)
+    reaches Native + |presentation|::SurfacePresentation
+{
+    transition width > 0 && height > 0 {
+        true -> {
+            let filled: i32 = Native::PatBlt(dc, x, y, width, height, BLACKNESS);
+        },
+        false -> {}
+    }
+}
+
+public machine bars(
+    dc: u64,
+    view: View
+)
+    reaches Native + |presentation|::SurfacePresentation
+{
+    transition view.x >= 0 && view.x <= 32767 && view.y >= 0 && view.y <= 32767 && view.width > 0 && view.width <= 32767 && view.height > 0 && view.height <= 32767
+            && view.client_width > 0 && view.client_height > 0 {
+        true -> {
+            let right: i32 = view.x + view.width;
+            let bottom: i32 = view.y + view.height;
+            black(dc, 0, 0, view.client_width, view.y);
+            black(dc, 0, bottom, view.client_width, view.client_height - bottom);
+            black(dc, 0, view.y, view.x, view.height);
+            black(dc, right, view.y, view.client_width - right, view.height);
+        },
+        false -> {}
+    }
+}
+
+// The rest of the input pipeline reads the unsigned low and high words.
+// Use out-of-range coordinates for the bars so they cannot activate a control.
+const OUTSIDE: u64 = 0xFFFFFFFF;
+
+public machine project(
+    view: View,
+    x: i32,
+    y: i32
+) -> u64 {
+    transition view.x >= 0 && view.y >= 0 && x >= view.x && y >= view.y && x <= 32767 && y <= 32767 && view.width > 0 && view.height > 0 {
+        true -> {
+            let horizontal: i32 = x - view.x;
+            let vertical: i32 = y - view.y;
+            transition {
+                horizontal >= 0 && horizontal <= 32767 && horizontal < view.width && vertical >= 0 && vertical <= 32767 && vertical < view.height ->
+                    ((horizontal as u64) * 960 / (view.width as u64)) + ((vertical as u64) * 540 / (view.height as u64)) * 65536,
+                _ -> OUTSIDE
+            }
+        },
+        false -> OUTSIDE
+    }
+}
+
+machine signed_word(
+    value: u64
+) -> i32 {
+    let word: i32 = (value & 65535) as i32;
+    match word >= 32768 {
+        true -> word - 65536,
+        false -> word
+    }
+}
+
+const WM_MOUSEMOVE: u64 = 0x0200;
+const WM_MOUSEWHEEL: u64 = 0x020A;
+
+public machine remap(
+    window: u64,
+    kind: u64,
+    parameter: u64
+) -> u64
+    reaches Native + |presentation|::WindowManagement
+{
+    transition kind >= WM_MOUSEMOVE && kind <= WM_MOUSEWHEEL {
+        true -> {
+            mutable point: [i32; 2] = [signed_word(parameter), signed_word(parameter / 65536)];
+            // WM_MOUSEWHEEL alone carries screen coordinates in this message range.
+            transition {
+                kind == WM_MOUSEWHEEL && Native::ScreenToClient(window, @mutable point) == 0 -> OUTSIDE,
+                _ -> project(viewport(window), point[0], point[1])
+            }
+        },
+        false -> parameter
+    }
+}

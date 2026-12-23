@@ -1,0 +1,150 @@
+use src/audio/Pcm.omg as pcm;
+use {omega}/language/core/float/float_operations.omg as floats;
+
+public const OUTPUT_RATE: u64 = 48000;
+
+// Keep the compressed track and one decoder block, independent of the effects bank.
+public data Track {
+    bytes: [u8; 2097152];
+    length: u64;
+    packet: [u8; 65536];
+    decoder: |pcm|::Decoder;
+    playing: bool;
+    decoded: bool;
+    delay: u64;
+    frame: u64;
+    phase: u64;
+    last_left: f32;
+    last_right: f32;
+}
+
+machine rewind(
+    track: @mutable Track
+) -> bool
+    terminates?
+{
+    track.decoded = false;
+    let length: u64 = track.length;
+    length > 0 && length <= track.bytes.length && |pcm|::open(@mutable track.decoder, @track.bytes[0..length], @mutable track.packet[..])
+}
+
+public machine play(
+    track: @mutable Track,
+    delay: u64
+)
+    terminates?
+{
+    track.delay = delay;
+    track.phase = 0;
+    // The frame points at the right endpoint of the interpolation interval.
+    track.frame = 1;
+    let opened: bool = rewind(track);
+    track.playing = opened;
+}
+
+machine next_block(
+    track: @mutable Track
+) -> bool
+    terminates?
+{
+    let length: u64 = track.length;
+    let frames: u64 = track.decoder.frames;
+    match frames > 0 && frames <= 4096 && track.frame >= frames {
+        true -> {
+            track.last_left = track.decoder.channels[0].samples[frames - 1];
+            track.last_right = match track.decoder.stream.channels == 1 {
+                true -> track.last_left,
+                false -> track.decoder.channels[1].samples[frames - 1]
+            };
+            track.frame = track.frame - frames;
+        },
+        false -> {}
+    };
+    // Do not spin on an empty stream. Vorbis primes its overlap on the first packet.
+    transition {
+        length == 0 || length > track.bytes.length -> false,
+        track.decoder.stream.container.done && (!track.decoded || !rewind(track)) -> false,
+        |pcm|::next(@mutable track.decoder, @track.bytes[0..length], @mutable track.packet[..]) -> {
+            track.decoded = track.decoded || track.decoder.frames > 0;
+            transition {
+                _ -> true
+            }
+        },
+        _ -> false
+    }
+}
+
+public machine render(
+    track: @mutable Track,
+    output: @mutable [f32],
+    volume: f32
+) -> u64
+    terminates?
+{
+    let available: u64 = output.length / 2;
+    transition {
+        !track.playing -> 0,
+        track.delay >= available -> {
+            track.delay = track.delay - available;
+            transition {
+                _ -> available
+            }
+        },
+        track.delay < available && track.delay <= 0x7fffffffffffffff -> {
+            let silence: u64 = track.delay;
+            track.delay = 0;
+            transition {
+                _ -> fill(track, output, volume, silence * 2)
+            }
+        },
+        _ -> 0
+    }
+}
+
+machine fill(
+    track: @mutable Track,
+    output: @mutable [f32],
+    volume: f32,
+    offset: u64
+) -> u64
+    terminates?
+{
+    let frame: u64 = track.frame;
+    let phase: u64 = track.phase;
+    let rate: u64 = track.decoder.stream.sample_rate;
+    transition {
+        output.length < 2 || offset > output.length - 2 -> offset / 2,
+        frame >= track.decoder.frames && next_block(track) -> fill(track, output, volume, offset),
+        frame < track.decoder.frames && frame < 4096 && phase < OUTPUT_RATE && rate > 0 && rate <= 4294967295 -> {
+            let mono: bool = track.decoder.stream.channels == 1;
+            let left: f32 = track.decoder.channels[0].samples[frame];
+            let right: f32 = match mono {
+                true -> left,
+                false -> track.decoder.channels[1].samples[frame]
+            };
+            let previous_left: f32 = match frame > 0 {
+                true -> track.decoder.channels[0].samples[frame - 1],
+                false -> track.last_left
+            };
+            let previous_right: f32 = match {
+                mono -> previous_left,
+                frame > 0 -> track.decoder.channels[1].samples[frame - 1],
+                _ -> track.last_right
+            };
+            let fraction: f32 = |floats|::F32::from_u64(phase) / |floats|::F32::from_u64(OUTPUT_RATE);
+            output[offset] = volume * (previous_left + (left - previous_left) * fraction);
+            output[offset + 1] = volume * (previous_right + (right - previous_right) * fraction);
+            track.frame = frame + (phase + rate) / OUTPUT_RATE;
+            track.phase = (phase + rate) % OUTPUT_RATE;
+            transition {
+                _ -> fill(track, output, volume, offset + 2)
+            }
+        },
+        _ -> {
+            track.playing = false;
+            transition {
+                _ -> offset / 2
+            }
+        }
+    }
+}

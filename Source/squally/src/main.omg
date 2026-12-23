@@ -296,6 +296,11 @@ use {system}/filesystem/filesystem_host.omg as paths;
 use {system}/filesystem/platforms/windows/filesystem_host.omg as files;
 use {system}/window/platforms/windows/gui_host.omg as gui;
 use src/Platform/Windows/WindowMessages.omg as window_messages;
+use src/Platform/Windows/VideoSettings.omg as display;
+use src/Engine/Config/ConfigManager.omg as config_manager;
+use src/Menus/Options/OptionsScene.omg as options_scene;
+use src/Menus/Options/OptionsMenu.omg as options;
+use src/Menus/Options/MemesTab.omg as memes;
 use {squally_engine}/src/nodes/node_arena.omg as nodes;
 use {squally_engine}/src/rendering/sprites.omg;
 use {squally_engine}/src/rendering/renderer.omg;
@@ -304,6 +309,15 @@ use {squally_engine}/src/rendering/camera.omg;
 // The standard Windows host takes signed pixels. Bind the same GDI
 // entry point with the renderer's fixed-size, unsigned BGRX buffer.
 public boundary trait Framebuffer {
+    machine open_link(
+        window: u64,
+        operation: u64,
+        url: @[u16; 1024],
+        parameters: u64,
+        directory: u64,
+        show: i32
+    ) -> u64
+        reaches |presentation|::WindowManagement;
     machine stretch_dibits(
         device: u64,
         destination_x: i32,
@@ -441,8 +455,13 @@ data Game {
     cards_art: |cards_art|::Art;
     card_banner: |banners|::Banner;
     item_won: |hexus_notices|::Hud;
+    options: |options_scene|::Scene;
+    options_background: |nodes|::NodeArena;
+    options_background_ready: bool;
+    config_readonly: bool;
     pause_menu: |pause_menu|::State;
     pause_art: |pause_art|::Art;
+    pause_translations: [|pause_art|::Art; 29];
     party: |party|::State;
     swap: |swap|::State;
     swap_art: |swap_art|::Art;
@@ -483,7 +502,7 @@ data Game {
 }
 
 public machine entry_start()
-    reaches |native_exec|::NativeImageLoad + |trust|::ForeignCodeExecution + |trust|::BorrowMutabilityUpgrade + |presentation|::WindowManagement + |presentation|::SurfacePresentation + |presentation|::WindowEventObservation + |presentation|::WindowEventDispatch + |presentation|::GlobalInputObservation + |time|::ClockObservation + |time|::ExecutionDelay + |fs|::FilesystemContentRead + |fs|::FilesystemContentWrite + |fs|::FilesystemMetadataQuery + |fs|::FilesystemMetadataMutation + |fs|::DirectoryEnumeration + |fs|::FilesystemNamespaceMutation + |streams|::StandardInput + |streams|::StandardOutput + |process|::ProcessExit + Framebuffer + Clock + |sound|::Native + |drawing|::Native + |vm|::OsPageMemory
+    reaches |native_exec|::NativeImageLoad + |trust|::ForeignCodeExecution + |trust|::BorrowMutabilityUpgrade + |presentation|::WindowManagement + |presentation|::SurfacePresentation + |presentation|::WindowEventObservation + |presentation|::WindowEventDispatch + |presentation|::GlobalInputObservation + |time|::ClockObservation + |time|::ExecutionDelay + |fs|::FilesystemContentRead + |fs|::FilesystemContentWrite + |fs|::FilesystemMetadataQuery + |fs|::FilesystemMetadataMutation + |fs|::DirectoryEnumeration + |fs|::FilesystemNamespaceMutation + |streams|::StandardInput + |streams|::StandardOutput + |process|::ProcessExit + Framebuffer + |display|::Native + Clock + |sound|::Native + |drawing|::Native + |vm|::OsPageMemory
     blocks?
     terminates?
     crashes? Abort
@@ -545,7 +564,7 @@ public machine entry_start()
 machine launch(
     game: @mutable Game
 ) -> i32
-    reaches |native_exec|::NativeImageLoad + |trust|::ForeignCodeExecution + |trust|::BorrowMutabilityUpgrade + |presentation|::WindowManagement + |presentation|::SurfacePresentation + |presentation|::WindowEventObservation + |presentation|::WindowEventDispatch + |presentation|::GlobalInputObservation + |time|::ClockObservation + |time|::ExecutionDelay + |fs|::FilesystemContentRead + |fs|::FilesystemContentWrite + |fs|::FilesystemMetadataQuery + |fs|::FilesystemMetadataMutation + |fs|::DirectoryEnumeration + |fs|::FilesystemNamespaceMutation + |streams|::StandardInput + |streams|::StandardOutput + |process|::ProcessExit + Framebuffer + Clock + |sound|::Native + |drawing|::Native
+    reaches |native_exec|::NativeImageLoad + |trust|::ForeignCodeExecution + |trust|::BorrowMutabilityUpgrade + |presentation|::WindowManagement + |presentation|::SurfacePresentation + |presentation|::WindowEventObservation + |presentation|::WindowEventDispatch + |presentation|::GlobalInputObservation + |time|::ClockObservation + |time|::ExecutionDelay + |fs|::FilesystemContentRead + |fs|::FilesystemContentWrite + |fs|::FilesystemMetadataQuery + |fs|::FilesystemMetadataMutation + |fs|::DirectoryEnumeration + |fs|::FilesystemNamespaceMutation + |streams|::StandardInput + |streams|::StandardOutput + |process|::ProcessExit + Framebuffer + |display|::Native + Clock + |sound|::Native + |drawing|::Native
     blocks?
     terminates?
 {
@@ -557,6 +576,7 @@ machine launch(
     mutable token: u64;
     transition |drawing|::Native::GdiplusStartup(@mutable token, @config, 0) == 0 {
         true -> {
+            blocks? read_config(game);
             let status: i32 = blocks? show_title(game);
             |drawing|::release_terrain(@mutable game.resources.canvas);
             |drawing|::Native::GdiplusShutdown(token);
@@ -1676,6 +1696,159 @@ machine launch(
         }
     }
 
+    machine read_config(
+        game: @mutable Game
+    )
+        blocks?
+        terminates?
+    {
+        |config_manager|::defaults(@mutable game.options.settings);
+        let path: @[u8] in |paths|::Path = "config.txt" as + |paths|::Path;
+        let file: u64 = blocks? |files|::WindowsFilesystemHost::create_file(path, 2147483648, 1, 3, 128);
+        match file != 18446744073709551615 && file != 0 {
+            true -> {
+                mutable text: [u8; 4096];
+                let count: i64 = blocks? |files|::WindowsFilesystemHost::read_file(file, @mutable text[..], 4096);
+                let closed: i32 = blocks? |files|::WindowsFilesystemHost::close_handle(file);
+                game.config_readonly = !(closed == 0 && count > 0 && count < 4096 && |config_manager|::decode(
+                    @mutable game.options.settings,
+                    @text[0..count as u64]
+                ));
+            },
+            false -> {
+                game.config_readonly = |files|::WindowsFilesystemHost::last_error() != 2;
+            }
+        };
+        game.resources.canvas.language = game.options.settings.language;
+        |effects|::set_volume(@mutable game.sounds, game.options.settings.sound, game.options.settings.music);
+    }
+
+    machine write_config(
+        game: @Game
+    )
+        blocks?
+        terminates?
+    {
+        let path: @[u8] in |paths|::Path = "config.txt" as + |paths|::Path;
+        let temp: @[u8] in |paths|::Path = "config.txt.tmp" as + |paths|::Path;
+        mutable doc: |config_manager|::Document;
+        |config_manager|::encode(@game.options.settings, @mutable doc);
+        let file: u64 = blocks? |files|::WindowsFilesystemHost::create_file(temp, 1073741824, 0, 2, 128);
+        transition file != 18446744073709551615 && file != 0 && doc.length > 0 && doc.length < 4096 {
+            true -> {
+                let written: i64 = blocks? |files|::WindowsFilesystemHost::write_file(file, @doc.bytes[0..doc.length]);
+                let flushed: i32 = blocks? |files|::WindowsFilesystemHost::flush_file_buffers(file);
+                let closed: i32 = blocks? |files|::WindowsFilesystemHost::close_handle(file);
+                match written == (doc.length as i64) && flushed == 0 && closed == 0 {
+                    true -> {
+                        let moved: i32 = blocks? |files|::WindowsFilesystemHost::move_file(temp, path, 9);
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        }
+    }
+
+    machine open_options(
+        game: @mutable Game
+    ) -> i32
+        blocks?
+        terminates?
+    {
+        |options_scene|::show(@mutable game.options);
+        match !game.playing && !game.options_background_ready {
+            true -> {
+                game.options_background_ready = |menu_resources|::dark_background(
+                    @mutable game.resources.canvas,
+                    @mutable game.options_background,
+                    @mutable game.sprites,
+                    @mutable game.pool[..],
+                    @game.menu_background
+                );
+            },
+            false -> {}
+        };
+        transition {
+            _ -> blocks? redraw(game)
+        }
+    }
+
+    machine options_input(
+        game: @mutable Game,
+        kind: u64,
+        key: u64
+    ) -> i32
+        blocks?
+        terminates?
+    {
+        let x: u64 = game.message.words[3] & 65535;
+        let y: u64 = (game.message.words[3] / 65536) & 65535;
+        let fullscreen: bool = game.options.settings.video.fullscreen;
+        let resolution: u8 = game.options.settings.video.resolution;
+        match game.options.settings.tab == |options|::MEMES {
+            true -> {
+                match kind == 522 {
+                    true -> |memes|::wheel(@mutable game.options.pane, x, y, (key & 2147483648) == 0),
+                    false -> {
+                        let link: u8 = |memes|::pointer(@mutable game.options.pane, x, y, kind == 513, kind == 514);
+                        mutable url: [u16; 1024];
+                        match link > 0 && link <= 3 && |drawing|::append(@mutable url, 0, |memes|::url(link), 0) {
+                            true -> {
+                                let opened: u64 = Framebuffer::open_link(game.window, 0, @url, 0, 0, 1);
+                            },
+                            false -> {}
+                        };
+                    }
+                };
+            },
+            false -> {}
+        };
+        let previous_language: u64 = game.options.settings.language as u64;
+        let save_settings: bool = match {
+            kind == 256 && key == 27 -> |options|::exit_menu(@mutable game.options.settings, true),
+            kind >= 512 && kind <= 514 -> |options|::pointer(@mutable game.options.settings, x, y, kind == 513, kind == 514),
+            _ -> false
+        };
+        match fullscreen != game.options.settings.video.fullscreen || resolution != game.options.settings.video.resolution {
+            true -> {
+                let resized: bool = |display|::apply(game.window, game.options.settings.video.fullscreen, game.options.settings.video.resolution);
+                match !resized {
+                    true -> {
+                        game.options.settings.video.fullscreen = fullscreen;
+                        game.options.settings.video.resolution = resolution;
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        |effects|::set_volume(@mutable game.sounds, game.options.settings.sound, game.options.settings.music);
+        let language: u64 = game.options.settings.language as u64;
+        match language != previous_language && language < 29 && previous_language < 29 {
+            true -> {
+                game.resources.canvas.language = game.options.settings.language;
+                game.pause_translations[previous_language] = game.pause_art;
+                game.pause_art = game.pause_translations[language];
+                let refreshed: bool = |menu_resources|::refresh_title(
+                    @mutable game.resources.canvas,
+                    @mutable game.title.menu,
+                    @mutable game.title.scene,
+                    @mutable game.sprites,
+                    @mutable game.pool[..]
+                );
+            },
+            false -> {}
+        };
+        match save_settings && !game.config_readonly {
+            true -> blocks? write_config(game),
+            false -> {}
+        };
+        transition {
+            _ -> blocks? redraw(game)
+        }
+    }
+
     machine show_title(
         game: @mutable Game
     ) -> i32
@@ -1690,6 +1863,11 @@ machine launch(
                 12,
             _ -> {
                 game.window = create_window();
+                let applied: bool = game.window != 0 && |display|::apply(
+                    game.window,
+                    game.options.settings.video.fullscreen,
+                    game.options.settings.video.resolution
+                );
                 game.last_ms = Clock::milliseconds();
                 transition {
                     game.window == 0 -> 2,
@@ -1946,6 +2124,8 @@ machine launch(
         terminates?
     {
         transition {
+            game.options.settings.open && !|options_scene|::prepare(@mutable game.options, @mutable game.resources, @mutable game.sprites, @mutable game.pool[..]) ->
+                close(game, 12),
             game.playing && !prepare_menus(game) -> close(game, 12),
             _ -> blocks? draw_frame(game)
         }
@@ -2052,7 +2232,7 @@ machine launch(
                 ),
             false -> {}
         };
-        match game.playing && game.pause_menu.open && game.pause_menu.in_combat {
+        match game.playing && game.pause_menu.open && game.pause_menu.in_combat && !game.options.settings.open {
             true -> {
                 match {
                     game.party.open -> |party_art|::draw(@game.party_art, @game.party, @mutable game.pixels[..], @game.sprites, @game.pool[..]),
@@ -2061,6 +2241,10 @@ machine launch(
                     _ -> |pause_art|::draw(@game.pause_art, @game.pause_menu, @mutable game.pixels[..], @game.sprites, @game.pool[..])
                 };
             },
+            false -> {}
+        };
+        match game.options.settings.open {
+            true -> |options_scene|::draw(@game.options, @mutable game.pixels[..], @game.sprites, @game.pool[..]),
             false -> {}
         };
         transition {
@@ -2085,7 +2269,12 @@ machine launch(
         game: @Game
     ) -> bool {
         let dc: u64 = |gui|::WindowsGuiHost::get_dc(game.window);
-        let copied: i32 = Framebuffer::stretch_dibits(dc, 0, 0, 960, 540, 0, 0, 960, 540, @game.pixels, @game.info, 0, 0x00CC0020);
+        let view: |display|::View = |display|::viewport(game.window);
+        |display|::bars(dc, view);
+        let copied: i32 = match view.width > 0 && view.height > 0 {
+            true -> Framebuffer::stretch_dibits(dc, view.x, view.y, view.width, view.height, 0, 0, 960, 540, @game.pixels, @game.info, 0, 0x00CC0020),
+            false -> 1
+        };
         let released: i32 = |gui|::WindowsGuiHost::release_dc(game.window, dc);
         copied > 0 && released != 0
     }
@@ -2099,6 +2288,12 @@ machine launch(
         let event: bool = |gui|::WindowsGuiHost::pump_message(@mutable game.message);
         let kind: u64 = |gui|::windows_message_kind(@game.message);
         let key: u64 = |gui|::windows_message_word_parameter(@game.message);
+        match event && kind >= 512 && kind <= 522 {
+            true -> {
+                game.message.words[3] = |display|::remap(game.window, kind, game.message.words[3]);
+            },
+            false -> {}
+        };
         transition {
             game.map_error != 0 -> map_failed(game),
             // The host dispatches before returning. Preserve the active save even
@@ -2108,6 +2303,7 @@ machine launch(
                 blocks? finish(game, 0),
             event && |gui|::windows_message_window(@game.message) != game.window -> blocks? pump(game),
             event && kind == 256 && key == 27 && (game.message.words[3] & 1073741824) != 0 -> blocks? pump(game),
+            event && game.options.settings.open && (kind == 256 || kind == 257 || (kind >= 512 && kind <= 522)) -> blocks? options_input(game, kind, key),
             event && game.playing && game.zones[zone_index(game.zone)].escape.page > 0 && (kind == 256 || kind == 257) -> {
                 let zone: u64 = zone_index(game.zone);
                 match kind == 256 && key == 32 && (game.message.words[3] & 1073741824) == 0 && |escape_dialogue|::complete(
@@ -2370,8 +2566,9 @@ machine launch(
                     },
                     _ -> {}
                 };
-                transition action == |pause_menu|::QUIT_TO_TITLE {
-                    true -> {
+                transition {
+                    action == |pause_menu|::OPTIONS -> blocks? open_options(game),
+                    action == |pause_menu|::QUIT_TO_TITLE -> {
                         let saved: bool = blocks? save(game);
                         game.save_failed = !saved;
                         |pause_menu|::close(@mutable game.pause_menu);
@@ -2380,7 +2577,7 @@ machine launch(
                             false -> blocks? redraw(game)
                         }
                     },
-                    false -> blocks? pump(game)
+                    _ -> blocks? pump(game)
                 }
             },
             event && game.playing && kind == 256 && key == 73 && (game.message.words[3] & 1073741824) == 0 && !game.crafting.open && !game.warp.open && !game.potion.open && !game.swim.editing && game.pursuit.page == 0 && !|shop|::busy(@game.zones[zone_index(game.zone)].shop) && free(@game.zones[zone_index(game.zone)]) -> {
@@ -2819,6 +3016,7 @@ machine launch(
         let old: u64 = hovered(game);
         let requested: |menus|::Action = pointer_event(game, packed, kind);
         transition {
+            requested in |menus|::Action::Options -> blocks? open_options(game),
             requested in |menus|::Action::Exit -> blocks? finish(game, 0),
             requested in |menus|::Action::Developer -> blocks? show_developer(game),
             requested in |menus|::Action::SaveSelect -> blocks? show_selector(game),
@@ -4458,6 +4656,7 @@ machine launch(
         };
         apply_equipment(game, zone);
         |runes|::on_revive(@mutable game.runes);
+        |effects|::stop(@mutable game.sounds);
         game.playing = true;
         game.actors[zone].clip = 0;
         game.actors[zone].elapsed = 0.0;
@@ -4598,6 +4797,13 @@ machine launch(
     {
         let now: u64 = Clock::milliseconds();
         let current: u64 = zone_index(game.zone);
+        match !game.playing {
+            true -> {
+                |effects|::title(@mutable game.resources.canvas, @mutable game.sounds);
+                |effects|::pump(@mutable game.sounds);
+            },
+            false -> {}
+        };
         transition {
             !prepare_combat_hud(game, current) -> blocks? finish(game, 803),
             game.playing && game.zones[current].battle.active && !game.zones[current].formation.engaged && !prepare_forest_battle(game, current) ->
@@ -6269,6 +6475,7 @@ machine render_screen(
                         @game.pool[..]
                     ),
                 game.cards_menu.open -> |cards_art|::draw(@game.cards_art, @game.cards_menu, @mutable game.pixels[..], @game.sprites, @game.pool[..]),
+                game.options.settings.open -> {},
                 game.pause_menu.open -> |pause_art|::draw(@game.pause_art, @game.pause_menu, @mutable game.pixels[..], @game.sprites, @game.pool[..]),
                 game.crafting.open ->
                     |crafting_art|::draw(@game.crafting_art, @game.crafting, @game.zones[4].rewards, @mutable game.pixels[..], @game.sprites, @game.pool[..]),
@@ -6713,6 +6920,8 @@ machine render_screen(
                 _ -> {}
             }
         },
+        !game.playing && game.options.settings.open && game.options_background_ready ->
+            |renderer|::render(@mutable game.pixels[..], size, @game.options_background, @game.sprites, @game.pool[..], lens),
         game.developer_open -> |developer|::draw(@game.developer, @mutable game.pixels[..], @game.sprites, @game.pool[..]),
         game.selecting -> {
             |renderer|::render(@mutable game.pixels[..], size, @game.selector.scene, @game.sprites, @game.pool[..], lens);
