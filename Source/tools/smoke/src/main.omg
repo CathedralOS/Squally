@@ -8,6 +8,9 @@ use {omega}/language/core/authority/native_execution_authority.omg as native_exe
 const CLOSE_ON_TITLE: u32 = 650;
 const TITLE_OPTIONS: u32 = 651;
 const PAUSE_LEXICON: u32 = 652;
+const TITLE_TUTORIALS: u32 = 653;
+const UNREADABLE_GLOBAL: u32 = 654;
+const STORE_COMPLETION: u32 = 655;
 
 public machine main()
     reaches |win|::Win + |process|::ProcessExit + |native_exec|::NativeImageLoad + |trust|::ForeignCodeExecution
@@ -16,7 +19,7 @@ public machine main()
     mutable suite: |win|::Suite;
     transition |win|::configure_resources() && |win|::setup(@mutable suite) {
         true -> {
-            let status: i32 = trips(@mutable suite, 1, PAUSE_LEXICON);
+            let status: i32 = trips(@mutable suite, 1, STORE_COMPLETION);
             |win|::stop(@mutable suite);
             |win|::remove_saves(@suite);
             let cleaned: i32 = |win|::Win::RemoveDirectoryW(@suite.root);
@@ -75,6 +78,104 @@ machine contains_setting(
 
 // Escape unwinds AND, Binary and chapter selection before the map's pause
 // menu can accept Quit to Title. A missing or extra level leaves Exit unfocused.
+machine enter_store(
+    s: @mutable |win|::Suite
+) -> bool
+    reaches |win|::Win
+    terminates?
+{
+    |win|::launch(s) && |win|::find(s) && |win|::click(s, 160, 198) && |win|::wait_for_scene(s) && |win|::click(s, 310, 240) && |win|::wait_for_scene(s)
+        && |win|::click(s, 448, 188) && |win|::wait_for_scene(s)
+}
+
+machine gold_balance(
+    s: @mutable |win|::Suite,
+    gold: u32
+) -> bool
+    reaches |win|::Win
+    terminates?
+{
+    // Two cereal entries in a new save. The last four bytes hold the signed gold balance.
+    |win|::read(s, "Global.sqa") && s.length == 71 && @s.bytes[50..63] == "SAVE_KEY_GOLD" && (s.bytes[67] as u32) + (s.bytes[68] as u32) * 256 == gold
+        && s.bytes[69] == 0 && s.bytes[70] == 0
+}
+
+machine copy_key(
+    out: @mutable [u8],
+    name: @[u8],
+    index: u64
+)
+    terminates?
+{
+    transition index < out.length && index < name.length {
+        true -> {
+            out[index] = name[index];
+            transition {
+                _ -> copy_key(out, name, index + 1)
+            }
+        },
+        false -> {}
+    }
+}
+
+machine complete_store(
+    s: @mutable |win|::Suite
+) -> bool
+    reaches |win|::Win
+    terminates?
+{
+    |win|::remove_saves(s);
+    // A C++ ValueMap containing just SAVE_KEY_GOLD with a signed balance of 2000.
+    mutable original: [u8; 37];
+    original[0] = 1;
+    original[8] = 13;
+    copy_key(@mutable original[16..29], "SAVE_KEY_GOLD", 0);
+    original[29] = 2;
+    let balance: u32 = 2000;
+    original[33] = (balance & 255) as u8;
+    original[34] = ((balance >> 8) & 255) as u8;
+    let bought: bool = |win|::write(s, "Global.sqa", @original[..], false) && enter_store(s) && |win|::click(s, 808, 294) && |win|::wait_for_scene(s)
+        && |win|::pause(s, 1300) && |win|::wait_for_scene(s);
+    let returned: bool = bought && |win|::click(s, 480, 506) && |win|::wait_for_scene(s) && |win|::click(s, 160, 414) && |win|::exited(s, 0);
+    returned && |win|::read(s, "Global.sqa") && s.length == 109 && s.bytes[0] == 3 && s.bytes[33] == 0 && s.bytes[34] == 0 && @s.bytes[45..63] == "SAVE_KEY_INCREMENT"
+        && s.bytes[67] == 2 && @s.bytes[79..104] == "SAVE_KEY_HEX_EDITING_GOLD" && s.bytes[104] == 6 && s.bytes[108] == 1
+}
+
+machine unreadable_global(
+    s: @mutable |win|::Suite
+) -> bool
+    reaches |win|::Win
+    terminates?
+{
+    |win|::remove_saves(s);
+    let original: @[u8] = "unknown save layout";
+    |win|::write(s, "Global.sqa", original, false) && enter_store(s) && |win|::click(s, 488, 294) && |win|::wait_for_scene(s) && |win|::close(s)
+        && |win|::read(s, "Global.sqa") && (s.length as u64) == original.length && @s.bytes[0..original.length] == original && !|win|::exists(
+        s,
+        "Global.sqa.tmp"
+    )
+}
+
+machine title_tutorials(
+    s: @mutable |win|::Suite
+) -> bool
+    reaches |win|::Win
+    terminates?
+{
+    |win|::remove_saves(s);
+    let first: bool = enter_store(s) && |win|::click(s, 808, 294) && |win|::wait_for_scene(s) && !|win|::exists(s, "Global.sqa") && |win|::click(s, 488, 294)
+        && |win|::wait_for_scene(s) && gold_balance(s, 580) && |win|::close(s);
+    |win|::stop(s);
+    let restored: bool = first && enter_store(s) && |win|::click(s, 648, 294) && |win|::wait_for_scene(s) && gold_balance(s, 38);
+    let lesson: bool = restored && |win|::key(s, 27) && |win|::wait_for_scene(s) && |win|::click(s, 310, 207) && |win|::wait_for_scene(s) && |win|::click(
+        s,
+        448,
+        188
+    ) && |win|::wait_for_scene(s) && |win|::key(s, 27) && |win|::wait_for_scene(s);
+    lesson && |win|::click(s, 247, 342) && |win|::wait_for_scene(s) && |win|::click(s, 160, 414) && |win|::exited(s, 0) && !|win|::exists(s, "omega-1.sqp")
+        && gold_balance(s, 38)
+}
+
 machine pause_lexicon(
     s: @mutable |win|::Suite
 ) -> bool
@@ -101,6 +202,9 @@ machine trips(
     terminates?
 {
     let passed: bool = match {
+        scenario == STORE_COMPLETION -> complete_store(suite),
+        scenario == UNREADABLE_GLOBAL -> unreadable_global(suite),
+        scenario == TITLE_TUTORIALS -> title_tutorials(suite),
         scenario == PAUSE_LEXICON -> pause_lexicon(suite),
         scenario == TITLE_OPTIONS -> |win|::launch(suite) && |win|::find(suite) && title_options(suite),
         scenario == CLOSE_ON_TITLE -> |win|::launch(suite) && |win|::find(suite) && |win|::close(suite),

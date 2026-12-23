@@ -298,6 +298,12 @@ use {system}/window/platforms/windows/gui_host.omg as gui;
 use src/Platform/Windows/WindowMessages.omg as window_messages;
 use src/Platform/Windows/VideoSettings.omg as display;
 use src/Engine/Config/ConfigManager.omg as config_manager;
+use src/Menus/Tutorials/TutorialScene.omg as tutorial_scene;
+use src/Menus/Tutorials/TutorialSelectMenu.omg as tutorial_menu;
+use src/Menus/Tutorials/HexusStoreMenu.omg as tutorial_store;
+use src/Scenes/Tutorials/Save/TutorialSaveKeys.omg as tutorial_keys;
+use src/Scenes/Platformer/Components/Squalr/ValueBarBehavior.omg as tutorial_bars;
+use src/Scenes/Platformer/Components/Squalr/TutorialMap.omg as tutorial_map;
 use src/Menus/Options/OptionsScene.omg as options_scene;
 use src/Engine/Hackables/Menus/CodeEditor/Lexicon/LexiconScene.omg as book;
 use src/Menus/Options/OptionsMenu.omg as options;
@@ -457,10 +463,12 @@ data Game {
     cards_art: |cards_art|::Art;
     card_banner: |banners|::Banner;
     item_won: |hexus_notices|::Hud;
+    tutorials: |tutorial_scene|::Scene;
+    lesson: |tutorial_map|::State;
     options: |options_scene|::Scene;
     lexicon: |book|::Scene;
-    options_background: |nodes|::NodeArena;
-    options_background_ready: bool;
+    dark_background: |nodes|::NodeArena;
+    dark_background_ready: bool;
     config_readonly: bool;
     pause_menu: |pause_menu|::State;
     pause_art: |pause_art|::Art;
@@ -1736,13 +1744,69 @@ machine launch(
         let temp: @[u8] in |paths|::Path = "config.txt.tmp" as + |paths|::Path;
         mutable doc: |config_manager|::Document;
         |config_manager|::encode(@game.options.settings, @mutable doc);
+        match doc.length > 0 && doc.length < 4096 {
+            true -> blocks? write_settings(path, temp, @doc.bytes[0..doc.length]),
+            false -> {}
+        };
+    }
+
+    machine read_tutorials(
+        game: @mutable Game
+    )
+        blocks?
+        terminates?
+    {
+        let path: @[u8] in |paths|::Path = "Global.sqa" as + |paths|::Path;
+        let file: u64 = blocks? |files|::WindowsFilesystemHost::create_file(path, 2147483648, 1, 3, 128);
+        match {
+            file != 18446744073709551615 && file != 0 -> {
+                let count: i64 = blocks? |files|::WindowsFilesystemHost::read_file(file, @mutable game.tutorials.global.bytes[..], 65536);
+                let closed: i32 = blocks? |files|::WindowsFilesystemHost::close_handle(file);
+                match closed == 0 && count >= 8 && count < 65536 {
+                    true -> {
+                        _ = |tutorial_keys|::decode(@mutable game.tutorials.global, count as u64);
+                    },
+                    false -> {}
+                };
+            },
+            |files|::WindowsFilesystemHost::last_error() == 2 -> |tutorial_keys|::fresh(@mutable game.tutorials.global),
+            _ -> {}
+        };
+        |tutorial_scene|::restore(@mutable game.tutorials);
+    }
+
+    machine save_tutorial(
+        game: @mutable Game,
+        index: u8
+    )
+        blocks?
+        terminates?
+    {
+        let gold: i32 = game.tutorials.store.gold;
+        let path: @[u8] in |paths|::Path = "Global.sqa" as + |paths|::Path;
+        let temp: @[u8] in |paths|::Path = "Global.sqa.tmp" as + |paths|::Path;
+        let updated: bool = |tutorial_keys|::save(@mutable game.tutorials.global, index, gold);
+        match updated && game.tutorials.global.length <= game.tutorials.global.bytes.length {
+            true -> blocks? write_settings(path, temp, @game.tutorials.global.bytes[0..game.tutorials.global.length]),
+            false -> {}
+        };
+    }
+
+    machine write_settings(
+        path: @[u8] in |paths|::Path,
+        temp: @[u8] in |paths|::Path,
+        bytes: @[u8]
+    )
+        blocks?
+        terminates?
+    {
         let file: u64 = blocks? |files|::WindowsFilesystemHost::create_file(temp, 1073741824, 0, 2, 128);
-        transition file != 18446744073709551615 && file != 0 && doc.length > 0 && doc.length < 4096 {
+        transition file != 18446744073709551615 && file != 0 {
             true -> {
-                let written: i64 = blocks? |files|::WindowsFilesystemHost::write_file(file, @doc.bytes[0..doc.length]);
+                let written: i64 = blocks? |files|::WindowsFilesystemHost::write_file(file, bytes);
                 let flushed: i32 = blocks? |files|::WindowsFilesystemHost::flush_file_buffers(file);
                 let closed: i32 = blocks? |files|::WindowsFilesystemHost::close_handle(file);
-                match written == (doc.length as i64) && flushed == 0 && closed == 0 {
+                match written >= 0 && (written as u64) == bytes.length && flushed == 0 && closed == 0 {
                     true -> {
                         let moved: i32 = blocks? |files|::WindowsFilesystemHost::move_file(temp, path, 9);
                     },
@@ -1760,11 +1824,38 @@ machine launch(
         terminates?
     {
         |options_scene|::show(@mutable game.options);
-        match !game.playing && !game.options_background_ready {
+        transition {
+            _ -> blocks? show_dark_menu(game)
+        }
+    }
+
+    machine show_tutorials(
+        game: @mutable Game
+    ) -> i32
+        blocks?
+        terminates?
+    {
+        match !game.tutorials.loaded {
+            true -> blocks? read_tutorials(game),
+            false -> {}
+        };
+        |tutorial_scene|::show(@mutable game.tutorials, game.resources.canvas.language);
+        transition {
+            _ -> blocks? show_dark_menu(game)
+        }
+    }
+
+    machine show_dark_menu(
+        game: @mutable Game
+    ) -> i32
+        blocks?
+        terminates?
+    {
+        match !game.playing && !game.dark_background_ready {
             true -> {
-                game.options_background_ready = |menu_resources|::dark_background(
+                game.dark_background_ready = |menu_resources|::dark_background(
                     @mutable game.resources.canvas,
-                    @mutable game.options_background,
+                    @mutable game.dark_background,
                     @mutable game.sprites,
                     @mutable game.pool[..],
                     @game.menu_background
@@ -1774,6 +1865,117 @@ machine launch(
         };
         transition {
             _ -> blocks? redraw(game)
+        }
+    }
+
+    machine tutorial_input(
+        game: @mutable Game,
+        kind: u64,
+        key: u64
+    ) -> i32
+        blocks?
+        terminates?
+    {
+        let x: u64 = game.message.words[3] & 65535;
+        let y: u64 = (game.message.words[3] / 65536) & 65535;
+        let escape: bool = kind == 256 && key == 27;
+        transition game.tutorials.store.open {
+            true -> {
+                let action: u8 = match {
+                    escape -> |tutorial_store|::BACK,
+                    kind >= 512 && kind <= 514 -> |tutorial_store|::pointer(@mutable game.tutorials.store, x, y, kind == 513, kind == 514),
+                    _ -> |tutorial_store|::NONE
+                };
+                |effects|::transaction(@mutable game.sounds, action);
+                match {
+                    action == |tutorial_store|::BACK -> {
+                        |tutorial_store|::back(@mutable game.tutorials.store);
+                        |tutorial_menu|::show(@mutable game.tutorials.menu);
+                    },
+                    action == |tutorial_store|::PURCHASE || action == |tutorial_store|::COMPLETE || action == |tutorial_store|::RESET -> {
+                        blocks? save_tutorial(game, |tutorial_keys|::GOLD);
+                        match action == |tutorial_store|::COMPLETE {
+                            true -> {
+                                game.tutorials.menu.completed[6] = true;
+                                blocks? save_tutorial(game, |tutorial_menu|::SHOP);
+                            },
+                            false -> {}
+                        };
+                    },
+                    _ -> {}
+                };
+                transition {
+                    _ -> blocks? redraw(game)
+                }
+            },
+            false -> {
+                let action: u8 = match {
+                    escape -> |tutorial_menu|::RETURN,
+                    kind >= 512 && kind <= 514 -> |tutorial_menu|::pointer(@mutable game.tutorials.menu, x, y, kind == 513, kind == 514),
+                    _ -> |tutorial_menu|::NONE
+                };
+                transition {
+                    action == |tutorial_menu|::RETURN -> blocks? navigate(game, false),
+                    action == |tutorial_menu|::ENTRY + |tutorial_menu|::SHOP -> {
+                        let gold: i32 = game.tutorials.store.gold;
+                        |tutorial_store|::show(@mutable game.tutorials.store, gold);
+                        |effects|::tutorial_store(@mutable game.resources.canvas, @mutable game.sounds);
+                        transition {
+                            _ -> blocks? redraw(game)
+                        }
+                    },
+                    action >= |tutorial_menu|::ENTRY -> blocks? play_tutorial(game, action - |tutorial_menu|::ENTRY),
+                    _ -> blocks? redraw(game)
+                }
+            }
+        }
+    }
+
+    machine play_tutorial(
+        game: @mutable Game,
+        lesson: u8
+    ) -> i32
+        blocks?
+        terminates?
+    {
+        game.resources.pressure_released = false;
+        let status: i32 = load_world(game);
+        transition {
+            status != 0 -> close(game, status),
+            !game.world_ready && !prepare_actors(game) -> close(game, 12),
+            _ -> {
+                game.lesson.active = true;
+                game.lesson.lesson = lesson;
+                transition load_developer_map(game, |tutorial_menu|::path(lesson)) {
+                    true -> {
+                        mutable slot: |profiles|::Slot;
+                        slot.zone = |zones|::DEVELOPER;
+                        slot.wind_book = true;
+                        slot.water_spell = true;
+                        slot.joined = true;
+                        slot.guano = true;
+                        slot.guano_selected = true;
+                        slot.deck = |card_list|::starter();
+                        slot.equipment = |equipment|::empty();
+                        let vitals: |stats|::Vitals = |equipment|::limits(slot.equipment, 1);
+                        slot.hp = vitals.health;
+                        slot.mp = vitals.mana;
+                        game.slots[DEVELOPER_SLOT] = slot;
+                        game.developer_run = true;
+                        |tutorial_menu|::back(@mutable game.tutorials.menu);
+                        |effects|::tutorial_map(@mutable game.resources.canvas, @mutable game.sounds, lesson);
+                        transition {
+                            _ -> blocks? enter(game, DEVELOPER_SLOT)
+                        }
+                    },
+                    false -> {
+                        game.lesson.active = false;
+                        transition {
+                            _ -> blocks? redraw(game)
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1971,7 +2173,15 @@ machine launch(
                 path
             ) {
             true -> {
-                let ready: bool = prepare_escape(game);
+                let lesson: u8 = game.lesson.lesson;
+                let ready: bool = prepare_escape(game) && (!game.lesson.active || |tutorial_map|::load(
+                    @mutable game.lesson,
+                    lesson,
+                    @mutable game.resources,
+                    @mutable game.zones[|zones|::DEVELOPER],
+                    @mutable game.sprites,
+                    @mutable game.pool[..]
+                ));
                 game.developer_sprite_count = game.sprites.count;
                 game.developer_pixels = game.sprites.used;
                 transition ready && bind_zone(game, |zones|::DEVELOPER) {
@@ -2129,6 +2339,8 @@ machine launch(
         transition {
             game.lexicon.menu.open && !|book|::prepare(@mutable game.lexicon, @mutable game.resources, @mutable game.sprites, @mutable game.pool[..]) ->
                 close(game, 12),
+            game.tutorials.menu.open && !|tutorial_scene|::prepare(@mutable game.tutorials, @mutable game.resources, @mutable game.sprites, @mutable game.pool[..]) ->
+                close(game, 12),
             game.options.settings.open && !|options_scene|::prepare(@mutable game.options, @mutable game.resources, @mutable game.sprites, @mutable game.pool[..]) ->
                 close(game, 12),
             game.playing && !prepare_menus(game) -> close(game, 12),
@@ -2252,6 +2464,10 @@ machine launch(
             true -> |book|::draw(@game.lexicon, @mutable game.pixels[..], @game.sprites, @game.pool[..]),
             false -> {}
         };
+        match game.tutorials.menu.open {
+            true -> |tutorial_scene|::draw(@game.tutorials, @mutable game.pixels[..], @game.sprites, @game.pool[..]),
+            false -> {}
+        };
         match game.options.settings.open {
             true -> |options_scene|::draw(@game.options, @mutable game.pixels[..], @game.sprites, @game.pool[..]),
             false -> {}
@@ -2355,6 +2571,7 @@ machine launch(
                     _ -> blocks? redraw(game)
                 }
             },
+            event && game.tutorials.menu.open && (kind == 256 || kind == 257 || (kind >= 512 && kind <= 522)) -> blocks? tutorial_input(game, kind, key),
             event && game.options.settings.open && (kind == 256 || kind == 257 || (kind >= 512 && kind <= 522)) -> blocks? options_input(game, kind, key),
             event && game.playing && game.zones[zone_index(game.zone)].escape.page > 0 && (kind == 256 || kind == 257) -> {
                 let zone: u64 = zone_index(game.zone);
@@ -2669,6 +2886,15 @@ machine launch(
                 };
                 transition {
                     _ -> blocks? pump(game)
+                }
+            },
+            event && game.playing && game.lesson.active && kind == 256 && key == 86 && (game.message.words[3] & 1073741824) == 0 && |tutorial_map|::interact(@mutable game.lesson, @game.zones[|zones|::DEVELOPER]) -> {
+                match game.lesson.lesson != |tutorial_bars|::ADVANCED {
+                    true -> |effects|::tutorial_lever(@mutable game.sounds),
+                    false -> {}
+                };
+                transition {
+                    _ -> blocks? redraw(game)
                 }
             },
             event && game.playing && kind == 256 && key == 86 && (game.message.words[3] & 1073741824) == 0 && near_crafting_station(game) -> {
@@ -3074,6 +3300,7 @@ machine launch(
         let old: u64 = hovered(game);
         let requested: |menus|::Action = pointer_event(game, packed, kind);
         transition {
+            requested in |menus|::Action::Tutorials -> blocks? show_tutorials(game),
             requested in |menus|::Action::Options -> blocks? open_options(game),
             requested in |menus|::Action::Exit -> blocks? finish(game, 0),
             requested in |menus|::Action::Developer -> blocks? show_developer(game),
@@ -4837,6 +5064,9 @@ machine launch(
             },
             false -> {}
         };
+        game.lesson.active = false;
+        |tutorial_menu|::back(@mutable game.tutorials.menu);
+        |tutorial_store|::back(@mutable game.tutorials.store);
         game.developer_run = false;
         game.developer_open = false;
         game.playing = false;
@@ -4914,7 +5144,34 @@ machine launch(
                 let elapsed: u64 = now - game.last_ms;
                 game.last_ms = now;
                 animate(game, elapsed);
-                match game.playing && game.developer_run && current == game.zone && !game.zones[current].fallen && |portal|::valid(
+                match {
+                    game.tutorials.menu.open -> |tutorial_scene|::tick(@mutable game.tutorials, |floats|::F32::from_u64(elapsed)),
+                    game.playing && game.lesson.active && !game.pause_menu.open && !game.inventory_menu.open && !game.swap.open && !game.crafting.open && !game.lexicon.menu.open -> {
+                        |tutorial_map|::tick(@mutable game.lesson, @mutable game.zones[|zones|::DEVELOPER], |floats|::F32::from_u64(elapsed) * 0.001);
+                        let lesson: u8 = game.lesson.lesson;
+                        |effects|::tutorial_tick(@mutable game.sounds, lesson, game.lesson.launched, game.lesson.impact, game.lesson.bar.heal_sound);
+                        match game.lesson.bar.finished && lesson < |tutorial_menu|::SHOP {
+                            true -> {
+                                game.tutorials.menu.completed[lesson as u64] = true;
+                                blocks? save_tutorial(game, lesson);
+                            },
+                            false -> {}
+                        };
+                        match game.lesson.bar.return_to_menu {
+                            true -> {
+                                game.lesson.active = false;
+                                release_map(game);
+                                game.developer_run = false;
+                                game.playing = false;
+                                |effects|::stop(@mutable game.sounds);
+                                |tutorial_scene|::show(@mutable game.tutorials, game.resources.canvas.language);
+                            },
+                            false -> {}
+                        };
+                    },
+                    _ -> {}
+                };
+                match game.playing && game.developer_run && !game.lesson.active && current == game.zone && !game.zones[current].fallen && |portal|::valid(
                         @game.zones[current].passage.navigation.portals,
                         game.zones[current].passage.navigation.departure
                     ) && |platformer_map|::destination(@game.zones[current].passage.navigation, game.zones[current].passage.navigation.departure) == 0 {
@@ -6978,8 +7235,9 @@ machine render_screen(
                 _ -> {}
             }
         },
-        !game.playing && game.options.settings.open && game.options_background_ready ->
-            |renderer|::render(@mutable game.pixels[..], size, @game.options_background, @game.sprites, @game.pool[..], lens),
+        game.tutorials.store.open -> {},
+        !game.playing && (game.options.settings.open || game.tutorials.menu.open) && game.dark_background_ready ->
+            |renderer|::render(@mutable game.pixels[..], size, @game.dark_background, @game.sprites, @game.pool[..], lens),
         game.developer_open -> |developer|::draw(@game.developer, @mutable game.pixels[..], @game.sprites, @game.pool[..]),
         game.selecting -> {
             |renderer|::render(@mutable game.pixels[..], size, @game.selector.scene, @game.sprites, @game.pool[..], lens);

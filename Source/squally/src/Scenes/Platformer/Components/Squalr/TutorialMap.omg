@@ -1,0 +1,639 @@
+use src/Scenes/Platformer/Components/Squalr/ValueBarBehavior.omg as bars;
+use src/Resources/MapLoader.omg as loader;
+use src/Resources/drawing.omg;
+use {squally_engine}/src/rendering/sprites.omg;
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/numeric/numeric_policy.omg as numeric;
+use {omega}/language/core/authority/filesystem_authority.omg as fs;
+use {omega}/language/core/authority/presentation_authority.omg as presentation;
+use src/Scenes/Platformer/Components/Squalr/ValueBarView.omg as view;
+use src/Resources/TutorialResources.omg as portraits;
+use src/Resources/DesertResources.omg as projectiles;
+use src/Resources/motion.omg;
+use src/Resources/tmx.omg;
+use src/Resources/xml.omg;
+use src/Resources/terrain.omg;
+use src/forest.omg;
+use src/Scenes/Platformer/Components/Entities/Collision/EntityHoverCollisionBehavior.omg as collision;
+use src/Menus/Dialogue/PlatformerDialogueBox.omg as typography;
+use {omega}/language/core/math/math.omg;
+use {squally_engine}/src/animation.omg;
+
+data Actor {
+    rig: |animation|::Rig;
+    playback: |animation|::Playback;
+}
+data Projectile {
+    handle: |nodes|::NodeHandle;
+    elapsed: f32;
+    moving: bool;
+    exploding: bool;
+}
+
+public data State {
+    lesson: u8;
+    active: bool;
+    in_range: bool;
+    launched: bool;
+    impact: bool;
+    bar: |bars|::State;
+    display: |view|::View;
+    lever: Actor;
+    launcher: Actor;
+    enemy: Actor;
+    interaction: |nodes|::Vec3;
+    prompt: |nodes|::NodeHandle;
+    prompt_fade: f32;
+    half_width: f32;
+    half_height: f32;
+    origin: |nodes|::Vec3;
+    target: |nodes|::Vec3;
+    contact: |nodes|::Vec3;
+    angle: f32;
+    flight_time: f32;
+    random: u64;
+    next: u64;
+    shots: [Projectile; 4];
+    flight: [|sprites|::SpriteHandle; 8];
+    explosion: [|sprites|::SpriteHandle; 9];
+    pull: bool;
+    reset: bool;
+    casting: bool;
+}
+
+// Scene transforms use half-resolution units. TMX coordinates and the
+// C++ interaction rectangles are expressed in world units.
+machine position(
+    map: @|tmx|::Map,
+    item: |tmx|::Object
+) -> |nodes|::Vec3 {
+    |nodes|::Vec3 {
+        x: |floats|::F32::from_f64(|tmx|::center(item) * 0.5),
+        y: |floats|::F32::from_f64(|tmx|::anchor(map, item) * 0.5),
+        z: |floats|::F32::from_f64(item.z * 0.5)
+    }
+}
+
+machine bind_actor(
+    actor: @mutable Actor,
+    scene: @mutable |nodes|::NodeArena,
+    resources: @mutable |loader|::Workspace,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32],
+    point: |nodes|::Vec3,
+    path: @[u8],
+    profile: |motion|::AnimationProfile,
+    scale: f32
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    mutable root: |nodes|::Node;
+    root.position = point;
+    let handle: |nodes|::NodeHandle = |nodes|::insert(scene, root);
+    actor.playback.appearance.scale = scale * 0.5;
+    actor.playback.elapsed = 0.0;
+    actor.playback.clip = 0;
+    transition {
+        _ ->
+            handle.index > 0 && |motion|::load(
+                @mutable resources.motion,
+                @mutable actor.rig,
+                arena,
+                pool,
+                @mutable resources.canvas,
+                path,
+                profile,
+                "Idle",
+                false
+            ) && |animation|::bind_parts(@actor.rig, scene, @mutable actor.playback, handle, false)
+    }
+}
+
+// Both launcher SCMLs have one Idle key. PivotLauncher rotates the named
+// bone once toward the stationary target's feet. Keep the stand fixed.
+machine aim_launcher(
+    rig: @mutable |animation|::Rig,
+    motion: @|motion|::Scratch,
+    angle: f32
+) -> bool
+    terminates?
+{
+    let end: u64 = |xml|::find(@motion.source[..], 0, motion.source.length, "</mainline>");
+    let radians: f64 = |floats|::F64::from_f32(angle) * 0.017453292519943295;
+    let cosine: f32 = |floats|::F32::from_f64(|math|::cos(radians));
+    let sine: f32 = |floats|::F32::from_f64(|math|::sin(radians));
+    transition {
+        _ -> end < motion.source.length && rotate(rig, motion, angle, cosine, sine, 0, end, motion.bones.length, false)
+    }
+
+    machine rotate(
+        rig: @mutable |animation|::Rig,
+        motion: @|motion|::Scratch,
+        angle: f32,
+        cosine: f32,
+        sine: f32,
+        start: u64,
+        end: u64,
+        pivot: u64,
+        aimed: bool
+    ) -> bool
+        terminates?
+    {
+        let node: |xml|::Span = |xml|::tag(@motion.source[..], start, end, "_ref ");
+        let track: u64 = |xml|::integer(@motion.source[..], node, " timeline=\"", motion.tracks.length);
+        let id: u64 = |xml|::integer(@motion.source[..], node, " id=\"", motion.bones.length);
+        let parent: u64 = |xml|::integer(@motion.source[..], node, " parent=\"", motion.bones.length);
+        let order: u64 = |xml|::integer(@motion.source[..], node, " z_index=\"", |animation|::PART_CAPACITY);
+        transition {
+            node.start == end -> aimed,
+            track < motion.track_count && track < motion.tracks.length && |xml|::equals(@motion.source[..], |xml|::attr(@motion.source[..], motion.tracks[track].node, " name=\""), "pivot_bone") ->
+                rotate(rig, motion, angle, cosine, sine, node.end, end, id, aimed),
+            parent == pivot && pivot < motion.bones.length && order < |animation|::PART_CAPACITY -> {
+                let part: u64 = rig.keys[0].order[order] as u64;
+                transition part < |animation|::PART_CAPACITY {
+                    true -> {
+                        let x: f32 = |floats|::F32::from_f64(motion.bones[pivot].x);
+                        let y: f32 = |floats|::F32::from_f64(motion.bones[pivot].y);
+                        let pose: |animation|::Pose = rig.keys[0].parts[part];
+                        let dx: f32 = pose.x - x;
+                        let dy: f32 = pose.y - y;
+                        rig.keys[0].parts[part].x = x + dx * cosine - dy * sine;
+                        rig.keys[0].parts[part].y = y + dx * sine + dy * cosine;
+                        rig.keys[0].parts[part].angle = pose.angle + angle;
+                        transition {
+                            _ -> rotate(rig, motion, angle, cosine, sine, node.end, end, pivot, true)
+                        }
+                    },
+                    false -> false
+                }
+            },
+            _ -> rotate(rig, motion, angle, cosine, sine, node.end, end, pivot, aimed)
+        }
+    }
+}
+
+// The trajectory passes through the target center. Enter the overlapping
+// interval of the two colliders on each axis, even across a long frame.
+machine entry(
+    distance: f32,
+    extent: f32
+) -> f32 {
+    let span: f32 = |math|::abs_f32(distance);
+    match span > extent {
+        true -> 1.0 - extent / span,
+        false -> 0.0
+    }
+}
+
+machine first_contact(
+    delta: |nodes|::Vec3,
+    width: f32,
+    height: f32,
+    fire: bool
+) -> f32 {
+    // EntityCollisionBehaviorBase uses 90% of the scaled entity. Projectiles
+    // are 64x16 darts or 48x48 fireballs. Both colliders extend 12 in Z.
+    let half_width: f32 = match fire {
+        true -> 24.0,
+        false -> 32.0
+    };
+    let half_height: f32 = match fire {
+        true -> 24.0,
+        false -> 8.0
+    };
+    let horizontal: f32 = entry(delta.x, width * 0.45 + half_width);
+    let vertical: f32 = entry(delta.y, height * 0.45 + half_height);
+    let depth: f32 = entry(delta.z, 24.0);
+    |math|::max_f32(depth, |math|::max_f32(horizontal, vertical))
+}
+
+machine bind_pool(
+    state: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    index: u64
+) -> bool
+    terminates?
+{
+    transition index < state.shots.length {
+        true -> {
+            mutable node: |nodes|::Node;
+            node.position = state.origin;
+            node.sprite = state.flight[0];
+            node.rotation_deg = state.angle;
+            state.shots[index].handle = |nodes|::insert(scene, node);
+            state.shots[index].moving = false;
+            state.shots[index].exploding = false;
+            transition {
+                state.shots[index].handle.index == 0 -> false,
+                _ -> bind_pool(state, scene, index + 1)
+            }
+        },
+        false -> true
+    }
+}
+
+machine bind_launcher(
+    state: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    resources: @mutable |loader|::Workspace,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32],
+    lever: |tmx|::Object,
+    launcher: |tmx|::Object,
+    enemy: |tmx|::Object
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let fire: bool = |tmx|::named(@resources.scene, launcher, "fire-launcher-squalr");
+    let path: @[u8] = match fire {
+        true -> "Objects/Traps/FireLauncher/",
+        false -> "Objects/Traps/DartTripodLauncher/"
+    };
+    let event: |xml|::Span = |tmx|::prop(@resources.scene, lever, "send-event");
+    let listener: |xml|::Span = |tmx|::prop(@resources.scene, launcher, "listen-event");
+    let speed: f64 = |xml|::value(@resources.scene.bytes[..], |tmx|::prop(@resources.scene, launcher, "speed"), 320.0);
+    mutable base: |nodes|::Vec3 = position(@resources.scene, launcher);
+    state.origin = base;
+    state.origin.y = base.y + match fire {
+        true -> 56.0,
+        false -> 36.0
+    };
+    base.y = base.y - |floats|::F32::from_f64(launcher.height * 0.25);
+    let feet: |nodes|::Vec3 = position(@resources.scene, enemy);
+    let size: f32 = match {
+        state.lesson == |bars|::KNOWN_INT -> 288.0,
+        state.lesson == |bars|::UNKNOWN_INT -> 320.0,
+        state.lesson == |bars|::UNKNOWN_FLOAT -> 480.0,
+        _ -> 420.0
+    };
+    let width: f32 = match {
+        state.lesson == |bars|::KNOWN_FLOAT -> 360.0,
+        state.lesson == |bars|::UNKNOWN_FLOAT -> 480.0,
+        state.lesson == |bars|::KNOWN_DOUBLE -> 420.0,
+        _ -> 196.0
+    };
+    let scale: f32 = |portraits|::scale(state.lesson);
+    let height: f32 = size * scale * 0.5;
+    state.target = feet;
+    state.target.y = feet.y + height * 0.5;
+    let dx: f32 = state.target.x - state.origin.x;
+    let dy: f32 = state.target.y - state.origin.y;
+    let dz: f32 = state.target.z - state.origin.z;
+    let launch_speed: f32 = match speed > 0.0 {
+        true -> |floats|::F32::from_f64(speed),
+        false -> 320.0
+    };
+    state.angle = |terrain|::heading(|floats|::F64::from_f32(feet.x - base.x), |floats|::F64::from_f32(feet.y - base.y));
+    let delta: |nodes|::Vec3 = |nodes|::Vec3 { x: dx * 2.0, y: dy * 2.0, z: dz * 2.0 };
+    let fraction: f32 = first_contact(delta, width * scale, size * scale, fire);
+    state.flight_time = fraction * 2.0 * |math|::sqrt_f32(dx * dx + dy * dy + dz * dz) / launch_speed;
+    state.contact = |nodes|::Vec3 {
+        x: state.origin.x + dx * fraction,
+        y: state.origin.y + dy * fraction,
+        z: state.origin.z + dz * fraction
+    };
+    mutable pivot: |nodes|::Vec3 = state.interaction;
+    pivot.y = pivot.y - state.half_height;
+    transition {
+        !|xml|::equals(@resources.scene.bytes[..], event, "launch") || !|xml|::equals(@resources.scene.bytes[..], listener, "launch") -> false,
+        !bind_actor(@mutable state.enemy, scene, resources, arena, pool, feet, |portraits|::path(state.lesson), |motion|::AnimationProfile::Caster, scale) ->
+            false,
+        !|view|::bind(@mutable state.display, scene, resources, arena, pool, state.target, height, |bars|::known(state.lesson)) -> false,
+        !bind_actor(@mutable state.launcher, scene, resources, arena, pool, base, path, |motion|::AnimationProfile::Single, 1.0) -> false,
+        !aim_launcher(@mutable state.launcher.rig, @resources.motion, state.angle) -> false,
+        !bind_actor(@mutable state.lever, scene, resources, arena, pool, pivot, "Objects/Switches/Lever/", |motion|::AnimationProfile::Lever, 1.0) -> false,
+        fire ->
+            |projectiles|::bolt_frames(resources, arena, pool, @mutable state.flight[..], "FX/FireBall/FireBall_0000.png", 0) && |projectiles|::bolt_frames(
+                resources,
+                arena,
+                pool,
+                @mutable state.explosion[..],
+                "FX/Explosion/Explosion_0000.png",
+                0
+            ) && bind_pool(state, scene, 0),
+        _ -> {
+            state.flight[0] = |view|::image(resources, arena, pool, "Objects/Traps/DartTripodLauncher/DART.png");
+            transition {
+                _ -> state.flight[0].index > 0 && bind_pool(state, scene, 0)
+            }
+        }
+    }
+}
+
+machine bind_map(
+    state: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    resources: @mutable |loader|::Workspace,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32]
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let portal: bool = state.lesson == |bars|::ADVANCED;
+    let trigger: u64 = |tmx|::find(
+        @resources.scene,
+        match portal {
+            true -> "float-tutorial-portal",
+            false -> "lever"
+        },
+        ""
+    );
+    let launcher: u64 = |tmx|::find(
+        @resources.scene,
+        match state.lesson == |bars|::UNKNOWN_INT {
+            true -> "fire-launcher-squalr",
+            false -> "dart-tripod-launcher-squalr"
+        },
+        ""
+    );
+    transition trigger > 0 && trigger < resources.scene.objects.length {
+        true -> {
+            let item: |tmx|::Object = resources.scene.objects[trigger];
+            state.interaction = position(@resources.scene, item);
+            state.half_width = |floats|::F32::from_f64(item.width * 0.25);
+            state.half_height = |floats|::F32::from_f64(item.height * 0.25);
+            transition {
+                portal -> true,
+                launcher > 0 && launcher < resources.scene.objects.length -> {
+                    let trap: |tmx|::Object = resources.scene.objects[launcher];
+                    let name: |xml|::Span = |tmx|::prop(@resources.scene, trap, "pivot-target");
+                    transition name.start < name.end && name.end <= resources.scene.bytes.length {
+                        true -> {
+                            let target: u64 = |tmx|::find(@resources.scene, @resources.scene.bytes[name.start..name.end], "");
+                            transition target > 0 && target < resources.scene.objects.length {
+                                true -> {
+                                    let enemy: |tmx|::Object = resources.scene.objects[target];
+                                    transition {
+                                        _ -> bind_launcher(state, scene, resources, arena, pool, item, trap, enemy)
+                                    }
+                                },
+                                false -> false
+                            }
+                        },
+                        false -> false
+                    }
+                },
+                _ -> false
+            }
+        },
+        false -> false
+    }
+}
+
+machine bind_prompt(
+    state: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    resources: @mutable |loader|::Workspace,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32]
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let painted: bool = |drawing|::begin(@mutable resources.canvas, 64, 24, 0xC4000000) && |typography|::label(
+        @mutable resources.canvas,
+        "[V]",
+        18.0,
+        0.0,
+        0.0,
+        64.0,
+        24.0,
+        |typography|::CENTER,
+        true,
+        0xFFFFFFFF
+    );
+    mutable prompt: |nodes|::Node;
+    prompt.sprite = |loader|::finish_image(resources, arena, pool, painted);
+    prompt.position = state.interaction;
+    prompt.position.y = state.interaction.y + 72.0;
+    state.prompt = |nodes|::insert(scene, prompt);
+    state.prompt_fade = 0.0;
+    transition {
+        _ -> state.prompt.index > 0 && prompt.sprite.index > 0
+    }
+}
+
+public machine load(
+    state: @mutable State,
+    lesson: u8,
+    resources: @mutable |loader|::Workspace,
+    level: @mutable |forest|::Level,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32]
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    |bars|::initialize(@mutable state.bar, lesson);
+    state.lesson = lesson;
+    state.next = 0;
+    state.pull = false;
+    state.reset = false;
+    state.casting = false;
+    state.random = level.seed;
+    let loading: bool = resources.developer.loading;
+    resources.developer.loading = true;
+    let loaded: bool = resources.developer.active && lesson <= |bars|::ADVANCED && bind_map(state, @mutable level.scene, resources, arena, pool)
+        && bind_prompt(state, @mutable level.scene, resources, arena, pool);
+    resources.developer.loading = loading;
+    state.active = loaded;
+    match loaded {
+        true -> tick(state, level, 0.0),
+        false -> {}
+    };
+    transition {
+        _ -> loaded
+    }
+}
+
+machine nearby(
+    state: @State,
+    level: @|forest|::Level
+) -> bool {
+    let player: u64 = level.player.index;
+    transition |nodes|::valid(@level.scene, level.player) && player < level.scene.nodes.length {
+        true -> {
+            let center: |nodes|::Vec3 = level.scene.nodes[player].position;
+            let body: |collision|::Body = |collision|::movement(center.x * 2.0, center.y * 2.0, center.z * 2.0);
+            let dx: f32 = |math|::abs_f32(body.x - state.interaction.x * 2.0);
+            let dy: f32 = |math|::abs_f32(body.y - state.interaction.y * 2.0);
+            transition {
+                _ -> dx <= state.half_width * 2.0 + body.half_width && dy <= state.half_height * 2.0 + body.half_height
+            }
+        },
+        false -> false
+    }
+}
+
+public machine interact(
+    state: @mutable State,
+    level: @|forest|::Level
+) -> bool {
+    transition state.active && !state.pull && !state.reset && nearby(state, level) {
+        true -> {
+            state.pull = true;
+            transition {
+                _ -> true
+            }
+        },
+        false -> false
+    }
+}
+
+machine animate_lever(
+    state: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    milliseconds: f32
+)
+    terminates?
+{
+    let clip: u64 = match {
+        state.pull -> 1,
+        state.reset -> 2,
+        _ -> 0
+    };
+    match clip == 0 {
+        true -> |animation|::play(@state.lever.rig, scene, @mutable state.lever.playback, clip, milliseconds, false),
+        false -> |animation|::play_once(@state.lever.rig, scene, @mutable state.lever.playback, clip, milliseconds, false)
+    };
+    let slot: u64 = state.next;
+    transition {
+        state.pull && state.lever.playback.elapsed >= state.lever.rig.clips[1].length && slot < state.shots.length -> {
+            state.shots[slot].elapsed = 0.0;
+            state.shots[slot].moving = true;
+            state.shots[slot].exploding = false;
+            state.next = (slot + 1) % 4;
+            state.launched = true;
+            state.pull = false;
+            state.reset = true;
+        },
+        state.reset && state.lever.playback.elapsed >= state.lever.rig.clips[2].length -> {
+            state.reset = false;
+        },
+        _ -> {}
+    }
+}
+
+machine advance(
+    state: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    seconds: f32,
+    slot: u64
+)
+    terminates?
+{
+    transition slot < state.shots.length {
+        true -> {
+            let handle: |nodes|::NodeHandle = state.shots[slot].handle;
+            let index: u64 = handle.index;
+            match |nodes|::valid(scene, handle) && index < scene.nodes.length && state.flight_time > 0.0 && (state.shots[slot].moving || state.shots[slot].exploding) {
+                true -> {
+                    let fire: bool = state.lesson == |bars|::UNKNOWN_INT;
+                    let elapsed: f32 = state.shots[slot].elapsed + seconds;
+                    state.shots[slot].elapsed = elapsed;
+                    let frame_index: u32 in |numeric|::Saturating = |floats|::U32::from_f32(elapsed * 20.0);
+                    let frame: u64 = (frame_index as - |numeric|::Saturating) as u64;
+                    match {
+                        state.shots[slot].exploding && frame < state.explosion.length -> {
+                            scene.nodes[index].sprite = state.explosion[frame];
+                        },
+                        state.shots[slot].exploding -> {
+                            scene.nodes[index].opacity = 0;
+                            state.shots[slot].exploding = false;
+                        },
+                        elapsed >= state.flight_time -> {
+                            scene.nodes[index].position = state.contact;
+                            scene.nodes[index].opacity = match fire {
+                                true -> 255,
+                                false -> 0
+                            };
+                            scene.nodes[index].sprite = state.explosion[0];
+                            state.shots[slot].moving = false;
+                            state.shots[slot].exploding = fire;
+                            state.shots[slot].elapsed = 0.0;
+                            state.impact = true;
+                            state.random = ((state.random % 65536) * 25173 + 13849) % 65536;
+                            |bars|::projectile_collided(@mutable state.bar, (state.random % 65536) as u32);
+                        },
+                        _ -> {
+                            let t: f32 = elapsed / state.flight_time;
+                            scene.nodes[index].opacity = 255;
+                            let image: u64 = match fire {
+                                true -> frame % 8,
+                                false -> 0
+                            };
+                            scene.nodes[index].sprite = state.flight[image % 8];
+                            scene.nodes[index].position.x = state.origin.x + t * (state.contact.x - state.origin.x);
+                            scene.nodes[index].position.y = state.origin.y + t * (state.contact.y - state.origin.y);
+                            scene.nodes[index].position.z = state.origin.z + t * (state.contact.z - state.origin.z);
+                        }
+                    };
+                },
+                false -> {}
+            };
+            transition {
+                _ -> advance(state, scene, seconds, slot + 1)
+            }
+        },
+        false -> {}
+    }
+}
+
+public machine tick(
+    state: @mutable State,
+    level: @mutable |forest|::Level,
+    seconds: f32
+)
+    terminates?
+{
+    state.launched = false;
+    state.impact = false;
+    state.in_range = state.active && nearby(state, level);
+    match state.active && |nodes|::valid(@level.scene, state.prompt) && state.prompt.index < level.scene.nodes.length {
+        true -> {
+            let fade: f32 = match
+            state.in_range {
+                true -> state.prompt_fade + seconds, false -> state.prompt_fade - seconds
+            }
+            ;
+            state.prompt_fade = match {
+                fade <= 0.0 -> 0.0,
+                fade >= 0.15 -> 0.15,
+                _ -> fade
+            };
+            let alpha: u8 in |numeric|::Saturating = |floats|::U8::from_f32(state.prompt_fade * 1700.0);
+            level.scene.nodes[state.prompt.index].opacity = alpha as - |numeric|::Saturating;
+        },
+        false -> {}
+    };
+    transition {
+        !state.active -> {},
+        state.lesson == |bars|::ADVANCED -> {
+            state.bar.finished = state.pull;
+            state.bar.return_to_menu = state.pull;
+            state.pull = false;
+        },
+        _ -> {
+            let milliseconds: f32 = seconds * 1000.0;
+            |bars|::tick(@mutable state.bar, seconds);
+            animate_lever(state, @mutable level.scene, milliseconds);
+            advance(state, @mutable level.scene, seconds, 0);
+            |animation|::play(@state.launcher.rig, @mutable level.scene, @mutable state.launcher.playback, 0, milliseconds, false);
+            state.casting = state.bar.cast || (state.casting && state.enemy.playback.elapsed < state.enemy.rig.clips[1].length);
+            let player: u64 = level.player.index;
+            let left: bool = player < level.scene.nodes.length && level.scene.nodes[player].position.x < state.target.x;
+            match {
+                state.bar.dead -> |animation|::play_once(@state.enemy.rig, @mutable level.scene, @mutable state.enemy.playback, 3, milliseconds, left),
+                state.casting -> |animation|::play_once(@state.enemy.rig, @mutable level.scene, @mutable state.enemy.playback, 1, milliseconds, left),
+                _ -> |animation|::play(@state.enemy.rig, @mutable level.scene, @mutable state.enemy.playback, 0, milliseconds, left)
+            };
+            transition {
+                _ -> |view|::update(@state.display, @mutable level.scene, @state.bar, state.target)
+            }
+        }
+    }
+}
