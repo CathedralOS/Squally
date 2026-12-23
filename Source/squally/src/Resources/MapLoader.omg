@@ -6,6 +6,7 @@ use src/Objects/Platformer/Liquids/Lava.omg as lava;
 use src/Objects/Platformer/Decor/LavaFall.omg as lava_fall;
 use src/Objects/Platformer/Decor/LavaGeyser.omg as lava_geyser;
 use src/Scenes/Developer/DeveloperProfile.omg as developer_profile;
+use src/Menus/Interact/InteractMenu.omg as interact_menu;
 use src/Scenes/Developer/DeveloperNavigation.omg as developer_nav;
 use src/Scenes/Platformer/Quests/FirewallFissure/ReleasePressure/LavaEscape.omg as lava_escape;
 use src/Objects/Platformer/Liquids/RisingLava.omg as rising;
@@ -779,7 +780,12 @@ machine developer_scene(
             transition player > 0 && player < w.scene.objects.length {
                 true -> {
                     let origin: f64 = developer_depth(@w.scene, w.scene.objects[player]);
-                    level.terrain.layered = w.scene.zone == |sea_zones|::MINES_4_0;
+                    level.terrain.layered = w.scene.zone == |sea_zones|::MINES_4_0 || (w.scene.zone == |sea_zones|::DEVELOPER && |tmx|::find(
+                        @w.scene,
+                        "warp",
+                        ""
+                    ) != 0);
+                    level.warp_layer_count = 0;
                     transition {
                         _ -> developer_layers(w, level, arena, pool, origin, player, 1) && |forest|::finish_map(level)
                     }
@@ -929,6 +935,43 @@ machine developer_depth(
     item.z + |xml|::value(@map.bytes[..], |tmx|::prop(map, item, "depth"), 0.0)
 }
 
+machine finish_navigation(
+    w: @mutable Workspace,
+    level: @mutable |forest|::Level,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32]
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let developer: bool = w.scene.zone == |sea_zones|::DEVELOPER;
+    transition {
+        developer && !|developer_nav|::load(@mutable level.passage.navigation, @w.scene) -> false,
+        level.terrain.layered && (level.spawn_layer.index == 0 || !|warps|::load_layers(@mutable level.warps, @w.scene) || level.warps.count != level.warp_layer_count) ->
+            false,
+        _ -> {
+            match level.terrain.layered {
+                true -> {
+                    let painted: bool = |interact_menu|::paint(@mutable w.canvas, |interact_menu|::WARP);
+                    level.warp_menu.sprite = finish_image(w, arena, pool, painted);
+                },
+                false -> {}
+            };
+            let doors: bool = developer && level.passage.navigation.portals.count > 0;
+            match doors {
+                true -> {
+                    let painted: bool = |interact_menu|::paint(@mutable w.canvas, |interact_menu|::BLACK);
+                    level.portal_menu.sprite = finish_image(w, arena, pool, painted);
+                },
+                false -> {}
+            };
+            transition {
+                _ -> (!level.terrain.layered || level.warp_menu.sprite.index > 0) && (!doors || level.portal_menu.sprite.index > 0)
+            }
+        }
+    }
+}
+
 machine developer_layers(
     w: @mutable Workspace,
     level: @mutable |forest|::Level,
@@ -942,20 +985,7 @@ machine developer_layers(
     terminates?
 {
     transition {
-        index > w.scene.count && level.terrain.layered -> {
-            w.stream.used = 0;
-            transition {
-                _ ->
-                    level.front_layer.index > 0 && level.rear_layer.index > 0 && |warps|::load_layers(@mutable level.warps, @w.scene) && |records|::prompt(
-                        @mutable w.stream,
-                        31,
-                        0,
-                        0.0,
-                        0.0
-                    ) && emit_developer(w, level, arena, pool)
-            }
-        },
-        index > w.scene.count -> w.scene.zone != |sea_zones|::DEVELOPER || |developer_nav|::load(@mutable level.passage.navigation, @w.scene),
+        index > w.scene.count -> finish_navigation(w, level, arena, pool),
         index < w.scene.objects.length -> {
             mutable item: |tmx|::Object = w.scene.objects[index];
             item.z = developer_depth(@w.scene, item) - origin;
@@ -967,20 +997,25 @@ machine developer_layers(
             w.stream.used = 0;
             let ok: bool = match {
                 |developer_profile|::despawned(@w.scene, item, w.pressure_released) -> true,
-                level.terrain.layered && |tmx|::named(@w.scene, item, "warp") -> {
-                    // Preserve the position of each player layer in Tiled draw order.
+                level.terrain.layered && |tmx|::typed(@w.scene, item, "object") && |tmx|::named(@w.scene, item, "warp") -> {
+                    // Warp::load_layers collects endpoints in this same TMX order.
+                    let slot: u64 = level.warp_layer_count;
                     mutable marker: |nodes|::Node;
                     let handle: |nodes|::NodeHandle = |nodes|::insert(@mutable level.scene, marker);
-                    match item.z == 0.0 {
+                    match slot < level.warp_layers.length {
                         true -> {
-                            level.front_layer = handle;
+                            level.warp_layers[slot] = handle;
+                            level.warp_layer_count = slot + 1;
                         },
-                        false -> {
-                            level.rear_layer = handle;
-                            level.passage.shore.beach.depth = item.z;
-                        }
+                        false -> {}
                     };
-                    handle.index > 0
+                    match w.scene.zone == |sea_zones|::MINES_4_0 && item.z != 0.0 {
+                        true -> {
+                            level.passage.shore.beach.depth = item.z;
+                        },
+                        false -> {}
+                    };
+                    slot < level.warp_layers.length && handle.index > 0
                 },
                 (level.terrain.layered || w.scene.zone == |sea_zones|::FIREWALL_1_0) && |tmx|::named(@w.scene, item, "hell-gate") ->
                     |records|::art(@mutable w.stream, 2, "Objects/Doors/HellGate/HellGateFrame", |tmx|::center(item), |tmx|::anchor(@w.scene, item), item.z)
@@ -1002,7 +1037,16 @@ machine developer_layers(
                         item,
                         level.seed
                     ),
-                index == player -> developer_player(w, level, arena, pool, item),
+                index == player -> {
+                    match level.terrain.layered {
+                        true -> {
+                            mutable marker: |nodes|::Node;
+                            level.spawn_layer = |nodes|::insert(@mutable level.scene, marker);
+                        },
+                        false -> {}
+                    };
+                    developer_player(w, level, arena, pool, item)
+                },
                 |tmx|::typed(@w.scene, item, "object") && (|tmx|::named(@w.scene, item, "lava") || |tmx|::named(@w.scene, item, "acid") || |tmx|::named(@w.scene, item, "rising-lava")) ->
                     load_lava(w, level, arena, pool, item),
                 |tmx|::typed(@w.scene, item, "decor") ->
