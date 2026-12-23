@@ -112,6 +112,7 @@ use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/DataMines/Puzzles/D
 use src/Objects/Platformer/Physics/Lifts/MineElevatorLift.omg as elevators;
 use src/Objects/Platformer/Decor/MineWinch.omg as winch;
 use src/Objects/Platformer/Interactables/Doors/Mayan/MayanDoor.omg as mayan;
+use src/Objects/Platformer/Interactables/Doors/Mayan/RegisterStone.omg as register_stone;
 use src/Objects/Platformer/Interactables/Doors/Mayan/MayanDoorArt.omg as mayan_art;
 use src/Objects/Platformer/Interactables/Spawns/CartSpawn.omg as cart_spawn;
 use src/Objects/Platformer/Traps/Stalactite/Stalactite.omg as stalactite;
@@ -513,6 +514,11 @@ public data Level {
     portal_locked: |interact_menu|::Menu;
     portal_unlock: |interact_menu|::Menu;
     bridge_menu: |interact_menu|::Menu;
+    lever_menu: |interact_menu|::Menu;
+    mine_door_menu: |interact_menu|::Menu;
+    pop_menu: |interact_menu|::Menu;
+    push_menu: |interact_menu|::Menu;
+    lever_sound: bool;
     spawn_layer: |nodes|::NodeHandle;
     warp_layers: [|nodes|::NodeHandle; |warps|::CAPACITY];
     warp_layer_count: u64;
@@ -1221,7 +1227,7 @@ machine spawn(
         kind == 133 -> place(level, node, kind, width),
         kind >= 12 && level.objects.pending != 0 -> false,
         kind >= 71 && kind <= 73 -> |bridges|::piece(@mutable level.bridge, @mutable level.scene, node, (kind as u64) - 71),
-        kind == 74 && level.bridge.lever == 0 && level.resident_count > 0 && level.resident_count <= level.residents.length && level.residents[level.resident_count - 1].rig.clip_count == 3 -> {
+        kind == |records|::BRIDGE_LEVER && level.bridge.lever == 0 && level.resident_count > 0 && level.resident_count <= level.residents.length && level.residents[level.resident_count - 1].rig.clip_count == 3 -> {
             level.bridge.lever = level.resident_count;
             level.bridge.x = node.position.x * 2.0;
             level.bridge.y = node.position.y * 2.0;
@@ -1230,7 +1236,7 @@ machine spawn(
                 _ -> true
             }
         },
-        kind == 74 -> false,
+        kind == |records|::BRIDGE_LEVER -> false,
         kind == 77 -> |quick|::attach(@mutable level.potions, node.sprite, node.position.x * 2.0, node.position.y * 2.0),
         kind == |animals|::SHINE || kind == |animals|::BODY || kind == |animals|::NOTICE ->
             |animals|::attach(@mutable level.animal, @mutable level.scene, node, kind, level.objects.count),
@@ -2587,6 +2593,7 @@ machine place_party(
     level.punch = false;
     level.attacking = false;
     level.attack_time = 0.0;
+    level.lever_sound = false;
     level.attack_sound = |overworld_attack|::AttackSound::Silent;
     |projectile|::reset(@mutable level.shot);
     level.left = false;
@@ -3808,12 +3815,81 @@ machine nearby(
     }
 }
 
+machine bridge_lever_near(
+    level: @Level
+) -> bool {
+    (level.passage.zone != |sea|::MINES_1_0 || level.passage.rear) && |bridges|::near(
+        @level.bridge,
+        level.position.x,
+        level.position.y,
+        level.passage.navigation.portals.crouch_progress
+    )
+}
+
+machine update_switch_menus(
+    level: @mutable Level,
+    dt: f32
+)
+    terminates?
+{
+    let x: f32 = level.position.x;
+    let y: f32 = level.position.y;
+    let crouch: f32 = level.passage.navigation.portals.crouch_progress;
+    transition {
+        level.mayan.bound -> {
+            let front: bool = !level.passage.rear && !level.fallen;
+            let pop: u64 = |mayan|::near(@level.mayan, x, y, crouch, false);
+            let push: u64 = |mayan|::near(@level.mayan, x, y, crouch, true);
+            level.lever_menu.sprite = level.mayan_art.lever_hint;
+            level.pop_menu.sprite = level.mayan_art.pop_hint;
+            level.push_menu.sprite = level.mayan_art.push_hint;
+            |interact_menu|::update(@mutable level.lever_menu, front && pop == |mayan|::LEVER, level.mayan.lever_x, level.mayan.lever_y, dt);
+            match front && pop < level.mayan.registers.length {
+                true -> |interact_menu|::update(@mutable level.pop_menu, true, level.mayan.registers[pop].x, level.mayan.registers[pop].y, dt),
+                false -> |interact_menu|::update(@mutable level.pop_menu, false, 0.0, 0.0, dt)
+            };
+            match front && push < level.mayan.registers.length {
+                true ->
+                    |interact_menu|::update(
+                        @mutable level.push_menu,
+                        true,
+                        level.mayan.registers[push].x,
+                        level.mayan.registers[push].y + |register_stone|::PUSH_OFFSET,
+                        dt
+                    ),
+                false -> |interact_menu|::update(@mutable level.push_menu, false, 0.0, 0.0, dt)
+            };
+        },
+        level.bridge.lever > 0 -> {
+            let visible: bool = !level.fallen && bridge_lever_near(level);
+            level.lever_menu.sprite = level.bridge.prompt;
+            |interact_menu|::update(@mutable level.lever_menu, visible, level.bridge.x, level.bridge.y, dt);
+        },
+        level.mine_door.door.index > 0 -> {
+            let prompt: |sprites|::SpriteHandle = |mine_door|::prompt(@level.mine_door, level.passage.ruins.layer, x, y, crouch);
+            let visible: bool = !level.fallen && prompt.index > 0;
+            let door: bool = prompt.index == level.mine_door.locked.index;
+            level.mine_door_menu.sprite = level.mine_door.locked;
+            match visible && !door {
+                true -> {
+                    level.lever_menu.sprite = prompt;
+                },
+                false -> {}
+            };
+            |interact_menu|::update(@mutable level.lever_menu, visible && !door, level.mine_door.lever_x, level.mine_door.lever_y, dt);
+            |interact_menu|::update(@mutable level.mine_door_menu, visible && door, level.mine_door.door_x, level.mine_door.door_y, dt);
+        },
+        _ -> {}
+    }
+}
+
 machine update_interact_menus(
     level: @mutable Level,
     dt: f32
 )
     terminates?
 {
+    update_switch_menus(level, dt);
     match level.warp_menu.sprite.index > 0 {
         true -> {
             let handle: |warps|::Handle = nearby(level);
@@ -4542,7 +4618,9 @@ public machine use_action(
             level.passage.pending = true;
             |mine_door|::power_restored(@mutable level.mine_door, @mutable level.scene, @mutable level.passage.navigation.portals);
         },
-        |mine_door|::pull(@mutable level.mine_door, level.passage.ruins.layer, level.position.x, level.position.y) -> {},
+        |mine_door|::pull(@mutable level.mine_door, level.passage.ruins.layer, level.position.x, level.position.y, level.passage.navigation.portals.crouch_progress) -> {
+            level.lever_sound = true;
+        },
         !level.passage.rear && (|mine_cart|::interact(@mutable level.mine_cart, level.repairable.repaired, level.position.x, level.position.y) || |mine_cart|::interact(@mutable level.upper_cart, match level.passage.zone == |sea|::MINES_3_5 { true -> level.upper_repairable.repaired, false -> level.repairable.repaired }, level.position.x, level.position.y)) -> {},
         level.ore.count > 0 && |ore|::open(@mutable level.ore, @mutable level.scene, level.position.x, level.position.y, depth, level.seed) -> {},
         |keeper|::interact(@mutable level.shopkeeper, level.position.x, level.position.y) -> pause_for_dialogue(level),
@@ -4568,8 +4646,10 @@ public machine use_action(
             level.passage.pending = true;
             pause_for_dialogue(level);
         },
-        (level.passage.zone != |sea|::MINES_1_0 || level.passage.rear) && |bridges|::near(@level.bridge, level.position.x, level.position.y) ->
-            |bridges|::pull(@mutable level.bridge),
+        bridge_lever_near(level) -> {
+            |bridges|::pull(@mutable level.bridge);
+            level.lever_sound = true;
+        },
         |rez_lazarus|::near(@level.passage.rez_lazarus, level.position.x, level.position.y, |sea|::depth(@level.passage)) -> {
             let offered: u8 = |rez_lazarus|::interact(@mutable level.passage.rez_lazarus, @mutable level.passage.ruins);
             level.passage.pending = true;
@@ -4975,9 +5055,10 @@ public machine riverbank(
 
 // A rendered frame can contain several 16 ms steps. Keep both cues
 // until the frame has handed them to the audio device.
-public machine clear_attack_sounds(
+public machine clear_action_sounds(
     level: @mutable Level
 ) {
+    level.lever_sound = false;
     level.attack_sound = |overworld_attack|::AttackSound::Silent;
     level.battle.throw_attack.sound_pending = false;
 }
@@ -5472,6 +5553,10 @@ public machine render(
             |interact_menu|::draw(@level.warp_menu, eye.x, eye.y, lens.zoom, pixels, arena, pool);
             |interact_menu|::draw(@level.closed_menu, eye.x, eye.y, lens.zoom, pixels, arena, pool);
             |interact_menu|::draw(@level.locked_menu, eye.x, eye.y, lens.zoom, pixels, arena, pool);
+            |interact_menu|::draw(@level.pop_menu, eye.x, eye.y, lens.zoom, pixels, arena, pool);
+            |interact_menu|::draw(@level.push_menu, eye.x, eye.y, lens.zoom, pixels, arena, pool);
+            |interact_menu|::draw(@level.lever_menu, eye.x, eye.y, lens.zoom, pixels, arena, pool);
+            |interact_menu|::draw(@level.mine_door_menu, eye.x, eye.y, lens.zoom, pixels, arena, pool);
             |interact_menu|::draw(@level.bridge_menu, eye.x, eye.y, lens.zoom, pixels, arena, pool);
             |interact_menu|::draw(@level.portal_locked, eye.x, eye.y, lens.zoom, pixels, arena, pool);
             |interact_menu|::draw(@level.portal_unlock, eye.x, eye.y, lens.zoom, pixels, arena, pool);
@@ -5527,20 +5612,13 @@ public machine overlay(
     };
     let page: u64 = |scrappy|::page(@level.encounter);
     let cure_hint: |sprites|::SpriteHandle = |cure|::hint(@level.cure, @level.hera, level.position.x, level.position.y, |sea|::depth(@level.passage));
-    let stone: u64 = match level.passage.zone == |sea|::MINES_3_3 && !level.passage.rear {
-        true -> |mayan|::near(@level.mayan, level.position.x, level.position.y),
-        false -> |mayan|::NONE
-    };
     let repair_help: |sprites|::SpriteHandle = |mine_door|::help(@level.mine_door, level.passage.ruins.layer, level.position.x, level.position.y);
-    let door_hint: |sprites|::SpriteHandle = |mine_door|::prompt(@level.mine_door, level.passage.ruins.layer, level.position.x, level.position.y);
     let torch_hint: |sprites|::SpriteHandle = match level.passage.zone == |sea|::MINES_2_1 && level.passage.rear {
         true -> |sprites|::SpriteHandle { index: 0 },
         false -> |logic|::hint(@level.puzzle, |logic|::target (@level.puzzle, level.position.x, level.position.y))
     };
     transition {
         |discovery|::hijacked(@level.discovery) -> {},
-        stone == |mayan|::LEVER -> |hacking|::draw(pixels, arena, pool, level.mayan_art.lever_hint, 376, 36),
-        stone < |mayan|::LEVER -> |hacking|::draw(pixels, arena, pool, level.mayan_art.register_hint, 376, 36),
         repair_help.index > 0 -> |hacking|::draw(pixels, arena, pool, repair_help, 88, 18),
         level.train.moving || level.viking.mounted -> {},
         |harvest|::busy(@level.harvest) -> |hacking|::draw(pixels, arena, pool, |harvest|::panel(@level.harvest), 88, 360),
@@ -5654,8 +5732,6 @@ public machine overlay(
         |guano|::busy(@level.cell) || |guano|::available(@level.cell, level.position.x) -> |guano|::overlay(@level.cell, level.position.x, pixels, arena, pool),
         level.pocket.page != 0 || (!level.pocket.generic && level.pocket.remaining > 0.0) || |pocket|::near(@level.pocket, level.position.x) ->
             |pocket|::overlay(@level.pocket, pixels, arena, pool),
-        (level.passage.zone != |sea|::MINES_1_0 || level.passage.rear) && |bridges|::near(@level.bridge, level.position.x, level.position.y) ->
-            |hacking|::draw(pixels, arena, pool, level.bridge.prompt, 376, 36),
         (level.ore.count > 0 && |ore|::near(@level.ore, level.position.x, level.position.y, |sea|::depth(@level.passage))) || |ruins_chests|::near(@level.ruins_chests, level.passage.ruins.layer, level.position.x, level.position.y) ->
             |hacking|::draw(pixels, arena, pool, level.ruins_chests.prompt, 376, 36),
         |treasure|::near(@level.chest, level.position.x, level.position.y) -> |hacking|::draw(pixels, arena, pool, level.chest.images[0], 376, 36),
@@ -5764,7 +5840,6 @@ public machine overlay(
                 36
             ),
         level.puzzle.page > 0 && level.puzzle.page <= 3 -> |hacking|::draw(pixels, arena, pool, level.puzzle.hints[3 + level.puzzle.page], 88, 374),
-        door_hint.index > 0 -> |hacking|::draw(pixels, arena, pool, door_hint, 376, 36),
         torch_hint.index > 0 -> |hacking|::draw(pixels, arena, pool, torch_hint, 376, 36),
         level.return_hint.index > 0 -> |hacking|::draw(pixels, arena, pool, level.return_hint, 16, 16),
         page > 0 && page <= 6 -> {
