@@ -100,33 +100,140 @@ machine paint(
     width: u32,
     height: u32,
     label: @[u8],
-    label_y: f32,
+    selected: bool,
     size: f32
 ) -> bool
     reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
     terminates?
-    requires width <= 2048 && height <= 2048
 {
-    let center_x: f32 = |floats|::F32::from_u32(width) * 0.5;
-    let center_y: f32 = match label_y > 0.0 {
-        true -> label_y,
-        false -> |floats|::F32::from_u32(height) * 0.5
+    let ink: u32 = match selected {
+        true -> 0xFFFFFF00,
+        false -> 0xFFFFFFFF
     };
-    let painted: bool = |drawing|::begin_overlay(canvas) && (label.length == 0 || (|drawing|::text(
-        canvas.context,
+    let painted: bool = |drawing|::begin_overlay(canvas) && caption(
+        canvas,
         label,
-        "Segoe UI",
+        |floats|::F32::from_u32(width),
+        |floats|::F32::from_u32(height),
         size,
-        1,
-        0xFF000000,
-        center_x + 1.0,
-        center_y + 1.0,
-        0.0,
-        0.0,
-        1
-    ) && |drawing|::text(canvas.context, label, "Segoe UI", size, 1, 0xFFFFFFFF, center_x, center_y, 0.0, 0.0, 1)));
+        ink,
+        false
+    );
     let released: bool = |drawing|::finish(canvas);
     painted && released
+}
+
+machine caption(
+    canvas: @mutable |drawing|::Canvas,
+    label: @[u8],
+    width: f32,
+    height: f32,
+    size: f32,
+    ink: u32,
+    outline: bool
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let shadow: u32 = 0xFF000000;
+    transition {
+        outline ->
+            |typography|::label(canvas, label, size, -1.0, 0.0, width, height, |typography|::CENTER, true, shadow) && |typography|::label(
+                canvas,
+                label,
+                size,
+                1.0,
+                0.0,
+                width,
+                height,
+                |typography|::CENTER,
+                true,
+                shadow
+            ) && |typography|::label(canvas, label, size, 0.0, -1.0, width, height, |typography|::CENTER, true, shadow) && |typography|::label(
+                canvas,
+                label,
+                size,
+                0.0,
+                1.0,
+                width,
+                height,
+                |typography|::CENTER,
+                true,
+                shadow
+            ) && |typography|::label(canvas, label, size, 0.0, 0.0, width, height, |typography|::CENTER, true, ink),
+        _ ->
+            |typography|::label(canvas, label, size, -1.0, 1.0, width, height, |typography|::CENTER, true, shadow) && |typography|::label(
+                canvas,
+                label,
+                size,
+                0.0,
+                0.0,
+                width,
+                height,
+                |typography|::CENTER,
+                true,
+                ink
+            )
+    }
+}
+
+// Keep the large window images shared when the player changes language.
+machine text_sprite(
+    canvas: @mutable |drawing|::Canvas,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32],
+    label: @[u8],
+    prompt: bool
+) -> |sprites|::SpriteHandle
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let width: u16 = match prompt {
+        true -> 280,
+        false -> 480
+    };
+    let height: u16 = match prompt {
+        true -> 144,
+        false -> 48
+    };
+    let size: f32 = match prompt {
+        true -> |typography|::H3,
+        false -> 16.0
+    };
+    let painted: bool = |drawing|::begin(canvas, width as u32, height as u32, 0) && caption(
+        canvas,
+        label,
+        |floats|::F32::from_u16(width),
+        |floats|::F32::from_u16(height),
+        size,
+        0xFFFFFFFF,
+        prompt
+    );
+    let closed: bool = |drawing|::finish(canvas);
+    let length: u64 = (width as u64) * (height as u64) * 4;
+    transition {
+        painted && closed && length <= canvas.pixels.length -> |sprites|::upload_bgra(arena, pool, width, height, @canvas.pixels[0..length]),
+        _ -> |sprites|::SpriteHandle { index: 0 }
+    }
+}
+
+machine localized_text(
+    canvas: @mutable |drawing|::Canvas,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32],
+    path: @[u8],
+    prompt: bool
+) -> |sprites|::SpriteHandle
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let length: u64 = |drawing|::english(canvas, path);
+    mutable text: [u8; 512];
+    transition {
+        length > 0 && length <= text.length && |drawing|::insert(@mutable text[..], @canvas.json[0..length], 0, 0) ->
+            text_sprite(canvas, arena, pool, @text[0..length], prompt),
+        _ -> |sprites|::SpriteHandle { index: 0 }
+    }
 }
 
 machine artwork(
@@ -155,7 +262,7 @@ machine composite(
     path: @[u8],
     label: @[u8],
     icon: @[u8],
-    label_y: f32,
+    selected: bool,
     size: f32
 ) -> |sprites|::SpriteHandle
     reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
@@ -166,8 +273,8 @@ machine composite(
     let height: u32 = canvas.height;
     let painted: bool = prepared && width <= 2048 && height <= 2048 && (
         match icon.length > 0 {
-            true -> title_caption(canvas, label, icon, path == "../UI/Menus/TitleScreen/TitleButtonHover.png"),
-            false -> paint(canvas, width, height, label, label_y, size)
+            true -> title_caption(canvas, label, icon, selected),
+            false -> paint(canvas, width, height, label, selected, size)
         }
     );
     let length: u64 = match canvas.width <= 2048 && canvas.height <= 2048 {
@@ -233,18 +340,17 @@ machine button_art(
     hover: @[u8],
     label: @[u8],
     icon: @[u8],
-    label_y: f32,
     size: f32
 ) -> |menus|::ButtonArt
     reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
     terminates?
 {
-    let resting: |sprites|::SpriteHandle = composite(canvas, arena, pool, normal, label, icon, label_y, size);
-    let selected: |sprites|::SpriteHandle = composite(canvas, arena, pool, hover, label, icon, label_y, size);
+    let resting: |sprites|::SpriteHandle = composite(canvas, arena, pool, normal, label, icon, false, size);
+    let selected: |sprites|::SpriteHandle = composite(canvas, arena, pool, hover, label, icon, true, size);
     |menus|::ButtonArt { normal: resting, hover: selected }
 }
 
-machine title_button(
+machine localized_button(
     canvas: @mutable |drawing|::Canvas,
     arena: @mutable |sprites|::SpriteArena,
     pool: @mutable [u32],
@@ -259,17 +365,41 @@ machine title_button(
     mutable empty: |menus|::ButtonArt;
     transition {
         length > 0 && length <= text.length && |drawing|::insert(@mutable text[..], @canvas.json[0..length], 0, 0) ->
-            button_art(
-                canvas,
-                arena,
-                pool,
-                "../UI/Menus/TitleScreen/TitleButton.png",
-                "../UI/Menus/TitleScreen/TitleButtonHover.png",
-                @text[0..length],
-                icon,
-                0.0,
-                |typography|::H3
-            ),
+            match {
+                icon.length > 0 ->
+                    button_art(
+                        canvas,
+                        arena,
+                        pool,
+                        "../UI/Menus/TitleScreen/TitleButton.png",
+                        "../UI/Menus/TitleScreen/TitleButtonHover.png",
+                        @text[0..length],
+                        icon,
+                        |typography|::H3
+                    ),
+                path == "../Menus/SaveSelect/NewGame.json" ->
+                    button_art(
+                        canvas,
+                        arena,
+                        pool,
+                        "../UI/Menus/SaveSelectMenu/Row.png",
+                        "../UI/Menus/SaveSelectMenu/RowSelected.png",
+                        @text[0..length],
+                        "",
+                        |typography|::H3
+                    ),
+                _ ->
+                    button_art(
+                        canvas,
+                        arena,
+                        pool,
+                        "../UI/Menus/Buttons/WoodButton.png",
+                        "../UI/Menus/Buttons/WoodButtonSelected.png",
+                        @text[0..length],
+                        "",
+                        |typography|::PARAGRAPH
+                    )
+            },
         _ -> empty
     }
 }
@@ -297,11 +427,11 @@ machine prepare_title(
             let count: u64 = arena.count;
             let used: u64 = arena.used;
             mutable art: |menus|::TitleButtons;
-            art.story = title_button(canvas, arena, pool, "../Menus/StoryMode.json", "../UI/Menus/OptionsMenu/IconStory.png");
-            art.tutorials = title_button(canvas, arena, pool, "../Menus/HackingTutorials.json", "../UI/Menus/OptionsMenu/IconLightbulb.png");
-            art.options = title_button(canvas, arena, pool, "../Menus/Options/Options.json", "../UI/Menus/OptionsMenu/IconCogs.png");
-            art.exit = title_button(canvas, arena, pool, "../Menus/Exit.json", "../UI/Menus/OptionsMenu/IconExit.png");
-            art.developer = title_button(canvas, arena, pool, "../Menus/Developer/DeveloperMenu.json", "../UI/Menus/OptionsMenu/IconTools.png");
+            art.story = localized_button(canvas, arena, pool, "../Menus/StoryMode.json", "../UI/Menus/OptionsMenu/IconStory.png");
+            art.tutorials = localized_button(canvas, arena, pool, "../Menus/HackingTutorials.json", "../UI/Menus/OptionsMenu/IconLightbulb.png");
+            art.options = localized_button(canvas, arena, pool, "../Menus/Options/Options.json", "../UI/Menus/OptionsMenu/IconCogs.png");
+            art.exit = localized_button(canvas, arena, pool, "../Menus/Exit.json", "../UI/Menus/OptionsMenu/IconExit.png");
+            art.developer = localized_button(canvas, arena, pool, "../Menus/Developer/DeveloperMenu.json", "../UI/Menus/OptionsMenu/IconTools.png");
             transition ready(art.story) && ready(art.tutorials) && ready(art.options) && ready(art.exit) && ready(art.developer) {
                 true -> {
                     menu.title_buttons[language] = art;
@@ -414,34 +544,6 @@ machine title(
     ) && layer(canvas, scene, arena, pool, "../UI/Menus/TitleScreen/Title.png", 320, 1028) && title_buttons(canvas, menu, scene, arena, pool)
 }
 
-machine wood_button(
-    canvas: @mutable |drawing|::Canvas,
-    menu: @mutable |menus|::Menu,
-    scene: @mutable |nodes|::NodeArena,
-    arena: @mutable |sprites|::SpriteArena,
-    pool: @mutable [u32],
-    label: @[u8],
-    x: u16,
-    y: u16,
-    action: |menus|::Action
-) -> bool
-    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
-    terminates?
-{
-    let art: |menus|::ButtonArt = button_art(
-        canvas,
-        arena,
-        pool,
-        "../UI/Menus/Buttons/WoodButton.png",
-        "../UI/Menus/Buttons/WoodButtonSelected.png",
-        label,
-        "",
-        0.0,
-        13.0
-    );
-    |menus|::add_button(menu, scene, arena, art, x, y, action)
-}
-
 machine save_select(
     canvas: @mutable |drawing|::Canvas,
     menu: @mutable |menus|::Menu,
@@ -453,7 +555,7 @@ machine save_select(
     reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
     terminates?
 {
-    dark_background(canvas, scene, arena, pool, background) && save_buttons(canvas, menu, scene, arena, pool) && confirmation(canvas, menu, scene, arena, pool)
+    dark_background(canvas, scene, arena, pool, background) && save_buttons(canvas, menu, scene, arena, pool)
 }
 
 public machine dark_background(
@@ -484,6 +586,87 @@ public machine dark_background(
     )
 }
 
+machine prepare_selector(
+    canvas: @mutable |drawing|::Canvas,
+    menu: @mutable |menus|::Menu,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32],
+    language: u64
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    transition {
+        language >= menu.selector_art.length -> false,
+        menu.selector_art[language].title.index > 0 -> true,
+        _ -> {
+            let count: u64 = arena.count;
+            let used: u64 = arena.used;
+            mutable art: |menus|::SelectorArt;
+            art.title = localized_text(canvas, arena, pool, "../Menus/SaveSelect/SelectASave.json", false);
+            art.empty = localized_button(canvas, arena, pool, "../Menus/SaveSelect/NewGame.json", "");
+            art.back = localized_button(canvas, arena, pool, "../Menus/Return.json", "");
+            art.prompt = localized_text(canvas, arena, pool, "../Menus/SaveSelect/ConfirmDelete.json", true);
+            art.cancel = localized_button(canvas, arena, pool, "../Menus/Cancel.json", "");
+            art.accept = localized_button(canvas, arena, pool, "../Menus/Accept.json", "");
+            transition art.title.index > 0 && art.prompt.index > 0 && ready(art.empty) && ready(art.back) && ready(art.cancel) && ready(art.accept) {
+                true -> {
+                    menu.selector_art[language] = art;
+                    transition {
+                        _ -> true
+                    }
+                },
+                false -> {
+                    arena.count = count;
+                    arena.used = used;
+                    transition {
+                        _ -> false
+                    }
+                }
+            }
+        }
+    }
+}
+
+public machine refresh_selector(
+    canvas: @mutable |drawing|::Canvas,
+    menu: @mutable |menus|::Menu,
+    scene: @mutable |nodes|::NodeArena,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32]
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let language: u64 = canvas.language as u64;
+    transition {
+        menu.count == 0 -> true,
+        language < menu.selector_art.length && prepare_selector(canvas, menu, arena, pool, language) -> {
+            let art: |menus|::SelectorArt = menu.selector_art[language];
+            |menus|::localize_selector(menu, scene, art);
+            transition {
+                _ -> true
+            }
+        },
+        _ -> false
+    }
+}
+
+machine plain_button(
+    canvas: @mutable |drawing|::Canvas,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32],
+    normal: @[u8],
+    hover: @[u8]
+) -> |menus|::ButtonArt
+    reaches |drawing|::Native + |fs|::FilesystemContentRead
+    terminates?
+{
+    let base: |sprites|::SpriteHandle = artwork(canvas, arena, pool, normal);
+    let selected: |sprites|::SpriteHandle = artwork(canvas, arena, pool, hover);
+    |menus|::ButtonArt { normal: base, hover: selected }
+}
+
 machine save_buttons(
     canvas: @mutable |drawing|::Canvas,
     menu: @mutable |menus|::Menu,
@@ -494,104 +677,83 @@ machine save_buttons(
     reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
     terminates?
 {
-    let window: |sprites|::SpriteHandle = composite(canvas, arena, pool, "../UI/Menus/Generic/LargeMenu.png", "Select a Save", "", 65.0, 21.0);
-    let panel: |nodes|::NodeHandle = |menus|::place(scene, window, 960, 540, true);
-    let empty: |menus|::ButtonArt = button_art(
-        canvas,
-        arena,
-        pool,
-        "../UI/Menus/SaveSelectMenu/Row.png",
-        "../UI/Menus/SaveSelectMenu/RowSelected.png",
-        "New Game",
-        "",
-        0.0,
-        16.0
-    );
-    let occupied: |menus|::ButtonArt = button_art(
-        canvas,
-        arena,
-        pool,
-        "../UI/Menus/SaveSelectMenu/Row.png",
-        "../UI/Menus/SaveSelectMenu/RowSelected.png",
-        "Continue - Endian Forest",
-        "",
-        0.0,
-        16.0
-    );
-    let unavailable: |sprites|::SpriteHandle = composite(canvas, arena, pool, "../UI/Menus/SaveSelectMenu/Row.png", "Save unavailable", "", 0.0, 16.0);
-    let close: |menus|::ButtonArt = button_art(
-        canvas,
-        arena,
-        pool,
-        "../UI/Menus/PauseMenu/CloseButton.png",
-        "../UI/Menus/PauseMenu/CloseButtonSelected.png",
-        "",
-        "",
-        0.0,
-        0.0
-    );
-    let trash: |menus|::ButtonArt = button_art(
-        canvas,
-        arena,
-        pool,
-        "../UI/Menus/Buttons/TrashV2Button.png",
-        "../UI/Menus/Buttons/TrashV2ButtonHover.png",
-        "",
-        "",
-        0.0,
-        0.0
-    );
-    menu.empty = empty;
-    menu.occupied_row = occupied;
-    menu.unavailable = unavailable;
-    transition {
-        _ ->
-            (panel.index != 0 && occupied.normal.index != 0 && occupied.hover.index != 0 && unavailable.index != 0 && |menus|::add_button(
-                menu,
-                scene,
+    let language: u64 = canvas.language as u64;
+    transition language < menu.selector_art.length && prepare_selector(canvas, menu, arena, pool, language) {
+        true -> {
+            let art: |menus|::SelectorArt = menu.selector_art[language];
+            let window: |sprites|::SpriteHandle = artwork(canvas, arena, pool, "../UI/Menus/Generic/LargeMenu.png");
+            menu.panel = |menus|::place(scene, window, 960, 540, true);
+            menu.heading = |menus|::place(scene, art.title, 960, 912, true);
+            menu.empty = art.empty;
+            menu.opacity = 255;
+            menu.occupied_row = plain_button(canvas, arena, pool, "../UI/Menus/SaveSelectMenu/Row.png", "../UI/Menus/SaveSelectMenu/RowSelected.png");
+            // Preserve the port's read-error state so a damaged profile cannot look like an empty slot.
+            menu.unavailable = composite(canvas, arena, pool, "../UI/Menus/SaveSelectMenu/Row.png", "Save unavailable", "", false, |typography|::H3);
+            let close: |menus|::ButtonArt = plain_button(
+                canvas,
                 arena,
-                empty,
-                960,
-                732,
-                |menus|::Action::Slot { profile: 0 }
-            ) && |menus|::add_button(menu, scene, arena, empty, 960, 540, |menus|::Action::Slot { profile: 1 }) && |menus|::add_button(
-                menu,
-                scene,
+                pool,
+                "../UI/Menus/PauseMenu/CloseButton.png",
+                "../UI/Menus/PauseMenu/CloseButtonSelected.png"
+            );
+            let trash: |menus|::ButtonArt = plain_button(
+                canvas,
                 arena,
-                empty,
-                960,
-                348,
-                |menus|::Action::Slot { profile: 2 }
-            ) && wood_button(canvas, menu, scene, arena, pool, "Return", 960, 120, |menus|::Action::Title) && |menus|::add_button(
-                menu,
-                scene,
-                arena,
-                close,
-                1540,
-                908,
-                |menus|::Action::Title
-            ) && |menus|::add_button(menu, scene, arena, trash, 1472, 732, |menus|::Action::Delete { profile: 0 }) && |menus|::add_button(
-                menu,
-                scene,
-                arena,
-                trash,
-                1472,
-                540,
-                |menus|::Action::Delete { profile: 1 }
-            ) && |menus|::add_button(menu, scene, arena, trash, 1472, 348, |menus|::Action::Delete { profile: 2 }))
+                pool,
+                "../UI/Menus/Buttons/TrashV2Button.png",
+                "../UI/Menus/Buttons/TrashV2ButtonHover.png"
+            );
+            transition {
+                _ ->
+                    menu.panel.index > 0 && menu.heading.index > 0 && ready(menu.occupied_row) && menu.unavailable.index > 0 && row(
+                        menu,
+                        scene,
+                        arena,
+                        art.empty,
+                        trash,
+                        0,
+                        684
+                    ) && row(menu, scene, arena, art.empty, trash, 1, 492) && row(menu, scene, arena, art.empty, trash, 2, 300) && |menus|::add_button(
+                        menu,
+                        scene,
+                        arena,
+                        art.back,
+                        960,
+                        120,
+                        |menus|::Action::Title
+                    ) && |menus|::add_button(menu, scene, arena, close, 1540, 908, |menus|::Action::Title) && confirmation(
+                        canvas,
+                        menu,
+                        scene,
+                        arena,
+                        pool,
+                        art,
+                        close
+                    )
+            }
+        },
+        false -> false
     }
 }
 
-machine prompt(
-    canvas: @mutable |drawing|::Canvas,
-    arena: @mutable |sprites|::SpriteArena,
-    pool: @mutable [u32],
-    label: @[u8]
-) -> |sprites|::SpriteHandle
-    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
-    terminates?
-{
-    composite(canvas, arena, pool, "../UI/Menus/ConfirmMenu/ConfirmMenu.png", label, "", 158.0, 19.0)
+machine row(
+    menu: @mutable |menus|::Menu,
+    scene: @mutable |nodes|::NodeArena,
+    arena: @|sprites|::SpriteArena,
+    empty: |menus|::ButtonArt,
+    trash: |menus|::ButtonArt,
+    profile: u64,
+    y: u16
+) -> bool {
+    |menus|::add_button(menu, scene, arena, empty, 960, y, |menus|::Action::Slot { profile: profile }) && |menus|::add_button(
+        menu,
+        scene,
+        arena,
+        trash,
+        1472,
+        y,
+        |menus|::Action::Delete { profile: profile }
+    )
 }
 
 machine confirmation(
@@ -599,41 +761,40 @@ machine confirmation(
     menu: @mutable |menus|::Menu,
     scene: @mutable |nodes|::NodeArena,
     arena: @mutable |sprites|::SpriteArena,
-    pool: @mutable [u32]
+    pool: @mutable [u32],
+    art: |menus|::SelectorArt,
+    close: |menus|::ButtonArt
 ) -> bool
     reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
     terminates?
 {
+    menu.dialog_start = scene.count;
     let dimmer: [u8; 4] = [0, 0, 0, 196];
     let overlay: |sprites|::SpriteHandle = |sprites|::upload(arena, pool, 1, 1, @dimmer[..]);
     let backdrop: |nodes|::NodeHandle = |menus|::place(scene, overlay, 960, 540, false);
-    let first: |sprites|::SpriteHandle = prompt(canvas, arena, pool, "Delete save 1?");
-    let second: |sprites|::SpriteHandle = prompt(canvas, arena, pool, "Delete save 2?");
-    let third: |sprites|::SpriteHandle = prompt(canvas, arena, pool, "Delete save 3?");
-    let retry: |sprites|::SpriteHandle = prompt(canvas, arena, pool, "Delete failed. Retry?");
-    let dialog: |nodes|::NodeHandle = |menus|::place(scene, first, 960, 540, false);
+    let window: |sprites|::SpriteHandle = artwork(canvas, arena, pool, "../UI/Menus/ConfirmMenu/ConfirmMenu.png");
     menu.backdrop = backdrop;
-    menu.dialog = dialog;
-    menu.prompts[0] = first;
-    menu.prompts[1] = second;
-    menu.prompts[2] = third;
-    menu.failed = retry;
-    transition backdrop.index > 0 && backdrop.index < 4096 && dialog.index > 0 && second.index > 0 && third.index > 0 && retry.index > 0 {
+    menu.dialog_window = |menus|::place(scene, window, 960, 540, false);
+    menu.dialog = |menus|::place(scene, art.prompt, 960, 572, false);
+    menu.prompts[0] = art.prompt;
+    menu.prompts[1] = art.prompt;
+    menu.prompts[2] = art.prompt;
+    menu.failed = text_sprite(canvas, arena, pool, "Delete failed. Retry?", true);
+    transition backdrop.index > 0 && backdrop.index < scene.nodes.length && menu.dialog_window.index > 0 && menu.dialog.index > 0 && menu.failed.index > 0 {
         true -> {
             scene.nodes[backdrop.index].sprite_scale = 960.0;
+            scene.nodes[backdrop.index].scale_y = 540.0;
             transition {
                 _ ->
-                    (wood_button(canvas, menu, scene, arena, pool, "Cancel", 800, 348, |menus|::Action::Cancel) && wood_button(
-                        canvas,
+                    |menus|::add_button(menu, scene, arena, art.cancel, 800, 348, |menus|::Action::Cancel) && |menus|::add_button(
                         menu,
                         scene,
                         arena,
-                        pool,
-                        "Accept",
+                        art.accept,
                         1120,
                         348,
                         |menus|::Action::Accept
-                    ))
+                    ) && |menus|::add_button(menu, scene, arena, close, 1184, 752, |menus|::Action::Cancel)
             }
         },
         false -> false

@@ -298,6 +298,7 @@ use {system}/window/platforms/windows/gui_host.omg as gui;
 use src/Platform/Windows/WindowMessages.omg as window_messages;
 use src/Platform/Windows/VideoSettings.omg as display;
 use src/Engine/Config/ConfigManager.omg as config_manager;
+use src/Menus/SaveSelect/SaveSlotPreview.omg as slot_preview;
 use src/Menus/Tutorials/TutorialScene.omg as tutorial_scene;
 use src/Menus/Tutorials/TutorialSelectMenu.omg as tutorial_menu;
 use src/Menus/Tutorials/HexusStoreMenu.omg as tutorial_store;
@@ -497,6 +498,7 @@ data Game {
     drop_bonus: u16;
     title: Screen;
     selector: Screen;
+    previews: |slot_preview|::Art;
     selecting: bool;
     requested: |menus|::Action;
 
@@ -2315,7 +2317,14 @@ machine launch(
         terminates?
     {
         transition {
-            game.selector_ready -> true,
+            game.selector_ready ->
+                |menu_resources|::refresh_selector(
+                    @mutable game.resources.canvas,
+                    @mutable game.selector.menu,
+                    @mutable game.selector.scene,
+                    @mutable game.sprites,
+                    @mutable game.pool[..]
+                ),
             !|menu_resources|::load(@mutable game.resources.canvas, @mutable game.selector.menu, @mutable game.selector.scene, @mutable game.sprites, @mutable game.pool[..], @mutable game.menu_background, true) ->
                 false,
             _ -> {
@@ -2330,6 +2339,20 @@ machine launch(
         }
     }
 
+    machine prepare_previews(
+        game: @mutable Game,
+        profile: u64
+    ) -> bool
+        terminates?
+    {
+        transition {
+            profile >= 3 -> true,
+            game.selector.menu.enabled[profile] && !|slot_preview|::prepare(@mutable game.previews, @game.slots[profile], @mutable game.resources, @mutable game.sprites, @mutable game.pool[..]) ->
+                false,
+            _ -> prepare_previews(game, profile + 1)
+        }
+    }
+
     machine redraw(
         game: @mutable Game
     ) -> i32
@@ -2337,6 +2360,7 @@ machine launch(
         terminates?
     {
         transition {
+            !game.playing && game.selecting && !prepare_previews(game, 0) -> close(game, 8),
             game.lexicon.menu.open && !|book|::prepare(@mutable game.lexicon, @mutable game.resources, @mutable game.sprites, @mutable game.pool[..]) ->
                 close(game, 12),
             game.tutorials.menu.open && !|tutorial_scene|::prepare(@mutable game.tutorials, @mutable game.resources, @mutable game.sprites, @mutable game.pool[..]) ->
@@ -3063,6 +3087,8 @@ machine launch(
                     _ -> blocks? pump(game)
                 }
             },
+            event && kind == 256 && !game.playing && game.selecting && game.selector.menu.confirming > 0 && (key == 13 || key == 32) && (game.message.words[3] & 1073741824) == 0 ->
+                blocks? accept_delete(game),
             event && kind == 256 && key == 27 -> blocks? back(game),
             event && game.playing && (game.potion.open || potion_available(game)) && ((kind == 256 && (game.potion.open || (game.zones[zone_index(game.zone)].formation.engaged && key == 72) || (!game.zones[zone_index(game.zone)].formation.engaged && key == 80))) || kind == 512 || (kind == 514 && (game.potion.open || |quick|::icon(game.message.words[3] & 65535, (game.message.words[3] / 65536) & 65535, game.zones[zone_index(game.zone)].battle.active || game.zones[zone_index(game.zone)].formation.engaged)))) -> {
                 let point: u64 = game.message.words[3];
@@ -5071,6 +5097,13 @@ machine launch(
         game.developer_open = false;
         game.playing = false;
         game.selecting = selecting;
+        match selecting {
+            true -> {
+                |menus|::fade(@mutable game.selector.menu, @mutable game.selector.scene, 0.0);
+                |slot_preview|::tick(@mutable game.previews, 0.0, game.selector.menu.opacity);
+            },
+            false -> {}
+        };
         game.last_ms = Clock::milliseconds();
         transition {
             _ -> blocks? redraw(game)
@@ -5134,7 +5167,23 @@ machine launch(
                     false -> blocks? finish(game, 700 + (current as i32))
                 }
             },
-            !game.playing && (game.selecting || game.developer_open) -> {
+            !game.playing && game.selecting -> {
+                Clock::sleep(16);
+                let frame: u64 = Clock::milliseconds();
+                match frame > game.last_ms {
+                    true -> {
+                        let elapsed: f32 = |floats|::F32::from_u64(frame - game.last_ms);
+                        |menus|::fade(@mutable game.selector.menu, @mutable game.selector.scene, elapsed * 0.001);
+                        |slot_preview|::tick(@mutable game.previews, elapsed, game.selector.menu.opacity);
+                    },
+                    false -> {}
+                };
+                game.last_ms = frame;
+                transition {
+                    _ -> blocks? draw_frame(game)
+                }
+            },
+            !game.playing && game.developer_open -> {
                 Clock::sleep(16);
                 transition {
                     _ -> blocks? present(game)
@@ -6061,6 +6110,26 @@ machine draw_later_combat(
                 },
                 false -> {}
             };
+        },
+        false -> {}
+    }
+}
+
+machine draw_previews(
+    game: @mutable Game,
+    profile: u64
+)
+    terminates?
+{
+    transition profile < 3 {
+        true -> {
+            match game.selector.menu.enabled[profile] {
+                true -> |slot_preview|::draw(@game.previews, game.slots[profile], profile, @mutable game.pixels[..], @game.sprites, @game.pool[..]),
+                false -> {}
+            };
+            transition {
+                _ -> draw_previews(game, profile + 1)
+            }
         },
         false -> {}
     }
@@ -7240,7 +7309,23 @@ machine render_screen(
             |renderer|::render(@mutable game.pixels[..], size, @game.dark_background, @game.sprites, @game.pool[..], lens),
         game.developer_open -> |developer|::draw(@game.developer, @mutable game.pixels[..], @game.sprites, @game.pool[..]),
         game.selecting -> {
-            |renderer|::render(@mutable game.pixels[..], size, @game.selector.scene, @game.sprites, @game.pool[..], lens);
+            let modal: u64 = game.selector.menu.dialog_start;
+            |renderer|::render_range(@mutable game.pixels[..], size, @game.selector.scene, @game.sprites, @game.pool[..], lens, 0, modal);
+            draw_previews(game, 0);
+            match game.selector.menu.confirming > 0 {
+                true ->
+                    |renderer|::render_range(
+                        @mutable game.pixels[..],
+                        size,
+                        @game.selector.scene,
+                        @game.sprites,
+                        @game.pool[..],
+                        lens,
+                        modal,
+                        game.selector.scene.count
+                    ),
+                false -> {}
+            };
         },
         _ -> {
             |renderer|::render(@mutable game.pixels[..], size, @game.title.scene, @game.sprites, @game.pool[..], lens);
