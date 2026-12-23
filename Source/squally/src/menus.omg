@@ -2,6 +2,10 @@ use {squally_engine}/src/nodes/node_arena.omg as nodes;
 use {squally_engine}/src/rendering/sprites.omg;
 use {omega}/language/core/float/float_operations.omg as floats;
 
+use {omega}/language/core/numeric/numeric_policy.omg as numeric;
+
+const BUTTON_CAPACITY: u64 = 11;
+
 public data Action [copy] {
     case None;
     case SaveSelect;
@@ -29,6 +33,15 @@ public data TitleButtons [copy] {
     developer: ButtonArt;
 }
 
+public data SelectorArt [copy] {
+    title: |sprites|::SpriteHandle;
+    empty: ButtonArt;
+    back: ButtonArt;
+    cancel: ButtonArt;
+    accept: ButtonArt;
+    prompt: |sprites|::SpriteHandle;
+}
+
 data Button [copy] {
     node: |nodes|::NodeHandle;
     art: ButtonArt;
@@ -43,7 +56,16 @@ public data Menu {
     tree: |nodes|::NodeHandle;
     // LanguageTab indices, including zero for the default language.
     title_buttons: [TitleButtons; 29];
-    buttons: [Button; 10];
+    selector_art: [SelectorArt; 29];
+    buttons: [Button; BUTTON_CAPACITY];
+    panel: |nodes|::NodeHandle;
+    heading: |nodes|::NodeHandle;
+    elapsed: f32;
+    opacity: u8;
+    dialog_start: u64;
+    dialog_window: |nodes|::NodeHandle;
+    dialog_close: |nodes|::NodeHandle;
+    return_button: |nodes|::NodeHandle;
     count: u64;
     empty: ButtonArt;
     occupied_row: ButtonArt;
@@ -104,7 +126,7 @@ public machine add_button(
     let index: u64 = menu.count;
     let normal: u64 = art.normal.index;
     let visible: bool = !dialog_control(action) && !(action in Action::Delete);
-    transition index < 10 && normal > 0 && normal < arena.sprites.length && normal <= arena.count && art.hover.index > 0 && art.hover.index < arena.sprites.length
+    transition index < BUTTON_CAPACITY && normal > 0 && normal < arena.sprites.length && normal <= arena.count && art.hover.index > 0 && art.hover.index < arena.sprites.length
             && art.hover.index <= arena.count && y <= 1080 {
         true -> {
             let handle: |nodes|::NodeHandle = place(scene, art.normal, x, y, visible);
@@ -155,8 +177,26 @@ public machine add_button(
                     false -> false
                 }
             },
+            Action::Title -> {
+                match menu.return_button.index == 0 {
+                    true -> {
+                        menu.return_button = handle;
+                    },
+                    false -> {}
+                };
+                transition {
+                    _ -> true
+                }
+            },
             Action::Cancel -> {
-                menu.cancel_button = handle;
+                match menu.cancel_button.index == 0 {
+                    true -> {
+                        menu.cancel_button = handle;
+                    },
+                    false -> {
+                        menu.dialog_close = handle;
+                    }
+                };
                 transition {
                     _ -> true
                 }
@@ -197,7 +237,7 @@ machine hit(
     terminates?
 {
     transition {
-        index >= menu.count || index >= 10 || x >= 960 || y >= 540 -> 0,
+        index >= menu.count || index >= BUTTON_CAPACITY || x >= 960 || y >= 540 -> 0,
         !active(menu, menu.buttons[index].action) -> hit(menu, x, y, index + 1),
         _ -> {
             let center_x: u64 = menu.buttons[index].x as u64;
@@ -218,7 +258,7 @@ machine highlight(
     id: u64,
     on: bool
 ) {
-    transition id > 0 && id <= 10 {
+    transition id > 0 && id <= BUTTON_CAPACITY {
         true -> {
             let index: u64 = menu.buttons[id - 1].node.index;
             transition index > 0 && index <= scene.count && index < 4096 {
@@ -283,7 +323,7 @@ public machine pointer(
         up -> {
             let old: u64 = menu.pressed;
             menu.pressed = 0;
-            transition old == id && id > 0 && id <= 10 {
+            transition old == id && id > 0 && id <= BUTTON_CAPACITY {
                 true -> menu.buttons[id - 1].action,
                 false -> Action::None
             }
@@ -308,11 +348,11 @@ machine update_slot(
     art: ButtonArt,
     deletable: bool
 ) {
-    transition profile < 3 && menu.slots[profile] < 10 && menu.trash[profile] < 10 {
+    transition profile < 3 {
         true -> {
             let slot: u64 = menu.slots[profile];
             let trash: u64 = menu.trash[profile];
-            transition slot < 10 && trash < 10 {
+            transition slot < BUTTON_CAPACITY && trash < BUTTON_CAPACITY {
                 true -> {
                     menu.enabled[profile] = deletable;
                     menu.buttons[slot].art = art;
@@ -363,7 +403,9 @@ machine modal(
 ) {
     reset(menu, scene);
     show(scene, menu.backdrop, visible);
+    show(scene, menu.dialog_window, visible);
     show(scene, menu.dialog, visible);
+    show(scene, menu.dialog_close, visible);
     show(scene, menu.cancel_button, visible);
     show(scene, menu.accept_button, visible);
 }
@@ -409,4 +451,118 @@ public machine deleted(
         },
         false -> {}
     }
+}
+
+// Keep the occupied rows and unavailable slots intact when the language changes.
+public machine localize_selector(
+    menu: @mutable Menu,
+    scene: @mutable |nodes|::NodeArena,
+    art: SelectorArt
+)
+    terminates?
+{
+    let heading: u64 = menu.heading.index;
+    match heading > 0 && heading < scene.nodes.length && heading <= scene.count {
+        true -> {
+            scene.nodes[heading].sprite = art.title;
+        },
+        false -> {}
+    };
+    menu.prompts[0] = art.prompt;
+    menu.prompts[1] = art.prompt;
+    menu.prompts[2] = art.prompt;
+    buttons(menu, scene, art, 0);
+    menu.empty = art.empty;
+    machine buttons(
+        menu: @mutable Menu,
+        scene: @mutable |nodes|::NodeArena,
+        art: SelectorArt,
+        index: u64
+    )
+        terminates?
+    {
+        transition index < menu.count && index < menu.buttons.length {
+            true -> {
+                let button: Button = menu.buttons[index];
+                menu.buttons[index].art = match {
+                    button.action in Action::Slot && button.art.normal.index == menu.empty.normal.index -> art.empty,
+                    button.node.index == menu.return_button.index -> art.back,
+                    button.node.index == menu.cancel_button.index -> art.cancel,
+                    button.node.index == menu.accept_button.index -> art.accept,
+                    _ -> button.art
+                };
+                highlight(menu, scene, index + 1, menu.hovered == index + 1);
+                transition {
+                    _ -> buttons(menu, scene, art, index + 1)
+                }
+            },
+            false -> {}
+        }
+    }
+}
+
+// SaveSelectMenu::onEnter delays all foreground controls by 150 ms before fading them in together.
+public machine fade(
+    menu: @mutable Menu,
+    scene: @mutable |nodes|::NodeArena,
+    delta_seconds: f32
+)
+    terminates?
+{
+    menu.elapsed = match delta_seconds <= 0.0 {
+        true -> 0.0,
+        false -> menu.elapsed + delta_seconds
+    };
+    let value: u16 in |numeric|::Saturating = |floats|::U16::from_f32((menu.elapsed - 0.15) * 510.0);
+    let alpha: u16 = value as - |numeric|::Saturating;
+    menu.opacity = match {
+        menu.elapsed >= 0.65 -> 255,
+        alpha <= 255 -> alpha as u8,
+        _ -> 255
+    };
+    opacity(scene, menu.panel, menu.opacity);
+    opacity(scene, menu.heading, menu.opacity);
+    transition {
+        _ -> buttons(menu, scene, 0)
+    }
+
+    machine buttons(
+        menu: @Menu,
+        scene: @mutable |nodes|::NodeArena,
+        index: u64
+    )
+        terminates?
+    {
+        transition index < menu.count && index < menu.buttons.length {
+            true -> {
+                let button: Button = menu.buttons[index];
+                let visible: bool = match button.action {
+                    Action::Delete { profile } -> profile < 3 && menu.enabled[profile],
+                    _ -> true
+                };
+                match visible && !dialog_control(button.action) {
+                    true -> opacity(scene, button.node, menu.opacity),
+                    false -> {}
+                };
+                transition {
+                    _ -> buttons(menu, scene, index + 1)
+                }
+            },
+            false -> {}
+        }
+    }
+}
+
+machine opacity(
+    scene: @mutable |nodes|::NodeArena,
+    node: |nodes|::NodeHandle,
+    alpha: u8
+) {
+    let index: u64 = node.index;
+    match index > 0 && index <= scene.count && index < scene.nodes.length {
+        true -> {
+            scene.nodes[index].opacity = alpha;
+        },
+        false -> {}
+    };
 }
