@@ -1,4 +1,5 @@
 use src/Entities/Platformer/StatsTables/StatsTables.omg as stats;
+use src/Objects/Platformer/Interactables/InteractObject.omg as interact;
 use src/Scenes/Platformer/Inventory/EquipmentInventory.omg as equipment;
 use {squally_engine}/src/nodes/node_arena.omg as nodes;
 use {squally_engine}/src/rendering/sprites.omg;
@@ -21,6 +22,7 @@ public data State {
     contact: u64;
     checkpoint: u64;
     pending: bool;
+    heal_sound: bool;
     frame: u64;
     elapsed: f32;
     rank: u16;
@@ -100,6 +102,7 @@ public machine reset(
     state.contact = 0;
     state.checkpoint = checkpoint;
     state.pending = false;
+    state.heal_sound = false;
     state.health = |equipment|::limits(state.equipment, state.rank).health;
     state.mana = |equipment|::limits(state.equipment, state.rank).mana;
     state.helper_health = |stats|::guano(companion_rank(state)).health;
@@ -109,10 +112,10 @@ public machine reset(
 machine overlaps(
     stone: Stone,
     x: f32,
-    y: f32
+    y: f32,
+    crouch: f32
 ) -> bool {
-    // 192 by 440 trigger expanded by the player's half extents.
-    stone.spawn_x > 0.0 && x >= stone.x - 160.0 && x <= stone.x + 160.0 && y >= stone.y - 332.0 && y <= stone.y + 332.0
+    stone.spawn_x > 0.0 && |interact|::contact(stone.x, stone.y, 192.0, 440.0, x, y, crouch)
 }
 
 public machine tick(
@@ -125,7 +128,7 @@ public machine tick(
 )
     terminates?
 {
-    tick_layer(state, scene, x, y, dt, joined, true, 0.0);
+    tick_layer(state, scene, x, y, dt, joined, true, 0.0, 0.0);
 }
 
 // Parallel floors overlap in world coordinates. Leaving the active floor
@@ -138,7 +141,8 @@ public machine tick_layer(
     dt: f32,
     joined: bool,
     active: bool,
-    depth: f32
+    depth: f32,
+    crouch: f32
 )
     terminates?
 {
@@ -147,8 +151,8 @@ public machine tick_layer(
         true -> {
             let id: u64 = match {
                 !active -> 0,
-                overlaps(state.stones[1], x, y) -> 1,
-                overlaps(state.stones[2], x, y) -> 2,
+                overlaps(state.stones[1], x, y, crouch) -> 1,
+                overlaps(state.stones[2], x, y, crouch) -> 2,
                 _ -> 0
             };
             transition {
@@ -158,17 +162,32 @@ public machine tick_layer(
                 },
                 id < 3 && id != state.contact -> {
                     state.contact = id;
+                    // LifeStone::runHealAnimation plays Heal4 on entry only.
+                    state.heal_sound = true;
                     state.pending = dt > 0.0 || state.checkpoint != id;
                     state.checkpoint = id;
-                    state.health = |equipment|::limits(state.equipment, state.rank).health;
-                    state.mana = |equipment|::limits(state.equipment, state.rank).mana;
-                    state.helper_mana = match joined {
-                        true -> |stats|::guano(companion_rank(state)).mana,
-                        false -> state.helper_mana
+                    // EntityManaBehavior::onRevive runs only when setHealth
+                    // changes IsAlive from false to true.
+                    let player: |stats|::Vitals = |equipment|::limits(state.equipment, state.rank);
+                    match state.health == 0 {
+                        true -> {
+                            state.mana = player.mana;
+                        },
+                        false -> {}
                     };
-                    state.helper_health = match joined {
-                        true -> |stats|::guano(companion_rank(state)).health,
-                        false -> state.helper_health
+                    state.health = player.health;
+                    match joined {
+                        true -> {
+                            let helper: |stats|::Vitals = |stats|::guano(companion_rank(state));
+                            match state.helper_health == 0 {
+                                true -> {
+                                    state.helper_mana = helper.mana;
+                                },
+                                false -> {}
+                            };
+                            state.helper_health = helper.health;
+                        },
+                        false -> {}
                     };
                     state.elapsed = 0.0;
                     state.frame = 0;

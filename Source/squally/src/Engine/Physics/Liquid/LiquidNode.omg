@@ -6,6 +6,10 @@ use {squally_engine}/src/nodes/node_arena.omg as nodes;
 use {omega}/language/core/float/float_operations.omg as floats;
 
 const SURFACE_DEPTH: f32 = 8.0;
+const WATER_DEPTH: f32 = 192.0;
+// Premultiplied Water::SurfaceColor and Water::BodyColor.
+const WATER_SURFACE: u32 = 0xD4579EAB;
+const WATER_BODY: u32 = 0x40192F34;
 const EDGE_RADIUS: f32 = 2.0;
 const SPLASH_SPACING: f32 = 192.0;
 const SPLASH_RADIUS: f32 = 64.0;
@@ -20,6 +24,7 @@ const BODY_COLOR: u32 = 0xF0C80B0B;
 
 data Surface {
     springs: |top|::Surface;
+    water: bool;
     delays: [f32; 86];
     bands: u64;
     seed: u64;
@@ -56,6 +61,7 @@ machine initialize(
     mutable fresh: |top|::Surface;
     mutable delays: [f32; 86];
     surface.springs = fresh;
+    surface.water = region.water;
     surface.delays = delays;
     surface.seed = index;
     surface.springs.left = region.left;
@@ -118,7 +124,10 @@ machine simulate(
     transition frames >= 1.0 && frames < 16.0 && surface.springs.count >= 3 {
         true -> {
             ambient(surface, 0);
-            |top|::step(@mutable surface.springs, TENSION, DAMPENING, SPREAD);
+            match surface.water {
+                true -> |top|::step(@mutable surface.springs, 0.015, 0.005, 0.05),
+                false -> |top|::step(@mutable surface.springs, TENSION, DAMPENING, SPREAD)
+            };
             transition {
                 _ -> simulate(surface, frames - 1.0)
             }
@@ -217,18 +226,19 @@ machine fill(
     end: u64,
     stop: u64,
     gap: u64,
-    color: u32
+    color: u32,
+    opacity: u8
 )
     terminates?
 {
     transition {
         at < end && at < pixels.length && at < 518400 -> {
-            pixels[at] = |renderer|::blend(color, pixels[at], 255);
+            pixels[at] = |renderer|::blend(color, pixels[at], opacity);
             transition {
-                _ -> fill(pixels, at + 1, end, stop, gap, color)
+                _ -> fill(pixels, at + 1, end, stop, gap, color, opacity)
             }
         },
-        end < stop && end < 518400 && gap < 960 -> fill(pixels, end + gap, end + 960, stop, gap, color),
+        end < stop && end < 518400 && gap < 960 -> fill(pixels, end + gap, end + 960, stop, gap, color, opacity),
         _ -> {}
     }
 }
@@ -239,7 +249,8 @@ machine rectangle(
     right: f32,
     upper: f32,
     lower: f32,
-    color: u32
+    color: u32,
+    opacity: u8
 )
     terminates?
 {
@@ -248,34 +259,43 @@ machine rectangle(
     let first: u64 = bound(upper, 540);
     let last: u64 = bound(lower, 540);
     transition start < end && end <= 960 && first < last && last <= 540 {
-        true -> fill(pixels, first * 960 + start, first * 960 + end, (last - 1) * 960 + end, 960 - end + start, color),
+        true -> fill(pixels, first * 960 + start, first * 960 + end, (last - 1) * 960 + end, 960 - end + start, color, opacity),
         false -> {}
     }
 }
 
 // LiquidTop's strip interpolates the straight RGBA vertex colors before blending.
 machine gradient(
+    water: bool,
     acid: bool,
     fraction: f32
 ) -> u32 {
     let depth: u32 = (|top|::index(fraction * 255.0 + 0.5) % 256) as u32;
-    let alpha: u32 = 255 - (15 * depth + 127) / 255;
-    let red: u32 = match acid {
-        true -> 143 - (79 * depth + 127) / 255,
-        false -> 224 - (12 * depth + 127) / 255
+    let alpha: u32 = match water {
+        true -> 212 - (148 * depth + 127) / 255,
+        false -> 255 - (15 * depth + 127) / 255
     };
-    let green: u32 = match acid {
-        true -> 231 - (7 * depth + 127) / 255,
-        false -> 224 - (212 * depth + 127) / 255
+    let red: u32 = match {
+        water -> 105 - (7 * depth + 127) / 255,
+        acid -> 143 - (79 * depth + 127) / 255,
+        _ -> 224 - (12 * depth + 127) / 255
     };
-    let blue: u32 = match acid {
-        true -> 84 - (52 * depth + 127) / 255,
-        false -> (12 * depth + 127) / 255
+    let green: u32 = match {
+        water -> 190 - (4 * depth + 127) / 255,
+        acid -> 231 - (7 * depth + 127) / 255,
+        _ -> 224 - (212 * depth + 127) / 255
+    };
+    let blue: u32 = match {
+        water -> 206 + (3 * depth + 127) / 255,
+        acid -> 84 - (52 * depth + 127) / 255,
+        _ -> (12 * depth + 127) / 255
     };
     let r: u32 = (red * alpha + 127) / 255;
     let g: u32 = (green * alpha + 127) / 255;
     let b: u32 = (blue * alpha + 127) / 255;
     match {
+        water && fraction <= 0.0 -> WATER_SURFACE,
+        water && fraction >= 1.0 -> WATER_BODY,
         acid && fraction <= 0.0 -> ACID_SURFACE_COLOR,
         acid && fraction >= 1.0 -> ACID_BODY_COLOR,
         fraction <= 0.0 -> SURFACE_COLOR,
@@ -285,7 +305,9 @@ machine gradient(
 }
 
 machine surface_column(
+    water: bool,
     acid: bool,
+    opacity: u8,
     pixels: @mutable [u32],
     x: u64,
     row: u64,
@@ -298,9 +320,9 @@ machine surface_column(
     transition row < end && row < 540 && x < 960 && row * 960 + x < pixels.length && height > 0.0 {
         true -> {
             let at: u64 = row * 960 + x;
-            pixels[at] = |renderer|::blend(gradient(acid, depth / height), pixels[at], 255);
+            pixels[at] = |renderer|::blend(gradient(water, acid, depth / height), pixels[at], opacity);
             transition {
-                _ -> surface_column(acid, pixels, x, row + 1, end, depth + 1.0, height)
+                _ -> surface_column(water, acid, opacity, pixels, x, row + 1, end, depth + 1.0, height)
             }
         },
         false -> {}
@@ -308,7 +330,9 @@ machine surface_column(
 }
 
 data Strip [copy] {
+    water: bool;
     acid: bool;
+    opacity: u8;
     left: f32;
     top_y: f32;
     bottom_y: f32;
@@ -336,7 +360,7 @@ machine surface(
             let crest: f32 = strip.top_y - displacement * strip.scale;
             let row: u64 = bound(crest, 540);
             let depth: f32 = |floats|::F32::from_u64(row) + 0.5 - crest;
-            surface_column(strip.acid, pixels, x, row, strip.bottom, depth, strip.bottom_y - crest);
+            surface_column(strip.water, strip.acid, strip.opacity, pixels, x, row, strip.bottom, depth, strip.bottom_y - crest);
             transition {
                 _ -> surface(springs, strip, pixels, x + 1)
             }
@@ -354,6 +378,38 @@ public machine draw(
 )
     terminates?
 {
+    draw_opacity(region, waves, index, view, pixels, 255)
+}
+
+public machine draw_layer(
+    region: |lava|::Pool,
+    waves: @Waves,
+    index: u64,
+    view: |camera|::View,
+    pixels: @mutable [u32],
+    scene: @|nodes|::NodeArena
+)
+    terminates?
+{
+    let layer: u64 = region.layer.index;
+    transition {
+        !region.water -> draw(region, waves, index, view, pixels),
+        layer < scene.nodes.length && |nodes|::valid(scene, region.layer) && scene.nodes[layer].opacity > 0 ->
+            draw_opacity(region, waves, index, view, pixels, scene.nodes[layer].opacity),
+        _ -> {}
+    }
+}
+
+machine draw_opacity(
+    region: |lava|::Pool,
+    waves: @Waves,
+    index: u64,
+    view: |camera|::View,
+    pixels: @mutable [u32],
+    opacity: u8
+)
+    terminates?
+{
     let origin: |camera|::Projection = |camera|::project(view, |nodes|::Vec3 { x: region.left * 0.5, y: region.top * 0.5, z: region.depth * 0.5 }, false);
     let scale: f32 = origin.scale * 0.5;
     let left: f32 = origin.x;
@@ -364,9 +420,13 @@ public machine draw(
     transition index < |lava|::CAPACITY && right > left && lower > upper && left - radius < 960.0 && right + radius > 0.0 && lower + radius > 0.0
             && pixels.length >= 518400 {
         true -> {
-            let depth: f32 = match region.height < SURFACE_DEPTH {
-                true -> region.height,
+            let surface_depth: f32 = match region.water {
+                true -> WATER_DEPTH,
                 false -> SURFACE_DEPTH
+            };
+            let depth: f32 = match region.height < surface_depth {
+                true -> region.height,
+                false -> surface_depth
             };
             let line: f32 = upper + depth * scale;
             let count: u64 = waves.surfaces[index].springs.count;
@@ -374,16 +434,20 @@ public machine draw(
                 true -> |floats|::F32::from_u64(count - 1) / (right - left),
                 false -> 0.0
             };
-            let surface_color: u32 = match region.acid {
-                true -> ACID_SURFACE_COLOR,
-                false -> SURFACE_COLOR
+            let surface_color: u32 = match {
+                region.water -> WATER_SURFACE,
+                region.acid -> ACID_SURFACE_COLOR,
+                _ -> SURFACE_COLOR
             };
-            let body_color: u32 = match region.acid {
-                true -> ACID_BODY_COLOR,
-                false -> BODY_COLOR
+            let body_color: u32 = match {
+                region.water -> WATER_BODY,
+                region.acid -> ACID_BODY_COLOR,
+                _ -> BODY_COLOR
             };
             let strip: Strip = Strip {
+                water: region.water,
                 acid: region.acid,
+                opacity: opacity,
                 left: left,
                 top_y: upper,
                 bottom_y: line,
@@ -392,13 +456,13 @@ public machine draw(
                 end: bound(right, 960),
                 bottom: bound(line, 540)
             };
-            rectangle(pixels, left, right, line, lower, body_color);
+            rectangle(pixels, left, right, line, lower, body_color, opacity);
             surface(@waves.surfaces[index].springs, strip, pixels, bound(left, 960));
             match !region.disable_edges {
                 true -> {
-                    rectangle(pixels, left - radius, left + radius, upper - radius, lower + radius, surface_color);
-                    rectangle(pixels, left, right, lower - radius, lower + radius, surface_color);
-                    rectangle(pixels, right - radius, right + radius, upper - radius, lower + radius, surface_color);
+                    rectangle(pixels, left - radius, left + radius, upper - radius, lower + radius, surface_color, opacity);
+                    rectangle(pixels, left, right, lower - radius, lower + radius, surface_color, opacity);
+                    rectangle(pixels, right - radius, right + radius, upper - radius, lower + radius, surface_color, opacity);
                 },
                 false -> {}
             };

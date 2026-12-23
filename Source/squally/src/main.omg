@@ -27,7 +27,8 @@ use src/Resources/InventoryResources.omg as inventory_art;
 use src/Menus/Inventory/InventoryMenu.omg as inventory_menu;
 use src/Menus/Crafting/CraftingMenuBase.omg as crafting_menu;
 use src/Resources/CraftingResources.omg as crafting_art;
-use src/Scenes/Platformer/Components/Entities/Dialogue/EntityDialogueBehavior.omg as interaction;
+use src/Objects/Platformer/Interactables/InteractObject.omg as interaction;
+use src/Menus/Interact/InteractMenu.omg as interact_menu;
 use src/Resources/RobinResources.omg as robin;
 use src/Resources/HexusDialogueResources.omg as hexus_dialogue;
 use src/Scenes/Platformer/Components/Entities/Friendly/Shopkeepers/ShopkeeperDialogueBehavior.omg as keeper;
@@ -463,6 +464,7 @@ data Game {
     petrified: |animation|::Rig;
     idle: |animation|::Playback;
     scrappy_rig: |animation|::Rig;
+    scrappy_flame: |scrappy|::Flame;
     intro_previews: |dialogue_events|::Previews;
     elric_dialogue: |elric_dialogue|::Conversation;
     actors: [|animation|::Playback; |zones|::ZONE_COUNT];
@@ -653,6 +655,7 @@ machine launch(
                 227,
             !|motion|::load(@mutable game.resources.motion, @mutable game.scrappy_rig, @mutable game.sprites, @mutable game.pool[..], @mutable game.resources.canvas, "Entities/Helpers/EndianForest/Scrappy/", |motion|::AnimationProfile::Single, "Idle", false) ->
                 518,
+            !|map_loader|::flame_frames(@mutable game.resources, @mutable game.scrappy_flame.frames, @mutable game.sprites, @mutable game.pool[..], 0) -> 518,
             _ -> {
                 game.first_strike_frame = |first_strike|::load(@mutable game.resources, @mutable game.sprites, @mutable game.pool[..]);
                 transition {
@@ -5728,21 +5731,39 @@ machine launch(
         };
     }
 
-    machine display_sounds(
-        game: @mutable Game
+    machine world_sounds(
+        game: @mutable Game,
+        zone: u64
     )
         terminates?
+        requires zone < |zones|::ZONE_COUNT
     {
-        let zone: u64 = |sea|::CASTLE_THRONE_ROOM;
-        match game.zones[zone].shadow_book.opening_sound {
+        match game.zones[zone].life.heal_sound {
+            true -> |effects|::play_life_stone(@mutable game.resources.canvas, @mutable game.sounds),
+            false -> {}
+        };
+        match zone == |sea|::CASTLE_THRONE_ROOM && game.zones[zone].shadow_book.opening_sound {
             true -> |effects|::play_display_open(@mutable game.resources.canvas, @mutable game.sounds),
             false -> {}
         };
         let eye: u64 = game.zones[zone].eye.index;
-        match game.sounds.display_playing && eye > 0 && eye < game.zones[zone].scene.nodes.length {
+        match (game.sounds.display_playing || game.sounds.life_stone_playing) && eye > 0 && eye < game.zones[zone].scene.nodes.length {
             true -> {
                 let position: |nodes|::Vec3 = game.zones[zone].scene.nodes[eye].position;
                 let lens: |camera|::Camera = |forest|::world_camera(@game.zones[zone]);
+                let stone: u64 = game.zones[zone].life.checkpoint;
+                match game.sounds.life_stone_playing && stone > 0 && stone < game.zones[zone].life.stones.length {
+                    true ->
+                        |effects|::update_life_stone_distance(
+                            @mutable game.sounds,
+                            game.zones[zone].life.stones[stone].x,
+                            game.zones[zone].life.stones[stone].y,
+                            position.x,
+                            position.y,
+                            lens.zoom
+                        ),
+                    false -> {}
+                };
                 |effects|::update_display_distance(
                     @mutable game.sounds,
                     game.zones[zone].shadow_book.x,
@@ -5850,6 +5871,16 @@ machine launch(
                     false -> {}
                 };
                 animate(game, elapsed);
+                match game.playing && game.zones[current].station.icon.index != 0 {
+                    true -> {
+                        let visible: bool = near_crafting_station(game);
+                        let x: f32 = game.zones[current].station.x;
+                        let y: f32 = game.zones[current].station.y;
+                        game.zones[current].station.menu.sprite = game.crafting_art.hint;
+                        |interact_menu|::update(@mutable game.zones[current].station.menu, visible, x, y, milliseconds * 0.001);
+                    },
+                    false -> {}
+                };
                 match {
                     game.tutorials.menu.open -> |tutorial_scene|::tick(@mutable game.tutorials, elapsed),
                     game.playing && game.lesson.active && !game.pause_menu.open && !game.inventory_menu.open && !game.swap.open && !game.crafting.open && !game.lexicon.menu.open -> {
@@ -5895,10 +5926,7 @@ machine launch(
                             true -> |effects|::play_lever(@mutable game.sounds),
                             false -> {}
                         };
-                        match current == |sea|::CASTLE_THRONE_ROOM {
-                            true -> display_sounds(game),
-                            false -> {}
-                        };
+                        world_sounds(game, current);
                         match game.zones[current].spellbook_sound {
                             true -> |effects|::play_spellbook(@mutable game.sounds),
                             false -> {}
@@ -7087,21 +7115,6 @@ machine render_screen(
             swim_hint(game);
             pocket_hint(game);
             keeper_hint(game);
-            match near_crafting_station(game) {
-                true ->
-                    |hacking|::draw(
-                        @mutable game.pixels[..],
-                        @game.sprites,
-                        @game.pool[..],
-                        match game.zone == |zones|::EF_SMITH || game.zone == |zones|::MINES_2_5 {
-                            true -> game.crafting_art.smithing_hint,
-                            false -> game.crafting_art.hint
-                        },
-                        prompt_x(game.zone),
-                        36
-                    ),
-                false -> {}
-            };
             hexus_speech(game);
             wind_hint(game);
             match game.zone == |sea|::ZONE_1_3 && !game.potion.open && !game.warp.open && !game.swim.editing && !game.inventory_menu.open && rail_hint(@game.zones[|sea|::ZONE_1_3]) {
@@ -7702,7 +7715,7 @@ machine near_crafting_station(
     let smithing: bool = zone == |zones|::EF_SMITH || zone == |zones|::MINES_2_5;
     (zone == |zones|::EF_ALCH || smithing) && !game.crafting.open && !game.inventory_menu.open && !game.warp.open && !game.potion.open && !game.swim.editing
         && !|shop|::busy(@game.zones[zone].shop) && free(@game.zones[zone]) && |nodes|::valid(@game.zones[zone].scene, game.zones[zone].station.icon)
-        && |interaction|::near(
+        && |interaction|::contact(
         game.zones[zone].station.x,
         game.zones[zone].station.y,
         match smithing {
@@ -7714,7 +7727,8 @@ machine near_crafting_station(
             false -> 440.0
         },
         game.zones[zone].position.x,
-        game.zones[zone].position.y
+        game.zones[zone].position.y,
+        game.zones[zone].passage.navigation.portals.crouch_progress
     )
 }
 
@@ -9387,12 +9401,16 @@ machine bind_zone(
     |nodes|::move_span(@mutable game.zones[i].scene, game.actors[i].span, player, true);
     transition {
         _ ->
-            (ok && |projectile|::bind(@mutable game.zones[i].shot, @mutable game.zones[i].scene) && |guano|::attach(
-                @mutable game.zones[i].helper,
-                @mutable game.zones[i].scene,
-                @game.rigs[|actor_rigs|::GUANO]
-            ) && |forest|::bind_statue(@mutable game.zones[i], @game.petrified) && |forest|::bind_gecky(@mutable game.zones[i], @game.rigs[|actor_rigs|::GECKY])
-                && |forest|::bind_grim(@mutable game.zones[i], @game.rigs[|actor_rigs|::GRIM]))
+            (ok && |scrappy|::bind(@mutable game.zones[i].encounter, @mutable game.zones[i].scene, @game.scrappy_rig, @game.scrappy_flame) && |projectile|::bind(
+                @mutable game.zones[i].shot,
+                @mutable game.zones[i].scene
+            ) && |guano|::attach(@mutable game.zones[i].helper, @mutable game.zones[i].scene, @game.rigs[|actor_rigs|::GUANO]) && |forest|::bind_statue(
+                @mutable game.zones[i],
+                @game.petrified
+            ) && |forest|::bind_gecky(@mutable game.zones[i], @game.rigs[|actor_rigs|::GECKY]) && |forest|::bind_grim(
+                @mutable game.zones[i],
+                @game.rigs[|actor_rigs|::GRIM]
+            ))
     }
 }
 
@@ -10582,6 +10600,10 @@ machine travel(
                     false -> {}
                 };
                 |forest|::restore_exit(@mutable game.zones[dest], rescued);
+                match warped && endpoint.relayer {
+                    true -> |forest|::relayer(@mutable game.zones[dest], endpoint.id),
+                    false -> {}
+                };
                 let previous_y: f32 = game.zones[from].position.y;
                 |forest|::arrive_warp(@mutable game.zones[dest], previous_y, warped && endpoint.no_warp_camera, warped);
                 // Warps stay in the same map. Only checkpoint recall heals the party.

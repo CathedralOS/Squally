@@ -48,6 +48,7 @@ use src/Objects/Platformer/Decor/FireplaceFire.omg as fireplace;
 use src/Resources/combat.omg;
 use src/Resources/ForestBattlefields.omg as fields;
 use src/Resources/records.omg;
+use src/Engine/Maps/MapLayer.omg as map_layer;
 use src/Objects/Platformer/Interactables/HelpTotems/HelpTotem.omg as help_totem;
 use src/Engine/Dialogue/SpeechBubble.omg as speech_bubble;
 use src/Resources/HelperNotificationResources.omg as strings;
@@ -100,6 +101,7 @@ const DESERT_PANEL: u64 = 2;
 // Keep their node handles and wave state separate without a spring array per zone.
 public data LiquidState {
     waves: |liquid_node|::Waves;
+    active_zone: u64;
     bubbles: |lava_fx|::State;
     submerged: [bool; |lava|::CAPACITY];
 }
@@ -726,6 +728,9 @@ public machine load_developer(
     fresh.active = true;
     fresh.loading = true;
     w.developer = fresh;
+    // Successive developer maps share the same zone id and spring bank.
+    w.lava.active_zone = 0;
+    |liquid_node|::reset(@mutable w.lava.waves);
     let loaded: bool = |tmx|::load(@mutable w.scene, @mutable w.canvas, |sea_zones|::DEVELOPER, false, path) && developer_scene(w, level, arena, pool, arrival)
         && edge_arrows(w, level, arena, pool);
     w.developer.loading = false;
@@ -748,6 +753,8 @@ machine developer_scene(
     reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
     terminates?
 {
+    w.ground.fade.count = 0;
+    level.fade.count = 0;
     level.width = |floats|::F32::from_f64(w.scene.width);
     level.height = |floats|::F32::from_f64(w.scene.height);
     level.gravity = |floats|::F32::from_f64(0.0 - w.scene.gravity);
@@ -809,6 +816,29 @@ machine emit_developer(
     layers(w, level, arena, pool, 0, length)
 }
 
+machine load_water(
+    map: @|tmx|::Map,
+    level: @mutable |forest|::Level,
+    item: |tmx|::Object
+) -> bool
+    terminates?
+{
+    let index: u64 = level.lava.count;
+    transition index < level.lava.pools.length && |lava|::add(@mutable level.lava, map, item) {
+        true -> {
+            mutable marker: |nodes|::Node;
+            marker.opacity = 255;
+            marker.position.z = level.lava.pools[index].depth * 0.5;
+            let layer: |nodes|::NodeHandle = |nodes|::insert(@mutable level.scene, marker);
+            level.lava.pools[index].layer = layer;
+            transition {
+                _ -> layer.index > 0
+            }
+        },
+        false -> false
+    }
+}
+
 machine load_lava(
     w: @mutable Workspace,
     level: @mutable |forest|::Level,
@@ -838,11 +868,12 @@ machine load_pool(
     terminates?
 {
     let index: u64 = level.lava.count;
+    let first_hazard: bool = !level.lava.has_hazards;
     transition {
-        index == 0 && !|lava_fx|::load(@mutable w.bubbles, canvas, arena, pool, |tmx|::named(map, item, "acid")) -> false,
+        first_hazard && !|lava_fx|::load(@mutable w.bubbles, canvas, arena, pool, |tmx|::named(map, item, "acid")) -> false,
         !|lava|::add(@mutable level.lava, map, item) -> false,
         index < level.lava.pools.length && index < w.submerged.length -> {
-            match index == 0 {
+            match first_hazard {
                 true -> {
                     |liquid_node|::reset(@mutable w.waves);
                     |lava_fx|::reset(@mutable w.bubbles, level.seed);
@@ -894,7 +925,21 @@ machine tick_pools(
 )
     terminates?
 {
-    |lava_fx|::tick(@mutable w.bubbles, @mutable level.scene, dt);
+    // Cached maps share one active spring bank. Never reuse the previous
+    // map's rectangle extents, velocities or collision history on return.
+    match w.active_zone != level.passage.zone {
+        true -> {
+            mutable dry: [bool; |lava|::CAPACITY];
+            w.submerged = dry;
+            w.active_zone = level.passage.zone;
+            |liquid_node|::reset(@mutable w.waves);
+        },
+        false -> {}
+    };
+    match level.lava.has_hazards {
+        true -> |lava_fx|::tick(@mutable w.bubbles, @mutable level.scene, dt),
+        false -> {}
+    };
     |liquid_node|::tick(@mutable w.waves, @level.lava, dt);
     transition {
         _ -> contacts(w, level, 0)
@@ -1077,10 +1122,12 @@ machine developer_layers(
                     };
                     developer_player(w, level, arena, pool, item)
                 },
+                |tmx|::typed(@w.scene, item, "object") && |tmx|::named(@w.scene, item, "water") -> load_water(@w.scene, level, item),
                 |tmx|::typed(@w.scene, item, "object") && (|tmx|::named(@w.scene, item, "lava") || |tmx|::named(@w.scene, item, "acid") || |tmx|::named(@w.scene, item, "rising-lava")) ->
                     load_lava(w, level, arena, pool, item),
                 |tmx|::typed(@w.scene, item, "decor") ->
-                    |objects|::decor(@w.scene, @mutable w.stream, item, |tmx|::center(item), |tmx|::anchor(@w.scene, item)) && emit_developer(
+                    (!|tmx|::contains (@w.scene, item, "components", "z-fade") || |z_fade|::remember(@mutable w.ground.fade, @w.scene, item, w.stream.used))
+                        && |objects|::decor(@w.scene, @mutable w.stream, item, |tmx|::center(item), |tmx|::anchor(@w.scene, item)) && emit_developer(
                         w,
                         level,
                         arena,
@@ -1226,7 +1273,7 @@ machine load_fireplace(
             let glow: |sprites|::SpriteHandle = finish_image(resources, arena, pool, painted);
             transition {
                 _ ->
-                    glow.index > 0 && flame_frames(resources, @mutable level.fireplace, arena, pool, 0) && |fireplace|::create(
+                    glow.index > 0 && flame_frames(resources, @mutable level.fireplace.frames, arena, pool, 0) && |fireplace|::create(
                         @mutable level.fireplace,
                         @mutable level.scene,
                         x,
@@ -1240,9 +1287,9 @@ machine load_fireplace(
     }
 }
 
-machine flame_frames(
+public machine flame_frames(
     resources: @mutable Workspace,
-    fire: @mutable |fireplace|::Fireplace,
+    frames: @mutable [|sprites|::SpriteHandle; 8],
     arena: @mutable |sprites|::SpriteArena,
     pool: @mutable [u32],
     index: u64
@@ -1253,13 +1300,13 @@ machine flame_frames(
     let source: @[u8] = "FX/FlameSmall/FlameSmall_0000.png";
     mutable path: [u8; 40];
     transition {
-        index == fire.frames.length -> true,
-        index < fire.frames.length && index < 10 && source.length > 5 && source.length <= path.length && |drawing|::insert(@mutable path[..], source, 0, 0) -> {
+        index == frames.length -> true,
+        index < frames.length && index < 10 && source.length > 5 && source.length <= path.length && |drawing|::insert(@mutable path[..], source, 0, 0) -> {
             path[source.length - 5] = 48 + (index % 10) as u8;
             let painted: bool = |drawing|::decor(@mutable resources.canvas, @path[0..source.length]);
-            fire.frames[index] = finish_image(resources, arena, pool, painted);
+            frames[index] = finish_image(resources, arena, pool, painted);
             transition {
-                fire.frames[index].index > 0 -> flame_frames(resources, fire, arena, pool, index + 1),
+                frames[index].index > 0 -> flame_frames(resources, frames, arena, pool, index + 1),
                 _ -> false
             }
         },
@@ -1346,10 +1393,16 @@ machine layers(
             };
             transition {
                 count > end - at -> false,
+                kind == |records|::WARP_LAYER -> {
+                    transition |map_layer|::bind(@mutable level.layers, @mutable level.scene, @w.scene, width) {
+                        true -> layers(w, level, arena, pool, at + 14, end),
+                        false -> false
+                    }
+                },
                 kind >= 16384 && kind < 32768 && prompts(w, level, arena, pool, at, (kind - 16384) as u16, width, 0) ->
                     layers(w, level, arena, pool, at + 14, end),
                 kind >= 16384 && kind < 32768 -> false,
-                kind >= 8192 && kind < 16384 && height <= 3 && at <= 65510 && count > 26 && count <= end - at && at + count <= 65536 && at + 26 < at + count && scenery(w, level, arena, pool, (kind - 8192) as u16, at, at + count, height) && ((w.scene.zone != |sea_zones|::ZONE_3_5 && w.scene.zone != |sea_zones|::ZONE_3_2 && w.scene.zone != |sea_zones|::ZONE_3_3 && w.scene.zone != |sea_zones|::ZONE_3_7 && !|sea_zones|::torch_room(w.scene.zone) && w.scene.zone != |sea_zones|::ZONE_3_8 && w.scene.zone != |sea_zones|::MINES_2_0 && w.scene.zone != |sea_zones|::MINES_TOWN && w.scene.zone != |sea_zones|::CASTLE_1_2 && !|sea_zones|::crypts(w.scene.zone) && !|sea_zones|::castle_town(w.scene.zone)) || |z_fade|::bind(@w.ground.fade, @mutable level.fade, at, |nodes|::at(@level.scene, level.scene.count))) ->
+                kind >= 8192 && kind < 16384 && height <= 3 && at <= 65510 && count > 26 && count <= end - at && at + count <= 65536 && at + 26 < at + count && scenery(w, level, arena, pool, (kind - 8192) as u16, at, at + count, height) && (w.ground.fade.count == 0 || |z_fade|::bind(@w.ground.fade, @mutable level.fade, at, |nodes|::at(@level.scene, level.scene.count))) ->
                     layers(w, level, arena, pool, at + count, end),
                 kind >= 8192 && kind < 16384 -> false,
                 resident && (height < 4 || height == |computers|::COMPUTER || |train|::part(height)) && count > 14 && count <= end - at && at + count <= 65536 && resident_actor(w, level, arena, pool, at, count, height) ->
@@ -1358,6 +1411,8 @@ machine layers(
                 kind >= 4096 && kind < 8192 && at <= 65520 && count >= 16 && count <= end - at && at + count <= 65536 && surface(w, level, arena, pool, kind - 4096, at, at + count, width, height) ->
                     layers(w, level, arena, pool, at + count, end),
                 kind == |objects|::SIEGE_GUARD && |objects|::place_siege_guard(@w.scene, width, @mutable level.ambush, @mutable level.scene) ->
+                    layers(w, level, arena, pool, at + 14, end),
+                kind == |objects|::WATER && width > 0 && width < w.scene.objects.length && load_water(@w.scene, level, w.scene.objects[width]) && |z_fade|::bind(@w.ground.fade, @mutable level.fade, at, |nodes|::at(@level.scene, level.scene.count)) ->
                     layers(w, level, arena, pool, at + 14, end),
                 kind == |objects|::ACID && width > 0 && width < w.scene.objects.length -> {
                     let acid: |tmx|::Object = w.scene.objects[width];
@@ -1726,6 +1781,7 @@ machine resident_actor(
         name == "igneus" -> "Entities/Npcs/Mages/Igneus/",
         name == "jasper" -> "Entities/Npcs/Mages/Jasper/",
         name == "luna" -> "Entities/Npcs/BallmerPeaks/Luna/",
+        name == "goblin-grunt-boar" -> "Entities/Enemies/EndianForest/GoblinGruntBoar/",
         name == "king-grogg" -> "Entities/Enemies/EndianForest/KingGrogg/",
         name == "elriel" -> "Entities/Npcs/EndianForest/Elriel/",
         name == "matu" -> "Entities/Npcs/EndianForest/Matu/",
@@ -2209,16 +2265,6 @@ machine paint_surface(
     terminates?
 {
     let kind: u16 = match style {
-        13 ->
-            match w.scene.zone == |sea_zones|::TOWN_WELL || w.scene.zone == |sea_zones|::ZONE_2_0 || w.scene.zone == |sea_zones|::ZONE_2_1 || w.scene.zone == |sea_zones|::ZONE_2_2
-                    || w.scene.zone == |sea_zones|::ZONE_2_3 || w.scene.zone == |sea_zones|::ZONE_2_4 || w.scene.zone == |sea_zones|::ZONE_2_5
-                    || w.scene.zone == |sea_zones|::ZONE_2_6 || w.scene.zone == |sea_zones|::ZONE_2_7 || w.scene.zone == |sea_zones|::ZONE_3_0
-                    || w.scene.zone == |sea_zones|::MINES_2_0 || w.scene.zone == |sea_zones|::MINES_2_3 || w.scene.zone == |sea_zones|::MINES_2_4
-                    || w.scene.zone == |sea_zones|::MINES_2_5 || w.scene.zone == |sea_zones|::MINES_TOWN || |sea_zones|::mine_docks(w.scene.zone) {
-                true -> 2,
-                false -> 29
-            },
-
         16 -> 3,
         20 -> 71,
         21 -> 72,

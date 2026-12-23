@@ -20,6 +20,7 @@ use src/Engine/Terrain/TerrainObject.omg as terrain_object;
 use src/Scenes/Platformer/Components/Entities/Helpers/Recruitable/RecruitableBehavior.omg as recruitable;
 use src/Scenes/Platformer/Quests/EndianForest/BusinessHours/BusinessHours.omg as business;
 use src/Objects/Platformer/Interactables/Doors/Warp.omg as warps;
+use src/Engine/Maps/MapLayer.omg as map_layer;
 use src/Resources/tmx.omg;
 use src/Scenes/Platformer/Quests/LambdaCrypts/RezLazarus/DefeatLazarus.omg as defeat_lazarus;
 use src/Scenes/Platformer/Quests/LambdaCrypts/CraftDemonHeart/DefeatKingZul.omg as defeat_king_zul;
@@ -522,6 +523,7 @@ public data Level {
     lever_sound: bool;
     spellbook_sound: bool;
     spawn_layer: |nodes|::NodeHandle;
+    layers: |map_layer|::Layers;
     warp_layers: [|nodes|::NodeHandle; |warps|::CAPACITY];
     warp_layer_count: u64;
     player_parts: |nodes|::HandleSpan;
@@ -624,6 +626,8 @@ public machine begin_map(
     terminates?
 {
     level.width = |floats|::F32::from_f64(width);
+    level.layers.count = 0;
+    level.layers.active.index = 0;
     level.height = |floats|::F32::from_f64(height);
     level.gravity = |floats|::F32::from_f64(0.0 - gravity);
     level.count = ground.count;
@@ -819,11 +823,10 @@ public machine apply_record(
             level.bank_end = |floats|::F32::from_u16(word(bytes, at + 12));
             level.shaft_wall = |floats|::F32::from_u16(word(bytes, at + 6));
             level.waterline = |floats|::F32::from_u16(w);
-            let span: u16 = word(bytes, at + 8);
-            let left: f32 = |floats|::F32::from_u16(word(bytes, at + 10)) - 32768.0;
-            transition span == 0 || |water|::init(@mutable level.lake, @mutable level.scene, span, left) {
-                true -> true,
-                false -> false
+            level.lake.surface.left = |floats|::F32::from_u16(word(bytes, at + 10)) - 32768.0;
+            level.lake.surface.width = |floats|::F32::from_u16(word(bytes, at + 8));
+            transition {
+                _ -> true
             }
         },
         kind == 25 && level.objects.pending == 0 && word(bytes, at + 8) <= 1 -> {
@@ -1873,6 +1876,10 @@ public machine tick(
 )
     terminates?
 {
+    match level.layers.count > 0 && |sea|::layered(@level.passage) && (level.layers.active.index == 0 || level.layers.depth != |sea|::depth(@level.passage)) {
+        true -> relayer(level, 0),
+        false -> {}
+    };
     level.shot.swept = false;
     match level.battle.active || level.formation.engaged || level.life.health == 0 {
         true -> |projectile|::reset(@mutable level.shot),
@@ -2579,6 +2586,7 @@ machine place_party(
     };
     level.recall = false;
     level.pending_warp.generation = 0;
+    level.layers.active.index = 0;
     match level.spawn_layer.index != 0 {
         true -> {
             |warps|::reset(@mutable level.warps);
@@ -3668,7 +3676,8 @@ machine finish_move(
             && (level.passage.zone != |sea|::ZONE_2_2 || level.passage.ruins.layer == |junction|::MIDDLE) && (level.passage.zone != |sea|::ATHENS
             || level.passage.ruins.layer == |ruins|::ATHENS_FRONT) && (level.passage.zone != |sea|::ZONE_1_0 || level.passage.ruins.layer == |ruins|::STONE)
             && (level.passage.zone != |sea|::ZONE_1_2 || level.passage.ruins.layer == |ruins|::PYRAMID_FRONT),
-        |sea|::depth(@level.passage)
+        |sea|::depth(@level.passage),
+        posture
     );
     // Portal arrivals and save restores place the player before CartSpawn
     // attaches the rider. Test the pit only after a movement step.
@@ -4788,6 +4797,7 @@ public machine use_action(
         (!bridge_cooldown(level.passage.zone) || level.warp_cooldown <= 0.0) && |sea|::cross_bridge(@mutable level.passage, level.position.x, level.position.y) -> {
             let previous_y: f32 = level.position.y;
             level.position.x = |sea|::bridge_x(@level.passage);
+            relayer(level, 0);
             let hover_height: f32 = |collision|::center_height(level.passage.navigation.portals.crouch_progress);
             level.position.y = |sea|::warp_floor(@level.passage, level.position.x) + hover_height;
             match level.passage.zone == |sea|::MINES_2_0 || level.passage.zone == |sea|::MINES_2_5 || level.passage.zone == |sea|::MINES_TOWN
@@ -4881,20 +4891,41 @@ public machine use_action(
 }
 
 // Move the existing handles together. Animation still addresses the same arena slots.
+public machine relayer(
+    level: @mutable Level,
+    destination_id: u64
+)
+    terminates?
+{
+    let depth: f32 = |sea|::depth(@level.passage);
+    let marker: |nodes|::NodeHandle = |map_layer|::destination(@level.layers, destination_id, depth, level.position.x);
+    match |nodes|::valid(@level.scene, marker) && |nodes|::valid(@level.scene, level.player) {
+        true -> {
+            move_to_layer(level, marker);
+            level.layers.active = marker;
+            level.layers.depth = depth;
+        },
+        false -> {}
+    }
+}
+
 machine move_to_layer(
     level: @mutable Level,
     marker: |nodes|::NodeHandle
 )
     terminates?
 {
-    let root: |nodes|::HandleSpan = |nodes|::HandleSpan { first: level.player, length: 1 };
-    let scrappy: |nodes|::HandleSpan = |nodes|::HandleSpan { first: level.encounter.actor, length: 1 };
-    |nodes|::move_span(@mutable level.scene, root, marker, true);
-    |nodes|::move_span(@mutable level.scene, level.player_parts, level.player, true);
-    |nodes|::move_span(@mutable level.scene, scrappy, level.player, false);
-    |nodes|::move_span(@mutable level.scene, level.helper.actor.span, level.player, false);
-    |nodes|::move_span(@mutable level.scene, level.grim.span, level.player, false);
-    |nodes|::move_span(@mutable level.scene, level.gecky.span, level.player, false);
+    |map_layer|::move_party(
+        @mutable level.scene,
+        marker,
+        level.player,
+        level.player_parts,
+        level.encounter.actor,
+        level.encounter.parts,
+        level.helper.actor.span,
+        level.grim.span,
+        level.gecky.span
+    );
 }
 
 machine cross_warp(
@@ -5104,13 +5135,14 @@ public machine riverbank(
     }
 }
 
-// A rendered frame can contain several 16 ms steps. Keep both cues
+// A rendered frame can contain several 16 ms steps. Keep the cues
 // until the frame has handed them to the audio device.
 public machine clear_action_sounds(
     level: @mutable Level
 ) {
     level.lever_sound = false;
     level.spellbook_sound = false;
+    level.life.heal_sound = false;
     level.shadow_book.opening_sound = false;
     level.attack_sound = |overworld_attack|::AttackSound::Silent;
     level.battle.throw_attack.sound_pending = false;
@@ -5200,34 +5232,6 @@ machine interact(
             debris_physics(level, dt);
             |iou|::collect(@mutable level.coins, @mutable level.scene, actor, dt);
             |scrappy|::tick(@mutable level.encounter, @mutable level.scene, actor.x, actor.y, actor.facing_left, dt);
-            keep_below_roof(level);
-        },
-        false -> {}
-    }
-}
-
-// Scrappy normally hovers above the player. Lower the rendered sprite
-// under low terrain without changing the companion's follow target.
-machine keep_below_roof(
-    level: @mutable Level
-)
-    terminates?
-{
-    let id: u64 = level.encounter.actor.index;
-    transition level.encounter.joined && level.ceiling_count > 0 && !level.on_platform && id > 0 && id < 4096 {
-        true -> {
-            let left: f32 = ceiling(level, level.encounter.x - 38.0, 0);
-            let right: f32 = ceiling(level, level.encounter.x + 38.0, 0);
-            let low: f32 = match left < right {
-                true -> left,
-                false -> right
-            };
-            let limit: f32 = (low - 68.0) * 0.5;
-            let y: f32 = level.scene.nodes[id].position.y;
-            level.scene.nodes[id].position.y = match y > limit {
-                true -> limit,
-                false -> y
-            };
         },
         false -> {}
     }
@@ -5276,7 +5280,7 @@ machine sync(
                     |z_fade|::update(@level.fade, @mutable level.scene, depth);
                 },
                 false -> {
-                    match level.passage.zone == |sea|::ZONE_2_5 {
+                    match level.fade.count > 0 {
                         true -> |z_fade|::update(@level.fade, @mutable level.scene, 0.0),
                         false -> {}
                     };
@@ -5653,6 +5657,7 @@ public machine render(
             |interact_menu|::draw(@level.mine_door_menu, eye.x, eye.y, lens.zoom, pixels, arena, pool);
             |interact_menu|::draw(@level.bridge_menu, eye.x, eye.y, lens.zoom, pixels, arena, pool);
             |interact_menu|::draw(@level.chest_menu, eye.x, eye.y, lens.zoom, pixels, arena, pool);
+            |interact_menu|::draw(@level.station.menu, eye.x, eye.y, lens.zoom, pixels, arena, pool);
             |interact_menu|::draw(@level.shadow_book.locked, eye.x, eye.y, lens.zoom, pixels, arena, pool);
             |interact_menu|::draw(@level.portal_locked, eye.x, eye.y, lens.zoom, pixels, arena, pool);
             |interact_menu|::draw(@level.portal_unlock, eye.x, eye.y, lens.zoom, pixels, arena, pool);
@@ -5997,7 +6002,7 @@ public machine bind_grim(
 ) -> bool
     terminates?
 {
-    level.grim.appearance = |animation|::Appearance { scale: |grim|::SCALE, offset_y: 0.0, equipped: false };
+    level.grim.appearance = |animation|::Appearance { scale: |grim|::SCALE * 0.5, offset_y: 0.0, equipped: false };
     transition {
         _ ->
             |nodes|::valid(@level.scene, level.helper.root) && |animation|::bind_parts(rig, @mutable level.scene, @mutable level.grim, level.helper.root, false)
@@ -6248,7 +6253,7 @@ machine draw_lava(
             |renderer|::render_range(pixels, size, @level.scene, arena, pool, lens, start, split);
             transition split < level.scene.count && split < level.scene.draw_order.length {
                 true -> {
-                    |liquid_node|::draw(region, waves, index, view, pixels);
+                    |liquid_node|::draw_layer(region, waves, index, view, pixels, @level.scene);
                     transition {
                         _ -> draw_lava(level, pixels, arena, pool, size, lens, waves, view, index + 1, split + 1)
                     }

@@ -1,14 +1,25 @@
 use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {squally_engine}/src/animation.omg;
 use {squally_engine}/src/rendering/sprites.omg;
 use {omega}/language/core/math/math.omg;
 use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/numeric/numeric_policy.omg as numeric;
 
 use src/Scenes/Platformer/Level/Huds/NotificationHud.omg as notification_hud;
 use src/Engine/UI/FX/TypeWriterEffect.omg as writer;
+
+const FLAME_FRAME_SECONDS: f32 = 0.045;
+public data Flame {
+    frames: [|sprites|::SpriteHandle; 8];
+}
+
 public data Encounter {
     lines: [|writer|::Layout; 5];
     line_started: f32;
     actor: |nodes|::NodeHandle;
+    parts: |nodes|::HandleSpan;
+    flame: Flame;
+    flame_elapsed: f32;
     pages: [|sprites|::SpriteHandle; 6];
     count: u64;
     left: f32;
@@ -26,6 +37,87 @@ public data Encounter {
     dialogue: u64;
     elapsed: f32;
     notice: f32;
+}
+
+// Scrappy's Idle clip has one static SCML part. Bind it at the same
+// world scale as the other helpers, above the independent thruster.
+public machine bind(
+    event: @mutable Encounter,
+    scene: @mutable |nodes|::NodeArena,
+    rig: @|animation|::Rig,
+    flame: @Flame
+) -> bool
+    terminates?
+{
+    let root: u64 = event.actor.index;
+    transition {
+        root == 0 -> true,
+        |nodes|::valid(scene, event.actor) && root < scene.nodes.length && scene.count < scene.nodes.length - 2 && rig.count == 1 && rig.clip_count > 0 -> {
+            mutable fire: |nodes|::Node;
+            fire.parent = event.actor;
+            fire.sprite = flame.frames[0];
+            fire.position.y = -16.0 * 0.5;
+            fire.sprite_scale = 0.25;
+            fire.flip_y = true;
+            fire.opacity = scene.nodes[root].opacity;
+            event.flame.frames = flame.frames;
+            let first: |nodes|::NodeHandle = |nodes|::insert(scene, fire);
+            mutable idle: |animation|::Playback;
+            idle.appearance.scale = 0.5;
+            transition first.index > 0 && |animation|::bind_parts(rig, scene, @mutable idle, event.actor, false) {
+                true -> {
+                    let flipped: bool = scene.nodes[root].flip_x;
+                    |animation|::play(rig, scene, @mutable idle, 0, 0.0, flipped);
+                    scene.nodes[root].sprite.index = 0;
+                    event.parts = |nodes|::HandleSpan { first: first, length: 2 };
+                    |nodes|::move_span(scene, event.parts, event.actor, true);
+                    transition {
+                        _ -> true
+                    }
+                },
+                false -> false
+            }
+        },
+        _ -> false
+    }
+}
+
+machine animate(
+    event: @mutable Encounter,
+    scene: @mutable |nodes|::NodeArena,
+    flipped: bool,
+    opacity: u8,
+    dt: f32
+) {
+    let fire: u64 = event.parts.first.index;
+    match event.parts.length == 2 && |nodes|::valid_span(scene, event.parts) && fire < 4095 {
+        true -> {
+            let body: u64 = fire + 1;
+            let elapsed: f32 = event.flame_elapsed + dt;
+            let duration: f32 = FLAME_FRAME_SECONDS * |floats|::F32::from_u64(event.flame.frames.length);
+            let loops: u32 in |numeric|::Saturating = |floats|::U32::from_f32(elapsed / duration);
+            event.flame_elapsed = elapsed - duration * |floats|::F32::from_u32(loops as - |numeric|::Saturating);
+            let raw: u16 in |numeric|::Saturating = |floats|::U16::from_f32(event.flame_elapsed / FLAME_FRAME_SECONDS);
+            let frame: u64 = (raw as - |numeric|::Saturating) as u64;
+            match frame < event.flame.frames.length {
+                true -> {
+                    scene.nodes[fire].sprite = event.flame.frames[frame];
+                },
+                false -> {}
+            };
+            scene.nodes[fire].opacity = opacity;
+            scene.nodes[body].opacity = opacity;
+            match scene.nodes[body].flip_x != flipped {
+                true -> {
+                    scene.nodes[body].flip_x = flipped;
+                    scene.nodes[body].position.x = -scene.nodes[body].position.x;
+                    scene.nodes[body].rotation_deg = -scene.nodes[body].rotation_deg;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
 }
 
 public machine add_page(
@@ -56,6 +148,7 @@ public machine reset(
     event.line_started = 0.0;
     event.joined = joined;
     event.elapsed = 0.0;
+    event.flame_elapsed = 0.0;
     event.notice = 0.0;
     event.x = match joined {
         true -> x - 128.0,
@@ -142,6 +235,7 @@ machine dismiss(
         false -> {}
     };
 }
+
 machine ease(
     t: f32
 ) -> f32 {
@@ -157,19 +251,22 @@ public machine tick(
     dt: f32
 ) {
     let id: u64 = event.actor.index;
-    transition id > 0 && id <= scene.count && id < 4096 {
+    transition |nodes|::valid(scene, event.actor) && id < scene.nodes.length {
         true -> {
             scene.nodes[id].opacity = match event.joined || event.count > 0 {
                 true -> 255,
                 false -> 0
             };
-            update(event, @mutable scene.nodes[id], x, y, left, dt);
             let bob: f32 = match event.joined {
                 true -> 24.0 * |floats|::F32::from_f64(|math|::sin(|floats|::F64::from_f32(event.elapsed) * 2.25f64)),
                 false -> 0.0
             };
+            update(event, @mutable scene.nodes[id], x, y, left, dt);
             scene.nodes[id].position.x = event.x * 0.5;
             scene.nodes[id].position.y = (event.y + bob) * 0.5;
+            let flipped: bool = scene.nodes[id].flip_x;
+            let opacity: u8 = scene.nodes[id].opacity;
+            animate(event, scene, flipped, opacity, dt);
         },
         false -> {}
     }
@@ -235,6 +332,7 @@ machine cinematic(
         }
     }
 }
+
 // Follow the 256-pixel offset at 60 degrees, accelerating when left behind.
 machine follow(
     event: @mutable Encounter,
