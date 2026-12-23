@@ -12,6 +12,7 @@ const TITLE_TUTORIALS: u32 = 653;
 const UNREADABLE_GLOBAL: u32 = 654;
 const STORE_COMPLETION: u32 = 655;
 const PAUSE_OPTIONS: u32 = 656;
+const DEVELOPER_MAP: u32 = 657;
 
 public machine main()
     reaches |win|::Win + |process|::ProcessExit + |native_exec|::NativeImageLoad + |trust|::ForeignCodeExecution
@@ -20,7 +21,7 @@ public machine main()
     mutable suite: |win|::Suite;
     transition |win|::configure_resources() && |win|::setup(@mutable suite) {
         true -> {
-            let status: i32 = trips(@mutable suite, 1, PAUSE_OPTIONS);
+            let status: i32 = trips(@mutable suite, 1, DEVELOPER_MAP);
             |win|::stop(@mutable suite);
             |win|::remove_saves(@suite);
             let cleaned: i32 = |win|::Win::RemoveDirectoryW(@suite.root);
@@ -65,6 +66,21 @@ machine title_options(
         _ -> restarted && contains_setting(@s.bytes[..], s.length as u64, sound, 0) && contains_setting(@s.bytes[..], s.length as u64, music, 0)
     }
 }
+machine wait_for_setting(
+    s: @mutable |win|::Suite,
+    setting: @[u8],
+    remaining_ms: u32
+) -> bool
+    reaches |win|::Win
+    terminates?
+{
+    transition {
+        |win|::read(s, "config.txt") && contains_setting(@s.bytes[..], s.length as u64, setting, 0) -> true,
+        remaining_ms >= 50 && |win|::pause(s, 50) -> wait_for_setting(s, setting, remaining_ms - 50),
+        _ -> false
+    }
+}
+
 machine contains_setting(
     bytes: @[u8],
     length: u64,
@@ -122,6 +138,33 @@ machine copy_key(
     }
 }
 
+machine store_completed(
+    s: @mutable |win|::Suite
+) -> bool
+    reaches |win|::Win
+    terminates?
+{
+    |win|::read(s, "Global.sqa") && s.length == 109 && s.bytes[0] == 3 && @s.bytes[16..29] == "SAVE_KEY_GOLD" && s.bytes[29] == 2 && s.bytes[33] == 0
+        && s.bytes[34] == 0 && s.bytes[35] == 0 && s.bytes[36] == 0 && @s.bytes[45..63] == "SAVE_KEY_INCREMENT" && s.bytes[63] == 3 && s.bytes[67] == 2
+        && @s.bytes[79..104] == "SAVE_KEY_HEX_EDITING_GOLD" && s.bytes[104] == 6 && s.bytes[108] == 1
+}
+
+// WM_NULL can run before the posted purchase click. The first save only debits
+// the balance. Wait for the second save to publish the lesson completion flag.
+machine wait_for_purchase(
+    s: @mutable |win|::Suite,
+    remaining_ms: u32
+) -> bool
+    reaches |win|::Win
+    terminates?
+{
+    transition {
+        store_completed(s) -> true,
+        remaining_ms >= 50 && |win|::pause(s, 50) -> wait_for_purchase(s, remaining_ms - 50),
+        _ -> false
+    }
+}
+
 machine complete_store(
     s: @mutable |win|::Suite
 ) -> bool
@@ -138,11 +181,11 @@ machine complete_store(
     let balance: u32 = 2000;
     original[33] = (balance & 255) as u8;
     original[34] = ((balance >> 8) & 255) as u8;
-    let bought: bool = |win|::write(s, "Global.sqa", @original[..], false) && enter_store(s) && |win|::click(s, 808, 294) && |win|::wait_for_scene(s)
+    // HexusStoreMenu returns one second after completion. Allow time for the next game tick.
+    let bought: bool = |win|::write(s, "Global.sqa", @original[..], false) && enter_store(s) && |win|::click(s, 808, 294) && wait_for_purchase(s, 30000)
         && |win|::pause(s, 1300) && |win|::wait_for_scene(s);
     let returned: bool = bought && |win|::click(s, 480, 506) && |win|::wait_for_scene(s) && |win|::click(s, 160, 414) && |win|::exited(s, 0);
-    returned && |win|::read(s, "Global.sqa") && s.length == 109 && s.bytes[0] == 3 && s.bytes[33] == 0 && s.bytes[34] == 0 && @s.bytes[45..63] == "SAVE_KEY_INCREMENT"
-        && s.bytes[67] == 2 && @s.bytes[79..104] == "SAVE_KEY_HEX_EDITING_GOLD" && s.bytes[104] == 6 && s.bytes[108] == 1
+    returned && store_completed(s)
 }
 
 machine unreadable_global(
@@ -213,7 +256,7 @@ machine pause_options(
         && |win|::click(s, 352, 480) && |win|::wait_for_scene(s) && !|win|::exists(s, "config.txt");
     let french: @[u8] = "<key>language</key><string>fr</string>";
     let saved: bool = cancelled && |win|::click(s, 396, 238) && |win|::wait_for_scene(s) && |win|::click(s, 456, 388) && |win|::wait_for_scene(s)
-        && |win|::click(s, 608, 480) && |win|::wait_for_scene(s) && |win|::read(s, "config.txt") && contains_setting(@s.bytes[..], s.length as u64, french, 0);
+        && |win|::click(s, 608, 480) && wait_for_setting(s, french, 30000);
     let title: bool = saved && |win|::click(s, 247, 342) && |win|::wait_for_scene(s) && |win|::click(s, 160, 342) && |win|::wait_for_scene(s)
         && |win|::click(s, 532, 230) && |win|::key(s, 27) && |win|::wait_for_scene(s) && |win|::close(s) && |win|::read(s, "config.txt");
     title && contains_setting(@s.bytes[..], s.length as u64, french, 0) && contains_setting(
@@ -222,6 +265,27 @@ machine pause_options(
         "<key>sound</key><real>0.250000</real>",
         0
     )
+}
+
+// Enter Endian Forest's Docks from Debug Menu. Saving a volume through
+// the map's pause menu confirms that the banner actually opened gameplay.
+machine developer_map(
+    s: @mutable |win|::Suite
+) -> bool
+    reaches |win|::Win
+    terminates?
+{
+    |win|::remove_saves(s);
+    let chapter: bool = |win|::launch(s) && |win|::find(s) && |win|::click(s, 160, 486) && |win|::wait_for_scene(s) && |win|::click(s, 159, 48)
+        && |win|::wait_for_scene(s);
+    let paused: bool = chapter && |win|::click(s, 480, 244) && |win|::wait_for_scene(s) && |win|::key(s, 27) && |win|::wait_for_scene(s) && |win|::click(
+        s,
+        396,
+        238
+    ) && |win|::wait_for_scene(s);
+    let options: bool = paused && |win|::click(s, 652, 270) && |win|::click(s, 608, 480) && wait_for_setting(s, "<key>music</key><real>0.750000</real>", 30000);
+    options && |win|::click(s, 247, 342) && |win|::wait_for_scene(s) && |win|::click(s, 160, 414) && |win|::exited(s, 0) && !|win|::exists(s, "omega-1.sqp")
+        && !|win|::exists(s, "omega-2.sqp") && !|win|::exists(s, "omega-3.sqp")
 }
 
 machine trips(
@@ -233,6 +297,7 @@ machine trips(
     terminates?
 {
     let passed: bool = match {
+        scenario == DEVELOPER_MAP -> developer_map(suite),
         scenario == PAUSE_OPTIONS -> pause_options(suite),
         scenario == STORE_COMPLETION -> complete_store(suite),
         scenario == UNREADABLE_GLOBAL -> unreadable_global(suite),
