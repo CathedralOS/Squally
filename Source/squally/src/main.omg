@@ -482,7 +482,7 @@ data Game {
     options: |options_scene|::Scene;
     lexicon: |book|::Scene;
     dark_background: |nodes|::NodeArena;
-    dark_background_ready: bool;
+    dark_visible: bool;
     config_readonly: bool;
     pause_menu: |pause_menu|::State;
     pause_art: |pause_art|::Art;
@@ -1863,9 +1863,10 @@ machine launch(
         blocks?
         terminates?
     {
-        |options_scene|::show(@mutable game.options);
+        let from_title: bool = !game.playing;
+        |options_scene|::show(@mutable game.options, from_title);
         transition {
-            _ -> blocks? show_dark_menu(game)
+            _ -> blocks? redraw(game)
         }
     }
 
@@ -1880,29 +1881,6 @@ machine launch(
             false -> {}
         };
         |tutorial_scene|::show(@mutable game.tutorials, game.resources.canvas.language);
-        transition {
-            _ -> blocks? show_dark_menu(game)
-        }
-    }
-
-    machine show_dark_menu(
-        game: @mutable Game
-    ) -> i32
-        blocks?
-        terminates?
-    {
-        match !game.playing && !game.dark_background_ready {
-            true -> {
-                game.dark_background_ready = |menu_resources|::dark_background(
-                    @mutable game.resources.canvas,
-                    @mutable game.dark_background,
-                    @mutable game.sprites,
-                    @mutable game.pool[..],
-                    @game.menu_background
-                );
-            },
-            false -> {}
-        };
         transition {
             _ -> blocks? redraw(game)
         }
@@ -2326,6 +2304,7 @@ machine launch(
         transition path.length > 0 && load_developer_map(game, path) {
             true -> {
                 game.zone = zone;
+                |options_scene|::reset_pause(@mutable game.options);
                 let length: u64 = door.transition_length;
                 let spawn: |spawns|::Spawn = match length > 0 && length <= door.transition_name.length {
                     true -> |platformer_map|::arrival_for_key(@game.zones[zone].passage.navigation, @door.transition_name[0..length]),
@@ -2427,7 +2406,12 @@ machine launch(
             _ -> {}
         };
         game.title_visible = title_visible;
+        let dark: bool = !game.playing && !game.tutorials.store.open && (game.selecting || game.options.settings.open || game.tutorials.menu.open);
+        let entering: bool = dark && !game.dark_visible;
+        game.dark_visible = dark;
         transition {
+            entering && !|menu_resources|::dark_background(@mutable game.resources.canvas, @mutable game.dark_background, @mutable game.sprites, @mutable game.pool[..], @mutable game.menu_background) ->
+                close(game, 12),
             title_visible && !|music_overlay|::prepare(@mutable game.music_overlay, @mutable game.resources.canvas, @mutable game.sprites, @mutable game.pool[..]) ->
                 close(game, 7),
             !game.playing && game.selecting && !prepare_previews(game, 0) -> close(game, 8),
@@ -2438,6 +2422,12 @@ machine launch(
             game.options.settings.open && !|options_scene|::prepare(@mutable game.options, @mutable game.resources, @mutable game.sprites, @mutable game.pool[..]) ->
                 close(game, 12),
             game.playing && !prepare_menus(game) -> close(game, 12),
+            entering -> {
+                game.last_ms = Clock::milliseconds();
+                transition {
+                    _ -> blocks? draw_frame(game)
+                }
+            },
             _ -> blocks? draw_frame(game)
         }
     }
@@ -5047,6 +5037,7 @@ machine launch(
         game.zones[4].greeting.completed = game.slots[profile].welcomed;
         game.zones[4].greeting.pending = false;
         game.zone = game.slots[profile].zone;
+        |options_scene|::reset_pause(@mutable game.options);
         game.charter.return_map = slot.charter_return;
         enter_charter(game);
         enter_demon_quest(game);
@@ -5786,6 +5777,7 @@ machine launch(
                 match frame > game.last_ms {
                     true -> {
                         let elapsed: f32 = |floats|::F32::from_u64(frame - game.last_ms);
+                        |menu_resources|::tick_dark(@mutable game.menu_background, @mutable game.dark_background, elapsed);
                         |menus|::fade(@mutable game.selector.menu, @mutable game.selector.scene, elapsed * 0.001);
                         |slot_preview|::tick(@mutable game.previews, elapsed, game.selector.menu.opacity);
                     },
@@ -5805,6 +5797,15 @@ machine launch(
             now > game.last_ms && now - game.last_ms >= 16 -> {
                 let elapsed: u64 = now - game.last_ms;
                 game.last_ms = now;
+                let milliseconds: f32 = |floats|::F32::from_u64(elapsed);
+                match game.dark_visible {
+                    true -> |menu_resources|::tick_dark(@mutable game.menu_background, @mutable game.dark_background, milliseconds),
+                    false -> {}
+                };
+                match game.options.settings.open {
+                    true -> |options_scene|::tick(@mutable game.options, milliseconds),
+                    false -> {}
+                };
                 animate(game, elapsed);
                 match {
                     game.tutorials.menu.open -> |tutorial_scene|::tick(@mutable game.tutorials, |floats|::F32::from_u64(elapsed)),
@@ -7494,10 +7495,10 @@ machine render_screen(
             }
         },
         game.tutorials.store.open -> {},
-        !game.playing && (game.options.settings.open || game.tutorials.menu.open) && game.dark_background_ready ->
-            |renderer|::render(@mutable game.pixels[..], size, @game.dark_background, @game.sprites, @game.pool[..], lens),
+        game.dark_visible && !game.selecting -> |renderer|::render(@mutable game.pixels[..], size, @game.dark_background, @game.sprites, @game.pool[..], lens),
         game.developer_open -> |developer|::draw(@game.developer, @mutable game.pixels[..], @game.sprites, @game.pool[..]),
         game.selecting -> {
+            |renderer|::render(@mutable game.pixels[..], size, @game.dark_background, @game.sprites, @game.pool[..], lens);
             let modal: u64 = game.selector.menu.dialog_start;
             |renderer|::render_range(@mutable game.pixels[..], size, @game.selector.scene, @game.sprites, @game.pool[..], lens, 0, modal);
             draw_previews(game, 0);
@@ -10412,6 +10413,7 @@ machine travel(
                     false -> {}
                 };
                 game.zone = dest;
+                |options_scene|::reset_pause(@mutable game.options);
                 enter_charter(game);
                 enter_demon_quest(game);
                 match spawn.id != 0 {
@@ -11624,6 +11626,7 @@ machine return_to_stone(
                 false -> {}
             };
             game.zone = destination;
+            |options_scene|::reset_pause(@mutable game.options);
             game.zones[destination].life.rank = |entity_eq|::rank(game.experience.squally_xp);
             game.zones[destination].life.helper_rank = |entity_eq|::rank(game.experience.guano_xp);
             apply_equipment(game, destination);
