@@ -1,0 +1,266 @@
+// SaveManager's Global.sqa is a cereal BinaryArchive of cocos2d::ValueMap.
+// Leave unrelated values in place, including the original string bytes.
+public const GOLD: u8 = 7;
+public const INCREMENT: u8 = 8;
+const INTEGER: u32 = 2;
+const UNSIGNED: u32 = 3;
+const BOOLEAN: u32 = 6;
+const STRING: u32 = 8;
+public data Document {
+    bytes: [u8; 65536];
+    length: u64;
+    offsets: [u64; 9];
+    writable: bool;
+}
+public machine key(
+    index: u8
+) -> @[u8] {
+    match index {
+        0 -> "SAVE_KEY_MEMORY_EDITING_KNOWN_INT",
+        1 -> "SAVE_KEY_MEMORY_EDITING_KNOWN_FLOAT",
+        2 -> "SAVE_KEY_MEMORY_EDITING_UNKNOWN_INT",
+        3 -> "SAVE_KEY_MEMORY_EDITING_UNKNOWN_FLOAT",
+        4 -> "SAVE_KEY_MEMORY_EDITING_KNOWN_DOUBLE",
+        5 -> "SAVE_KEY_MEMORY_EDITING_UNKNOWN_FLOAT_ADVANCED",
+        6 -> "SAVE_KEY_HEX_EDITING_GOLD",
+        7 -> "SAVE_KEY_GOLD",
+        8 -> "SAVE_KEY_INCREMENT",
+        _ -> ""
+    }
+}
+machine lookup(
+    name: @[u8],
+    index: u8
+) -> u8
+    terminates?
+{
+    transition {
+        index > INCREMENT -> index,
+        name == key(index) -> index,
+        _ -> lookup(name, index + 1)
+    }
+}
+machine word(
+    bytes: @[u8],
+    at: u64
+) -> u32 {
+    transition {
+        at <= 65532 && at + 4 <= bytes.length ->
+            (bytes[at] as u32) | ((bytes[at + 1] as u32) << 8) | ((bytes[at + 2] as u32) << 16) | ((bytes[at + 3] as u32) << 24),
+        _ -> 0
+    }
+}
+machine put(
+    bytes: @mutable [u8],
+    at: u64,
+    value: u32
+) {
+    match at <= 65532 && at + 4 <= bytes.length {
+        true -> {
+            bytes[at] = (value & 255) as u8;
+            bytes[at + 1] = ((value >> 8) & 255) as u8;
+            bytes[at + 2] = ((value >> 16) & 255) as u8;
+            bytes[at + 3] = (value >> 24) as u8;
+        },
+        false -> {}
+    };
+}
+machine size(
+    doc: @Document,
+    at: u64
+) -> u64 {
+    transition {
+        at <= 65528 && at + 8 <= doc.length && word(@doc.bytes[..], at + 4) == 0 -> word(@doc.bytes[..], at) as u64,
+        _ -> 65537
+    }
+}
+machine value_size(
+    doc: @Document,
+    kind: u32,
+    at: u64
+) -> u64 {
+    transition {
+        kind == 1 || kind == BOOLEAN -> 1,
+        kind == INTEGER || kind == UNSIGNED || kind == 4 -> 4,
+        kind == 5 -> 8,
+        kind == STRING -> {
+            let length: u64 = size(doc, at);
+            transition {
+                length <= 65528 -> length + 8,
+                _ -> 0
+            }
+        },
+        _ -> 0
+    }
+}
+machine fields(
+    doc: @mutable Document,
+    at: u64,
+    left: u64
+) -> bool
+    terminates?
+{
+    let length: u64 = size(doc, at);
+    transition {
+        left == 0 -> at == doc.length,
+        at <= 65524 && length <= 65524 && at + length + 12 <= doc.length && at + length + 12 <= doc.bytes.length -> {
+            let tag: u64 = at + 8 + length;
+            let kind: u32 = word(@doc.bytes[..], tag);
+            let payload: u64 = tag + 4;
+            let width: u64 = value_size(doc, kind, payload);
+            let index: u64 = lookup(@doc.bytes[at + 8..tag], 0) as u64;
+            transition {
+                width == 0 || width > 65536 || payload + width > doc.length -> false,
+                index < 7 && kind != BOOLEAN -> false,
+                index == 7 && kind != INTEGER -> false,
+                index == 8 && kind != UNSIGNED && kind != INTEGER -> false,
+                index < 9 && doc.offsets[index] != 0 -> false,
+                _ -> {
+                    match index < 9 {
+                        true -> {
+                            doc.offsets[index] = payload;
+                        },
+                        false -> {}
+                    };
+                    transition {
+                        _ -> fields(doc, payload + width, left - 1)
+                    }
+                }
+            }
+        },
+        _ -> false
+    }
+}
+public machine decode(
+    doc: @mutable Document,
+    length: u64
+) -> bool
+    terminates?
+{
+    doc.offsets = [0, 0, 0, 0, 0, 0, 0, 0, 0];
+    doc.length = length;
+    let count: u64 = size(doc, 0);
+    doc.writable = length >= 8 && length <= doc.bytes.length && count <= 5041 && fields(doc, 8, count);
+    doc.writable
+}
+public machine fresh(
+    doc: @mutable Document
+) {
+    doc.offsets = [0, 0, 0, 0, 0, 0, 0, 0, 0];
+    doc.length = 8;
+    put(@mutable doc.bytes[..], 0, 0);
+    put(@mutable doc.bytes[..], 4, 0);
+    doc.writable = true;
+}
+public machine complete(
+    doc: @Document,
+    index: u8
+) -> bool {
+    let slot: u64 = index as u64;
+    transition doc.writable && slot < 7 {
+        true -> {
+            let offset: u64 = doc.offsets[slot];
+            transition {
+                _ -> offset > 0 && offset < doc.bytes.length && doc.bytes[offset] != 0
+            }
+        },
+        false -> false
+    }
+}
+public machine gold(
+    doc: @Document,
+    fallback: i32
+) -> i32 {
+    let at: u64 = doc.offsets[7];
+    let value: u32 = word(@doc.bytes[..], at);
+    transition {
+        !doc.writable || at == 0 -> fallback,
+        value <= 2147483647 -> value as i32,
+        _ -> -1 - ((0xFFFFFFFF - value) as i32)
+    }
+}
+machine copy(
+    bytes: @mutable [u8],
+    at: u64,
+    name: @[u8],
+    i: u64
+)
+    terminates?
+{
+    transition at < bytes.length && i < name.length {
+        true -> {
+            bytes[at] = name[i];
+            transition {
+                _ -> copy(bytes, at + 1, name, i + 1)
+            }
+        },
+        false -> {}
+    }
+}
+machine ensure(
+    doc: @mutable Document,
+    index: u8
+) -> bool
+    terminates?
+{
+    let name: @[u8] = key(index);
+    let slot: u64 = index as u64;
+    let at: u64 = doc.length;
+    let count: u32 = word(@doc.bytes[..], 0);
+    let kind: u32 = match {
+        index == GOLD -> INTEGER,
+        index == INCREMENT -> UNSIGNED,
+        _ -> BOOLEAN
+    };
+    let width: u64 = match index < GOLD {
+        true -> 1,
+        false -> 4
+    };
+    transition {
+        !doc.writable || slot >= 9 -> false,
+        doc.offsets[slot] > 0 -> true,
+        count <= 5041 && name.length <= 64 && at <= 65536 && width <= 4 && at + 12 + name.length + width <= doc.bytes.length -> {
+            let tag: u64 = at + 8 + name.length;
+            put(@mutable doc.bytes[..], at, name.length as u32);
+            put(@mutable doc.bytes[..], at + 4, 0);
+            copy(@mutable doc.bytes[..], at + 8, name, 0);
+            put(@mutable doc.bytes[..], tag, kind);
+            put(@mutable doc.bytes[..], tag + 4, 0);
+            doc.offsets[slot] = tag + 4;
+            doc.length = tag + 4 + width;
+            put(@mutable doc.bytes[..], 0, count + 1);
+            transition {
+                _ -> true
+            }
+        },
+        _ -> false
+    }
+}
+public machine save(
+    doc: @mutable Document,
+    index: u8,
+    gold_value: i32
+) -> bool
+    terminates?
+{
+    let slot: u64 = index as u64;
+    transition slot <= 7 && (index != GOLD || gold_value >= 0) && ensure(doc, INCREMENT) && ensure(doc, index) {
+        true -> {
+            let increment: u64 = doc.offsets[8];
+            let next: u32 = word(@doc.bytes[..], increment) +% 1u32;
+            let offset: u64 = doc.offsets[slot];
+            put(@mutable doc.bytes[..], increment, next);
+            match {
+                index == GOLD && gold_value >= 0 -> put(@mutable doc.bytes[..], offset, gold_value as u32),
+                offset < doc.bytes.length -> {
+                    doc.bytes[offset] = 1;
+                },
+                _ -> {}
+            };
+            transition {
+                _ -> true
+            }
+        },
+        false -> false
+    }
+}
