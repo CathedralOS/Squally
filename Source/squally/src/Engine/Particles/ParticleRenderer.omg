@@ -4,11 +4,21 @@ use {omega}/language/core/float/float_operations.omg as floats;
 use {omega}/language/core/numeric/numeric_policy.omg as numeric;
 
 const ONE_MINUS_SRC_ALPHA: u64 = 771;
+const DESTINATION_COLOR: u64 = 772;
 const INNER_RADIUS: f32 = 88.0;
 const MASK_SIZE: f32 = 64.0;
 
 // Local coordinates are Y-up. A 48 x 96 portal is a 192-unit disc at half X scale.
+data Target [copy] {
+    gate: bool;
+    x: f32;
+    y: f32;
+}
+
 data Stamp {
+    gate: bool;
+    multiply: bool;
+    step: f32;
     left: u64;
     right: u64;
     bottom: u64;
@@ -67,25 +77,51 @@ machine blend(
 }
 
 machine shade(
-    pixels: @mutable [u8; 18432],
+    pixels: @mutable [u8],
     offset: u64,
     stamp: @Stamp,
     coverage: u8
 )
-    requires offset <= 18428
+    requires offset < 124928 && offset + 3 < pixels.length
 {
     let alpha: u8 = (((coverage as u32) * (stamp.opacity as u32) + 127) / 255) as u8;
     let factor: u8 = match stamp.attenuate {
         true -> 255 - alpha,
         false -> 255
     };
-    pixels[offset] = blend(stamp.red, pixels[offset], alpha, factor);
-    pixels[offset + 1] = blend(stamp.green, pixels[offset + 1], alpha, factor);
-    pixels[offset + 2] = blend(stamp.blue, pixels[offset + 2], alpha, factor);
+    // The gate edges use DST_COLOR. Accumulate the RGB factors over white,
+    // then multiply the preview by that texture after drawing the center.
+    match stamp.multiply {
+        true -> {
+            pixels[offset] = tint(stamp.red, pixels[offset], alpha);
+            pixels[offset + 1] = tint(stamp.green, pixels[offset + 1], alpha);
+            pixels[offset + 2] = tint(stamp.blue, pixels[offset + 2], alpha);
+        },
+        false -> {
+            pixels[offset] = blend(stamp.red, pixels[offset], alpha, factor);
+            pixels[offset + 1] = blend(stamp.green, pixels[offset + 1], alpha, factor);
+            pixels[offset + 2] = blend(stamp.blue, pixels[offset + 2], alpha, factor);
+            match stamp.gate {
+                true -> {
+                    pixels[offset + 3] = blend(255, pixels[offset + 3], alpha, 255);
+                },
+                false -> {}
+            };
+        }
+    };
+}
+
+machine tint(
+    source: u8,
+    destination: u8,
+    alpha: u8
+) -> u8 {
+    let attenuation: u32 = (255 - (source as u32)) * (alpha as u32);
+    (((destination as u32) * (65025 - attenuation) + 32512) / 65025) as u8
 }
 
 machine scanline(
-    pixels: @mutable [u8; 18432],
+    pixels: @mutable [u8],
     mask: @[u8; 4096],
     stamp: @Stamp,
     column: u64,
@@ -97,9 +133,9 @@ machine scanline(
 )
     terminates?
 {
-    transition column < stamp.right && column < 48 && offset <= 18428 {
+    transition column < stamp.right && column < 128 && offset < 124928 && offset + 3 < pixels.length {
         true -> {
-            match x * x < limit_squared && mask_x >= 0.0 && mask_x < MASK_SIZE && mask_y >= 0.0 && mask_y < MASK_SIZE {
+            match (stamp.gate || x * x < limit_squared) && mask_x >= 0.0 && mask_x < MASK_SIZE && mask_y >= 0.0 && mask_y < MASK_SIZE {
                 true -> {
                     let texel_x: u64 = whole(mask_x);
                     let texel_y: u64 = whole(mask_y);
@@ -117,7 +153,18 @@ machine scanline(
                 false -> {}
             };
             transition {
-                _ -> scanline(pixels, mask, stamp, column + 1, offset + 4, x + 4.0, limit_squared, mask_x + 4.0 * stamp.cosine, mask_y - 4.0 * stamp.sine)
+                _ ->
+                    scanline(
+                        pixels,
+                        mask,
+                        stamp,
+                        column + 1,
+                        offset + 4,
+                        x + stamp.step,
+                        limit_squared,
+                        mask_x + stamp.step * stamp.cosine,
+                        mask_y - stamp.step * stamp.sine
+                    )
             }
         },
         false -> {}
@@ -125,23 +172,35 @@ machine scanline(
 }
 
 machine rows(
-    pixels: @mutable [u8; 18432],
+    pixels: @mutable [u8],
     mask: @[u8; 4096],
     stamp: @Stamp,
     row: u64
 )
     terminates?
 {
-    transition row < stamp.bottom && row < 96 && stamp.left < 48 {
+    transition row < stamp.bottom && row < 244 && stamp.left < 128 {
         true -> {
-            let x: f32 = 4.0 * |floats|::F32::from_u64(stamp.left) - 94.0;
-            let y: f32 = 95.0 - 2.0 * |floats|::F32::from_u64(row);
+            let stride: u64 = match stamp.gate {
+                true -> 512,
+                false -> 192
+            };
+            let first: f32 = match stamp.gate {
+                true -> -127.0,
+                false -> -94.0
+            };
+            let top: f32 = match stamp.gate {
+                true -> 243.0,
+                false -> 95.0
+            };
+            let x: f32 = stamp.step * |floats|::F32::from_u64(stamp.left) + first;
+            let y: f32 = top - 2.0 * |floats|::F32::from_u64(row);
             let horizontal: f32 = x - stamp.center_x;
             let vertical: f32 = y - stamp.center_y;
             // Undo the particle's clockwise rotation, then flip Y into texture rows.
             let mask_x: f32 = 32.0 + horizontal * stamp.cosine - vertical * stamp.sine;
             let mask_y: f32 = 32.0 - horizontal * stamp.sine - vertical * stamp.cosine;
-            scanline(pixels, mask, stamp, stamp.left, row * 192 + stamp.left * 4, x, INNER_RADIUS * INNER_RADIUS - y * y, mask_x, mask_y);
+            scanline(pixels, mask, stamp, stamp.left, row * stride + stamp.left * 4, x, INNER_RADIUS * INNER_RADIUS - y * y, mask_x, mask_y);
             transition {
                 _ -> rows(pixels, mask, stamp, row + 1)
             }
@@ -151,10 +210,11 @@ machine rows(
 }
 
 machine paint(
-    pixels: @mutable [u8; 18432],
+    pixels: @mutable [u8],
     mask: @[u8; 4096],
     particle: @|radius_emitter|::Particle,
-    attenuate: bool
+    blend_source: u64,
+    target: Target
 )
     terminates?
 {
@@ -162,44 +222,60 @@ machine paint(
     let cosine: f32 = |floats|::F32::from_f64(|math|::cos(angle));
     let sine: f32 = |floats|::F32::from_f64(|math|::sin(angle));
     let extent: f32 = 0.5 * particle.size * (magnitude(cosine) + magnitude(sine));
-    let west: f32 = particle.x - extent;
-    let east: f32 = particle.x + extent;
-    let north: f32 = particle.y + extent;
-    let south: f32 = particle.y - extent;
-    transition particle.size > 0.0 && east > - 88.0 && west < INNER_RADIUS && north > - 88.0 && south < INNER_RADIUS {
+    let x: f32 = particle.x + target.x;
+    let y: f32 = particle.y + target.y;
+    let west: f32 = x - extent;
+    let east: f32 = x + extent;
+    let north: f32 = y + extent;
+    let south: f32 = y - extent;
+    let half_width: f32 = match target.gate {
+        true -> 128.0,
+        false -> 96.0
+    };
+    let half_height: f32 = match target.gate {
+        true -> 244.0,
+        false -> 96.0
+    };
+    let step: f32 = match target.gate {
+        true -> 2.0,
+        false -> 4.0
+    };
+    let width: u64 = match target.gate {
+        true -> 128,
+        false -> 48
+    };
+    transition particle.size > 0.0 && east + half_width > 0.0 && west < half_width && north + half_height > 0.0 && south < half_height {
         true -> {
-            // Conservative pixel bounds for the rotated square, clipped to the disc.
-            let left: u64 = whole((west + 96.0) * 0.25);
-            let right: u64 = whole((east + 96.0) * 0.25 + 1.0);
-            let top: u64 = whole((96.0 - north) * 0.5);
-            let bottom: u64 = whole((96.0 - south) * 0.5 + 1.0);
+            let right: u64 = whole((east + half_width) / step + 1.0);
             let scale: f32 = MASK_SIZE / particle.size;
             mutable stamp: Stamp;
-            stamp.left = match left < 2 {
-                true -> 2,
-                false -> left
-            };
-            stamp.right = match right > 46 {
-                true -> 46,
+            stamp.gate = target.gate;
+            stamp.step = step;
+            stamp.left = whole((west + half_width) / step);
+            stamp.right = match right > width {
+                true -> width,
                 false -> right
             };
-            stamp.bottom = match bottom > 92 {
-                true -> 92,
+            let height: u64 = match target.gate {
+                true -> 244,
+                false -> 96
+            };
+            let bottom: u64 = whole((half_height - south) * 0.5 + 1.0);
+            stamp.bottom = match bottom > height {
+                true -> height,
                 false -> bottom
             };
-            stamp.center_x = particle.x;
-            stamp.center_y = particle.y;
+            stamp.center_x = x;
+            stamp.center_y = y;
             stamp.cosine = cosine * scale;
             stamp.sine = sine * scale;
             stamp.red = channel(particle.red);
             stamp.green = channel(particle.green);
             stamp.blue = channel(particle.blue);
             stamp.opacity = channel(particle.alpha);
-            stamp.attenuate = attenuate;
-            let first: u64 = match top < 4 {
-                true -> 4,
-                false -> top
-            };
+            stamp.attenuate = blend_source == ONE_MINUS_SRC_ALPHA;
+            stamp.multiply = target.gate && blend_source == DESTINATION_COLOR;
+            let first: u64 = whole((half_height - north) * 0.5);
             transition {
                 _ -> rows(pixels, mask, @stamp, first)
             }
@@ -209,9 +285,10 @@ machine paint(
 }
 
 machine particles(
-    pixels: @mutable [u8; 18432],
+    pixels: @mutable [u8],
     emitter: @|radius_emitter|::Emitter,
     mask: @[u8; 4096],
+    target: Target,
     index: u64
 )
     terminates?
@@ -219,11 +296,11 @@ machine particles(
     transition index < emitter.count && index < emitter.particles.length {
         true -> {
             match emitter.particles[index].size > 0.0 && emitter.particles[index].alpha > 0.0 {
-                true -> paint(pixels, mask, @emitter.particles[index], emitter.blend_source == ONE_MINUS_SRC_ALPHA),
+                true -> paint(pixels, mask, @emitter.particles[index], emitter.blend_source, target),
                 false -> {}
             };
             transition {
-                _ -> particles(pixels, emitter, mask, index + 1)
+                _ -> particles(pixels, emitter, mask, target, index + 1)
             }
         },
         false -> {}
@@ -238,6 +315,18 @@ public machine draw(
     terminates?
 {
     transition {
-        _ -> particles(pixels, emitter, mask, 0)
+        _ -> particles(@mutable pixels[..], emitter, mask, Target { gate: false, x: 0.0, y: 0.0 }, 0)
     }
+}
+
+public machine draw_gate(
+    pixels: @mutable [u8; 124928],
+    emitter: @|radius_emitter|::Emitter,
+    mask: @[u8; 4096],
+    x: f32,
+    y: f32
+)
+    terminates?
+{
+    particles(@mutable pixels[..], emitter, mask, Target { gate: true, x: x, y: y }, 0)
 }

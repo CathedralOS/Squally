@@ -1,0 +1,226 @@
+use src/Resources/ParticleSource.omg as particles;
+use src/Resources/drawing.omg;
+use src/Engine/Particles/ParticleRenderer.omg as renderer;
+use src/Engine/Particles/RadiusEmitter.omg as emitter;
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {squally_engine}/src/rendering/sprites.omg;
+use {squally_engine}/src/rendering/camera.omg;
+use {omega}/language/core/authority/filesystem_authority.omg as fs;
+use {omega}/language/core/authority/presentation_authority.omg as presentation;
+
+const WIDTH: u16 = 128;
+const HEIGHT: u16 = 244;
+const Y_OFFSET: f32 = -44.0;
+
+data Effect {
+    frame: |nodes|::NodeHandle;
+    center: |particles|::Source;
+    left: |particles|::Source;
+    right: |particles|::Source;
+    top: |particles|::Source;
+    bottom: |particles|::Source;
+    center_image: |sprites|::SpriteHandle;
+    edge_image: |sprites|::SpriteHandle;
+}
+
+public data Gates {
+    effects: [Effect; 8];
+    count: u64;
+    pixels: [u8; 124928];
+}
+
+public machine attach(
+    gates: @mutable Gates,
+    canvas: @mutable |drawing|::Canvas,
+    scene: @mutable |nodes|::NodeArena,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32],
+    frame: |nodes|::NodeHandle
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let index: u64 = gates.count;
+    transition index < gates.effects.length && |nodes|::valid(scene, frame) {
+        true -> {
+            transition load(@mutable gates.effects[index], canvas, index as u8) {
+                true -> {
+                    mutable overlay: |nodes|::Node;
+                    overlay.parent = frame;
+                    overlay.position.y = Y_OFFSET;
+                    overlay.clip_offset_y = Y_OFFSET;
+                    overlay.clip_width = WIDTH;
+                    overlay.clip_height = HEIGHT;
+                    overlay.opacity = 255;
+                    gates.effects[index].frame = frame;
+                    // The center and edges are independent, writable textures.
+                    // Never share their rows with immutable scenery.
+                    overlay.sprite = |sprites|::upload(arena, pool, WIDTH, HEIGHT, @gates.pixels[..]);
+                    gates.effects[index].center_image = overlay.sprite;
+                    let center: |nodes|::NodeHandle = |nodes|::insert(scene, overlay);
+                    overlay.multiply = true;
+                    clear(@mutable gates.pixels, 255, 0);
+                    overlay.sprite = |sprites|::upload(arena, pool, WIDTH, HEIGHT, @gates.pixels[..]);
+                    clear(@mutable gates.pixels, 0, 0);
+                    gates.effects[index].edge_image = overlay.sprite;
+                    let edge: |nodes|::NodeHandle = |nodes|::insert(scene, overlay);
+                    transition center.index > 0 && edge.index > 0 && gates.effects[index].center_image.index > 0 && overlay.sprite.index > 0 {
+                        true -> {
+                            let span: |nodes|::HandleSpan = |nodes|::HandleSpan { first: center, length: 2 };
+                            |nodes|::move_span(scene, span, frame, false);
+                            gates.count = index + 1;
+                            transition {
+                                _ -> true
+                            }
+                        },
+                        false -> false
+                    }
+                },
+                false -> false
+            }
+        },
+        false -> false
+    }
+}
+
+machine load(
+    effect: @mutable Effect,
+    canvas: @mutable |drawing|::Canvas,
+    index: u8
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let seed: u32 = (index as u32) * 5 + 1;
+    |particles|::load(canvas, @mutable effect.center, "../../Public/Particles/WarpGates/PortalCenter.plist", seed, false) && |particles|::load(
+        canvas,
+        @mutable effect.left,
+        "../../Public/Particles/WarpGates/PortalEdgeVertical.plist",
+        seed + 1,
+        true
+    ) && |particles|::load(canvas, @mutable effect.right, "../../Public/Particles/WarpGates/PortalEdgeVertical.plist", seed + 2, true) && |particles|::load(
+        canvas,
+        @mutable effect.top,
+        "../../Public/Particles/WarpGates/PortalEdgeHorizontal.plist",
+        seed + 3,
+        true
+    ) && |particles|::load(canvas, @mutable effect.bottom, "../../Public/Particles/WarpGates/PortalEdgeHorizontal.plist", seed + 4, true)
+}
+
+machine clear(
+    pixels: @mutable [u8; 124928],
+    value: u8,
+    offset: u64
+)
+    terminates?
+{
+    transition offset <= 124924 {
+        true -> {
+            pixels[offset] = value;
+            pixels[offset + 1] = value;
+            pixels[offset + 2] = value;
+            pixels[offset + 3] = value;
+            transition {
+                _ -> clear(pixels, value, offset + 4)
+            }
+        },
+        false -> {}
+    }
+}
+
+// The particle renderer already premultiplies RGB. Pack it directly into the
+// sprite pool and reset the scratch surface for the next pass.
+machine store(
+    pixels: @mutable [u8; 124928],
+    pool: @mutable [u32],
+    offset: u64,
+    target: u64,
+    reset: u8
+)
+    terminates?
+{
+    transition offset <= 124924 && target < pool.length {
+        true -> {
+            pool[target] = (pixels[offset + 3] as u32) * 16777216 | (pixels[offset] as u32) * 65536 | (pixels[offset + 1] as u32) * 256 | (pixels[offset + 2] as u32);
+            pixels[offset] = reset;
+            pixels[offset + 1] = reset;
+            pixels[offset + 2] = reset;
+            pixels[offset + 3] = reset;
+            transition {
+                _ -> store(pixels, pool, offset + 4, target + 1, reset)
+            }
+        },
+        false -> {}
+    }
+}
+
+machine advance(
+    source: @mutable |particles|::Source,
+    pixels: @mutable [u8; 124928],
+    dt: f32,
+    x: f32,
+    y: f32
+)
+    terminates?
+{
+    |emitter|::tick(@mutable source.emitter, dt);
+    |renderer|::draw_gate(pixels, @source.emitter, @source.mask, x, y);
+}
+
+machine visible(
+    scene: @|nodes|::NodeArena,
+    view: |camera|::View,
+    frame: |nodes|::NodeHandle
+) -> bool
+    terminates?
+{
+    transition frame.index < scene.nodes.length && |nodes|::valid(scene, frame) && scene.nodes[frame.index].opacity > 0 {
+        true -> {
+            mutable position: |nodes|::Vec3 = |nodes|::world_position(scene, frame);
+            position.y = position.y + Y_OFFSET;
+            let point: |camera|::Projection = |camera|::project(view, position, false);
+            transition {
+                _ ->
+                    point.x + 64.0 * point.scale > 0.0 && point.x - 64.0 * point.scale < view.center_x * 2.0 && point.y_up + 122.0 * point.scale > 0.0
+                        && point.y_up - 122.0 * point.scale < view.center_y * 2.0
+            }
+        },
+        false -> false
+    }
+}
+
+public machine animate(
+    gates: @mutable Gates,
+    scene: @|nodes|::NodeArena,
+    arena: @|sprites|::SpriteArena,
+    pool: @mutable [u32],
+    view: |camera|::View,
+    dt: f32,
+    index: u64
+)
+    terminates?
+{
+    transition index < gates.count && index < gates.effects.length {
+        true -> {
+            let center: u64 = gates.effects[index].center_image.index;
+            let edge: u64 = gates.effects[index].edge_image.index;
+            match center > 0 && center <= arena.count && center < arena.sprites.length && edge > 0 && edge <= arena.count && edge < arena.sprites.length
+                    && visible(scene, view, gates.effects[index].frame) {
+                true -> {
+                    advance(@mutable gates.effects[index].center, @mutable gates.pixels, dt, 0.0, 0.0);
+                    store(@mutable gates.pixels, pool, 0, arena.sprites[center].offset as u64, 255);
+                    advance(@mutable gates.effects[index].left, @mutable gates.pixels, dt, -96.0, 0.0);
+                    advance(@mutable gates.effects[index].right, @mutable gates.pixels, dt, 96.0, 0.0);
+                    advance(@mutable gates.effects[index].top, @mutable gates.pixels, dt, 0.0, 172.0);
+                    advance(@mutable gates.effects[index].bottom, @mutable gates.pixels, dt, 0.0, -236.0);
+                    store(@mutable gates.pixels, pool, 0, arena.sprites[edge].offset as u64, 0);
+                },
+                false -> {}
+            };
+            transition {
+                _ -> animate(gates, scene, arena, pool, view, dt, index + 1)
+            }
+        },
+        false -> {}
+    }
+}
