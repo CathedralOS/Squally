@@ -1,0 +1,193 @@
+use src/Resources/tmx.omg;
+use src/Resources/xml.omg;
+use src/Resources/drawing.omg;
+use src/Resources/records.omg;
+use src/Resources/MapLoader.omg as loader;
+use src/Engine/Terrain/DeveloperTerrain.omg as terrain;
+use src/Engine/Terrain/TerrainObject.omg as walls;
+use src/Objects/Platformer/PlatformerDecorObject.omg as decor;
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {squally_engine}/src/rendering/sprites.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/authority/presentation_authority.omg as presentation;
+use {omega}/language/core/authority/filesystem_authority.omg as fs;
+
+// PreviewMap has its own collision universe. Only the drawable nodes descend
+// from the gate frame. The parent map keeps its own TMX and navigation data.
+data PreviewMap {
+    map: |tmx|::Map;
+    ground: |terrain|::Terrain;
+    collision: |walls|::Terrain;
+    path: |records|::Stream;
+}
+
+public machine load(
+    resources: @mutable |loader|::Workspace,
+    scene: @mutable |nodes|::NodeArena,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32],
+    frame: |nodes|::NodeHandle,
+    path: @[u8],
+    depth: f32
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    mutable preview: PreviewMap;
+    let before: u64 = scene.count;
+    transition |nodes|::valid(scene, frame) && |tmx|::load(@mutable preview.map, @mutable resources.canvas, 0, true, path) && layers(
+            @mutable preview,
+            resources,
+            scene,
+            arena,
+            pool,
+            frame,
+            depth,
+            1
+        ) && scene.count > before {
+        true -> {
+            let children: |nodes|::HandleSpan = |nodes|::HandleSpan {
+                first: |nodes|::at(scene, before + 1),
+                length: scene.count - before
+            };
+            |nodes|::move_span(scene, children, frame, false);
+            transition {
+                _ -> true
+            }
+        },
+        false -> false
+    }
+}
+
+machine layers(
+    preview: @mutable PreviewMap,
+    resources: @mutable |loader|::Workspace,
+    scene: @mutable |nodes|::NodeArena,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32],
+    frame: |nodes|::NodeHandle,
+    depth: f32,
+    index: u64
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    transition {
+        index > preview.map.count -> true,
+        index < preview.map.objects.length -> {
+            let item: |tmx|::Object = preview.map.objects[index];
+            mutable node: |nodes|::Node;
+            node.parent = frame;
+            node.opacity = 255;
+            node.position.z = (depth + |floats|::F32::from_f64(item.z)) * 0.5;
+            // WarpGate::initializePositions offsets the 256 x 488 clip down by 88.
+            node.clip_width = 128;
+            node.clip_height = 244;
+            node.clip_offset_y = -44.0;
+            let visible: bool = match {
+                |tmx|::typed(@preview.map, item, "decor") -> scenery(preview, resources, arena, pool, item, @mutable node),
+                |tmx|::typed(@preview.map, item, "terrain") || |tmx|::typed(@preview.map, item, "texture") ->
+                    surface(preview, resources, arena, pool, item, @mutable node),
+                _ -> true
+            };
+            transition {
+                !visible -> false,
+                node.sprite.index != 0 && |nodes|::insert(scene, node).index == 0 -> false,
+                _ -> layers(preview, resources, scene, arena, pool, frame, depth, index + 1)
+            }
+        },
+        _ -> false
+    }
+}
+
+machine center(
+    node: @mutable |nodes|::Node,
+    map: @|tmx|::Map,
+    x: f64,
+    y: f64
+) {
+    node.position.x = |floats|::F32::from_f64(x - map.width * 0.5) * 0.5;
+    node.position.y = |floats|::F32::from_f64(y - map.height * 0.5) * 0.5 + node.clip_offset_y;
+}
+
+machine scenery(
+    preview: @mutable PreviewMap,
+    resources: @mutable |loader|::Workspace,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32],
+    item: |tmx|::Object,
+    node: @mutable |nodes|::Node
+) -> bool
+    reaches |drawing|::Native + |fs|::FilesystemContentRead
+    terminates?
+{
+    preview.path.used = 0;
+    let name: |xml|::Span = item.name;
+    transition name.start < name.end && name.end <= preview.map.bytes.length && |records|::text(@mutable preview.path, "Decor/", 0) && |records|::text(
+            @mutable preview.path,
+            @preview.map.bytes[name.start..name.end],
+            0
+        ) && |records|::text(@mutable preview.path, ".png", 0) && preview.path.used <= preview.path.bytes.length {
+        true -> {
+            let image: |loader|::SceneryImage = |loader|::scenery_art(resources, arena, pool, @preview.path.bytes[0..preview.path.used]);
+            let clockwise: f64 = |xml|::number(@preview.map.bytes[..], item.node, " rotation=\"", 0.0);
+            let placement: |decor|::Placement = |decor|::placement(
+                |tmx|::center(item),
+                |tmx|::anchor(@preview.map, item),
+                item.width,
+                item.height,
+                |floats|::F64::from_u32(image.source_width),
+                |floats|::F64::from_u32(image.source_height),
+                clockwise
+            );
+            center(node, @preview.map, placement.x, placement.y);
+            node.sprite = image.sprite;
+            node.sprite_scale = |floats|::F32::from_f64(placement.scale);
+            node.rotation_deg = |floats|::F32::from_f64(0.0 - clockwise);
+            node.flip_x = |tmx|::has(@preview.map, item, "flip-x", "true") || |tmx|::has(@preview.map, item, "flip-x", "1");
+            node.flip_y = |tmx|::has(@preview.map, item, "flip-y", "true") || |tmx|::has(@preview.map, item, "flip-y", "1");
+            transition {
+                _ -> (node.sprite.index > 0)
+            }
+        },
+        false -> false
+    }
+}
+
+machine surface(
+    preview: @mutable PreviewMap,
+    resources: @mutable |loader|::Workspace,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32],
+    item: |tmx|::Object,
+    node: @mutable |nodes|::Node
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    transition |terrain|::prepare(
+            @mutable preview.ground,
+            @mutable preview.collision,
+            @preview.map,
+            item,
+            @mutable resources.ground.scratch,
+            @mutable resources.polygon
+        ) {
+        true -> {
+            let scale: f64 = |terrain|::scale(@resources.ground.scratch);
+            center(
+                node,
+                @preview.map,
+                item.x + (resources.ground.scratch.left + resources.ground.scratch.right) * 0.5,
+                preview.map.height - item.y - (resources.ground.scratch.top + resources.ground.scratch.bottom) * 0.5
+            );
+            node.sprite_scale = |floats|::F32::from_f64(scale);
+            let painted: bool = |terrain|::paint(@mutable resources.canvas, @preview.map, item, @resources.ground.scratch, @resources.polygon, scale);
+            node.sprite = |loader|::finish_image(resources, arena, pool, painted);
+            transition {
+                _ -> (node.sprite.index > 0)
+            }
+        },
+        false -> false
+    }
+}
