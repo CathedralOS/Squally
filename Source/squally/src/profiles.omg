@@ -1338,6 +1338,10 @@ public data Slot [copy] {
     king_zul_first: bool;
     explore_greater_crypt: bool;
     greater_crypt_stone: bool;
+    squid: bool;
+    duck: bool;
+    koala: bool;
+    bat: bool;
     greater_crypt_wolf: bool;
     explore_lesser_crypt: bool;
     crypt_gems: u8;
@@ -2019,7 +2023,8 @@ const DECK_PREFIX: u64 = 6;
 // their representation intact and prefix later maps with a checked zone ID.
 const WARP_PREFIX: u64 = 6;
 const DECK_CAPACITY: u64 = PARTY_CAPACITY + DECK_PREFIX + 2 * |card_list|::MAX_CARDS;
-public const SAVE_CAPACITY: u64 = WARP_PREFIX + DECK_CAPACITY;
+const RESCUE_PREFIX: u64 = 6;
+public const SAVE_CAPACITY: u64 = RESCUE_PREFIX + WARP_PREFIX + DECK_CAPACITY;
 public const READ_CAPACITY: u64 = SAVE_CAPACITY + 1;
 
 public machine legacy_xp(
@@ -2249,7 +2254,59 @@ machine warp_header(
     bytes.length >= 4 && (@bytes[0..4] == "SQWR" || @bytes[0..4] == "SQWM")
 }
 
+// A rescue can happen before any Guild or Crypt progression. Keep these
+// flags independent of the quest records and preserve older saves verbatim.
+const RESCUED_SQUID: u8 = 1;
+const RESCUED_DUCK: u8 = 2;
+const RESCUED_KOALA: u8 = 4;
+const RESCUED_BAT: u8 = 8;
+const RESCUE_MASK: u8 = RESCUED_SQUID | RESCUED_DUCK | RESCUED_KOALA | RESCUED_BAT;
+
+machine rescue_flags(
+    progress: Slot
+) -> u8 {
+    let squid: u8 = match progress.squid {
+        true -> RESCUED_SQUID,
+        false -> 0
+    };
+    let duck: u8 = match progress.duck {
+        true -> RESCUED_DUCK,
+        false -> 0
+    };
+    let koala: u8 = match progress.koala {
+        true -> RESCUED_KOALA,
+        false -> 0
+    };
+    let bat: u8 = match progress.bat {
+        true -> RESCUED_BAT,
+        false -> 0
+    };
+    squid | duck | koala | bat
+}
+
+machine rescue_header(
+    bytes: @[u8]
+) -> bool {
+    bytes.length >= 4 && @bytes[0..4] == "SQAN"
+}
+
 public machine save_size(
+    bytes: @[u8]
+) -> u64 {
+    transition {
+        !rescue_header(bytes) -> warp_size(bytes),
+        bytes.length >= RESCUE_PREFIX && bytes[4] > 0 && bytes[4] <= RESCUE_MASK && bytes[5] == 255 - bytes[4] -> {
+            let size: u64 = warp_size(@bytes[RESCUE_PREFIX..bytes.length]);
+            transition {
+                size >= 8 && size <= WARP_PREFIX + DECK_CAPACITY -> RESCUE_PREFIX + size,
+                _ -> 0
+            }
+        },
+        _ -> 0
+    }
+}
+
+machine warp_size(
     bytes: @[u8]
 ) -> u64 {
     transition {
@@ -2313,6 +2370,29 @@ machine write_deck(
 }
 
 public machine encode(
+    position: f32,
+    progress: Slot,
+    bytes: @mutable [u8]
+) -> u16
+    requires bytes.length >= 18
+{
+    let flags: u8 = rescue_flags(progress);
+    transition {
+        flags == 0 -> encode_warp(position, progress, bytes),
+        bytes.length >= RESCUE_PREFIX + 18 -> {
+            write_tag(bytes, "SQAN");
+            bytes[4] = flags;
+            bytes[5] = 255 - flags;
+            let capacity: u64 = bytes.length;
+            transition {
+                _ -> encode_warp(position, progress, @mutable bytes[RESCUE_PREFIX..capacity])
+            }
+        },
+        _ -> 0
+    }
+}
+
+machine encode_warp(
     position: f32,
     progress: Slot,
     bytes: @mutable [u8]
@@ -2430,8 +2510,27 @@ public machine decode_unchecked_position(
     bytes: @[u8]
 ) -> Slot {
     transition {
+        !rescue_header(bytes) -> decode_warp(bytes),
+        bytes.length >= RESCUE_PREFIX && save_size(bytes) == bytes.length -> {
+            mutable slot: Slot = decode_warp(@bytes[RESCUE_PREFIX..bytes.length]);
+            slot.squid = (bytes[4] & RESCUED_SQUID) != 0;
+            slot.duck = (bytes[4] & RESCUED_DUCK) != 0;
+            slot.koala = (bytes[4] & RESCUED_KOALA) != 0;
+            slot.bat = (bytes[4] & RESCUED_BAT) != 0;
+            transition {
+                _ -> slot
+            }
+        },
+        _ -> decode_profile("")
+    }
+}
+
+machine decode_warp(
+    bytes: @[u8]
+) -> Slot {
+    transition {
         !warp_header(bytes) -> decode_deck(bytes),
-        bytes.length >= WARP_PREFIX && save_size(bytes) == bytes.length -> {
+        bytes.length >= WARP_PREFIX && warp_size(bytes) == bytes.length -> {
             mutable slot: Slot = decode_deck(@bytes[WARP_PREFIX..bytes.length]);
             let museum: bool = @bytes[0..4] == "SQWM";
             transition !slot.unavailable && slot.wind_book && slot.warp_origin == 0 && (!museum || slot.zone == |sea_zones|::MAGES_WARP) {
@@ -8807,6 +8906,10 @@ machine decode_profile(
                         greater_crypt_presented: (saved_byte(bytes, ELRIC_RECORD, LAZARUS_RECORD) & GREATER_CRYPT_PRESENTED) != 0,
                         explore_greater_crypt: (saved_byte(bytes, ELRIC_RECORD, LAZARUS_RECORD) & EXPLORE_GREATER_CRYPT) != 0,
                         greater_crypt_stone: (saved_byte(bytes, ELRIC_RECORD, LAZARUS_RECORD) & GREATER_CRYPT_STONE) != 0,
+                        squid: false,
+                        duck: false,
+                        koala: false,
+                        bat: false,
                         greater_crypt_wolf: (saved_byte(bytes, ELRIC_RECORD, LAZARUS_RECORD) & GREATER_CRYPT_WOLF) != 0,
                         explore_lesser_crypt: (saved_byte(bytes, LESSER_CRYPT_RECORD + 6, LESSER_HEXUS_RECORD) & EXPLORE_LESSER_CRYPT) != 0,
                         crypt_gems: collected_gems(saved_byte(bytes, LESSER_CRYPT_RECORD + 6, LESSER_HEXUS_RECORD)),
@@ -9394,6 +9497,10 @@ machine decode_profile(
                         king_zul_first: false,
                         explore_greater_crypt: false,
                         greater_crypt_stone: false,
+                        squid: false,
+                        duck: false,
+                        koala: false,
+                        bat: false,
                         greater_crypt_wolf: false,
                         explore_lesser_crypt: false,
                         crypt_gems: 0,
@@ -9795,6 +9902,10 @@ machine decode_profile(
                 king_zul_first: false,
                 explore_greater_crypt: false,
                 greater_crypt_stone: false,
+                squid: false,
+                duck: false,
+                koala: false,
+                bat: false,
                 greater_crypt_wolf: false,
                 explore_lesser_crypt: false,
                 crypt_gems: 0,
