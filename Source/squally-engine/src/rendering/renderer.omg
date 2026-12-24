@@ -124,8 +124,64 @@ machine bounded(
 }
 
 // Clip the projected edges, retaining the original origin for inverse sampling.
+data Scissor [copy] {
+    left: u16;
+    top: u16;
+    right: u16;
+    bottom: u16;
+}
+
+machine screen(
+    size: Size
+) -> Scissor {
+    Scissor { left: 0, top: 0, right: size.width, bottom: size.height }
+}
+
+machine lower(
+    value: u16,
+    minimum: u16
+) -> u16 {
+    match value < minimum {
+        true -> minimum,
+        false -> value
+    }
+}
+
+machine aperture(
+    size: Size,
+    scene: @|nodes|::NodeArena,
+    view: |camera|::View,
+    node: |nodes|::Node
+) -> Scissor
+    terminates?
+{
+    let parent: u64 = node.parent.index;
+    transition {
+        node.clip_width == 0 || node.clip_height == 0 -> screen(size),
+        parent < scene.nodes.length && |nodes|::valid(scene, node.parent) && scene.nodes[parent].opacity > 0 -> {
+            mutable center: |nodes|::Vec3 = |nodes|::world_position(scene, node.parent);
+            center.y = center.y + node.clip_offset_y;
+            let p: |camera|::Projection = |camera|::project(view, center, false);
+            let half_width: f32 = |float_operations|::F32::from_u16(node.clip_width) * 0.5 * p.scale;
+            let half_height: f32 = |float_operations|::F32::from_u16(node.clip_height) * 0.5 * p.scale;
+            let y: f32 = |float_operations|::F32::from_u16(size.height) - p.y_up;
+            transition {
+                _ ->
+                    Scissor {
+                        left: bounded(p.x - half_width + 0.5, size.width),
+                        right: bounded(p.x + half_width + 0.5, size.width),
+                        top: bounded(y - half_height + 0.5, size.height),
+                        bottom: bounded(y + half_height + 0.5, size.height)
+                    }
+            }
+        },
+        _ -> Scissor { left: 0, top: 0, right: 0, bottom: 0 }
+    }
+}
+
 machine clip(
     origin: f32,
+    minimum: u16,
     extent: u16,
     limit: u16,
     flip: bool,
@@ -134,14 +190,14 @@ machine clip(
     let length: f32 = |float_operations|::F32::from_u16(extent) * scale;
     // For 1:1 draws, snap the entire sprite once. Its unclipped right
     // edge tells us how many source texels fell off the left edge.
-    let visible: u16 = bounded(origin + length + 0.5, extent);
+    let visible: u16 = bounded(origin + length + 0.5 - |float_operations|::F32::from_u16(minimum), extent);
     let skipped: u16 = match visible <= extent {
         true -> extent - visible,
         false -> 0
     };
     Axis {
         skipped: skipped,
-        start: bounded(origin + 0.5, limit),
+        start: lower(bounded(origin + 0.5, limit), minimum),
         end: bounded(origin + length + 0.5, limit),
         origin: origin,
         inverse: 1.0 / scale,
@@ -216,7 +272,7 @@ public machine blit_scaled(
     terminates?
 {
     let direct: |camera|::Projection = |camera|::Projection { x: 0.0, y_up: 0.0, scale: scale };
-    raster(dst, size, arena, pool, draw, direct, false, 0.0);
+    raster(dst, size, arena, pool, draw, direct, false, 0.0, screen(size));
 }
 
 machine raster(
@@ -227,14 +283,15 @@ machine raster(
     draw: Draw,
     point: |camera|::Projection,
     centered: bool,
-    crop_top: f32
+    crop_top: f32,
+    bounds: Scissor
 )
     terminates?
 {
     let index: u64 = draw.sprite.index;
     transition index > 0 && index <= arena.count && index < arena.sprites.length && draw.opacity > 0 && point.scale >= 0.000001 && |float_operations|::F32::is_finite(point.scale)
             && (size.width as u64) * (size.height as u64) <= dst.length {
-        true -> prepare(dst, size, arena, pool, draw, index, point, centered, crop_top),
+        true -> prepare(dst, size, arena, pool, draw, index, point, centered, crop_top, bounds),
         false -> {}
     }
 
@@ -247,7 +304,8 @@ machine raster(
         index: u64,
         point: |camera|::Projection,
         centered: bool,
-        crop_top: f32
+        crop_top: f32,
+        bounds: Scissor
     )
         terminates?
         requires index < arena.sprites.length
@@ -261,11 +319,11 @@ machine raster(
             true -> |float_operations|::F32::from_u16(size.height) - point.y_up - 0.5 * |float_operations|::F32::from_u16(image.height) * point.scale,
             false -> |float_operations|::F32::from_i32(draw.y)
         };
-        let x: Axis = clip(left, image.width, size.width, draw.flip_x, point.scale);
-        let y: Axis = clip(top, image.height, size.height, draw.flip_y, point.scale);
+        let x: Axis = clip(left, bounds.left, image.width, bounds.right, draw.flip_x, point.scale);
+        let y: Axis = clip(top, bounds.top, image.height, bounds.bottom, draw.flip_y, point.scale);
         // Keep the original sampling origin so the visible rows never stretch.
         let first: u16 = match crop_top > 0.0 {
-            true -> bounded(top + crop_top * point.scale + 0.5, size.height),
+            true -> lower(bounded(top + crop_top * point.scale + 0.5, size.height), y.start),
             false -> y.start
         };
         let count: u64 = (image.width as u64) * (image.height as u64);
@@ -586,6 +644,7 @@ public machine paint(
 {
     transition node.sprite.index != 0 && node.opacity > 0 {
         true -> {
+            let bounds: Scissor = aperture(size, scene, view, node);
             let position: |nodes|::Vec3 = |nodes|::world_position(scene, handle);
             let draw: Draw = Draw {
                 sprite: node.sprite,
@@ -612,9 +671,9 @@ public machine paint(
                         true -> node.scale_y,
                         false -> factor
                     };
-                    transformed(dst, size, arena, pool, draw, point, point.scale * sy / factor, angle);
+                    transformed(dst, size, arena, pool, draw, point, point.scale * sy / factor, angle, bounds);
                 },
-                false -> raster(dst, size, arena, pool, draw, point, true, node.crop_top)
+                false -> raster(dst, size, arena, pool, draw, point, true, node.crop_top, bounds)
             }
         },
         false -> {}
@@ -655,7 +714,8 @@ machine transformed(
     draw: Draw,
     p: |camera|::Projection,
     sy: f32,
-    angle: f32
+    angle: f32,
+    bounds: Scissor
 )
     terminates?
 {
@@ -688,12 +748,12 @@ machine transformed(
                 uy: (0.0 - sn) * inv_x,
                 vx: sn * inv_y,
                 vy: co * inv_y,
-                start: bounded(p.x - w, size.width),
-                end: bounded(p.x + w + 1.0, size.width),
-                bottom: bounded(cy + h + 1.0, size.height),
+                start: lower(bounded(p.x - w, size.width), bounds.left),
+                end: bounded(p.x + w + 1.0, bounds.right),
+                bottom: bounded(cy + h + 1.0, bounds.bottom),
                 mode: Blend { opacity: draw.opacity, additive: draw.additive }
             };
-            let top: u64 = bounded(cy - h, size.height) as u64;
+            let top: u64 = lower(bounded(cy - h, size.height), bounds.top) as u64;
             transition stored(image, pool.length) && tr.start < tr.end {
                 true -> quad(dst, size.width, pool, image, tr, top, tr.start as u64),
                 false -> {}
