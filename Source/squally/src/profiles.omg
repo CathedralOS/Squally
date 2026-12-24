@@ -1254,6 +1254,7 @@ public data Slot [copy] {
     giraffe: bool;
     crypt_vases: u8;
     east_chest: u32;
+    ur_inn_chest: u32;
     anubis_loot: u32;
     east_mummy_loot: u32;
     anubis_prior_clears: u8;
@@ -2040,7 +2041,9 @@ const WARP_PREFIX: u64 = 6;
 const DECK_CAPACITY: u64 = PARTY_CAPACITY + DECK_PREFIX + 2 * |card_list|::MAX_CARDS;
 const RESCUE_PREFIX: u64 = 6;
 const CHEST_PREFIX: u64 = RESCUE_PREFIX + 4;
-public const SAVE_CAPACITY: u64 = CHEST_PREFIX + WARP_PREFIX + DECK_CAPACITY;
+// SQAU appends the checked Tier 2 roll from the Underflow inn to SQAC.
+const INN_CHEST_PREFIX: u64 = CHEST_PREFIX + 6;
+public const SAVE_CAPACITY: u64 = INN_CHEST_PREFIX + WARP_PREFIX + DECK_CAPACITY;
 public const READ_CAPACITY: u64 = SAVE_CAPACITY + 1;
 
 public machine legacy_xp(
@@ -2341,7 +2344,7 @@ machine rescue_flags(
 machine rescue_header(
     bytes: @[u8]
 ) -> bool {
-    bytes.length >= 4 && (@bytes[0..4] == "SQAN" || @bytes[0..4] == "SQAC")
+    bytes.length >= 4 && (@bytes[0..4] == "SQAN" || @bytes[0..4] == "SQAC" || @bytes[0..4] == "SQAU")
 }
 
 // SQAC extends the rescue flags with a checked pair of chest rewards.
@@ -2351,11 +2354,10 @@ const GENERIC_RANGE: u16 = 8192;
 const RESCUED_CAT: u16 = 32768;
 
 machine valid_chests(
-    cat: bool,
     generic: u16,
     metal: u16
 ) -> bool {
-    (cat || generic != 0 || metal != 0) && (generic == 0 || |chest_pool|::valid(generic)) && (metal == 0 || |rare|::valid(metal))
+    (generic == 0 || |chest_pool|::valid(generic)) && (metal == 0 || |rare|::valid(metal))
 }
 
 machine reward_prefix(
@@ -2364,10 +2366,13 @@ machine reward_prefix(
     transition {
         bytes.length < RESCUE_PREFIX || bytes[5] != 255 - bytes[4] -> 0,
         @bytes[0..4] == "SQAN" && bytes[4] != 0 -> RESCUE_PREFIX,
-        @bytes[0..4] == "SQAC" && bytes.length >= CHEST_PREFIX && bytes[8] == 255 - bytes[6] && bytes[9] == 255 - bytes[7] -> {
+        (@bytes[0..4] == "SQAC" || @bytes[0..4] == "SQAU") && bytes.length >= CHEST_PREFIX && bytes[8] == 255 - bytes[6] && bytes[9] == 255 - bytes[7] -> {
             let packed: u16 = (bytes[6] as u16) + 256 * (bytes[7] as u16);
             transition {
-                valid_chests(packed >= RESCUED_CAT, packed % GENERIC_RANGE, (packed % RESCUED_CAT) / GENERIC_RANGE) -> CHEST_PREFIX,
+                !valid_chests(packed % GENERIC_RANGE, (packed % RESCUED_CAT) / GENERIC_RANGE) -> 0,
+                @bytes[0..4] == "SQAC" && packed != 0 -> CHEST_PREFIX,
+                @bytes[0..4] == "SQAU" && bytes.length >= INN_CHEST_PREFIX && bytes[13] == 255 - bytes[10] && bytes[14] == 255 - bytes[11] && bytes[15] == 255 - bytes[12] && |ruins_pool|::valid(ruins_mask(@bytes[CHEST_PREFIX..INN_CHEST_PREFIX])) ->
+                    INN_CHEST_PREFIX,
                 _ -> 0
             }
         },
@@ -2381,7 +2386,7 @@ public machine save_size(
     let offset: u64 = reward_prefix(bytes);
     transition {
         !rescue_header(bytes) -> warp_size(bytes),
-        offset >= RESCUE_PREFIX && offset <= CHEST_PREFIX && bytes.length >= offset -> {
+        offset >= RESCUE_PREFIX && offset <= INN_CHEST_PREFIX && bytes.length >= offset -> {
             let size: u64 = warp_size(@bytes[offset..bytes.length]);
             transition {
                 size >= 8 && size <= WARP_PREFIX + DECK_CAPACITY -> offset + size,
@@ -2464,8 +2469,8 @@ public machine encode(
 {
     let flags: u8 = rescue_flags(progress);
     transition {
-        progress.cat || progress.liana_chest != 0 || progress.liana_metal != 0 -> {
-            transition bytes.length >= CHEST_PREFIX + 18 && valid_chests(progress.cat, progress.liana_chest, progress.liana_metal) && progress.liana_metal <= 3
+        progress.cat || progress.liana_chest != 0 || progress.liana_metal != 0 || progress.ur_inn_chest != 0 -> {
+            transition bytes.length >= CHEST_PREFIX + 18 && valid_chests(progress.liana_chest, progress.liana_metal) && progress.liana_metal <= 3
                     && progress.liana_chest < GENERIC_RANGE {
                 true -> {
                     let rewards: u16 = progress.liana_chest + GENERIC_RANGE * progress.liana_metal;
@@ -2473,7 +2478,6 @@ public machine encode(
                         true -> rewards | RESCUED_CAT,
                         false -> rewards
                     };
-                    write_tag(bytes, "SQAC");
                     bytes[4] = flags;
                     bytes[5] = 255 - flags;
                     bytes[6] = (packed % 256) as u8;
@@ -2482,7 +2486,20 @@ public machine encode(
                     bytes[9] = 255 - bytes[7];
                     let capacity: u64 = bytes.length;
                     transition {
-                        _ -> encode_warp(position, progress, @mutable bytes[CHEST_PREFIX..capacity])
+                        progress.ur_inn_chest == 0 -> {
+                            write_tag(bytes, "SQAC");
+                            transition {
+                                _ -> encode_warp(position, progress, @mutable bytes[CHEST_PREFIX..capacity])
+                            }
+                        },
+                        capacity >= INN_CHEST_PREFIX + 18 && |ruins_pool|::valid(progress.ur_inn_chest) -> {
+                            write_tag(bytes, "SQAU");
+                            write_ruins_roll(@mutable bytes[CHEST_PREFIX..INN_CHEST_PREFIX], progress.ur_inn_chest);
+                            transition {
+                                _ -> encode_warp(position, progress, @mutable bytes[INN_CHEST_PREFIX..capacity])
+                            }
+                        },
+                        _ -> 0
                     }
                 },
                 false -> 0
@@ -2637,7 +2654,13 @@ public machine decode_unchecked_position(
         !rescue_header(bytes) -> decode_warp(bytes),
         offset >= RESCUE_PREFIX && bytes.length >= offset && save_size(bytes) == bytes.length -> {
             mutable slot: Slot = decode_warp(@bytes[offset..bytes.length]);
-            match offset == CHEST_PREFIX && bytes.length >= CHEST_PREFIX {
+            match offset == INN_CHEST_PREFIX && bytes.length >= INN_CHEST_PREFIX {
+                true -> {
+                    slot.ur_inn_chest = ruins_mask(@bytes[CHEST_PREFIX..INN_CHEST_PREFIX]);
+                },
+                false -> {}
+            };
+            match offset >= CHEST_PREFIX && bytes.length >= CHEST_PREFIX {
                 true -> {
                     let packed: u16 = (bytes[6] as u16) + 256 * (bytes[7] as u16);
                     slot.liana_chest = packed % GENERIC_RANGE;
@@ -9062,6 +9085,7 @@ machine decode_profile(
                         squirrel: (crypt_flags(bytes) & SQUIRREL_RESCUED) != 0,
                         crypt_vases: saved_byte(bytes, 338, 362),
                         east_chest: east_chest_rewards(bytes),
+                        ur_inn_chest: 0,
                         anubis_loot: anubis_rewards(bytes),
                         east_mummy_loot: east_mummy_rewards(bytes),
                         anubis_prior_clears: anubis_order(bytes),
@@ -9620,6 +9644,7 @@ machine decode_profile(
                         giraffe: false,
                         crypt_vases: 0,
                         east_chest: 0,
+                        ur_inn_chest: 0,
                         anubis_loot: 0,
                         east_mummy_loot: 0,
                         anubis_prior_clears: 0,
@@ -10036,6 +10061,7 @@ machine decode_profile(
                 giraffe: false,
                 crypt_vases: 0,
                 east_chest: 0,
+                ur_inn_chest: 0,
                 anubis_loot: 0,
                 east_mummy_loot: 0,
                 anubis_prior_clears: 0,
