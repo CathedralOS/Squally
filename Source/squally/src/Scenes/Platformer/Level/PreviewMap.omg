@@ -3,6 +3,11 @@ use src/Resources/xml.omg;
 use src/Resources/drawing.omg;
 use src/Resources/records.omg;
 use src/Resources/MapLoader.omg as loader;
+use src/Resources/motion.omg;
+use src/Resources/CureTownResources.omg as cure_art;
+use src/Scenes/Platformer/Quests/UnderflowRuins/CureTown/CureTown.omg as cure;
+use src/Scenes/Platformer/Components/Entities/Movement/EntityPacingBehavior.omg as pacing;
+use {squally_engine}/src/animation.omg;
 use src/Engine/Terrain/DeveloperTerrain.omg as terrain;
 use src/Engine/Terrain/TerrainObject.omg as walls;
 use src/Objects/Platformer/PlatformerDecorObject.omg as decor;
@@ -34,6 +39,7 @@ public machine load(
     terminates?
 {
     mutable preview: PreviewMap;
+    preview.collision.layered = true;
     let before: u64 = scene.count;
     transition |nodes|::valid(scene, frame) && |tmx|::load(@mutable preview.map, @mutable resources.canvas, 0, true, path) && layers(
             @mutable preview,
@@ -85,6 +91,7 @@ machine layers(
             node.clip_height = 244;
             node.clip_offset_y = -44.0;
             let visible: bool = match {
+                |tmx|::typed(@preview.map, item, "entity") -> resident(@preview, resources, scene, arena, pool, item, node),
                 |tmx|::typed(@preview.map, item, "decor") -> scenery(preview, resources, arena, pool, item, @mutable node),
                 |tmx|::typed(@preview.map, item, "terrain") || |tmx|::typed(@preview.map, item, "texture") ->
                     surface(preview, resources, arena, pool, item, @mutable node),
@@ -108,6 +115,119 @@ machine center(
 ) {
     node.position.x = |floats|::F32::from_f64(x - map.width * 0.5) * 0.5;
     node.position.y = |floats|::F32::from_f64(y - map.height * 0.5) * 0.5 + node.clip_offset_y;
+}
+
+machine directory(
+    map: @|tmx|::Map,
+    item: |tmx|::Object
+) -> @[u8] {
+    match {
+        |tmx|::named(map, item, "queen-liana") -> "Entities/Npcs/EndianForest/QueenLiana/",
+        |tmx|::named(map, item, "bard") -> "Entities/Npcs/EndianForest/Bard/",
+        |tmx|::named(map, item, "athena") -> "Entities/Npcs/UnderflowRuins/Athena/",
+        |tmx|::named(map, item, "thor") -> "Entities/Npcs/UnderflowRuins/Thor/",
+        |tmx|::named(map, item, "princess-dawn") -> "Entities/Npcs/DataMines/PrincessDawn/",
+        |tmx|::named(map, item, "atreus") -> "Entities/Npcs/CastleValgrind/Atreus/",
+        |tmx|::named(map, item, "leon") -> "Entities/Npcs/CastleValgrind/Leon/",
+        |tmx|::named(map, item, "gaunt") -> "Entities/Npcs/CastleValgrind/Gaunt/",
+        _ -> ""
+    }
+}
+
+machine resident(
+    preview: @PreviewMap,
+    resources: @mutable |loader|::Workspace,
+    scene: @mutable |nodes|::NodeArena,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32],
+    item: |tmx|::Object,
+    node: |nodes|::Node
+) -> bool
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let slot: u64 = resources.preview_actors.count;
+    let path: @[u8] = directory(@preview.map, item);
+    let x: f64 = |tmx|::center(item);
+    let floor: f32 = |walls|::support(
+        @preview.collision,
+        |floats|::F32::from_f64(x),
+        |floats|::F32::from_f64(|tmx|::anchor(@preview.map, item)),
+        |floats|::F32::from_f64(item.z)
+    );
+    transition path.length > 0 && slot < resources.preview_actors.actors.length {
+        true -> {
+            mutable root: |nodes|::Node = node;
+            let feet: f64 = match floor > 0.0 {
+                true -> |floats|::F64::from_f32(floor),
+                false -> preview.map.height - item.y - item.height
+            };
+            center(@mutable root, @preview.map, x, feet);
+            let handle: |nodes|::NodeHandle = |nodes|::insert(scene, root);
+            let left: bool = |tmx|::has(@preview.map, item, "flip-x", "true");
+            let scale: f64 = match |tmx|::named(@preview.map, item, "gaunt") {
+                true -> 0.95,
+                false -> 1.0
+            };
+            let flag: u8 = match {
+                !|tmx|::has(@preview.map, item, "petrification-use-save-key", "true") -> 0,
+                |tmx|::named(@preview.map, item, "athena") -> |cure|::ATHENA,
+                |tmx|::named(@preview.map, item, "thor") -> |cure|::THOR,
+                _ -> 0
+            };
+            resources.preview_actors.actors[slot].cure_flag = flag;
+            resources.preview_actors.actors[slot].statue = |nodes|::none();
+            resources.preview_actors.actors[slot].patrol.root = handle;
+            resources.preview_actors.actors[slot].patrol.home = root.position.x * 2.0;
+            resources.preview_actors.actors[slot].patrol.local_coordinates = true;
+            resources.preview_actors.actors[slot].patrol.radius = |floats|::F32::from_f64(|xml|::value(
+                @preview.map.bytes[..],
+                |tmx|::prop(@preview.map, item, "travel-distance"),
+                0.0
+            ));
+            |pacing|::reset_patrol(@mutable resources.preview_actors.actors[slot].patrol, slot, left);
+            resources.preview_actors.actors[slot].playback.appearance.equipped = true;
+            resources.preview_actors.actors[slot].playback.appearance.scale = |floats|::F32::from_f64(scale * |xml|::value(
+                @preview.map.bytes[..],
+                |tmx|::prop(@preview.map, item, "scale"),
+                1.0
+            ) * 0.5);
+            match flag != 0 {
+                true -> {
+                    mutable statue: |nodes|::Node = root;
+                    |cure_art|::statue_art(resources, arena, pool, @mutable statue, flag, left);
+                    resources.preview_actors.actors[slot].statue = |nodes|::insert(scene, statue);
+                },
+                false -> {}
+            };
+            transition handle.index > 0 && (flag == 0 || resources.preview_actors.actors[slot].statue.index > 0) && |motion|::load(
+                    @mutable resources.motion,
+                    @mutable resources.preview_actors.actors[slot].rig,
+                    arena,
+                    pool,
+                    @mutable resources.canvas,
+                    path,
+                    |motion|::AnimationProfile::Walking,
+                    "Idle",
+                    false
+                ) && |animation|::bind_parts(
+                    @resources.preview_actors.actors[slot].rig,
+                    scene,
+                    @mutable resources.preview_actors.actors[slot].playback,
+                    handle,
+                    false
+                ) {
+                true -> {
+                    resources.preview_actors.count = slot + 1;
+                    transition {
+                        _ -> true
+                    }
+                },
+                false -> false
+            }
+        },
+        false -> false
+    }
 }
 
 machine scenery(
