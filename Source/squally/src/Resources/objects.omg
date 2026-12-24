@@ -28,6 +28,7 @@ use {omega}/language/core/float/float_operations.omg as floats;
 public const SIEGE_GUARD: u64 = 178;
 public const PORTCULLUS: u64 = 179;
 public const ACID: u64 = 180;
+public const WATER: u64 = 181;
 public const STONE_BUTTON_TOP: u64 = 109;
 public const CHARTER_SHIP: u64 = 2;
 
@@ -60,6 +61,17 @@ machine emit_layers(
         i > m.count ->
             (((m.zone != 9 && m.zone != |sea_zones|::FRONT_STREET && m.zone != |sea_zones|::TEMPLE_7) || |r|::prompt(s, 42, m.zone, 0.0, 0.0))
                 && (m.zone < 6 || m.zone > 9 || |r|::prompt(s, 36, 0, 0.0, 0.0))),
+        i < m.objects.length && |t|::named(m, m.objects[i], "warp") && (|t|::has(m, m.objects[i], "relayer", "true") || |t|::has(m, m.objects[i], "relayer", "1")) -> {
+            let spawn: bool = arena.count > 0 && m.objects[i].id == arena.endpoints[0].id && player_from_warp(m.zone);
+            transition |r|::record(s, |r|::WARP_LAYER, |r|::num(i), 0.0, 0.0, 0.0, 0.0, 0.0) && (!spawn || player_at(
+                    s,
+                    |t|::center(m.objects[i]),
+                    |t|::anchor(m, m.objects[i])
+                )) {
+                true -> emit_layers(m, g, s, arena, i + 1),
+                false -> false
+            }
+        },
         // Split layers without a spawn place the player at their first
         // local warp, preserving Tiled draw order until arrival.
         i < 1024 && arena.count > 0 && m.objects[i].id == arena.endpoints[0].id && player_from_warp(m.zone) -> {
@@ -71,6 +83,27 @@ machine emit_layers(
         i < 1024 && layer(m, g, s, m.objects[i], i) -> emit_layers(m, g, s, arena, i + 1),
         _ -> false
     }
+}
+
+machine water(
+    map: @|t|::Map,
+    ground: @mutable |c|::Ground,
+    stream: @mutable |r|::Stream,
+    object: |t|::Object,
+    index: u64
+) -> bool
+    terminates?
+{
+    (!|t|::contains (map, object, "components", "z-fade") || |z_fade|::remember(@mutable ground.fade, map, object, stream.used)) && |r|::record(
+        stream,
+        WATER,
+        |r|::num(index),
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+    )
 }
 
 machine player_from_warp(
@@ -120,6 +153,19 @@ machine layer(
     let forest_water: bool = (zone == |sea_zones|::LAKE || zone == |sea_zones|::FLOODED_CAVERN || zone == |sea_zones|::LOWER_TUNNEL) && z == 0.0
         && |t|::named(m, o, "water") && !|t|::has(m, o, "collision", "none");
     transition {
+        (zone == |sea_zones|::REAR_STREET || zone == |sea_zones|::EAST_SLOPE) && |t|::typed(m, o, "decor") && |t|::contains (m, o, "components", "z-fade") -> {
+            mutable facade: |t|::Object = o;
+            match zone == |sea_zones|::EAST_SLOPE && m.ground > 0 && m.ground < m.objects.length {
+                true -> {
+                    facade.z = o.z - m.objects[m.ground].z;
+                },
+                false -> {}
+            };
+            transition {
+                facade.x + facade.width < 0.0 || facade.x > m.width -> true,
+                _ -> |z_fade|::remember(@mutable g.fade, m, o, s.used) && decor(m, s, facade, |t|::center(facade), y)
+            }
+        },
         |t|::named(m, o, "help-totem-potions") -> (totem(s, |help_totem|::POTIONS, x, y) && |r|::prompt(s, 77, 0, x, y)),
         object && |t|::named(m, o, "alchemy-lab") -> |r|::art(s, 2, "Objects/Interactive/AlchemyLab/AlchemyLab", x, y, z),
         object && |t|::named(m, o, "anvil") -> |r|::art(s, 2, "Objects/Interactive/Anvil/Anvil", x, y, z),
@@ -145,6 +191,40 @@ machine layer(
                 y,
                 z
             ),
+        ((zone == |sea_zones|::CHANNEL || zone == |sea_zones|::CHANNEL_EAST) && o.id == 781) || (zone == |sea_zones|::SHAFT && o.id == 774) || forest_water -> {
+            let bank: f64 = match zone == |sea_zones|::CHANNEL {
+                true -> g.outline.p[3].x,
+                false -> 0.0
+            };
+            // The shore movement record carries bank limits. The visible layer
+            // uses the same TMX rectangle as every other liquid.
+            transition {
+                _ ->
+                    (
+                        o.width >= 48.0 && o.width <= 16384.0 && (o.x <= 0.0 || (zone == |sea_zones|::FLOODED_CAVERN && o.x < m.width)) && o.x + o.width >= m.width
+                            && o.y + o.height >= m.height && z == 0.0 && |r|::record(
+                            s,
+                            68,
+                            m.height - o.y,
+                            bank,
+                            match zone == |sea_zones|::SHAFT {
+                                true -> g.shaft_wall,
+                                false -> 0.0
+                            },
+                            o.width,
+                            32768.0 + o.x,
+                            match zone == |sea_zones|::CHANNEL {
+                                true -> g.coin_end.x,
+                                false -> 0.0
+                            }
+                        ) && water(m, g, s, o, object_index)
+                    )
+            }
+        },
+        // Data Mines also contains orphaned water groups with no layer
+        // deserializer. Only groups typed as objects are instantiated.
+        object && |t|::named(m, o, "water") && (|sea_zones|::mine_docks(zone) || zone == |sea_zones|::MINES_2_4) && !|mines|::water_layer(m, o) -> true,
+        object && |t|::named(m, o, "water") -> water(m, g, s, o, object_index),
         |t|::named(m, o, "acid") -> |r|::record(s, ACID, |r|::num(object_index), 0.0, 0.0, 0.0, 0.0, 0.0),
         (zone == |sea_zones|::CRYPTS_1_1 || zone == |sea_zones|::CRYPTS_3_0) && |t|::named(m, o, "portcullus") ->
             (|z_fade|::remember(@mutable g.fade, m, o, s.used) && |r|::record(s, PORTCULLUS, |r|::num(object_index), 0.0, 0.0, 0.0, 0.0, 0.0)),
@@ -272,6 +352,8 @@ machine layer(
         zone == |sea_zones|::TEMPLE_5 && |t|::named(m, o, "breakable-cage") -> (o.width == 196.0 && o.height == 112.0 && cage(s, x, y)),
         (zone == |sea_zones|::TEMPLE_5 || zone == |sea_zones|::TEMPLE_7) && |t|::named(m, o, "vase") -> vase(m, s, o, x, y, z),
         zone == |sea_zones|::TEMPLE_5 || zone == |sea_zones|::TEMPLE_6 || zone == |sea_zones|::REAR_STAIRS || zone == |sea_zones|::TEMPLE_7 -> true,
+        zone == |sea_zones|::TEMPLE_4 && |t|::typed(m, o, "entity") && |t|::named(m, o, "goblin-grunt-boar") && |t|::contains (m, o, "components", "friendly") ->
+            resident(m, s, o, x, y),
         zone == |sea_zones|::TEMPLE_4 && |t|::named(m, o, "vase") -> vase(m, s, o, x, y, z),
         zone == |sea_zones|::TEMPLE_4 && o.id == 523 -> player(m, s, o, x, y),
         zone == |sea_zones|::TEMPLE_4 && o.id == 1253 ->
@@ -476,36 +558,6 @@ machine layer(
         (zone == |sea_zones|::SHAFT || zone == |sea_zones|::SHAFT_BOTTOM) && |t|::typed(m, o, "decor") -> decor(m, s, o, x, y),
         (zone == |sea_zones|::SHAFT || zone == |sea_zones|::SHAFT_BOTTOM) && o.id == 523 -> player(m, s, o, x, y),
         (zone == |sea_zones|::CHANNEL || zone == |sea_zones|::CHANNEL_EAST) && o.id == 812 -> |c|::terrain(g, m, o, s),
-        ((zone == |sea_zones|::CHANNEL || zone == |sea_zones|::CHANNEL_EAST) && o.id == 781) || (zone == |sea_zones|::SHAFT && o.id == 774) || forest_water -> {
-            let bank: f64 = match zone == |sea_zones|::CHANNEL {
-                true -> g.outline.p[3].x,
-                false -> 0.0
-            };
-            // Physical water spans the viewport and extends below the map floor.
-            // Keep this record in layer order. No full-height tile is needed.
-            transition {
-                _ ->
-                    (
-                        o.width >= 48.0 && o.width <= 16384.0 && (o.x <= 0.0 || (zone == |sea_zones|::FLOODED_CAVERN && o.x < m.width)) && o.x + o.width >= m.width
-                            && o.y + o.height >= m.height && z == 0.0 && |r|::record(
-                            s,
-                            68,
-                            m.height - o.y,
-                            bank,
-                            match zone == |sea_zones|::SHAFT {
-                                true -> g.shaft_wall,
-                                false -> 0.0
-                            },
-                            o.width,
-                            32768.0 + o.x,
-                            match zone == |sea_zones|::CHANNEL {
-                                true -> g.coin_end.x,
-                                false -> 0.0
-                            }
-                        )
-                    )
-            }
-        },
         zone == |sea_zones|::SHAFT || zone == |sea_zones|::SHAFT_BOTTOM -> true,
         (zone == |sea_zones|::CHANNEL_EAST || zone == |sea_zones|::REAR_TEMPLE) && (o.id == 818 || o.id == 888 || o.id == 889 || o.id == 890 || o.id == 891 || o.id == 905) ->
             (|t|::named(m, o, "temple") && |c|::terrain(g, m, o, s)),
@@ -704,8 +756,6 @@ machine layer(
                 _ -> true
             }
         },
-        |t|::named(m, o, "water") ->
-            (|t|::has(m, o, "disable-physics", "true") && |r|::surface(s, 13, 512.0, |r|::ceil(o.height * 0.5) + 6.0, x, y + 6.0, z, 1.0, 0)),
         |t|::named(m, o, "edge-lantern-gate") -> lantern_art(m, s, o, x, y),
         |t|::named(m, o, "help-totem-hacking") -> totem(s, |help_totem|::HACKING, x, y),
         |t|::named(m, o, "help-totem-attacking") -> totem(s, |help_totem|::ATTACKING, x, y),
@@ -980,52 +1030,9 @@ machine sailing_layer(
             |r|::art(stream, 2, "Objects/Interactive/Anvil/AncientAnvil", x, y, object.z),
         m.zone == |sea_zones|::MINES_2_5 && |t|::named(m, object, "lava") ->
             |r|::surface(stream, |r|::LAVA_SURFACE, |r|::ceil(object.width / 6.0), |r|::ceil(object.height / 6.0) + 6.0, x, y + 18.0, object.z, 3.0, 0),
-        |sea_zones|::mine_docks(m.zone) && |t|::named(m, object, "water") && !|mines|::water_layer(m, object) -> true,
-        (m.zone == |sea_zones|::MINES_2_3 || m.zone == |sea_zones|::MINES_2_4 || m.zone == |sea_zones|::MINES_2_5 || m.zone == |sea_zones|::MINES_TOWN || |sea_zones|::mine_docks(m.zone)) && |t|::named(m, object, "water") ->
-            |r|::surface(stream, 13, |r|::ceil(object.width / 6.0), |r|::ceil(object.height / 6.0) + 6.0, x, y + 18.0, object.z, 3.0, 0),
-        m.zone == |sea_zones|::MINES_2_0 && |t|::named(m, object, "water") ->
-            (|z_fade|::remember(@mutable ground.fade, m, object, stream.used) && |r|::surface(
-                stream,
-                13,
-                |r|::ceil(object.width / 6.0),
-                |r|::ceil(object.height / 6.0) + 6.0,
-                x,
-                y + 18.0,
-                object.z,
-                3.0,
-                0
-            )),
         m.zone == |sea_zones|::ZONE_2_1 && |t|::named(m, object, "logic-puzzle-controller") ->
             (|t|::has(m, object, "operation", "or") && |t|::has(m, object, "tag", "or-puzzle") && |t|::has(m, object, "send-event", "solve-torches")
                 && |r|::prompt(stream, 155, 1, 0.0, 0.0)),
-        // The column spans the full map and exceeds the software canvas height at half scale.
-        m.zone == |sea_zones|::ZONE_2_6 && |t|::named(m, object, "water") && object.height > 4084.0 ->
-            |r|::surface(stream, 13, |r|::ceil(object.width * 0.25), |r|::ceil(object.height * 0.25) + 6.0, x, y + 12.0, object.z, 2.0, 0),
-        (m.zone == |sea_zones|::ZONE_2_0 || m.zone == |sea_zones|::ZONE_2_1 || m.zone == |sea_zones|::ZONE_2_2 || m.zone == |sea_zones|::ZONE_2_5 || m.zone == |sea_zones|::ZONE_2_6) && |t|::named(m, object, "water") -> {
-            let style: u64 = match |t|::has(m, object, "disable-waves", "true") {
-                true -> |r|::STILL_WATER,
-                false -> 13
-            };
-            transition {
-                _ -> |r|::surface(stream, style, |r|::ceil(object.width * 0.5), |r|::ceil(object.height * 0.5) + 6.0, x, y + 6.0, object.z, 1.0, 0)
-            }
-        },
-        // The fountain has three short water layers. Their stone rims bound
-        // each surface, so they must not repeat across the room.
-        (m.zone == |sea_zones|::TOWN_WELL || m.zone == |sea_zones|::ZONE_3_0) && |t|::named(m, object, "water") -> {
-            // The bridge spans several wider water layers. Keep the painter
-            // within its supported scales and widen the bitmap for those.
-            let scale: f64 = match {
-                object.width > 3072.0 -> 3.0,
-                object.width > 1024.0 -> object.width / 1024.0,
-                _ -> 1.0
-            };
-            let width: f64 = |r|::ceil(object.width * 0.5 / scale);
-            transition {
-                _ -> |r|::surface(stream, 13, width, |r|::ceil(object.height * 0.5 / scale) + 6.0, x, y + 6.0 * scale, object.z, scale, 0)
-            }
-        },
-        |t|::named(m, object, "water") -> |r|::surface(stream, 13, 512.0, |r|::ceil(object.height * 0.5) + 6.0, x, y + 6.0, object.z, 1.0, 0),
         |t|::named(m, object, "ship-wheel") -> |ship_wheel|::build(stream, x, y, object.z),
         |t|::named(m, object, "computer") -> |computers|::emit(m, stream, object, x, y),
         |t|::named(m, object, "ship") -> resident(m, stream, object, x, y),
@@ -1456,13 +1463,19 @@ machine resident(
     let queen: bool = m.zone == |sea_zones|::LIANA && |t|::named(m, o, "queen-liana") && |t|::has(m, o, "quest-line", "find-elriel");
     let gramps: bool = m.zone == |sea_zones|::HOME_GRAMPS && |t|::named(m, o, "gramps") && |t|::contains (m, o, "components", "gramps");
     let sarude: bool = |t|::named(m, o, "sarude");
-    let scale: f64 = direction + match {
-        // Restore the scale reduced for fixed-point storage. The camera handles depth.
-        |t|::named(m, o, "airship") -> 2048.0,
-        captain -> 461.0,
-        sarude || |t|::named(m, o, "igneus") -> 538.0,
-        _ -> 512.0
+    let base_scale: f64 = match {
+        |t|::named(m, o, "airship") -> 4.0,
+        captain -> 0.9,
+        sarude || |t|::named(m, o, "igneus") || |t|::named(m, o, "merlin") -> 1.05,
+        |t|::named(m, o, "goblin-grunt-boar") -> 0.85,
+        _ -> 1.0
     };
+    let map_scale: f64 = match |t|::typed(m, o, "entity") {
+        true -> |x|::value(@m.bytes[..], |t|::prop(m, o, "scale"), 1.0),
+        false -> 1.0
+    };
+    // PlatformerEntity applies the TMX multiplier before fixed-point storage.
+    let scale: f64 = direction + 512.0 * base_scale * map_scale;
     let quest: @[u8] = match {
         queen -> "talk-to-queen",
         sarude -> "talk-to-sarude",
