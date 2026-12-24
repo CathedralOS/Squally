@@ -2241,12 +2241,20 @@ machine deck_header(
     bytes.length >= 4 && @bytes[0..4] == "SQDK"
 }
 
+// The Museum shares the Guild's progression flags. Its return destination
+// can be an early map, a late map, or absent when entered on foot.
+machine warp_header(
+    bytes: @[u8]
+) -> bool {
+    bytes.length >= 4 && (@bytes[0..4] == "SQWR" || @bytes[0..4] == "SQWM")
+}
+
 public machine save_size(
     bytes: @[u8]
 ) -> u64 {
     transition {
-        bytes.length < 4 || @bytes[0..4] != "SQWR" -> deck_size(bytes),
-        bytes.length >= WARP_PREFIX && bytes[5] == 255 - bytes[4] && (bytes[4] as u64) > |sea_zones|::CLEARING && |tornado|::valid_origin(bytes[4] as u64) -> {
+        !warp_header(bytes) -> deck_size(bytes),
+        bytes.length >= WARP_PREFIX && bytes[5] == 255 - bytes[4] && ((@bytes[0..4] == "SQWM" && bytes[4] == 0) || ((@bytes[0..4] == "SQWM" || (bytes[4] as u64) > |sea_zones|::CLEARING) && |tornado|::valid_origin(bytes[4] as u64))) -> {
             let size: u64 = deck_size(@bytes[WARP_PREFIX..bytes.length]);
             transition {
                 size >= 8 && size <= DECK_CAPACITY -> WARP_PREFIX + size,
@@ -2312,12 +2320,19 @@ public machine encode(
     requires bytes.length >= 18
 {
     let origin: u64 = progress.warp_origin;
+    let museum: bool = progress.zone == |sea_zones|::MUSEUM;
     transition {
-        origin <= |sea_zones|::CLEARING -> encode_deck(position, progress, bytes),
-        progress.wind_book && |tornado|::valid_origin(origin) && origin <= 255 && bytes.length >= WARP_PREFIX + 18 -> {
+        !museum && origin <= |sea_zones|::CLEARING -> encode_deck(position, progress, bytes),
+        progress.wind_book && ((museum && origin == 0) || |tornado|::valid_origin(origin)) && origin <= 255 && bytes.length >= WARP_PREFIX + 18 -> {
             mutable base: Slot = progress;
             base.warp_origin = 0;
-            write_tag(bytes, "SQWR");
+            match museum {
+                true -> {
+                    base.zone = |sea_zones|::MAGES_WARP;
+                    write_tag(bytes, "SQWM");
+                },
+                false -> write_tag(bytes, "SQWR")
+            };
             bytes[4] = origin as u8;
             bytes[5] = 255 - bytes[4];
             let capacity: u64 = bytes.length;
@@ -2415,11 +2430,18 @@ public machine decode_unchecked_position(
     bytes: @[u8]
 ) -> Slot {
     transition {
-        bytes.length < 4 || @bytes[0..4] != "SQWR" -> decode_deck(bytes),
+        !warp_header(bytes) -> decode_deck(bytes),
         bytes.length >= WARP_PREFIX && save_size(bytes) == bytes.length -> {
             mutable slot: Slot = decode_deck(@bytes[WARP_PREFIX..bytes.length]);
-            transition !slot.unavailable && slot.wind_book && slot.warp_origin == 0 {
+            let museum: bool = @bytes[0..4] == "SQWM";
+            transition !slot.unavailable && slot.wind_book && slot.warp_origin == 0 && (!museum || slot.zone == |sea_zones|::MAGES_WARP) {
                 true -> {
+                    match museum {
+                        true -> {
+                            slot.zone = |sea_zones|::MUSEUM;
+                        },
+                        false -> {}
+                    };
                     slot.warp_origin = bytes[4] as u64;
                     transition {
                         _ -> slot
