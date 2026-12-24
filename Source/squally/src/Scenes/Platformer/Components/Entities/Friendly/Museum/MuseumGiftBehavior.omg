@@ -1,0 +1,166 @@
+use src/Resources/SeaZones.omg as zones;
+use src/Resources/tmx.omg;
+use src/Menus/Interact/InteractMenu.omg as interact_menu;
+use src/Scenes/Platformer/Components/Entities/Dialogue/EntityDialogueBehavior.omg as dialogue;
+use {squally_engine}/src/rendering/sprites.omg;
+
+public data Region [copy] {
+    case Unknown;
+    case EndianForest;
+    case UnderflowRuins;
+    case DataMines;
+    case CastleValgrind;
+    case LambdaCrypts;
+    case FirewallFissure;
+    case BallmerPeaks;
+}
+
+public data Keeper {
+    region: Region;
+    x: f32;
+    y: f32;
+    width: f32;
+    height: f32;
+    // Cache the localized card for each remaining count, up to eight in UR.
+    cards: [|sprites|::SpriteHandle; 9];
+}
+
+public data State {
+    entries: [Keeper; 7];
+    count: u64;
+    prompt: |interact_menu|::Menu;
+}
+
+machine region_for(
+    map: @|tmx|::Map,
+    entity: |tmx|::Object
+) -> Region
+    terminates?
+{
+    match {
+        |tmx|::has(map, entity, "museum-zone", "ef") -> Region::EndianForest,
+        |tmx|::has(map, entity, "museum-zone", "ur") -> Region::UnderflowRuins,
+        |tmx|::has(map, entity, "museum-zone", "dm") -> Region::DataMines,
+        |tmx|::has(map, entity, "museum-zone", "cv") -> Region::CastleValgrind,
+        |tmx|::has(map, entity, "museum-zone", "lc") -> Region::LambdaCrypts,
+        |tmx|::has(map, entity, "museum-zone", "ff") -> Region::FirewallFissure,
+        |tmx|::has(map, entity, "museum-zone", "bp") -> Region::BallmerPeaks,
+        _ -> Region::Unknown
+    }
+}
+
+public machine bind(
+    state: @mutable State,
+    map: @|tmx|::Map,
+    entity: |tmx|::Object,
+    resident: u64,
+    x: f32,
+    floor: f32
+) -> bool
+    terminates?
+{
+    let region: Region = region_for(map, entity);
+    let scale: f32 = match |tmx|::named(map, entity, "igneus") {
+        true -> 1.05,
+        false -> 1.0
+    };
+    let height: f32 = match |tmx|::named(map, entity, "necron") {
+        true -> 192.0,
+        false -> 160.0
+    };
+    transition resident == state.count && resident < state.entries.length && !(region in Region::Unknown) {
+        true -> {
+            state.entries[resident].region = region;
+            state.entries[resident].x = x;
+            state.entries[resident].y = floor + height * scale * 0.5;
+            state.entries[resident].width = 112.0 * scale;
+            state.entries[resident].height = height * scale;
+            state.count = resident + 1;
+            transition {
+                _ -> true
+            }
+        },
+        false -> false
+    }
+}
+
+public machine nearby(
+    state: @State,
+    x: f32,
+    y: f32,
+    index: u64
+) -> u64
+    terminates?
+{
+    transition {
+        index >= state.count || index >= state.entries.length -> state.entries.length,
+        |dialogue|::near(state.entries[index].x, state.entries[index].y, state.entries[index].width, state.entries[index].height, x, y) -> index,
+        _ -> nearby(state, x, y, index + 1)
+    }
+}
+
+public machine update(
+    state: @mutable State,
+    x: f32,
+    y: f32,
+    available: bool,
+    elapsed: f32
+)
+    terminates?
+{
+    let index: u64 = nearby(state, x, y, 0);
+    match available && index < state.entries.length {
+        true -> {
+            let center_x: f32 = state.entries[index].x;
+            let center_y: f32 = state.entries[index].y;
+            |interact_menu|::update(@mutable state.prompt, true, center_x, center_y, elapsed);
+        },
+        false -> |interact_menu|::update(@mutable state.prompt, false, 0.0, 0.0, elapsed)
+    };
+}
+
+// MuseumGiftBehavior counts individual rescue keys. Museum.tmx places the
+// rhino twice and has no display for the bird, so display counts differ.
+public machine missing(
+    region: Region,
+    rescued: @[bool]
+) -> u64 {
+    match region {
+        Region::EndianForest -> 7 - saved(rescued, |zones|::EF_INN_UPSTAIRS) - saved(rescued, |zones|::SHAFT) - saved(rescued, |zones|::HULL),
+        Region::UnderflowRuins ->
+            8 - saved(rescued, |zones|::ZONE_1_0) - saved(rescued, |zones|::ZONE_2_1) - saved(rescued, |zones|::ZONE_3_2) - saved(rescued, |zones|::ZONE_3_4) - saved(
+                rescued,
+                |zones|::CHARTER_HULL
+            ),
+        Region::DataMines ->
+            7 - saved(rescued, |zones|::MINES_TOWN) - saved(rescued, |zones|::MINES_1_1_A) - saved(rescued, |zones|::MINES_2_0) - saved(
+                rescued,
+                |zones|::MINES_2_3
+            ) - saved(rescued, |zones|::MINES_3_4),
+        Region::CastleValgrind ->
+            7 - saved(rescued, |zones|::CASTLE_1_3) - saved(rescued, |zones|::CASTLE_2_0) - saved(rescued, |zones|::CASTLE_DARK_INN_UPSTAIRS) - saved(
+                rescued,
+                |zones|::CASTLE_DARK_TOWN
+            ) - saved(rescued, |zones|::CASTLE_DARK_STUDY),
+        Region::LambdaCrypts ->
+            7 - saved(rescued, |zones|::CRYPTS_CHURCH_UPSTAIRS) - saved(rescued, |zones|::CRYPTS_1_1_A) - saved(rescued, |zones|::CRYPTS_1_2) - saved(
+                rescued,
+                |zones|::CRYPTS_2_0
+            ) - saved(rescued, |zones|::CRYPTS_4_0),
+        Region::FirewallFissure -> 7,
+        Region::BallmerPeaks -> 7,
+        Region::Unknown -> 0
+    }
+}
+
+machine saved(
+    rescued: @[bool],
+    zone: u64
+) -> u64
+    ensures result <= 1
+{
+    match zone < rescued.length && rescued[zone] {
+        true -> 1,
+        false -> 0
+    }
+}
