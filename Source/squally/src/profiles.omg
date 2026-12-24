@@ -1,5 +1,6 @@
 use src/Scenes/Platformer/Components/Entities/Stats/EntityEqBehavior.omg as entity_eq;
 use src/Scenes/Platformer/Quests/LambdaCrypts/ElricsDemise/ElricsDemiseLine.omg as quests;
+use src/Scenes/Platformer/Inventory/Items/Equipment/Gear/Rings/GarnetBand.omg as garnet;
 use src/Scenes/Platformer/Inventory/Items/Equipment/Gear/Necklaces/HolyNecklace.omg as holy;
 use src/Objects/Platformer/ItemPools/DropPools/LambdaCrypts/GraveyardRewards.omg as graveyard;
 use src/Objects/Platformer/ItemPools/DropPools/LambdaCrypts/GreaterCryptRewards.omg as greater_loot;
@@ -1346,6 +1347,7 @@ public data Slot [copy] {
     monkey: bool;
     fox: bool;
     cat: bool;
+    garnet_band: bool;
     liana_unlocked: bool;
     full_entrance: bool;
     greater_crypt_wolf: bool;
@@ -2928,15 +2930,16 @@ machine owned(
         true -> progress.crafts.forged[(hand - |smith|::COPPER_SWORD) as u64] > 0,
         false -> false
     };
-    (hand == 0 || hand == gift || crafted) && (gear.hat == 0 || (gear.hat == |equipment|::WARLOCKS_HEADDRESS && progress.dark_study.clock.given)
-        || (gear.hat == |equipment|::PIRATE_HAT && progress.pirate_hat) || gear.hat == |liana_pool|::item(progress.liana_hat)) && (gear.necklace == 0
-        || (gear.necklace == |pendant|::ITEM && progress.returned_to_queen) || (gear.necklace == |holy|::ITEM && progress.elric_stage >= |quests|::TALK_TO_NEBEA))
+    (gear.ring == 0 || (gear.ring == |garnet|::ITEM && progress.garnet_band)) && (hand == 0 || hand == gift || crafted) && (gear.hat == 0 || (gear.hat == |equipment|::WARLOCKS_HEADDRESS
+        && progress.dark_study.clock.given) || (gear.hat == |equipment|::PIRATE_HAT && progress.pirate_hat) || gear.hat == |liana_pool|::item(progress.liana_hat))
+        && (gear.necklace == 0 || (gear.necklace == |pendant|::ITEM && progress.returned_to_queen) || (gear.necklace == |holy|::ITEM && progress.elric_stage >= |quests|::TALK_TO_NEBEA))
 }
 
 machine equipment_header(
     bytes: @[u8]
 ) -> bool {
-    bytes.length >= EQUIPMENT_HEADER && @bytes[0..4] == "SQEQ"
+    // SQEQ predates rings. SQEG records the gift in the bag, SQER on the finger.
+    bytes.length >= EQUIPMENT_HEADER && (@bytes[0..4] == "SQEQ" || @bytes[0..4] == "SQEG" || @bytes[0..4] == "SQER")
 }
 
 machine equipment_size(
@@ -2965,8 +2968,8 @@ machine encode_equipment(
     let gear: |equipment|::Loadout = progress.equipment;
     let bonus: |equipment|::Stats = |equipment|::bonuses(gear);
     transition {
-        !|equipment|::wearing(gear) -> encode_inventory(position, progress, bytes),
-        capacity >= EQUIPMENT_HEADER + 112 && owned(progress) && bonus.health <= |holy|::HEALTH + 1 && bonus.mana <= |holy|::MANA + 6 -> {
+        !progress.garnet_band && !|equipment|::wearing(gear) -> encode_inventory(position, progress, bytes),
+        capacity >= EQUIPMENT_HEADER + 112 && owned(progress) && bonus.health <= |holy|::HEALTH + 1 + |garnet|::HEALTH && bonus.mana <= |holy|::MANA + 6 + |garnet|::MANA -> {
             mutable base: Slot = progress;
             let health: u16 = match progress.hp > bonus.health {
                 true -> bonus.health,
@@ -2976,11 +2979,15 @@ machine encode_equipment(
                 true -> bonus.mana,
                 false -> 0
             };
-            transition progress.hp >= health && progress.mp >= mana && health <= |holy|::HEALTH + 1 && mana <= |holy|::MANA + 6 {
+            transition progress.hp >= health && progress.mp >= mana && health <= |holy|::HEALTH + 1 + |garnet|::HEALTH && mana <= |holy|::MANA + 6 + |garnet|::MANA {
                 true -> {
                     base.hp = progress.hp - health;
                     base.mp = progress.mp - mana;
-                    write_tag(bytes, "SQEQ");
+                    match {
+                        gear.ring == |garnet|::ITEM -> write_tag(bytes, "SQER"),
+                        progress.garnet_band -> write_tag(bytes, "SQEG"),
+                        _ -> write_tag(bytes, "SQEQ")
+                    };
                     bytes[4] = gear.mainhand;
                     bytes[5] = 255 - gear.mainhand;
                     bytes[6] = gear.hat;
@@ -3009,12 +3016,21 @@ machine decode_equipment(
         !equipment_header(bytes) -> decode_inventory(bytes),
         bytes.length >= EQUIPMENT_HEADER + 112 && equipment_size(bytes) == bytes.length && bytes[5] == 255 - bytes[4] && bytes[7] == 255 - bytes[6] && bytes[9] == 255 - bytes[8] && bytes[11] == 255 - bytes[10] && bytes[13] == 255 - bytes[12] -> {
             mutable slot: Slot = decode_inventory(@bytes[EQUIPMENT_HEADER..bytes.length]);
-            slot.equipment = |equipment|::Loadout { mainhand: bytes[4], hat: bytes[6], necklace: bytes[8] };
+            slot.garnet_band = @bytes[0..4] != "SQEQ";
+            slot.equipment = |equipment|::Loadout {
+                mainhand: bytes[4],
+                hat: bytes[6],
+                necklace: bytes[8],
+                ring: match @bytes[0..4] == "SQER" {
+                    true -> |garnet|::ITEM,
+                    false -> 0
+                }
+            };
             let bonus: |equipment|::Stats = |equipment|::bonuses(slot.equipment);
             let health: u16 = bytes[10] as u16;
             let mana: u16 = bytes[12] as u16;
-            transition !slot.unavailable && |equipment|::wearing(slot.equipment) && owned(slot) && health <= bonus.health && mana <= bonus.mana
-                    && slot.hp <= 65535 - health && slot.mp <= 65535 - mana {
+            transition !slot.unavailable && (slot.garnet_band || |equipment|::wearing(slot.equipment)) && owned(slot) && health <= bonus.health
+                    && mana <= bonus.mana && slot.hp <= 65535 - health && slot.mp <= 65535 - mana {
                 true -> {
                     slot.hp = slot.hp + health;
                     slot.mp = slot.mp + mana;
@@ -9062,6 +9078,7 @@ machine decode_profile(
                         monkey: false,
                         fox: false,
                         cat: false,
+                        garnet_band: false,
                         liana_unlocked: false,
                         full_entrance: false,
                         greater_crypt_wolf: (saved_byte(bytes, ELRIC_RECORD, LAZARUS_RECORD) & GREATER_CRYPT_WOLF) != 0,
@@ -9661,6 +9678,7 @@ machine decode_profile(
                         monkey: false,
                         fox: false,
                         cat: false,
+                        garnet_band: false,
                         liana_unlocked: false,
                         full_entrance: false,
                         greater_crypt_wolf: false,
@@ -10074,6 +10092,7 @@ machine decode_profile(
                 monkey: false,
                 fox: false,
                 cat: false,
+                garnet_band: false,
                 liana_unlocked: false,
                 full_entrance: false,
                 greater_crypt_wolf: false,
