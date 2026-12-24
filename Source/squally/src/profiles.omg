@@ -1344,6 +1344,9 @@ public data Slot [copy] {
     bat: bool;
     bear: bool;
     monkey: bool;
+    fox: bool;
+    liana_unlocked: bool;
+    full_entrance: bool;
     greater_crypt_wolf: bool;
     explore_lesser_crypt: bool;
     crypt_gems: u8;
@@ -2250,10 +2253,29 @@ machine deck_header(
 
 // The Museum shares the Guild's progression flags. Its return destination
 // can be an early map, a late map, or absent when entered on foot.
+// Old Town_Liana_Entrance saves measured X from marble platform 803 at 255.335.
+const LEGACY_LIANA_LEFT: u16 = 255;
+
+public machine world_x(
+    slot: Slot
+) -> u16 {
+    match slot.zone == |sea_zones|::LIANA_ENTRANCE && !slot.full_entrance && slot.x > 0 && slot.x <= 65535 - LEGACY_LIANA_LEFT {
+        true -> slot.x + LEGACY_LIANA_LEFT,
+        false -> slot.x
+    }
+}
+
+// Room records reuse the parent map for the older quest and inventory payload.
+machine room_header(
+    bytes: @[u8]
+) -> bool {
+    bytes.length >= 4 && (@bytes[0..4] == "SQWM" || @bytes[0..4] == "SQLB" || @bytes[0..4] == "SQLA")
+}
+
 machine warp_header(
     bytes: @[u8]
 ) -> bool {
-    bytes.length >= 4 && (@bytes[0..4] == "SQWR" || @bytes[0..4] == "SQWM")
+    bytes.length >= 4 && (@bytes[0..4] == "SQWR" || room_header(bytes))
 }
 
 // A rescue can happen before any Guild or Crypt progression. Keep these
@@ -2264,7 +2286,8 @@ const RESCUED_KOALA: u8 = 4;
 const RESCUED_BAT: u8 = 8;
 const RESCUED_BEAR: u8 = 16;
 const RESCUED_MONKEY: u8 = 32;
-const RESCUE_MASK: u8 = RESCUED_SQUID | RESCUED_DUCK | RESCUED_KOALA | RESCUED_BAT | RESCUED_BEAR | RESCUED_MONKEY;
+const RESCUED_FOX: u8 = 64;
+const LIANA_UNLOCKED: u8 = 128;
 
 machine rescue_flags(
     progress: Slot
@@ -2293,7 +2316,15 @@ machine rescue_flags(
         true -> RESCUED_MONKEY,
         false -> 0
     };
-    squid | duck | koala | bat | bear | monkey
+    let fox: u8 = match progress.fox {
+        true -> RESCUED_FOX,
+        false -> 0
+    };
+    let unlocked: u8 = match progress.liana_unlocked {
+        true -> LIANA_UNLOCKED,
+        false -> 0
+    };
+    squid | duck | koala | bat | bear | monkey | fox | unlocked
 }
 
 machine rescue_header(
@@ -2307,7 +2338,7 @@ public machine save_size(
 ) -> u64 {
     transition {
         !rescue_header(bytes) -> warp_size(bytes),
-        bytes.length >= RESCUE_PREFIX && bytes[4] > 0 && bytes[4] <= RESCUE_MASK && bytes[5] == 255 - bytes[4] -> {
+        bytes.length >= RESCUE_PREFIX && bytes[4] > 0 && bytes[5] == 255 - bytes[4] -> {
             let size: u64 = warp_size(@bytes[RESCUE_PREFIX..bytes.length]);
             transition {
                 size >= 8 && size <= WARP_PREFIX + DECK_CAPACITY -> RESCUE_PREFIX + size,
@@ -2323,7 +2354,7 @@ machine warp_size(
 ) -> u64 {
     transition {
         !warp_header(bytes) -> deck_size(bytes),
-        bytes.length >= WARP_PREFIX && bytes[5] == 255 - bytes[4] && ((@bytes[0..4] == "SQWM" && bytes[4] == 0) || ((@bytes[0..4] == "SQWM" || (bytes[4] as u64) > |sea_zones|::CLEARING) && |tornado|::valid_origin(bytes[4] as u64))) -> {
+        bytes.length >= WARP_PREFIX && bytes[5] == 255 - bytes[4] && ((room_header(bytes) && bytes[4] == 0) || ((room_header(bytes) || (bytes[4] as u64) > |sea_zones|::CLEARING) && |tornado|::valid_origin(bytes[4] as u64))) -> {
             let size: u64 = deck_size(@bytes[WARP_PREFIX..bytes.length]);
             transition {
                 size >= 8 && size <= DECK_CAPACITY -> WARP_PREFIX + size,
@@ -2413,17 +2444,24 @@ machine encode_warp(
 {
     let origin: u64 = progress.warp_origin;
     let museum: bool = progress.zone == |sea_zones|::MUSEUM;
+    let back_room: bool = progress.zone == |sea_zones|::LIANA_BACK;
+    let entrance: bool = progress.zone == |sea_zones|::LIANA_ENTRANCE && progress.full_entrance;
     transition {
-        !museum && origin <= |sea_zones|::CLEARING -> encode_deck(position, progress, bytes),
-        progress.wind_book && ((museum && origin == 0) || |tornado|::valid_origin(origin)) && origin <= 255 && bytes.length >= WARP_PREFIX + 18 -> {
+        !museum && !back_room && !entrance && origin <= |sea_zones|::CLEARING -> encode_deck(position, progress, bytes),
+        (((back_room || entrance) && origin == 0) || (progress.wind_book && ((museum && origin == 0) || |tornado|::valid_origin(origin)))) && origin <= 255 && bytes.length >= WARP_PREFIX + 18 -> {
             mutable base: Slot = progress;
             base.warp_origin = 0;
-            match museum {
-                true -> {
+            match {
+                entrance -> write_tag(bytes, "SQLA"),
+                back_room -> {
+                    base.zone = |sea_zones|::LIANA;
+                    write_tag(bytes, "SQLB");
+                },
+                museum -> {
                     base.zone = |sea_zones|::MAGES_WARP;
                     write_tag(bytes, "SQWM");
                 },
-                false -> write_tag(bytes, "SQWR")
+                _ -> write_tag(bytes, "SQWR")
             };
             bytes[4] = origin as u8;
             bytes[5] = 255 - bytes[4];
@@ -2531,6 +2569,8 @@ public machine decode_unchecked_position(
             slot.bat = (bytes[4] & RESCUED_BAT) != 0;
             slot.bear = (bytes[4] & RESCUED_BEAR) != 0;
             slot.monkey = (bytes[4] & RESCUED_MONKEY) != 0;
+            slot.fox = (bytes[4] & RESCUED_FOX) != 0;
+            slot.liana_unlocked = (bytes[4] & LIANA_UNLOCKED) != 0;
             transition {
                 _ -> slot
             }
@@ -2547,7 +2587,10 @@ machine decode_warp(
         bytes.length >= WARP_PREFIX && warp_size(bytes) == bytes.length -> {
             mutable slot: Slot = decode_deck(@bytes[WARP_PREFIX..bytes.length]);
             let museum: bool = @bytes[0..4] == "SQWM";
-            transition !slot.unavailable && slot.wind_book && slot.warp_origin == 0 && (!museum || slot.zone == |sea_zones|::MAGES_WARP) {
+            let back_room: bool = @bytes[0..4] == "SQLB";
+            let entrance: bool = @bytes[0..4] == "SQLA";
+            transition !slot.unavailable && (slot.wind_book || ((back_room || entrance) && bytes[4] == 0)) && slot.warp_origin == 0 && (!museum
+                    || slot.zone == |sea_zones|::MAGES_WARP) && (!back_room || slot.zone == |sea_zones|::LIANA) && (!entrance || slot.zone == |sea_zones|::LIANA_ENTRANCE) {
                 true -> {
                     match museum {
                         true -> {
@@ -2555,6 +2598,13 @@ machine decode_warp(
                         },
                         false -> {}
                     };
+                    match back_room {
+                        true -> {
+                            slot.zone = |sea_zones|::LIANA_BACK;
+                        },
+                        false -> {}
+                    };
+                    slot.full_entrance = entrance;
                     slot.warp_origin = bytes[4] as u64;
                     transition {
                         _ -> slot
@@ -8926,6 +8976,9 @@ machine decode_profile(
                         bat: false,
                         bear: false,
                         monkey: false,
+                        fox: false,
+                        liana_unlocked: false,
+                        full_entrance: false,
                         greater_crypt_wolf: (saved_byte(bytes, ELRIC_RECORD, LAZARUS_RECORD) & GREATER_CRYPT_WOLF) != 0,
                         explore_lesser_crypt: (saved_byte(bytes, LESSER_CRYPT_RECORD + 6, LESSER_HEXUS_RECORD) & EXPLORE_LESSER_CRYPT) != 0,
                         crypt_gems: collected_gems(saved_byte(bytes, LESSER_CRYPT_RECORD + 6, LESSER_HEXUS_RECORD)),
@@ -9519,6 +9572,9 @@ machine decode_profile(
                         bat: false,
                         bear: false,
                         monkey: false,
+                        fox: false,
+                        liana_unlocked: false,
+                        full_entrance: false,
                         greater_crypt_wolf: false,
                         explore_lesser_crypt: false,
                         crypt_gems: 0,
@@ -9926,6 +9982,9 @@ machine decode_profile(
                 bat: false,
                 bear: false,
                 monkey: false,
+                fox: false,
+                liana_unlocked: false,
+                full_entrance: false,
                 greater_crypt_wolf: false,
                 explore_lesser_crypt: false,
                 crypt_gems: 0,
