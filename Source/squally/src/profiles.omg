@@ -1345,6 +1345,7 @@ public data Slot [copy] {
     bear: bool;
     monkey: bool;
     fox: bool;
+    cat: bool;
     liana_unlocked: bool;
     full_entrance: bool;
     greater_crypt_wolf: bool;
@@ -2272,7 +2273,7 @@ public machine world_x(
 machine room_header(
     bytes: @[u8]
 ) -> bool {
-    bytes.length >= 4 && (@bytes[0..4] == "SQWM" || @bytes[0..4] == "SQLB" || @bytes[0..4] == "SQLA")
+    bytes.length >= 4 && (@bytes[0..4] == "SQWM" || @bytes[0..4] == "SQLB" || @bytes[0..4] == "SQLA" || @bytes[0..4] == "SQGH")
 }
 
 machine warp_header(
@@ -2339,12 +2340,15 @@ machine rescue_header(
 // SQAC extends the rescue flags with a checked pair of chest rewards.
 // The generic pool uses 13 bits, including its opened marker.
 const GENERIC_RANGE: u16 = 8192;
+// The rare pool uses bits 13 and 14. Bit 15 records Guano's cat.
+const RESCUED_CAT: u16 = 32768;
 
 machine valid_chests(
+    cat: bool,
     generic: u16,
     metal: u16
 ) -> bool {
-    (generic != 0 || metal != 0) && (generic == 0 || |chest_pool|::valid(generic)) && (metal == 0 || |rare|::valid(metal))
+    (cat || generic != 0 || metal != 0) && (generic == 0 || |chest_pool|::valid(generic)) && (metal == 0 || |rare|::valid(metal))
 }
 
 machine reward_prefix(
@@ -2356,7 +2360,7 @@ machine reward_prefix(
         @bytes[0..4] == "SQAC" && bytes.length >= CHEST_PREFIX && bytes[8] == 255 - bytes[6] && bytes[9] == 255 - bytes[7] -> {
             let packed: u16 = (bytes[6] as u16) + 256 * (bytes[7] as u16);
             transition {
-                valid_chests(packed % GENERIC_RANGE, packed / GENERIC_RANGE) -> CHEST_PREFIX,
+                valid_chests(packed >= RESCUED_CAT, packed % GENERIC_RANGE, (packed % RESCUED_CAT) / GENERIC_RANGE) -> CHEST_PREFIX,
                 _ -> 0
             }
         },
@@ -2453,11 +2457,15 @@ public machine encode(
 {
     let flags: u8 = rescue_flags(progress);
     transition {
-        progress.liana_chest != 0 || progress.liana_metal != 0 -> {
-            transition bytes.length >= CHEST_PREFIX + 18 && valid_chests(progress.liana_chest, progress.liana_metal) && progress.liana_metal <= 3
+        progress.cat || progress.liana_chest != 0 || progress.liana_metal != 0 -> {
+            transition bytes.length >= CHEST_PREFIX + 18 && valid_chests(progress.cat, progress.liana_chest, progress.liana_metal) && progress.liana_metal <= 3
                     && progress.liana_chest < GENERIC_RANGE {
                 true -> {
-                    let packed: u16 = progress.liana_chest + GENERIC_RANGE * progress.liana_metal;
+                    let rewards: u16 = progress.liana_chest + GENERIC_RANGE * progress.liana_metal;
+                    let packed: u16 = match progress.cat {
+                        true -> rewards | RESCUED_CAT,
+                        false -> rewards
+                    };
                     write_tag(bytes, "SQAC");
                     bytes[4] = flags;
                     bytes[5] = 255 - flags;
@@ -2496,14 +2504,20 @@ machine encode_warp(
 {
     let origin: u64 = progress.warp_origin;
     let museum: bool = progress.zone == |sea_zones|::MUSEUM;
+    let cell: bool = progress.zone == |sea_zones|::HOME_GUANO;
     let back_room: bool = progress.zone == |sea_zones|::LIANA_BACK;
     let entrance: bool = progress.zone == |sea_zones|::LIANA_ENTRANCE && progress.full_entrance;
     transition {
-        !museum && !back_room && !entrance && origin <= |sea_zones|::CLEARING -> encode_deck(position, progress, bytes),
-        (((back_room || entrance) && origin == 0) || (progress.wind_book && ((museum && origin == 0) || |tornado|::valid_origin(origin)))) && origin <= 255 && bytes.length >= WARP_PREFIX + 18 -> {
+        cell && !progress.guano -> 0,
+        !cell && !museum && !back_room && !entrance && origin <= |sea_zones|::CLEARING -> encode_deck(position, progress, bytes),
+        (((cell || back_room || entrance) && origin == 0) || (progress.wind_book && ((museum && origin == 0) || |tornado|::valid_origin(origin)))) && origin <= 255 && bytes.length >= WARP_PREFIX + 18 -> {
             mutable base: Slot = progress;
             base.warp_origin = 0;
             match {
+                cell -> {
+                    base.zone = |sea_zones|::MAGES_PRISON;
+                    write_tag(bytes, "SQGH");
+                },
                 entrance -> write_tag(bytes, "SQLA"),
                 back_room -> {
                     base.zone = |sea_zones|::LIANA;
@@ -2620,7 +2634,8 @@ public machine decode_unchecked_position(
                 true -> {
                     let packed: u16 = (bytes[6] as u16) + 256 * (bytes[7] as u16);
                     slot.liana_chest = packed % GENERIC_RANGE;
-                    slot.liana_metal = packed / GENERIC_RANGE;
+                    slot.liana_metal = (packed % RESCUED_CAT) / GENERIC_RANGE;
+                    slot.cat = packed >= RESCUED_CAT;
                 },
                 false -> {}
             };
@@ -2650,8 +2665,10 @@ machine decode_warp(
             let museum: bool = @bytes[0..4] == "SQWM";
             let back_room: bool = @bytes[0..4] == "SQLB";
             let entrance: bool = @bytes[0..4] == "SQLA";
-            transition !slot.unavailable && (slot.wind_book || ((back_room || entrance) && bytes[4] == 0)) && slot.warp_origin == 0 && (!museum
-                    || slot.zone == |sea_zones|::MAGES_WARP) && (!back_room || slot.zone == |sea_zones|::LIANA) && (!entrance || slot.zone == |sea_zones|::LIANA_ENTRANCE) {
+            let cell: bool = @bytes[0..4] == "SQGH";
+            transition !slot.unavailable && (slot.wind_book || ((cell || back_room || entrance) && bytes[4] == 0)) && slot.warp_origin == 0 && (!museum
+                    || slot.zone == |sea_zones|::MAGES_WARP) && (!back_room || slot.zone == |sea_zones|::LIANA) && (!entrance || slot.zone == |sea_zones|::LIANA_ENTRANCE)
+                    && (!cell || (slot.guano && slot.zone == |sea_zones|::MAGES_PRISON)) {
                 true -> {
                     match museum {
                         true -> {
@@ -2662,6 +2679,12 @@ machine decode_warp(
                     match back_room {
                         true -> {
                             slot.zone = |sea_zones|::LIANA_BACK;
+                        },
+                        false -> {}
+                    };
+                    match cell {
+                        true -> {
+                            slot.zone = |sea_zones|::HOME_GUANO;
                         },
                         false -> {}
                     };
@@ -9038,6 +9061,7 @@ machine decode_profile(
                         bear: false,
                         monkey: false,
                         fox: false,
+                        cat: false,
                         liana_unlocked: false,
                         full_entrance: false,
                         greater_crypt_wolf: (saved_byte(bytes, ELRIC_RECORD, LAZARUS_RECORD) & GREATER_CRYPT_WOLF) != 0,
@@ -9636,6 +9660,7 @@ machine decode_profile(
                         bear: false,
                         monkey: false,
                         fox: false,
+                        cat: false,
                         liana_unlocked: false,
                         full_entrance: false,
                         greater_crypt_wolf: false,
@@ -10048,6 +10073,7 @@ machine decode_profile(
                 bear: false,
                 monkey: false,
                 fox: false,
+                cat: false,
                 liana_unlocked: false,
                 full_entrance: false,
                 greater_crypt_wolf: false,
