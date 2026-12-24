@@ -1977,6 +1977,10 @@ public machine tick(
         true -> level.warp_cooldown - dt,
         false -> 0.0
     };
+    level.cleopatra.notice = match level.cleopatra.notice > dt {
+        true -> level.cleopatra.notice - dt,
+        false -> 0.0
+    };
     level.spellbook.notice = match level.spellbook.notice > dt {
         true -> level.spellbook.notice - dt,
         false -> 0.0
@@ -2597,6 +2601,7 @@ machine place_party(
     level.attack_time = 0.0;
     level.lever_sound = false;
     level.spellbook_sound = false;
+    level.shadow_book.opening_sound = false;
     level.attack_sound = |overworld_attack|::AttackSound::Silent;
     |projectile|::reset(@mutable level.shot);
     level.left = false;
@@ -3898,6 +3903,8 @@ machine update_chest_menu(
     let layer: u8 = level.passage.ruins.layer;
     let crouch: f32 = level.passage.navigation.portals.crouch_progress;
     let cart: u64 = |ore|::target (@level.ore, x, y, depth, crouch);
+    let locked: bool = !level.fallen && !level.shadow_book.opened && |shadow_book|::contact(@level.shadow_book, x, y, depth, crouch);
+    |interact_menu|::update(@mutable level.shadow_book.locked, locked, level.shadow_book.x, level.shadow_book.y, dt);
     transition {
         level.fallen -> |interact_menu|::update(@mutable level.chest_menu, false, 0.0, 0.0, dt),
         |shadow_book|::near(@level.shadow_book, x, y, depth, crouch) ->
@@ -4546,7 +4553,10 @@ public machine advance_palace(
     level: @mutable Level
 ) {
     transition {
-        level.spellbook.active -> |spellbook|::advance(@mutable level.spellbook, @mutable level.greeting),
+        level.spellbook.active -> {
+            |spellbook|::advance(@mutable level.spellbook, @mutable level.greeting);
+            level.spellbook_sound = level.spellbook.acquired;
+        },
         level.audience.rescued -> {
             let finished: bool = level.greeting.page == 4 && level.audience.hat != 0;
             |liana|::advance(@mutable level.audience, @mutable level.greeting, level.seed);
@@ -5101,6 +5111,7 @@ public machine clear_action_sounds(
 ) {
     level.lever_sound = false;
     level.spellbook_sound = false;
+    level.shadow_book.opening_sound = false;
     level.attack_sound = |overworld_attack|::AttackSound::Silent;
     level.battle.throw_attack.sound_pending = false;
 }
@@ -5357,6 +5368,48 @@ machine screen_coordinate(
 
 use src/Engine/UI/FX/TypeWriterEffect.omg as writer;
 
+public machine draw_spellbook_notice(
+    level: @Level,
+    pixels: @mutable [u32],
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32]
+)
+    terminates?
+{
+    mutable image: |sprites|::SpriteHandle;
+    mutable remaining: f32;
+    match {
+        level.corridor.open -> {},
+        level.shadow_book.notice > 0.0 -> {
+            image = level.shadow_book.reward;
+            remaining = level.shadow_book.notice;
+        },
+        level.book.notice > 0.0 -> {
+            image = level.book.reward;
+            remaining = level.book.notice;
+        },
+        level.zeus.notice > 0.0 -> {
+            image = level.zeus.reward;
+            remaining = level.zeus.notice;
+        },
+        level.cleopatra.notice > 0.0 -> {
+            image = level.cleopatra.reward;
+            remaining = level.cleopatra.notice;
+        },
+        level.spellbook.notice > 0.0 -> {
+            image = level.spellbook.panels[7];
+            remaining = level.spellbook.notice;
+        },
+        _ -> {}
+    };
+    let opacity: u16 = screen_coordinate(|notification_hud|::opacity(remaining) * 255.0);
+    match opacity > 0 && opacity <= 255 {
+        true ->
+            |hacking|::draw_opacity(pixels, arena, pool, image, |notification_hud|::X, |notification_hud|::Y - |notification_hud|::TITLE_SPACE, opacity as u8),
+        false -> {}
+    }
+}
+
 machine opening_opacity(
     page: u64,
     elapsed: f32,
@@ -5365,8 +5418,7 @@ machine opening_opacity(
     let opacity: f32 = match {
         page == 1 -> (elapsed - 2.0) / 0.5,
         page == 2 -> (elapsed - 4.0) / 0.25,
-        page == 6 && notice < |notification_hud|::FADE_OUT -> notice / |notification_hud|::FADE_OUT,
-        page == 6 -> (|notification_hud|::DURATION - notice) / |notification_hud|::FADE_IN,
+        page == 6 -> |notification_hud|::opacity(notice),
         _ -> 1.0
     };
     let byte: u16 = screen_coordinate(opacity * 255.0);
@@ -5601,6 +5653,7 @@ public machine render(
             |interact_menu|::draw(@level.mine_door_menu, eye.x, eye.y, lens.zoom, pixels, arena, pool);
             |interact_menu|::draw(@level.bridge_menu, eye.x, eye.y, lens.zoom, pixels, arena, pool);
             |interact_menu|::draw(@level.chest_menu, eye.x, eye.y, lens.zoom, pixels, arena, pool);
+            |interact_menu|::draw(@level.shadow_book.locked, eye.x, eye.y, lens.zoom, pixels, arena, pool);
             |interact_menu|::draw(@level.portal_locked, eye.x, eye.y, lens.zoom, pixels, arena, pool);
             |interact_menu|::draw(@level.portal_unlock, eye.x, eye.y, lens.zoom, pixels, arena, pool);
             |interact_menu|::draw(@level.portal_menu, eye.x, eye.y, lens.zoom, pixels, arena, pool);
@@ -5650,7 +5703,6 @@ public machine overlay(
     match {
         level.mirror.notice > 0.0 && level.mirror.page != 0 -> |hacking|::draw(pixels, arena, pool, level.mirror.reward, 602, 192),
         level.mirror.notice > 0.0 -> |hacking|::draw(pixels, arena, pool, level.mirror.reward, 602, 16),
-        level.zeus.notice > 0.0 -> |hacking|::draw(pixels, arena, pool, level.zeus.reward, 602, 16),
         _ -> {}
     };
     let page: u64 = |scrappy|::page(@level.encounter);
@@ -5679,7 +5731,6 @@ public machine overlay(
             ),
         level.defeat_agnes.current.index != 0 -> |hacking|::draw(pixels, arena, pool, level.defeat_agnes.current, 88, 360),
         level.talk_king.current.index != 0 -> |hacking|::draw(pixels, arena, pool, level.talk_king.current, 88, 360),
-        level.shadow_book.notice > 0.0 -> |hacking|::draw(pixels, arena, pool, level.shadow_book.reward, 310, 24),
         |nebea|::busy(@level.nebea) -> |hacking|::draw(pixels, arena, pool, |nebea|::panel(@level.nebea), 88, 360),
         |amelia|::busy(@level.amelia) -> |hacking|::draw(pixels, arena, pool, |amelia|::panel(@level.amelia), 88, 360),
         |plea|::busy(@level.elric) -> |hacking|::draw(pixels, arena, pool, |plea|::panel(@level.elric), 88, 360),
