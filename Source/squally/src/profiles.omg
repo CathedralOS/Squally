@@ -1478,6 +1478,8 @@ public data Slot [copy] {
     warp_origin: u64;
     lake_chest: u16;
     inn_chest: u16;
+    liana_chest: u16;
+    liana_metal: u16;
     dog: bool;
     equipment: |equipment|::Loadout;
     crafts: |inventory|::Crafts;
@@ -2029,7 +2031,8 @@ const DECK_PREFIX: u64 = 6;
 const WARP_PREFIX: u64 = 6;
 const DECK_CAPACITY: u64 = PARTY_CAPACITY + DECK_PREFIX + 2 * |card_list|::MAX_CARDS;
 const RESCUE_PREFIX: u64 = 6;
-public const SAVE_CAPACITY: u64 = RESCUE_PREFIX + WARP_PREFIX + DECK_CAPACITY;
+const CHEST_PREFIX: u64 = RESCUE_PREFIX + 4;
+public const SAVE_CAPACITY: u64 = CHEST_PREFIX + WARP_PREFIX + DECK_CAPACITY;
 public const READ_CAPACITY: u64 = SAVE_CAPACITY + 1;
 
 public machine legacy_xp(
@@ -2330,18 +2333,47 @@ machine rescue_flags(
 machine rescue_header(
     bytes: @[u8]
 ) -> bool {
-    bytes.length >= 4 && @bytes[0..4] == "SQAN"
+    bytes.length >= 4 && (@bytes[0..4] == "SQAN" || @bytes[0..4] == "SQAC")
+}
+
+// SQAC extends the rescue flags with a checked pair of chest rewards.
+// The generic pool uses 13 bits, including its opened marker.
+const GENERIC_RANGE: u16 = 8192;
+
+machine valid_chests(
+    generic: u16,
+    metal: u16
+) -> bool {
+    (generic != 0 || metal != 0) && (generic == 0 || |chest_pool|::valid(generic)) && (metal == 0 || |rare|::valid(metal))
+}
+
+machine reward_prefix(
+    bytes: @[u8]
+) -> u64 {
+    transition {
+        bytes.length < RESCUE_PREFIX || bytes[5] != 255 - bytes[4] -> 0,
+        @bytes[0..4] == "SQAN" && bytes[4] != 0 -> RESCUE_PREFIX,
+        @bytes[0..4] == "SQAC" && bytes.length >= CHEST_PREFIX && bytes[8] == 255 - bytes[6] && bytes[9] == 255 - bytes[7] -> {
+            let packed: u16 = (bytes[6] as u16) + 256 * (bytes[7] as u16);
+            transition {
+                valid_chests(packed % GENERIC_RANGE, packed / GENERIC_RANGE) -> CHEST_PREFIX,
+                _ -> 0
+            }
+        },
+        _ -> 0
+    }
 }
 
 public machine save_size(
     bytes: @[u8]
 ) -> u64 {
+    let offset: u64 = reward_prefix(bytes);
     transition {
         !rescue_header(bytes) -> warp_size(bytes),
-        bytes.length >= RESCUE_PREFIX && bytes[4] > 0 && bytes[5] == 255 - bytes[4] -> {
-            let size: u64 = warp_size(@bytes[RESCUE_PREFIX..bytes.length]);
+        offset >= RESCUE_PREFIX && offset <= CHEST_PREFIX && bytes.length >= offset -> {
+            let size: u64 = warp_size(@bytes[offset..bytes.length]);
             transition {
-                size >= 8 && size <= WARP_PREFIX + DECK_CAPACITY -> RESCUE_PREFIX + size,
+                size >= 8 && size <= WARP_PREFIX + DECK_CAPACITY -> offset + size,
                 _ -> 0
             }
         },
@@ -2421,6 +2453,26 @@ public machine encode(
 {
     let flags: u8 = rescue_flags(progress);
     transition {
+        progress.liana_chest != 0 || progress.liana_metal != 0 -> {
+            transition bytes.length >= CHEST_PREFIX + 18 && valid_chests(progress.liana_chest, progress.liana_metal) && progress.liana_metal <= 3
+                    && progress.liana_chest < GENERIC_RANGE {
+                true -> {
+                    let packed: u16 = progress.liana_chest + GENERIC_RANGE * progress.liana_metal;
+                    write_tag(bytes, "SQAC");
+                    bytes[4] = flags;
+                    bytes[5] = 255 - flags;
+                    bytes[6] = (packed % 256) as u8;
+                    bytes[7] = (packed / 256) as u8;
+                    bytes[8] = 255 - bytes[6];
+                    bytes[9] = 255 - bytes[7];
+                    let capacity: u64 = bytes.length;
+                    transition {
+                        _ -> encode_warp(position, progress, @mutable bytes[CHEST_PREFIX..capacity])
+                    }
+                },
+                false -> 0
+            }
+        },
         flags == 0 -> encode_warp(position, progress, bytes),
         bytes.length >= RESCUE_PREFIX + 18 -> {
             write_tag(bytes, "SQAN");
@@ -2559,10 +2611,19 @@ public machine validate_position(
 public machine decode_unchecked_position(
     bytes: @[u8]
 ) -> Slot {
+    let offset: u64 = reward_prefix(bytes);
     transition {
         !rescue_header(bytes) -> decode_warp(bytes),
-        bytes.length >= RESCUE_PREFIX && save_size(bytes) == bytes.length -> {
-            mutable slot: Slot = decode_warp(@bytes[RESCUE_PREFIX..bytes.length]);
+        offset >= RESCUE_PREFIX && bytes.length >= offset && save_size(bytes) == bytes.length -> {
+            mutable slot: Slot = decode_warp(@bytes[offset..bytes.length]);
+            match offset == CHEST_PREFIX && bytes.length >= CHEST_PREFIX {
+                true -> {
+                    let packed: u16 = (bytes[6] as u16) + 256 * (bytes[7] as u16);
+                    slot.liana_chest = packed % GENERIC_RANGE;
+                    slot.liana_metal = packed / GENERIC_RANGE;
+                },
+                false -> {}
+            };
             slot.squid = (bytes[4] & RESCUED_SQUID) != 0;
             slot.duck = (bytes[4] & RESCUED_DUCK) != 0;
             slot.koala = (bytes[4] & RESCUED_KOALA) != 0;
@@ -9248,6 +9309,8 @@ machine decode_profile(
                         },
                         lake_chest: lake_reward(bytes),
                         inn_chest: 0,
+                        liana_chest: 0,
+                        liana_metal: 0,
                         dog: false,
                         equipment: |equipment|::empty(),
                         crafts: |inventory|::empty_crafts(),
@@ -9705,6 +9768,8 @@ machine decode_profile(
                         warp_origin: 0,
                         lake_chest: 0,
                         inn_chest: 0,
+                        liana_chest: 0,
+                        liana_metal: 0,
                         dog: false,
                         equipment: |equipment|::empty(),
                         crafts: |inventory|::empty_crafts(),
@@ -10115,6 +10180,8 @@ machine decode_profile(
                 warp_origin: 0,
                 lake_chest: 0,
                 inn_chest: 0,
+                liana_chest: 0,
+                liana_metal: 0,
                 dog: false,
                 equipment: |equipment|::empty(),
                 crafts: |inventory|::empty_crafts(),
