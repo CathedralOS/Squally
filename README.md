@@ -35,7 +35,7 @@ git clone git@github.com:CathedralOS/Squally.git
 cd Squally
 ```
 
-Copy `Resources/Private` into the checkout as described below. To use an existing resource tree, set `SQUALLY_RESOURCES` to its `Resources` directory. The game reads `Data/Strings` from the same parent directory as `Resources`.
+Copy `Resources/Private` into the checkout as described below. Squally looks for `Resources` in the working directory, beside the executable, then at the checkout root relative to `Source/squally/build`. Set `SQUALLY_RESOURCES` to override that search. The game reads `Data/Strings` from the same parent directory as `Resources`.
 
 Build Squally with `omega build Source/squally/build.omg`.
 
