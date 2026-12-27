@@ -155,6 +155,7 @@ use src/Objects/Platformer/Physics/Lifts/CartLift.omg as lifts;
 use src/Objects/Platformer/Physics/Wind/Wind.omg as wind;
 use src/Scenes/Platformer/Inventory/Items/Consumables/ThrowPotion.omg as potion;
 use src/guano.omg;
+use src/Scenes/Platformer/Components/Entities/Helpers/HelperFollowMovementBehavior.omg as helper_follow;
 use src/Scenes/Platformer/Components/Objects/Fade/ZFadeBehavior.omg as z_fade;
 use src/Objects/Platformer/ItemPools/DropPools/DataMines/DropPoolDMGeneric.omg as mines_drops;
 use src/Scenes/Platformer/Quests/UnderflowRuins/CleansePyramid/DefeatOsiris.omg as osiris;
@@ -1727,7 +1728,7 @@ public machine load_profile(
     level.lycan.notice = 0.0;
     level.pocket.notice = 0.0;
     level.helper.following = false;
-    level.helper.x = 0.0;
+    |helper_follow|::warp(@mutable level.helper, 0.0, 0.0);
     level.after_fight.departing = false;
     |train|::reset(@mutable level.train);
     patrols(level, 0, 0.0, true);
@@ -5381,6 +5382,10 @@ public machine arrive_warp(
 )
     terminates?
 {
+    match level.helper.following {
+        true -> |helper_follow|::warp(@mutable level.helper, level.position.x, level.position.y),
+        false -> {}
+    };
     level.warp_cooldown = match bridge {
         true -> |warps|::COOLDOWN,
         false -> 0.0
@@ -6173,9 +6178,10 @@ public machine bind_grim(
     terminates?
 {
     level.grim.appearance = |animation|::Appearance { scale: |grim|::SCALE * 0.5, offset_y: 0.0, equipped: false };
-    transition {
-        _ ->
-            |nodes|::valid(@level.scene, level.helper.root) && |animation|::bind_parts(rig, @mutable level.scene, @mutable level.grim, level.helper.root, false)
+    let valid: bool = |nodes|::valid(@level.scene, level.helper.root);
+    transition valid {
+        false -> false,
+        true -> |animation|::bind_parts(rig, @mutable level.scene, @mutable level.grim, level.helper.root, false)
     }
 }
 
@@ -6186,15 +6192,10 @@ public machine bind_gecky(
     terminates?
 {
     level.gecky.appearance = |animation|::Appearance { scale: 0.5, offset_y: 0.0, equipped: false };
-    transition {
-        _ ->
-            |nodes|::valid(@level.scene, level.helper.root) && |animation|::bind_parts(
-                rig,
-                @mutable level.scene,
-                @mutable level.gecky,
-                level.helper.root,
-                false
-            )
+    let valid: bool = |nodes|::valid(@level.scene, level.helper.root);
+    transition valid {
+        false -> false,
+        true -> |animation|::bind_parts(rig, @mutable level.scene, @mutable level.gecky, level.helper.root, false)
     }
 }
 
@@ -6230,7 +6231,7 @@ public machine companion(
     |guano|::pose(@level.cell, @mutable level.scene);
     let id: u64 = level.helper.root.index;
     let gate: |nodes|::NodeHandle = level.cell.gate;
-    transition id > 0 && id < 4096 {
+    match id > 0 && id < 4096 {
         true -> {
             // ObtainMirror detaches the statue and restores Guano at its exact position.
             match |mirror|::busy(@level.mirror) {
@@ -6244,7 +6245,7 @@ public machine companion(
                 false -> 0
             };
             let left: bool = !|athens|::busy(@level.athens) && (!following || level.helper.left);
-            transition {
+            match {
                 selected in |recruitable|::Helper::Grim -> {
                     |prison|::fade(@mutable level.scene, level.helper.actor.span.first.index, level.helper.actor.span.length, 0);
                     |prison|::fade(@mutable level.scene, level.gecky.span.first.index, level.gecky.span.length, 0);
@@ -6280,10 +6281,10 @@ public machine companion(
                     |prison|::fade(@mutable level.scene, level.helper.actor.span.first.index, level.helper.actor.span.length, alpha);
                 },
                 _ -> {}
-            }
+            };
         },
         false -> {}
-    }
+    };
 
     machine update_pocket(
         task: @mutable |pocket|::Task,
@@ -6300,10 +6301,11 @@ public machine companion(
     machine walk(
         level: @mutable Level,
         ms: f32
-    )
+    ) -> bool
         terminates?
     {
-        transition {
+        mutable controlled: bool = true;
+        match {
             (level.party.current in |recruitable|::Helper::Grim) && |harvest|::tick(@mutable level.harvest, @mutable level.helper, @mutable level.life, @level.scene, ms) -> {},
             (level.party.current in |recruitable|::Helper::Gecky) && |repairable|::tick(@mutable level.upper_repairable, @mutable level.helper, ms) -> {},
             (level.party.current in |recruitable|::Helper::Gecky) && |repairable|::tick(@mutable level.repairable, @mutable level.helper, ms) -> {},
@@ -6315,7 +6317,17 @@ public machine companion(
                 |pocket|::move_to_guard(@mutable level.court.opal_pocket, @mutable level.helper, ms),
             level.pocket.enabled && (level.pocket.notice > 2000.0 || level.nebea_pocket.notice > 2000.0 || level.court.king_pocket.notice > 2000.0 || level.court.opal_pocket.notice > 2000.0) ->
                 |pocket|::return_to_party(@mutable level.helper, level.position.x, ms),
-            _ -> |guano|::follow(@mutable level.helper, level.position.x, level.width, ms)
+            _ -> {
+                controlled = false;
+                |helper_follow|::follow(@mutable level.helper, level.position.x, level.position.y, level.gravity, ms);
+            }
+        };
+        match controlled {
+            true -> |helper_follow|::interrupt(@mutable level.helper),
+            false -> {}
+        };
+        transition {
+            _ -> controlled
         }
     }
 
@@ -6330,11 +6342,11 @@ public machine companion(
         requires id < 4096
     {
         let previous: bool = level.helper.following;
-        transition {
+        match {
             joined -> {
                 // Let the captive walk out from behind the gate on recruitment.
                 level.helper.following = previous || (gate.index != 0 && level.helper.x == level.cell.captive_x);
-                walk(level, ms);
+                let controlled: bool = walk(level, ms);
                 let x: f32 = level.helper.x;
                 let ledge: f32 = match level.on_summit {
                     true -> summit(level, x),
@@ -6346,10 +6358,18 @@ public machine companion(
                     level.mine_cart.mounted -> level.mine_cart.y + |mine_cart|::RIDER_OFFSET,
                     (level.on_summit || level.on_gallery) && ledge > 0.0 -> ledge,
                     level.on_platform && platform (level, x, 0) > 0.0 -> platform (level, x, 0),
-                    _ -> ground(level, x)
+                    _ -> ground_below(level, x, level.helper.y)
+                };
+                match controlled || level.viking.mounted || level.upper_cart.mounted || level.mine_cart.mounted {
+                    true -> {
+                        level.helper.y = y;
+                        level.helper.velocity_y = 0.0;
+                        level.helper.grounded = true;
+                    },
+                    false -> |helper_follow|::land(@mutable level.helper, y)
                 };
                 level.scene.nodes[id].position.x = x * 0.5;
-                level.scene.nodes[id].position.y = y * 0.5;
+                level.scene.nodes[id].position.y = level.helper.y * 0.5;
                 let player: u64 = level.player.index;
                 match |nodes|::valid(@level.scene, level.player) && player < level.scene.nodes.length {
                     true -> {
@@ -6358,26 +6378,26 @@ public machine companion(
                     false -> {}
                 };
                 level.helper.following = true;
-                transition !previous {
+                match !previous {
                     true -> position_helper_parts(level),
                     false -> {}
-                }
+                };
             },
             gate.index > 0 -> {
                 level.scene.nodes[id].position.x = level.cell.captive_x * 0.5;
                 level.scene.nodes[id].position.y = level.cell.captive_y * 0.5;
-                transition level.helper.x != level.cell.captive_x {
+                match level.helper.x != level.cell.captive_x {
                     true -> {
-                        level.helper.x = level.cell.captive_x;
+                        |helper_follow|::warp(@mutable level.helper, level.cell.captive_x, level.cell.captive_y);
                         |nodes|::move_span(@mutable level.scene, level.helper.actor.span, gate, false);
                     },
                     false -> {}
-                }
+                };
             },
             _ -> {
                 level.scene.nodes[id].position.x = -2048.0;
             }
-        }
+        };
     }
 }
 

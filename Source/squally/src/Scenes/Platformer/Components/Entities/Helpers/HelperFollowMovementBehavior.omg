@@ -1,0 +1,141 @@
+use src/guano.omg;
+
+const STOP_FOLLOW_RANGE_X: f32 = 128.0;
+const TRY_JUMP_RANGE_Y: f32 = 180.0;
+const RESET_RANGE_X: f32 = 1536.0;
+const RESET_RANGE_Y: f32 = 768.0;
+
+// HelperFollowMovementBehavior uses Squally's acceleration. CollisionObject
+// integrates at 60 Hz, damping the clamped horizontal velocity on each tick.
+const PHYSICS_HZ: f32 = 60.0;
+const MOVEMENT_ACCELERATION: f32 = 9600.0;
+const MAX_HORIZONTAL_SPEED: f32 = 600.0;
+const HORIZONTAL_DAMPENING: f32 = 0.75;
+const MAX_LAUNCH_SPEED: f32 = 720.0;
+const MAX_FALL_SPEED: f32 = -840.0;
+
+public machine interrupt(
+    helper: @mutable |guano|::Follower
+) {
+    helper.patrolling = false;
+    helper.velocity_x = 0.0;
+    helper.velocity_y = 0.0;
+    helper.physics_ticks = 0.0;
+}
+
+public machine warp(
+    helper: @mutable |guano|::Follower,
+    x: f32,
+    y: f32
+) {
+    interrupt(helper);
+    helper.x = x;
+    helper.y = y;
+    helper.grounded = false;
+    helper.moving = false;
+}
+
+public machine follow(
+    helper: @mutable |guano|::Follower,
+    player_x: f32,
+    player_y: f32,
+    gravity: f32,
+    ms: f32
+)
+    terminates?
+{
+    let dx: f32 = player_x - helper.x;
+    let dy: f32 = player_y - helper.y;
+    transition {
+        !helper.following || dx >= RESET_RANGE_X || dx <= -RESET_RANGE_X || dy >= RESET_RANGE_Y || dy <= -RESET_RANGE_Y -> warp(helper, player_x, player_y),
+        _ -> advance(helper, player_x, player_y, gravity, helper.physics_ticks + ms * PHYSICS_HZ)
+    }
+}
+
+machine advance(
+    helper: @mutable |guano|::Follower,
+    player_x: f32,
+    player_y: f32,
+    gravity: f32,
+    ticks: f32
+)
+    terminates?
+{
+    helper.physics_ticks = ticks;
+    transition ticks >= 1000.0 {
+        true -> step(helper, player_x, player_y, gravity),
+        false -> {}
+    }
+}
+
+machine step(
+    helper: @mutable |guano|::Follower,
+    player_x: f32,
+    player_y: f32,
+    gravity: f32
+)
+    terminates?
+{
+    let gap: f32 = player_x - helper.x;
+    // A patrol keeps its destination inside the follow range until
+    // EntityMovementBehavior detects that the helper has crossed it.
+    match gap >= STOP_FOLLOW_RANGE_X || gap <= -STOP_FOLLOW_RANGE_X {
+        true -> {
+            helper.destination_x = player_x;
+            helper.left = gap < 0.0;
+            helper.patrolling = true;
+        },
+        false -> {}
+    };
+    let acceleration: f32 = match {
+        !helper.patrolling -> 0.0,
+        helper.left -> -MOVEMENT_ACCELERATION,
+        _ -> MOVEMENT_ACCELERATION
+    };
+    let speed: f32 = helper.velocity_x + acceleration / PHYSICS_HZ;
+    let limited: f32 = match {
+        speed > MAX_HORIZONTAL_SPEED -> MAX_HORIZONTAL_SPEED,
+        speed < -MAX_HORIZONTAL_SPEED -> -MAX_HORIZONTAL_SPEED,
+        _ -> speed
+    };
+    helper.velocity_x = limited * HORIZONTAL_DAMPENING;
+    helper.x = helper.x + helper.velocity_x / PHYSICS_HZ;
+    helper.moving = helper.patrolling;
+    match helper.patrolling && ((helper.left && helper.x <= helper.destination_x) || (!helper.left && helper.x >= helper.destination_x)) {
+        true -> {
+            helper.patrolling = false;
+        },
+        false -> {}
+    };
+    match helper.grounded && player_y >= helper.y + TRY_JUMP_RANGE_Y {
+        true -> {
+            helper.velocity_y = MAX_LAUNCH_SPEED;
+            helper.grounded = false;
+        },
+        false -> {}
+    };
+    let vertical: f32 = helper.velocity_y - gravity / PHYSICS_HZ;
+    helper.velocity_y = match {
+        helper.grounded -> 0.0,
+        vertical < MAX_FALL_SPEED -> MAX_FALL_SPEED,
+        _ -> vertical
+    };
+    helper.y = helper.y + helper.velocity_y / PHYSICS_HZ;
+    transition {
+        _ -> advance(helper, player_x, player_y, gravity, helper.physics_ticks - 1000.0)
+    }
+}
+
+public machine land(
+    helper: @mutable |guano|::Follower,
+    floor: f32
+) {
+    helper.grounded = helper.y <= floor && helper.velocity_y <= 0.0;
+    match helper.grounded {
+        true -> {
+            helper.y = floor;
+            helper.velocity_y = 0.0;
+        },
+        false -> {}
+    };
+}
