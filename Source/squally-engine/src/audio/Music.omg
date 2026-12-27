@@ -9,8 +9,8 @@ public data Track {
     length: u64;
     packet: [u8; 65536];
     decoder: |pcm|::Decoder;
-    playing: bool;
-    decoded: bool;
+    playing: bool8;
+    decoded: bool8;
     delay: u64;
     frame: u64;
     phase: u64;
@@ -20,7 +20,7 @@ public data Track {
 
 machine rewind(
     track: @mutable Track
-) -> bool
+) -> bool8
     terminates?
 {
     track.decoded = false;
@@ -38,13 +38,13 @@ public machine play(
     track.phase = 0;
     // The frame points at the right endpoint of the interpolation interval.
     track.frame = 1;
-    let opened: bool = rewind(track);
+    let opened: bool8 = rewind(track);
     track.playing = opened;
 }
 
 machine next_block(
     track: @mutable Track
-) -> bool
+) -> bool8
     terminates?
 {
     let length: u64 = track.length;
@@ -61,17 +61,16 @@ machine next_block(
         false -> {}
     };
     // Do not spin on an empty stream. Vorbis primes its overlap on the first packet.
-    transition {
+    let result: bool8 = match {
         length == 0 || length > track.bytes.length -> false,
         track.decoder.stream.container.done && (!track.decoded || !rewind(track)) -> false,
         |pcm|::next(@mutable track.decoder, @track.bytes[0..length], @mutable track.packet[..]) -> {
             track.decoded = track.decoded || track.decoder.frames > 0;
-            transition {
-                _ -> true
-            }
+            true
         },
         _ -> false
-    }
+    };
+    result
 }
 
 public machine render(
@@ -82,23 +81,20 @@ public machine render(
     terminates?
 {
     let available: u64 = output.length / 2;
-    transition {
+    let result: u64 = match {
         !track.playing -> 0,
         track.delay >= available -> {
             track.delay = track.delay - available;
-            transition {
-                _ -> available
-            }
+            available
         },
         track.delay < available && track.delay <= 0x7fffffffffffffff -> {
             let silence: u64 = track.delay;
             track.delay = 0;
-            transition {
-                _ -> fill(track, output, volume, silence * 2)
-            }
+            fill(track, output, volume, silence * 2)
         },
         _ -> 0
-    }
+    };
+    result
 }
 
 machine fill(
@@ -112,11 +108,11 @@ machine fill(
     let frame: u64 = track.frame;
     let phase: u64 = track.phase;
     let rate: u64 = track.decoder.stream.sample_rate;
-    transition {
+    let result: u64 = match {
         output.length < 2 || offset > output.length - 2 -> offset / 2,
         frame >= track.decoder.frames && next_block(track) -> fill(track, output, volume, offset),
         frame < track.decoder.frames && frame < 4096 && phase < OUTPUT_RATE && rate > 0 && rate <= 4294967295 -> {
-            let mono: bool = track.decoder.stream.channels == 1;
+            let mono: bool8 = track.decoder.stream.channels == 1;
             let left: f32 = track.decoder.channels[0].samples[frame];
             let right: f32 = match mono {
                 true -> left,
@@ -136,15 +132,12 @@ machine fill(
             output[offset + 1] = volume * (previous_right + (right - previous_right) * fraction);
             track.frame = frame + (phase + rate) / OUTPUT_RATE;
             track.phase = (phase + rate) % OUTPUT_RATE;
-            transition {
-                _ -> fill(track, output, volume, offset + 2)
-            }
+            fill(track, output, volume, offset + 2)
         },
         _ -> {
             track.playing = false;
-            transition {
-                _ -> offset / 2
-            }
+            offset / 2
         }
-    }
+    };
+    result
 }
