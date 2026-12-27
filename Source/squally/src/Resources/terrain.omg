@@ -141,13 +141,11 @@ machine surface(
         style == 27 -> border(c, poly, "Terrain/ShipAlt/Top.png", w, h, 7),
         style == 24 -> border(c, poly, "Terrain/DarkGrass/Top.png", w, h, 5),
         style == |records|::DARK_GRASS || style == |records|::BLUE_GRASS -> grass_borders(c, poly, style == |records|::DARK_GRASS),
-        style == |stone|::CAVERNS && n >= 3 -> (border(c, poly, "Terrain/Caverns/Top.png", w, h, 7) && border(c, poly, "Terrain/Caverns/Bottom.png", w, h, 8)),
-        (style == |stone|::TEMPLE || style == |stone|::TEMPLE_DARK) && n >= 3 ->
-            (border(c, poly, "Terrain/Temple/Top.png", w, h, 7) && border(c, poly, "Terrain/Temple/Bottom.png", w, h, 8)),
-        style == |stone|::CASTLE && n >= 3 -> (border(c, poly, "Terrain/Castle/Top.png", w, h, 7) && border(c, poly, "Terrain/Castle/Bottom.png", w, h, 8)),
-        style == |stone|::MARBLE_INTERIOR && n >= 3 ->
-            (border(c, poly, "Terrain/Marble/Top.png", w, h, 7) && border(c, poly, "Terrain/Marble/Bottom.png", w, h, 8)),
-        style == |stone|::MINES && n >= 3 -> (border(c, poly, "Terrain/Mines/Top.png", w, h, 7) && border(c, poly, "Terrain/Mines/Bottom.png", w, h, 8)),
+        style == |stone|::CAVERNS && n >= 3 -> polygon_borders(c, poly, "Terrain/Caverns/Top.png", "Terrain/Caverns/Bottom.png"),
+        (style == |stone|::TEMPLE || style == |stone|::TEMPLE_DARK) && n >= 3 -> polygon_borders(c, poly, "Terrain/Temple/Top.png", "Terrain/Temple/Bottom.png"),
+        style == |stone|::CASTLE && n >= 3 -> polygon_borders(c, poly, "Terrain/Castle/Top.png", "Terrain/Castle/Bottom.png"),
+        style == |stone|::MARBLE_INTERIOR && n >= 3 -> polygon_borders(c, poly, "Terrain/Marble/Top.png", "Terrain/Marble/Bottom.png"),
+        style == |stone|::MINES && n >= 3 -> polygon_borders(c, poly, "Terrain/Mines/Top.png", "Terrain/Mines/Bottom.png"),
         style == 17 && n >= 3 -> border(c, poly, "Terrain/Caverns/Top.png", w, h, 5),
         style == 17 -> border(c, poly, "Terrain/Caverns/Top.png", w, h, 2),
         (style == 12 || (style >= 20 && style <= 22)) && n == 0 -> border(c, poly, "Terrain/Wood/Top.png", w, h, 2),
@@ -320,8 +318,6 @@ public machine grass_borders(
     reaches |d|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
     terminates?
 {
-    let width: u32 = canvas.width;
-    let height: u32 = canvas.height;
     let top: @[u8] = match dark {
         true -> "Terrain/DarkGrass/Top.png",
         false -> "Terrain/BlueGrass/Top.png"
@@ -330,14 +326,181 @@ public machine grass_borders(
         true -> "Terrain/DarkGrass/Bottom.png",
         false -> "Terrain/BlueGrass/Bottom.png"
     };
-    width <= 8192 && height <= 2048 && grass_walls(canvas, poly, dark, 0) && border(canvas, poly, top, width as i32, height as i32, 7) && border(
-        canvas,
-        poly,
-        bottom,
-        width as i32,
-        height as i32,
-        8
-    )
+    grass_walls(canvas, poly, dark, 0) && polygon_borders(canvas, poly, top, bottom)
+}
+
+// TerrainObject draws connectors over the tiled strips, then corner caps over
+// connectors. All these positions are local to the unscaled TMX polygon.
+public machine polygon_borders(
+    canvas: @mutable |d|::Canvas,
+    poly: @Polygon,
+    top: @[u8],
+    bottom: @[u8]
+) -> bool8
+    reaches |d|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let width: u32 = canvas.width;
+    let height: u32 = canvas.height;
+    width <= 8192 && height <= 2048 && border(canvas, poly, bottom, width as i32, height as i32, 8) && border(canvas, poly, top, width as i32, height as i32, 7)
+        && joins(canvas, poly, top, false, 0) && joins(canvas, poly, top, true, 0)
+}
+
+public data Edge [copy] {
+    floor: bool8;
+    ceiling: bool8;
+    angle: f32;
+}
+
+// Clockwise contours use positive bitmap Y down. Reverse the ceiling's
+// tangent so that both strips run left to right, just as in segments().
+public machine edge(
+    dx: f32,
+    dy: f32,
+    trimmed: bool8
+) -> Edge
+    terminates?
+{
+    let angle: f32 = match {
+        trimmed && dx > 0.0 -> heading(|f|::F64::from_f32(dx), |f|::F64::from_f32(dy)),
+        trimmed && dx < 0.0 -> heading(|f|::F64::from_f32(-dx), |f|::F64::from_f32(-dy)),
+        _ -> 0.0
+    };
+    Edge {
+        floor: trimmed && dx > 0.0,
+        ceiling: trimmed && dx < 0.0,
+        angle: angle
+    }
+}
+
+// The sign of the change in screen angle is the inverse of the change
+// in upward-facing normal angle in TerrainObject::buildSurfaceTextures.
+public machine join_name(
+    incoming: Edge,
+    outgoing: Edge
+) -> @[u8] {
+    let turn: f32 = outgoing.angle - incoming.angle;
+    transition {
+        incoming.floor && outgoing.floor && turn < -96.0 -> "TopConnectorConcaveDeep",
+        incoming.floor && outgoing.floor && turn < -24.0 -> "TopConnectorConcave",
+        incoming.floor && outgoing.floor && turn > 96.0 -> "TopConnectorConvexDeep",
+        incoming.floor && outgoing.floor && turn > 24.0 -> "TopConnectorConvex",
+        incoming.floor && outgoing.floor -> "TopConnector",
+        incoming.floor -> "TopRight",
+        outgoing.floor -> "TopLeft",
+        incoming.ceiling && outgoing.ceiling -> "BottomConnector",
+        incoming.ceiling -> "BottomLeft",
+        outgoing.ceiling -> "BottomRight",
+        _ -> ""
+    }
+}
+
+public machine join_offset(
+    top: @[u8],
+    name: @[u8]
+) -> f32 {
+    let castle: bool8 = top == "Terrain/Castle/Top.png";
+    let temple: bool8 = top == "Terrain/Temple/Top.png";
+    transition {
+        name == "TopConnectorConcave" && castle -> -6.0,
+        name == "TopConnectorConcave" -> -4.0,
+        name == "TopConnectorConcaveDeep" && castle -> -16.0,
+        name == "TopConnectorConcaveDeep" -> -6.0,
+        name == "TopConnectorConvex" && (castle || temple) -> 6.0,
+        name == "TopConnectorConvex" -> 2.0,
+        name == "TopConnectorConvexDeep" && castle -> 12.0,
+        name == "TopConnectorConvexDeep" && temple -> 8.0,
+        name == "TopConnectorConvexDeep" -> 14.0,
+        _ -> 0.0
+    }
+}
+
+machine joins(
+    canvas: @mutable |d|::Canvas,
+    poly: @Polygon,
+    top: @[u8],
+    corners: bool8,
+    index: u64
+) -> bool8
+    reaches |d|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let result: bool8 = match {
+        index == poly.count || poly.count < 3 -> true,
+        index < poly.count && poly.count <= 512 -> {
+            let previous: u64 = match index == 0 {
+                true -> poly.count - 1,
+                false -> index - 1
+            };
+            let next: u64 = match index + 1 == poly.count {
+                true -> 0,
+                false -> index + 1
+            };
+            match previous < 512 && index < 512 && next < 512 {
+                true -> {
+                    let x: f32 = poly.points[index * 2];
+                    let y: f32 = poly.points[index * 2 + 1];
+                    let incoming: Edge = edge(x - poly.points[previous * 2], y - poly.points[previous * 2 + 1], poly.trim[previous]);
+                    let outgoing: Edge = edge(poly.points[next * 2] - x, poly.points[next * 2 + 1] - y, poly.trim[index]);
+                    let name: @[u8] = join_name(incoming, outgoing);
+                    let corner: bool8 = incoming.floor != outgoing.floor || incoming.ceiling != outgoing.ceiling;
+                    match {
+                        corner != corners || name.length == 0 -> joins(canvas, poly, top, corners, index + 1),
+                        place_join(canvas, top, name, x, y, incoming, outgoing) -> joins(canvas, poly, top, corners, index + 1),
+                        _ -> false
+                    }
+                },
+                false -> false
+            }
+        },
+        _ -> false
+    };
+    result
+}
+
+machine place_join(
+    canvas: @mutable |d|::Canvas,
+    top: @[u8],
+    name: @[u8],
+    x: f32,
+    y: f32,
+    incoming: Edge,
+    outgoing: Edge
+) -> bool8
+    reaches |d|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let angle: f32 = match {
+        (incoming.floor && outgoing.floor) || (incoming.ceiling && outgoing.ceiling) -> (incoming.angle + outgoing.angle) * 0.5,
+        incoming.floor || (incoming.ceiling && !outgoing.floor) -> incoming.angle,
+        _ -> outgoing.angle
+    };
+    let anchor: f32 = match {
+        name == "BottomLeft" -> 0.0,
+        name == "BottomRight" -> 1.0,
+        _ -> 0.5
+    };
+    mutable path: [u8; 128];
+    let length: u64 = |d|::replace(@mutable path[..], top, "Top", name, 0, 0);
+    let image: u64 = match length > 0 && length <= path.length {
+        true -> |d|::terrain_image(canvas, @path[0..length]),
+        false -> 0
+    };
+    mutable width: u32;
+    mutable height: u32;
+    mutable state: u32;
+    let context: u64 = canvas.context;
+    let saved: bool8 = image != 0 && |d|::Native::GdipGetImageWidth(image, @mutable width) == 0 && |d|::Native::GdipGetImageHeight(image, @mutable height) == 0
+        && |d|::Native::GdipSaveGraphics(context, @mutable state) == 0;
+    let w: f32 = |f|::F32::from_u32(width);
+    let h: f32 = |f|::F32::from_u32(height);
+    let drawn: bool8 = saved && |d|::Native::GdipTranslateWorldTransform(context, x, y + join_offset(top, name), 0) == 0 && |d|::Native::GdipRotateWorldTransform(
+        context,
+        angle,
+        0
+    ) == 0 && stamp(context, image, -anchor * w, -0.5 * h, w, h);
+    let restored: bool8 = saved && |d|::Native::GdipRestoreGraphics(context, state) == 0;
+    drawn && restored
 }
 
 // Contours are clockwise in bitmap coordinates. TerrainObject treats
@@ -430,17 +593,18 @@ machine wall_strip(
         context,
         @mutable state
     ) == 0;
+    // Left walls use anchor (0, 0.5), right walls (1, 0.5).
+    let origin: f32 = match dy > 0.0 {
+        true -> 0.0 - |f|::F32::from_u32(width),
+        false -> 0.0
+    };
     let drawn: bool8 = saved && width < 8192 && span > 0 && |d|::Native::GdipCreateTexture(image, 0, @mutable brush) == 0 && |d|::Native::GdipTranslateWorldTransform(
         context,
         start_x,
         start_y,
         0
-    ) == 0 && |d|::Native::GdipRotateWorldTransform(context, angle, 0) == 0 && |d|::Native::GdipTranslateWorldTransform(
-        context,
-        -0.5 * |f|::F32::from_u32(width),
-        0.0,
-        0
-    ) == 0 && |d|::Native::GdipFillRectangleI(context, brush, 0, 0, width as i32, span) == 0;
+    ) == 0 && |d|::Native::GdipRotateWorldTransform(context, angle, 0) == 0 && |d|::Native::GdipTranslateWorldTransform(context, origin, 0.0, 0) == 0
+        && |d|::Native::GdipFillRectangleI(context, brush, 0, 0, width as i32, span) == 0;
     let released: bool8 = brush == 0 || |d|::Native::GdipDeleteBrush(brush) == 0;
     let restored: bool8 = saved && |d|::Native::GdipRestoreGraphics(context, state) == 0;
     drawn && released && restored

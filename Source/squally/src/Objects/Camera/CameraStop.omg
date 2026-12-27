@@ -1,0 +1,201 @@
+use src/Resources/tmx.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+
+public data Stop [copy] {
+    x: f32;
+    y: f32;
+    half_width: f32;
+    half_height: f32;
+    soft: bool8;
+    no_x: bool8;
+    no_y: bool8;
+    quest: bool8;
+}
+
+public data Stops {
+    items: [Stop; 16];
+    count: u64;
+}
+
+public data View [copy] {
+    x: f32;
+    y: f32;
+    half_width: f32;
+    half_height: f32;
+}
+
+machine flag(
+    map: @|tmx|::Map,
+    object: |tmx|::Object,
+    key: @[u8]
+) -> bool8
+    terminates?
+{
+    |tmx|::has(map, object, key, "true") || |tmx|::has(map, object, key, "1")
+}
+
+public machine load(
+    stops: @mutable Stops,
+    map: @|tmx|::Map
+) -> bool8
+    terminates?
+{
+    stops.count = 0;
+    transition {
+        _ -> collect(stops, map, 1)
+    }
+}
+
+machine collect(
+    stops: @mutable Stops,
+    map: @|tmx|::Map,
+    index: u64
+) -> bool8
+    terminates?
+{
+    let result: bool8 = match {
+        index > map.count -> true,
+        index >= map.objects.length -> false,
+        _ -> {
+            let object: |tmx|::Object = map.objects[index];
+            let slot: u64 = stops.count;
+            match {
+                !|tmx|::named(map, object, "camera-stop") -> collect(stops, map, index + 1),
+                slot < stops.items.length -> {
+                    let width: f64 = match object.width > 0.0 {
+                        true -> object.width,
+                        false -> 32.0
+                    };
+                    let height: f64 = match object.height > 0.0 {
+                        true -> object.height,
+                        false -> 32.0
+                    };
+                    stops.items[slot] = Stop {
+                        x: |floats|::F32::from_f64(object.x + width * 0.5),
+                        y: |floats|::F32::from_f64(map.height - object.y - height * 0.5),
+                        half_width: |floats|::F32::from_f64(width * 0.5),
+                        half_height: |floats|::F32::from_f64(height * 0.5),
+                        no_x: flag(map, object, "no-x"),
+                        no_y: flag(map, object, "no-y"),
+                        soft: flag(map, object, "soft"),
+                        quest: |tmx|::has(map, object, "tag", "quest-camera-stop")
+                    };
+                    stops.count = slot + 1;
+                    collect(stops, map, index + 1)
+                },
+                _ -> false
+            }
+        }
+    };
+    result
+}
+
+// CameraStop uses pow(1 - distanceRatio, 1.6). Compute the eighth
+// power of the fifth root on [0, 1] with Newton's method.
+machine fifth_root(
+    value: f32,
+    estimate: f32,
+    iterations: u64
+) -> f32
+    terminates?
+{
+    let square: f32 = estimate * estimate;
+    transition {
+        iterations == 0 || square == 0.0 -> estimate,
+        _ -> fifth_root(value, (4.0 * estimate + value / (square * square)) * 0.2, iterations - 1)
+    }
+}
+
+machine attenuation(
+    distance: f32,
+    extent: f32
+) -> f32
+    terminates?
+{
+    let magnitude: f32 = match distance < 0.0 {
+        true -> -distance,
+        false -> distance
+    };
+    let result: f32 = match {
+        extent <= 0.0 || magnitude >= extent -> 1.0,
+        _ -> {
+            let inverse: f32 = 1.0 - magnitude / extent;
+            let root: f32 = fifth_root(inverse, 1.0, 16);
+            let fourth: f32 = root * root * root * root;
+            let scaled: f32 = 1.0 - fourth * fourth;
+            scaled / (257.0 - 256.0 * scaled)
+        }
+    };
+    result
+}
+
+public machine constrain(
+    stop: Stop,
+    view: View
+) -> View
+    terminates?
+{
+    let dx: f32 = stop.x - view.x;
+    let dy: f32 = stop.y - view.y;
+    let width: f32 = view.half_width + stop.half_width;
+    let height: f32 = view.half_height + stop.half_height;
+    let left: f32 = width - dx;
+    let right: f32 = width + dx;
+    let bottom: f32 = height - dy;
+    let top: f32 = height + dy;
+    mutable adjusted: View = view;
+    // Keep the C++ branch order including corner ties. no-y suppresses
+    // a vertical response even when that is the shallowest penetration.
+    match left >= 0.0 && right >= 0.0 && bottom >= 0.0 && top >= 0.0 {
+        true -> {
+            match {
+                !stop.no_x && left <= right && left <= top && left <= bottom -> {
+                    adjusted.x = view.x - left;
+                },
+                !stop.no_x && right <= top && right <= bottom -> {
+                    adjusted.x = view.x + right;
+                },
+                !stop.no_y && bottom <= top -> {
+                    adjusted.y = view.y - bottom;
+                },
+                !stop.no_y -> {
+                    adjusted.y = view.y + top;
+                },
+                _ -> {}
+            };
+            match {
+                stop.soft && adjusted.x != view.x -> {
+                    adjusted.x = view.x - (view.x - adjusted.x) * attenuation(dx, width);
+                },
+                stop.soft && adjusted.y != view.y -> {
+                    adjusted.y = view.y - (view.y - adjusted.y) * attenuation(dy, height);
+                },
+                _ -> {}
+            }
+        },
+        false -> {}
+    };
+    adjusted
+}
+
+public machine apply(
+    stops: @Stops,
+    view: View,
+    quest_disabled: bool8,
+    index: u64
+) -> View
+    terminates?
+{
+    let result: View = match index < stops.count && index < stops.items.length {
+        true -> {
+            let stop: Stop = stops.items[index];
+            let adjusted: View = match quest_disabled && stop.quest {
+                true -> view,
+                false -> constrain(stop, view)
+            };
+            apply(stops, adjusted, quest_disabled, index + 1)
+        },
+        false -> view
+    };
+    result
+}

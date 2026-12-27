@@ -1,12 +1,12 @@
 use src/Scenes/Platformer/Inventory/Items/Misc/Keys/EndianForest/RamWheel.omg as ram_wheel;
 use src/Scenes/Platformer/Quests/EndianForest/SaveTown/RepairRam.omg as repair_ram;
-use src/Scenes/Hexus/TableImages.omg as table_images;
 use src/Scenes/Hexus/Components/Banners/BannerBase.omg as banners;
 use src/Scenes/Hexus/HexusReward.omg as hexus_reward;
 use src/duel.omg;
 use src/Scenes/Platformer/Level/Huds/HexusNotifications.omg as hexus_notices;
 use src/Scenes/Platformer/Level/Huds/Components/ObjectiveDisplay.omg as objective_display;
 use src/Scenes/Platformer/Objectives/Objectives.omg as objectives;
+use src/Resources/EndianForestObjectives.omg as forest_objectives;
 use src/Resources/CraftDemonHeartResources.omg as heart_objectives;
 use src/Objects/Platformer/ItemPools/DropPools/LambdaCrypts/DropPoolLCKingZul.omg as king_zul_drops;
 use src/Scenes/Platformer/Components/Entities/Enemies/Combat/CastleValgrind/SpiritCombat.omg as spirits;
@@ -442,6 +442,7 @@ data Game {
     mystic_battle: |battlefield|::Scene;
     forest_stage: |forest_scene|::Stage;
     first_strike_frame: |sprites|::SpriteHandle;
+    forest_labels: |forest_objectives|::Labels;
     choices_art: |choices|::Art;
     hud: |game_hud|::Art;
     hacker: |hacker_hud|::Hud;
@@ -6522,9 +6523,112 @@ machine finish_scene_frame(
     |smart_scene|::draw(@game.scene_fade, @mutable game.pixels[..]);
 }
 
+// Progress is stored in quest components, including after a legacy save is
+// restored. Resolve one objective before drawing notifications and dialogue.
+machine forest_objective(
+    game: @Game
+) -> u64 {
+    let result: u64 = match {
+        game.zones[|zones|::LIANA].return_to_queen_again.completed -> |forest_objectives|::SAIL_FOR_UR,
+        game.zones[|zones|::GORGON_PASS].formation.loot != 0 -> |forest_objectives|::RETURN_TO_QUEEN_AGAIN,
+        game.zones[|zones|::FLOODED_CAVERN].ram.installed == |ram_wheel|::STACK_SIZE -> |forest_objectives|::CONFRONT_COMMANDER,
+        game.zones[|zones|::FLOODED_CAVERN].ram.started -> |forest_objectives|::REPAIR_RAM,
+        game.zones[|zones|::GORGON_PASS].greeting.completed -> |forest_objectives|::AMBUSH,
+        game.zones[|zones|::LIANA].spellbook.acquired -> |forest_objectives|::HEAD_NORTH,
+        game.zones[|zones|::TEMPLE_7].rescue.completed -> |forest_objectives|::RETURN_TO_QUEEN,
+        game.zones[|zones|::SHAFT_BOTTOM].greeting.completed -> |forest_objectives|::SEARCH_TEMPLE,
+        game.zones[|zones|::LIANA].greeting.completed -> |forest_objectives|::FIND_ELRIEL,
+        game.zones[|zones|::ELBRIDGE].sail.visit_queen_requested || game.zones[|zones|::REAR_STREET].greeting.completed || game.zones[|zones|::EAST_STREET].greeting.completed || game.zones[|zones|::FRONT_STREET].greeting.completed ->
+            |forest_objectives|::VISIT_QUEEN,
+        game.zones[|zones|::FRONT_STREET].arrival.completed -> |forest_objectives|::FIND_A_SHIP,
+        game.zones[|zones|::MAGES_PRISON].cell.joined -> |forest_objectives|::SNEAK_INTO_TOWN,
+        game.zones[|zones|::MAGES_PRISON].cell.explained -> |forest_objectives|::RESCUE_GUANO,
+        game.zones[|zones|::GAUNTLET_ENTRANCE].table.result >= 2 -> |forest_objectives|::EXPLORE_PRISON,
+        game.zones[|zones|::GAUNTLET_D].challenge.won -> |forest_objectives|::BEAT_SARUDE,
+        game.zones[|zones|::GAUNTLET_ENTRANCE].greeting.completed -> |forest_objectives|::BEAT_GAUNTLET,
+        game.zones[|zones|::MAGES_GUILD].greeting.completed -> |forest_objectives|::TALK_TO_SARUDE,
+        game.zones[zone_index(game.zone)].encounter.joined -> |forest_objectives|::HEAD_TO_TOWN,
+        _ -> |forest_objectives|::NONE
+    };
+    result
+}
+
+machine current_objective(
+    game: @mutable Game
+) -> |sprites|::SpriteHandle
+    reaches |drawing|::Native + |fs|::FilesystemContentRead + |presentation|::SurfacePresentation
+    terminates?
+{
+    let souls: u8 = |harvest|::count(harvested_souls(game));
+    let crypt_objective: |sprites|::SpriteHandle = match {
+        game.zones[|sea|::CRYPTS_4_1].king_zul_loot != 0 && game.zones[|sea|::MINES_4_0].passage.hell_gate.item_presented -> game.demon_quest.explore,
+        game.zones[|sea|::CRYPTS_4_1].king_zul_loot != 0 && game.zones[4].rewards.hearts.crafted -> game.demon_quest.open,
+        game.zones[|sea|::CRYPTS_4_1].king_zul_loot != 0 -> game.demon_quest.craft,
+        game.zones[|sea|::CRYPTS_4_0].objective_trigger.triggered -> game.zones[|sea|::CRYPTS_4_0].objective_trigger.objective,
+        game.zones[|sea|::CRYPTS_3_0].lazarus_loot != 0 -> game.zones[|sea|::CRYPTS_3_0].objective_trigger.enter_greater_crypt,
+        game.zones[|sea|::CRYPTS_3_0].passage.rez_lazarus.find_gems -> game.zones[|sea|::CRYPTS_3_0].objective_trigger.find_gems,
+        _ ->
+            |objectives|::lambda_crypts(
+                game.zones[|sea|::CRYPTS_2_0].elric.stage,
+                @game.zones[|sea|::CRYPTS_3_0].objective_trigger,
+                game.zones[|sea|::CRYPTS_2_0].elric.enter_lesser_crypt,
+                game.zones[|sea|::CRYPTS_CHURCH_UPSTAIRS].nebea.objective,
+                game.zones[|sea|::CRYPTS_CHURCH].amelia.objective,
+                game.zones[|sea|::CRYPTS_2_0].elric.objective,
+                match game.zones[|sea|::CASTLE_THRONE_ROOM].talk_king.completed {
+                    true -> game.zones[|sea|::CASTLE_THRONE_ROOM].talk_king.objective,
+                    false -> |sprites|::SpriteHandle { index: 0 }
+                }
+            )
+    };
+    let result: |sprites|::SpriteHandle = match {
+        crypt_objective.index > 0 -> crypt_objective,
+        game.zones[|sea|::CASTLE_STUDY].book.visited ->
+            match {
+                game.zones[|sea|::CASTLE_STUDY].unhaunt.completed -> game.zones[|sea|::CASTLE_STUDY].unhaunt.explore_secret_tunnel,
+                souls >= 6 -> game.zones[|sea|::CASTLE_DARK_TOWN].harvest.return_to_mabel,
+                game.zones[|sea|::CASTLE_DARK_STUDY].meet_grim.completed -> game.zones[|sea|::CASTLE_DARK_STUDY].meet_grim.defeat_spirits,
+                game.zones[|sea|::CASTLE_DARK_STUDY].meet_grim.explored -> game.zones[|sea|::CASTLE_DARK_STUDY].meet_grim.explore_dark_side,
+                game.zones[|sea|::CASTLE_STUDY].repairable.repaired -> game.zones[|sea|::CASTLE_STUDY].mabel.enter_clock,
+                game.zones[|sea|::CASTLE_STUDY].mabel.completed -> game.zones[|sea|::CASTLE_STUDY].mabel.objective,
+                game.zones[|sea|::CASTLE_STUDY].book.acquired -> game.zones[|sea|::CASTLE_STUDY].book.examine,
+                _ -> game.zones[|sea|::CASTLE_STUDY].book.take
+            },
+        (game.zones[|sea|::CASTLE_1_0].objective_trigger.triggered || game.zones[|sea|::CASTLE_TOWN].objective_trigger.triggered) ->
+            match game.zones[|sea|::CASTLE_TOWN].objective_trigger.triggered {
+                true -> game.zones[|sea|::CASTLE_TOWN].objective_trigger.objective,
+                false -> game.zones[|sea|::CASTLE_1_0].objective_trigger.objective
+            },
+        game.zones[|sea|::MINES_HOME_DAWN].dawn.ticket -> game.zones[|sea|::MINES_HOME_DAWN].dawn.train_objective,
+        game.zones[|sea|::MINES_TRAIN].bancroft.asked -> game.zones[|sea|::MINES_TRAIN].bancroft.objective,
+        game.zones[|sea|::MINES_3_8].computers_on -> game.zones[|sea|::MINES_3_8].power.return_to_dawn,
+        game.zones[|sea|::CHARTER_CAPTAIN].krampus_loot != 0 -> game.zones[|sea|::MINES_3_8].power.sail,
+        !game.zones[|sea|::MINES_HOME_DAWN].dawn.completed && !game.zones[|sea|::MINES_1_1].olive.completed && game.zones[|sea|::ZONE_3_8].osiris.completed ->
+            game.zones[|sea|::ZONE_3_8].osiris.objective,
+        game.zones[|sea|::MINES_HOME_DAWN].dawn.completed -> game.zones[|sea|::MINES_HOME_DAWN].dawn.objective,
+        game.zones[|sea|::MINES_1_1].olive.completed -> game.zones[|sea|::MINES_1_1].olive.objective,
+        game.zones[|sea|::ZONE_3_2].horus.completed -> game.zones[|sea|::ZONE_3_2].horus.objective,
+        game.zones[|sea|::ZONE_3_0].raise_bridge.raised -> game.zones[|sea|::ZONE_3_0].raise_bridge.objective,
+        game.zones[|sea|::HOME_HERA].cure.completed -> game.zones[|sea|::HOME_HERA].cure.cross_bridge,
+        cured_residents(game) == |cure|::ALL -> game.zones[|sea|::HOME_HERA].cure.return_to_hera,
+        game.zones[|sea|::ZONE_2_7].mirror.opened -> game.zones[|sea|::ZONE_2_7].mirror.objective,
+        game.zones[|sea|::TOWN_WELL].curse.completed -> game.zones[|sea|::TOWN_WELL].curse.objective,
+        game.zones[|sea|::HOME_HERA].hera.completed -> game.zones[|sea|::HOME_HERA].hera.objective,
+        game.zones[|sea|::ATHENS].athens.completed -> game.zones[|sea|::ATHENS].athens.objective,
+        game.zones[|sea|::ZONE_1_4].holy_book -> game.zones[|sea|::ZONE_1_4].cleopatra.objective,
+        game.zones[|sea|::HOME_APHRODITE].aphrodite.completed -> game.zones[|sea|::HOME_APHRODITE].aphrodite.objective,
+        _ -> {
+            let key: u64 = forest_objective(game);
+            |forest_objectives|::resolve(@mutable game.forest_labels, @mutable game.resources, @mutable game.sprites, @mutable game.pool[..], key)
+        }
+    };
+    result
+}
+
 machine render_screen(
     game: @mutable Game
 )
+    reaches |drawing|::Native + |fs|::FilesystemContentRead + |presentation|::SurfacePresentation
     terminates?
 {
     mutable origin: |nodes|::NodeHandle;
@@ -7168,36 +7272,15 @@ machine render_screen(
                 true -> |dawn_art|::draw(@game.zones[|sea|::MINES_HOME_DAWN].dawn, @mutable game.pixels[..], @game.sprites, @game.pool[..]),
                 false -> {}
             };
-            // The smithy displays merchandise and prices across the top shelf.
-            let souls: u8 = |harvest|::count(harvested_souls(game));
-            let objective_y: i32 = match game.zone == |zones|::EF_SMITH || game.zone == |zones|::MINES_2_5 {
-                true -> 300,
-                false -> 16
-            };
-            let crypt_objective: |sprites|::SpriteHandle = match {
-                game.zones[|sea|::CRYPTS_4_1].king_zul_loot != 0 && game.zones[|sea|::MINES_4_0].passage.hell_gate.item_presented -> game.demon_quest.explore,
-                game.zones[|sea|::CRYPTS_4_1].king_zul_loot != 0 && game.zones[4].rewards.hearts.crafted -> game.demon_quest.open,
-                game.zones[|sea|::CRYPTS_4_1].king_zul_loot != 0 -> game.demon_quest.craft,
-                game.zones[|sea|::CRYPTS_4_0].objective_trigger.triggered -> game.zones[|sea|::CRYPTS_4_0].objective_trigger.objective,
-                game.zones[|sea|::CRYPTS_3_0].lazarus_loot != 0 -> game.zones[|sea|::CRYPTS_3_0].objective_trigger.enter_greater_crypt,
-                game.zones[|sea|::CRYPTS_3_0].passage.rez_lazarus.find_gems -> game.zones[|sea|::CRYPTS_3_0].objective_trigger.find_gems,
-                _ ->
-                    |objectives|::lambda_crypts(
-                        game.zones[|sea|::CRYPTS_2_0].elric.stage,
-                        @game.zones[|sea|::CRYPTS_3_0].objective_trigger,
-                        game.zones[|sea|::CRYPTS_2_0].elric.enter_lesser_crypt,
-                        game.zones[|sea|::CRYPTS_CHURCH_UPSTAIRS].nebea.objective,
-                        game.zones[|sea|::CRYPTS_CHURCH].amelia.objective,
-                        game.zones[|sea|::CRYPTS_2_0].elric.objective,
-                        match game.zones[|sea|::CASTLE_THRONE_ROOM].talk_king.completed {
-                            true -> game.zones[|sea|::CASTLE_THRONE_ROOM].talk_king.objective,
-                            false -> |sprites|::SpriteHandle { index: 0 }
-                        }
-                    )
-            };
-            match crypt_objective.index > 0 && !game.zones[zone_index(game.zone)].battle.active && !game.zones[zone_index(game.zone)].corridor.open {
-                true ->
-                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], crypt_objective, |objective_display|::X, |objective_display|::Y),
+            match !game.zones[dialogue_zone].battle.active && !game.zones[dialogue_zone].corridor.open {
+                true -> {
+                    let objective: |sprites|::SpriteHandle = current_objective(game);
+                    match objective.index > 0 {
+                        true ->
+                            |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], objective, |objective_display|::X, |objective_display|::Y),
+                        false -> {}
+                    }
+                },
                 false -> {}
             };
             swim_hint(game);
@@ -7420,201 +7503,8 @@ machine render_screen(
                 game.zone == 3 && game.zones[3].pocket.notice > 0.0 -> {
                     |pocket|::rewards(@game.zones[3].pocket, @mutable game.pixels[..], @game.sprites, @game.pool[..]);
                 },
-                game.zones[43].sail.visit_queen_requested && !game.zones[15].greeting.completed ->
-                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[43].sail.visit_queen, 602, objective_y),
-                game.zones[|sea|::HOME_APHRODITE].aphrodite.page != 0 -> {},
-                |curse|::busy(@game.zones[|sea|::TOWN_WELL].curse) || |mirror|::busy(@game.zones[|sea|::ZONE_2_7].mirror) || game.zones[|sea|::ZONE_2_7].zeus.page != 0 || (game.zone == |sea|::ZONE_2_7 && game.zones[|sea|::ZONE_2_7].mirror.notice > 0.0) -> {},
-                game.zones[zone_index(game.zone)].horus.page != 0 || game.zones[zone_index(game.zone)].cure.page != 0 || game.zones[zone_index(game.zone)].raise_bridge.page != 0 -> {},
-                |harvest|::busy(@game.zones[zone_index(game.zone)].harvest) -> {},
-                |meet_grim|::busy(@game.zones[|sea|::CASTLE_DARK_STUDY].meet_grim) -> {},
-                game.zones[|sea|::CASTLE_1_2].crypt_guard.current.index != 0 || game.zones[|sea|::CASTLE_THRONE_ROOM].talk_king.current.index != 0 || game.zones[|sea|::CASTLE_THRONE_ROOM].defeat_agnes.current.index != 0 || |outside|::busy(@game.zones[|sea|::CASTLE_2_1].outside) -> {},
-                |unhaunt|::busy(@game.zones[|sea|::CASTLE_STUDY].unhaunt) -> {},
-                |mabel|::busy(@game.zones[|sea|::CASTLE_STUDY].mabel) -> {},
-                crypt_objective.index > 0 -> {},
-                game.zones[|sea|::CASTLE_STUDY].book.visited && !game.zones[zone_index(game.zone)].battle.active && !game.zones[zone_index(game.zone)].corridor.open ->
-                    |hacking|::draw(
-                        @mutable game.pixels[..],
-                        @game.sprites,
-                        @game.pool[..],
-                        match {
-                            game.zones[|sea|::CASTLE_STUDY].unhaunt.completed -> game.zones[|sea|::CASTLE_STUDY].unhaunt.explore_secret_tunnel,
-                            souls >= 6 -> game.zones[|sea|::CASTLE_DARK_TOWN].harvest.return_to_mabel,
-                            game.zones[|sea|::CASTLE_DARK_STUDY].meet_grim.completed -> game.zones[|sea|::CASTLE_DARK_STUDY].meet_grim.defeat_spirits,
-                            game.zones[|sea|::CASTLE_DARK_STUDY].meet_grim.explored -> game.zones[|sea|::CASTLE_DARK_STUDY].meet_grim.explore_dark_side,
-                            game.zones[|sea|::CASTLE_STUDY].repairable.repaired -> game.zones[|sea|::CASTLE_STUDY].mabel.enter_clock,
-                            game.zones[|sea|::CASTLE_STUDY].mabel.completed -> game.zones[|sea|::CASTLE_STUDY].mabel.objective,
-                            game.zones[|sea|::CASTLE_STUDY].book.acquired -> game.zones[|sea|::CASTLE_STUDY].book.examine,
-                            _ -> game.zones[|sea|::CASTLE_STUDY].book.take
-                        },
-                        602,
-                        objective_y
-                    ),
-                (game.zones[|sea|::CASTLE_1_0].objective_trigger.triggered || game.zones[|sea|::CASTLE_TOWN].objective_trigger.triggered) && !game.zones[zone_index(game.zone)].battle.active && !game.zones[zone_index(game.zone)].corridor.open ->
-                    |hacking|::draw(
-                        @mutable game.pixels[..],
-                        @game.sprites,
-                        @game.pool[..],
-                        match game.zones[|sea|::CASTLE_TOWN].objective_trigger.triggered {
-                            true -> game.zones[|sea|::CASTLE_TOWN].objective_trigger.objective,
-                            false -> game.zones[|sea|::CASTLE_1_0].objective_trigger.objective
-                        },
-                        602,
-                        objective_y
-                    ),
-                game.zones[|sea|::MINES_HOME_DAWN].dawn.ticket && !game.zones[zone_index(game.zone)].battle.active && !game.zones[zone_index(game.zone)].corridor.open ->
-                    |hacking|::draw(
-                        @mutable game.pixels[..],
-                        @game.sprites,
-                        @game.pool[..],
-                        game.zones[|sea|::MINES_HOME_DAWN].dawn.train_objective,
-                        602,
-                        objective_y
-                    ),
-                game.zones[|sea|::MINES_TRAIN].bancroft.asked && !game.zones[zone_index(game.zone)].battle.active && !game.zones[zone_index(game.zone)].corridor.open ->
-                    |hacking|::draw(
-                        @mutable game.pixels[..],
-                        @game.sprites,
-                        @game.pool[..],
-                        game.zones[|sea|::MINES_TRAIN].bancroft.objective,
-                        602,
-                        objective_y
-                    ),
-                game.zones[|sea|::MINES_3_8].computers_on && !game.zones[zone_index(game.zone)].battle.active && !game.zones[zone_index(game.zone)].corridor.open ->
-                    |hacking|::draw(
-                        @mutable game.pixels[..],
-                        @game.sprites,
-                        @game.pool[..],
-                        game.zones[|sea|::MINES_3_8].power.return_to_dawn,
-                        602,
-                        objective_y
-                    ),
-                game.zones[|sea|::CHARTER_CAPTAIN].krampus_loot != 0 && !game.zones[zone_index(game.zone)].battle.active && !game.zones[zone_index(game.zone)].corridor.open ->
-                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[|sea|::MINES_3_8].power.sail, 602, objective_y),
-                !game.zones[|sea|::MINES_HOME_DAWN].dawn.completed && !game.zones[|sea|::MINES_1_1].olive.completed && game.zones[|sea|::ZONE_3_8].osiris.completed && !game.zones[zone_index(game.zone)].battle.active && !game.zones[zone_index(game.zone)].corridor.open ->
-                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[|sea|::ZONE_3_8].osiris.objective, 602, objective_y),
-                game.zones[|sea|::MINES_HOME_DAWN].dawn.completed && !game.zones[zone_index(game.zone)].battle.active && !game.zones[zone_index(game.zone)].corridor.open ->
-                    |hacking|::draw(
-                        @mutable game.pixels[..],
-                        @game.sprites,
-                        @game.pool[..],
-                        game.zones[|sea|::MINES_HOME_DAWN].dawn.objective,
-                        602,
-                        objective_y
-                    ),
-                game.zones[|sea|::MINES_1_1].olive.completed && !game.zones[zone_index(game.zone)].battle.active && !game.zones[zone_index(game.zone)].corridor.open ->
-                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[|sea|::MINES_1_1].olive.objective, 602, objective_y),
-                game.zones[|sea|::ZONE_3_2].horus.completed && !game.zones[zone_index(game.zone)].battle.active && !game.zones[zone_index(game.zone)].corridor.open ->
-                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[|sea|::ZONE_3_2].horus.objective, 602, objective_y),
-                game.zones[|sea|::ZONE_3_0].raise_bridge.raised && !game.zones[zone_index(game.zone)].battle.active && !game.zones[zone_index(game.zone)].corridor.open ->
-                    |hacking|::draw(
-                        @mutable game.pixels[..],
-                        @game.sprites,
-                        @game.pool[..],
-                        game.zones[|sea|::ZONE_3_0].raise_bridge.objective,
-                        602,
-                        objective_y
-                    ),
-                game.zones[|sea|::HOME_HERA].cure.completed && !game.zones[zone_index(game.zone)].battle.active && !game.zones[zone_index(game.zone)].corridor.open ->
-                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[|sea|::HOME_HERA].cure.cross_bridge, 602, objective_y),
-                cured_residents(game) == |cure|::ALL && !game.zones[zone_index(game.zone)].battle.active && !game.zones[zone_index(game.zone)].corridor.open ->
-                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[|sea|::HOME_HERA].cure.return_to_hera, 602, objective_y),
-                game.zones[|sea|::ZONE_2_7].mirror.opened && !game.zones[zone_index(game.zone)].battle.active && !game.zones[zone_index(game.zone)].corridor.open ->
-                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[|sea|::ZONE_2_7].mirror.objective, 602, objective_y),
-                game.zones[|sea|::TOWN_WELL].curse.completed && !game.zones[zone_index(game.zone)].battle.active && !game.zones[zone_index(game.zone)].corridor.open ->
-                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[|sea|::TOWN_WELL].curse.objective, 602, objective_y),
-                game.zone == |sea|::ATHENS && game.zones[|sea|::ATHENS].hera_notice > 0.0 ->
-                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[|sea|::HOME_HERA].hera.reward, 602, objective_y),
-                game.zones[|sea|::HOME_HERA].hera.page != 0 -> {},
-                game.zone == |sea|::HOME_HERA && game.zones[|sea|::HOME_HERA].hera_notice > 0.0 ->
-                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[|sea|::HOME_HERA].hera.reward, 602, objective_y),
-                game.zones[|sea|::HOME_HERA].hera.completed && !game.zones[zone_index(game.zone)].battle.active && !game.zones[zone_index(game.zone)].corridor.open ->
-                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[|sea|::HOME_HERA].hera.objective, 602, objective_y),
-                game.zones[|sea|::ATHENS].athens.completed && !game.zones[zone_index(game.zone)].battle.active && !game.zones[zone_index(game.zone)].corridor.open ->
-                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[|sea|::ATHENS].athens.objective, 602, objective_y),
-                game.zones[|sea|::ZONE_1_4].holy_book && !game.zones[zone_index(game.zone)].battle.active && !game.zones[zone_index(game.zone)].corridor.open ->
-                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[|sea|::ZONE_1_4].cleopatra.objective, 602, objective_y),
-                game.zones[|sea|::HOME_APHRODITE].aphrodite.completed && !game.zones[zone_index(game.zone)].battle.active && !game.zones[zone_index(game.zone)].corridor.open ->
-                    |hacking|::draw(
-                        @mutable game.pixels[..],
-                        @game.sprites,
-                        @game.pool[..],
-                        game.zones[|sea|::HOME_APHRODITE].aphrodite.objective,
-                        602,
-                        objective_y
-                    ),
-                game.zones[38].formation.loot != 0 && !game.zones[zone_index(game.zone)].battle.active && !game.zones[zone_index(game.zone)].corridor.open ->
-                    |hacking|::draw(
-                        @mutable game.pixels[..],
-                        @game.sprites,
-                        @game.pool[..],
-                        match game.zones[15].return_to_queen_again.completed {
-                            true -> game.zones[15].return_to_queen_again.sail_objective,
-                            false -> game.zones[15].return_to_queen_again.return_objective
-                        },
-                        602,
-                        objective_y
-                    ),
-                game.zones[39].ram.started && !game.zones[zone_index(game.zone)].battle.active && !game.zones[zone_index(game.zone)].corridor.open ->
-                    |hacking|::draw(
-                        @mutable game.pixels[..],
-                        @game.sprites,
-                        @game.pool[..],
-                        match game.zones[|zones|::FLOODED_CAVERN].ram.installed == |ram_wheel|::STACK_SIZE {
-                            true -> game.zones[|zones|::FLOODED_CAVERN].ram.confront_objective,
-                            false -> game.zones[|zones|::FLOODED_CAVERN].ram.repair_objective
-                        },
-                        602,
-                        objective_y
-                    ),
-                game.zones[38].greeting.completed && !game.zones[zone_index(game.zone)].battle.active && !game.zones[zone_index(game.zone)].corridor.open ->
-                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[38].greeting.images[5], 602, objective_y),
-                game.zones[|zones|::LIANA].spellbook.acquired && !game.zones[zone_index(game.zone)].battle.active && !game.zones[zone_index(game.zone)].corridor.open ->
-                    |hacking|::draw(
-                        @mutable game.pixels[..],
-                        @game.sprites,
-                        @game.pool[..],
-                        game.zones[|zones|::LIANA].spellbook.panels[|wind_spellbook|::HEAD_NORTH - 1],
-                        602,
-                        objective_y
-                    ),
-                game.zones[15].audience.hat != 0 -> {},
-                game.zones[30].rescue.completed && !game.zones[zone_index(game.zone)].battle.active && !game.zones[zone_index(game.zone)].corridor.open ->
-                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[30].next_objective, 602, objective_y),
-                game.zones[15].greeting.completed && !game.zones[zone_index(game.zone)].battle.active && !game.zones[zone_index(game.zone)].corridor.open ->
-                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[15].greeting.images[7], 602, objective_y),
-                (game.zones[13].greeting.completed || game.zones[16].greeting.completed || game.zones[|zones|::FRONT_STREET].greeting.completed) && !game.zones[zone_index(game.zone)].battle.active && !game.zones[zone_index(game.zone)].corridor.open ->
-                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[13].greeting.images[3], 602, objective_y),
-                game.zones[11].arrival.completed && !game.zones[zone_index(game.zone)].battle.active && !game.zones[zone_index(game.zone)].corridor.open ->
-                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[11].arrival.objective, 602, objective_y),
-                game.zones[11].visited && !game.zones[zone_index(game.zone)].battle.active && !game.zones[zone_index(game.zone)].corridor.open ->
-                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[11].next_objective, 602, objective_y),
-                game.zones[10].cell.explained && !game.zones[zone_index(game.zone)].battle.active && !game.zones[zone_index(game.zone)].corridor.open -> {
-                    let goal: u64 = match game.zones[10].cell.joined {
-                        true -> 10,
-                        false -> 9
-                    };
-                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[10].cell.images[goal], 602, objective_y);
-                },
-                game.zones[5].table.result >= 2 && !game.zones[zone_index(game.zone)].battle.active && !game.zones[zone_index(game.zone)].corridor.open ->
-                    |hacking|::draw(
-                        @mutable game.pixels[..],
-                        @game.sprites,
-                        @game.pool[..],
-                        game.zones[5].table.images[|table_images|::OBJECTIVE],
-                        602,
-                        objective_y
-                    ),
-                game.zones[9].challenge.won && game.zone >= 6 ->
-                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[9].next_objective, 16, 78),
-                game.zones[9].challenge.won && !game.zones[zone_index(game.zone)].battle.active && !game.zones[zone_index(game.zone)].corridor.open ->
-                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[9].next_objective, 602, objective_y),
-                // Keep the ceiling path clear for the inverted mage in the first room.
-                game.zone >= 6 && game.zones[5].greeting.completed ->
-                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[5].greeting.images[10], 16, 78),
-                game.zones[5].greeting.completed && !game.zones[zone_index(game.zone)].battle.active && !game.zones[zone_index(game.zone)].corridor.open ->
-                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[5].greeting.images[10], 602, objective_y),
-                game.zones[4].greeting.completed && !game.zones[zone_index(game.zone)].battle.active && !game.zones[zone_index(game.zone)].corridor.open ->
-                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[4].greeting.images[4], 602, objective_y),
+                (game.zone == |sea|::ATHENS && game.zones[|sea|::ATHENS].hera_notice > 0.0) || (game.zone == |sea|::HOME_HERA && game.zones[|sea|::HOME_HERA].hera_notice > 0.0) ->
+                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[|sea|::HOME_HERA].hera.reward, 602, 16),
                 _ -> {}
             }
         },
