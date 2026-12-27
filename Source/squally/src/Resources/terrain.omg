@@ -140,8 +140,7 @@ machine surface(
         style == 27 && n == 0 -> border(c, poly, "Terrain/ShipAlt/Top.png", w, h, 2),
         style == 27 -> border(c, poly, "Terrain/ShipAlt/Top.png", w, h, 7),
         style == 24 -> border(c, poly, "Terrain/DarkGrass/Top.png", w, h, 5),
-        style == |records|::DARK_GRASS -> (border(c, poly, "Terrain/DarkGrass/Top.png", w, h, 7) && border(c, poly, "Terrain/DarkGrass/Bottom.png", w, h, 8)),
-        style == |records|::BLUE_GRASS -> (border(c, poly, "Terrain/BlueGrass/Top.png", w, h, 7) && border(c, poly, "Terrain/BlueGrass/Bottom.png", w, h, 8)),
+        style == |records|::DARK_GRASS || style == |records|::BLUE_GRASS -> grass_borders(c, poly, style == |records|::DARK_GRASS),
         style == |stone|::CAVERNS && n >= 3 -> (border(c, poly, "Terrain/Caverns/Top.png", w, h, 7) && border(c, poly, "Terrain/Caverns/Bottom.png", w, h, 8)),
         (style == |stone|::TEMPLE || style == |stone|::TEMPLE_DARK) && n >= 3 ->
             (border(c, poly, "Terrain/Temple/Top.png", w, h, 7) && border(c, poly, "Terrain/Temple/Bottom.png", w, h, 8)),
@@ -311,6 +310,140 @@ machine edge_tiles(
         _ -> false
     };
     result
+}
+
+public machine grass_borders(
+    canvas: @mutable |d|::Canvas,
+    poly: @Polygon,
+    dark: bool8
+) -> bool8
+    reaches |d|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let width: u32 = canvas.width;
+    let height: u32 = canvas.height;
+    let top: @[u8] = match dark {
+        true -> "Terrain/DarkGrass/Top.png",
+        false -> "Terrain/BlueGrass/Top.png"
+    };
+    let bottom: @[u8] = match dark {
+        true -> "Terrain/DarkGrass/Bottom.png",
+        false -> "Terrain/BlueGrass/Bottom.png"
+    };
+    width <= 8192 && height <= 2048 && grass_walls(canvas, poly, dark, 0) && border(canvas, poly, top, width as i32, height as i32, 7) && border(
+        canvas,
+        poly,
+        bottom,
+        width as i32,
+        height as i32,
+        8
+    )
+}
+
+// Contours are clockwise in bitmap coordinates. TerrainObject treats
+// normals within 60 degrees of vertical as floor or ceiling.
+public machine grass_wall(
+    dx: f32,
+    dy: f32,
+    dark: bool8
+) -> @[u8] {
+    transition {
+        dy * dy <= 3.0 * dx * dx -> "",
+        dark && dy > 0.0 -> "Terrain/DarkGrass/Right.png",
+        dark -> "Terrain/DarkGrass/Left.png",
+        dy > 0.0 -> "Terrain/BlueGrass/Right.png",
+        _ -> "Terrain/BlueGrass/Left.png"
+    }
+}
+
+machine grass_walls(
+    canvas: @mutable |d|::Canvas,
+    poly: @Polygon,
+    dark: bool8,
+    index: u64
+) -> bool8
+    reaches |d|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let result: bool8 = match {
+        index == poly.count -> true,
+        index < poly.count && poly.count <= 512 -> {
+            let next: u64 = match index + 1 == poly.count {
+                true -> 0,
+                false -> index + 1
+            };
+            match next < 512 {
+                true -> {
+                    let x: f32 = poly.points[index * 2];
+                    let y: f32 = poly.points[index * 2 + 1];
+                    let dx: f32 = poly.points[next * 2] - x;
+                    let dy: f32 = poly.points[next * 2 + 1] - y;
+                    let path: @[u8] = grass_wall(dx, dy, dark);
+                    match {
+                        path.length == 0 -> grass_walls(canvas, poly, dark, index + 1),
+                        wall_strip(canvas, path, x, y, dx, dy) -> grass_walls(canvas, poly, dark, index + 1),
+                        _ -> false
+                    }
+                },
+                false -> false
+            }
+        },
+        _ -> false
+    };
+    result
+}
+
+machine wall_strip(
+    canvas: @mutable |d|::Canvas,
+    path: @[u8],
+    x: f32,
+    y: f32,
+    dx: f32,
+    dy: f32
+) -> bool8
+    reaches |d|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    // Repeat the vertical texture downwards on both sides, rotating
+    // around the upper endpoint so sloping walls follow the same edge.
+    let start_x: f32 = match dy > 0.0 {
+        true -> x,
+        false -> x + dx
+    };
+    let start_y: f32 = match dy > 0.0 {
+        true -> y,
+        false -> y + dy
+    };
+    let angle: f32 = match dy > 0.0 {
+        true -> heading(|f|::F64::from_f32(dy), |f|::F64::from_f32(-dx)),
+        false -> heading(|f|::F64::from_f32(-dy), |f|::F64::from_f32(dx))
+    };
+    let length: f64 = |f|::F64::square_root(|f|::F64::from_f32(dx * dx + dy * dy));
+    let rounded: i32 in |numeric|::Saturating = |f|::I32::from_f64(|records|::ceil(length));
+    let span: i32 = rounded as - |numeric|::Saturating;
+    let image: u64 = |d|::terrain_image(canvas, path);
+    mutable width: u32;
+    mutable brush: u64;
+    mutable state: u32;
+    let context: u64 = canvas.context;
+    let saved: bool8 = image != 0 && |d|::Native::GdipGetImageWidth(image, @mutable width) == 0 && width > 0 && width < 8192 && |d|::Native::GdipSaveGraphics(
+        context,
+        @mutable state
+    ) == 0;
+    let drawn: bool8 = saved && width < 8192 && span > 0 && |d|::Native::GdipCreateTexture(image, 0, @mutable brush) == 0 && |d|::Native::GdipTranslateWorldTransform(
+        context,
+        start_x,
+        start_y,
+        0
+    ) == 0 && |d|::Native::GdipRotateWorldTransform(context, angle, 0) == 0 && |d|::Native::GdipTranslateWorldTransform(
+        context,
+        -0.5 * |f|::F32::from_u32(width),
+        0.0,
+        0
+    ) == 0 && |d|::Native::GdipFillRectangleI(context, brush, 0, 0, width as i32, span) == 0;
+    let released: bool8 = brush == 0 || |d|::Native::GdipDeleteBrush(brush) == 0;
+    let restored: bool8 = saved && |d|::Native::GdipRestoreGraphics(context, state) == 0;
+    drawn && released && restored
 }
 
 public machine border(
