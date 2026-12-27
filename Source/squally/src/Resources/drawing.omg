@@ -461,6 +461,18 @@ public boundary trait Native {
     ) -> i32
         reaches |presentation|::SurfacePresentation;
 
+    machine GetFileAttributesW(
+        path: @[u16; 1024]
+    ) -> u32
+        reaches |fs|::FilesystemMetadataQuery;
+
+    machine GetModuleFileNameW(
+        module: u64,
+        path: @mutable [u16; 1024],
+        capacity: u32
+    ) -> u32
+        reaches |fs|::FilesystemMetadataQuery;
+
     machine GetEnvironmentVariableW(
         name: @[u16; 1024],
         value: @mutable [u16; 1024],
@@ -587,6 +599,72 @@ public machine append(
     result
 }
 
+machine directory_end(
+    path: @[u16; 1024],
+    end: u64
+) -> u64
+    terminates?
+{
+    transition {
+        end == 0 || end > path.length -> 0,
+        path[end - 1] == 92 || path[end - 1] == 47 -> end,
+        _ -> directory_end(path, end - 1)
+    }
+}
+
+machine resource_tree(
+    path: @mutable [u16; 1024],
+    start: u64,
+    relative: @[u8]
+) -> u64
+    reaches Native + |fs|::FilesystemMetadataQuery
+    terminates?
+{
+    let result: u64 = match start < 960 && relative.length <= 960 - start && append(path, start, relative, 0) && append(
+            path,
+            start + relative.length,
+            "/Private/Platformer",
+            0
+        ) {
+        true -> {
+            let attributes: u32 = Native::GetFileAttributesW(path);
+            match attributes != 0xFFFFFFFF && (attributes & 16) != 0 {
+                true -> start + relative.length,
+                false -> 0
+            }
+        },
+        false -> 0
+    };
+    result
+}
+
+machine local_resources(
+    path: @mutable [u16; 1024]
+) -> u64
+    reaches Native + |fs|::FilesystemMetadataQuery
+    terminates?
+{
+    let local: u64 = resource_tree(path, 0, "Resources");
+    let result: u64 = match local > 0 {
+        true -> local,
+        false -> {
+            let length: u32 = Native::GetModuleFileNameW(0, path, 1024);
+            let directory: u64 = directory_end(path, length as u64);
+            match length < 1024 && directory > 0 {
+                true -> {
+                    let adjacent: u64 = resource_tree(path, directory, "Resources");
+                    match adjacent > 0 {
+                        true -> adjacent,
+                        false -> resource_tree(path, directory, "../../../Resources")
+                    }
+                },
+                false -> 0
+            }
+        }
+    };
+    result
+}
+
 public machine initialize(
     c: @mutable Canvas
 ) -> bool8
@@ -596,18 +674,12 @@ public machine initialize(
     mutable name: [u16; 1024];
     let key: bool8 = append(@mutable name, 0, "SQUALLY_RESOURCES", 0);
     let size: u32 = Native::GetEnvironmentVariableW(@name, @mutable c.root, 1024);
-    let fallback: @[u8] = "../../../Resources";
     let relative: @[u8] = "/Private/Platformer/";
     let base: u64 = match size == 0 {
-        true -> fallback.length,
+        true -> local_resources(@mutable c.root),
         false -> size as u64
     };
-    let result: bool8 = match base <= 960 && relative.length <= 63 && (size != 0 || append(@mutable c.root, 0, fallback, 0)) && append(
-            @mutable c.root,
-            base,
-            relative,
-            0
-        ) {
+    let result: bool8 = match key && base > 0 && base <= 960 && relative.length <= 63 && append(@mutable c.root, base, relative, 0) {
         true -> {
             c.prefix = base + relative.length;
             true
