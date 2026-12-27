@@ -156,6 +156,7 @@ use src/Objects/Platformer/Physics/Wind/Wind.omg as wind;
 use src/Scenes/Platformer/Inventory/Items/Consumables/ThrowPotion.omg as potion;
 use src/guano.omg;
 use src/Scenes/Platformer/Components/Entities/Helpers/HelperFollowMovementBehavior.omg as helper_follow;
+use src/Scenes/Platformer/Components/Entities/Movement/EntityMovementBehavior.omg as movement;
 use src/Scenes/Platformer/Components/Objects/Fade/ZFadeBehavior.omg as z_fade;
 use src/Objects/Platformer/ItemPools/DropPools/DataMines/DropPoolDMGeneric.omg as mines_drops;
 use src/Scenes/Platformer/Quests/UnderflowRuins/CleansePyramid/DefeatOsiris.omg as osiris;
@@ -573,6 +574,7 @@ public data Level {
     count: u64;
     spawn: Point;
     position: Point;
+    horizontal: |movement|::Horizontal;
     velocity_y: f32;
     grounded: bool;
     left: bool;
@@ -2623,6 +2625,7 @@ machine place_party(
     level.defeated = 0.0;
     level.fallen = false;
     level.grounded = false;
+    |movement|::stop(@mutable level.horizontal);
     level.velocity_y = 0.0;
     level.jump = false;
     level.punch = false;
@@ -3087,6 +3090,7 @@ machine ride_ship(
     level.position.x = x + |viking_ship|::SQUALLY_X;
     level.position.y = deck + |collision|::center_height(0.0);
     level.grounded = false;
+    |movement|::stop(@mutable level.horizontal);
     level.velocity_y = 0.0;
     level.jump = false;
     level.punch = false;
@@ -3121,6 +3125,7 @@ machine ride(
     level.passage.navigation.portals.crouch_progress = |collision|::update(level.passage.navigation.portals.crouch_progress, level.life.health > 0, dt);
     level.position.y = rail_y + |mine_cart|::RIDER_OFFSET + |collision|::center_height(0.0);
     level.jump = false;
+    |movement|::stop(@mutable level.horizontal);
     level.velocity_y = 0.0;
     level.grounded = false;
     let left: bool = match upper {
@@ -3161,6 +3166,7 @@ public machine on_player_spawn(
             };
             level.camera_distance = |spawns|::apply_zoom(spawn, level.camera_distance);
             |platformer_map|::on_spawn(@mutable level.passage.navigation, spawn);
+            |movement|::stop(@mutable level.horizontal);
             level.position.x = spawn.x;
             match |zones|::castle_tunnels(level.passage.zone) {
                 true -> {
@@ -3391,13 +3397,11 @@ machine move_player(
     };
     |logic|::tick(@mutable level.puzzle, @mutable level.scene, dt, false);
     waves(level, dt, 0);
-    let dx: f32 = match level.encounter.active || level.left == level.right {
-        true -> 0.0,
-        false ->
-            match level.left {
-                true -> -600.0,
-                false -> 600.0
-            }
+    let locked: bool = level.encounter.active || level.life.health == 0 || level.fallen;
+    let direction: f32 = match {
+        locked || level.left == level.right -> 0.0,
+        level.left -> -1.0,
+        _ -> 1.0
     };
     // A sharp downward step begins free fall. Reject the reverse step when
     // the player is below the lip, including while jumping at the wall.
@@ -3429,17 +3433,25 @@ machine move_player(
 
         _ -> 64.0
     };
-    let target: f32 = clamp(level.position.x + (dx + level.wind.drift) * dt, west, limit - 64.0);
+    let swimming: bool = immersed(level);
+    let travel: f32 = match locked {
+        true -> {
+            |movement|::stop(@mutable level.horizontal);
+            0.0
+        },
+        false -> |movement|::advance(@mutable level.horizontal, direction, swimming, dt)
+    };
+    let desired: f32 = level.position.x + travel + level.wind.drift * dt;
+    let target: f32 = clamp(desired, west, limit - 64.0);
     // Only the hover gap changes. Use the old ground detector to choose
     // a tread, then apply this frame's height to the resulting floor.
-    let swimming: bool = immersed(level);
     let progress: f32 = level.passage.navigation.portals.crouch_progress;
     let crouching: bool = level.life.health > 0 && level.dive && !level.rise && !level.jump;
     let posture: f32 = |collision|::update(progress, crouching, dt);
     let feet: f32 = movement_feet(level, swimming);
     let gate: f32 = |logic|::side(@level.puzzle, level.position.x, target, feet, 0);
     let depth: f32 = |sea|::depth(@level.passage);
-    |rails|::tick(@mutable level.rails, @mutable level.scene, dx, dt);
+    |rails|::tick(@mutable level.rails, @mutable level.scene, direction, dt);
     let shaft_side: f32 = match level.passage.zone == |sea|::ZONE_2_2 {
         true -> |junction|::side(@level.passage.junction, level.passage.ruins.layer, level.position.x, gate, level.position.y),
         false -> |cistern|::side(@level.passage.cistern, level.position.x, gate, level.position.y)
@@ -3465,7 +3477,13 @@ machine move_player(
     };
     let wet: bool = level.position.y <= level.waterline + 112.0;
     resolve_vertical(level, next, depth, feet, posture, swimming, dt);
-    finish_move(level, dx, depth, posture, wet, dt);
+    match level.position.x != desired {
+        true -> {
+            level.horizontal.velocity = 0.0;
+        },
+        false -> {}
+    };
+    finish_move(level, direction, depth, posture, wet, dt);
 }
 
 machine resolve_vertical(
@@ -4940,6 +4958,7 @@ public machine use_action(
                 },
                 false -> {}
             };
+            |movement|::stop(@mutable level.horizontal);
             level.velocity_y = 0.0;
             level.grounded = true;
             level.passage.pending = true;
@@ -5075,6 +5094,7 @@ machine cross_warp(
             let previous_y: f32 = level.position.y;
             level.position = Point { x: endpoint.x, y: endpoint.y };
             level.grounded = false;
+            |movement|::stop(@mutable level.horizontal);
             level.velocity_y = 0.0;
             match level.passage.zone == |zones|::DEVELOPER {
                 true -> {
@@ -6791,6 +6811,7 @@ machine approach_gorgon(
     let x: f32 = level.position.x + movement;
     level.position.x = x;
     level.position.y = ground(level, x) + 176.0;
+    |movement|::stop(@mutable level.horizontal);
     level.velocity_y = 0.0;
     level.grounded = true;
     level.ambush.speaking = step > 0.0 && distance == movement;
