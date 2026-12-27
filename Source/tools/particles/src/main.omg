@@ -3,24 +3,23 @@ use {omega}/language/core/authority/process_authority.omg as process;
 use {omega}/language/core/process/process_exit.omg as exit;
 use {omega}/language/core/memory/unsafe.omg as trust;
 use {omega}/language/core/authority/native_execution_authority.omg as native_exec;
-use {system}/virtual_memory.omg as vm;
+use {system}/virtual_memory/virtual_memory.omg as vm;
 use src/codec.omg;
 use src/plist.omg;
 use src/tree.omg;
 use {system}/arguments.omg;
 use {system}/console.omg;
-use {omega}/language/core/memory/extent.omg;
-use {omega}/language/core/memory/run.omg;
+use {system}/virtual_memory/pages.omg;
 
 data Storage {
     queue: |tree|::Queue;
     work: |plist|::Workspace;
 }
-public domain<T> T::PagePlacement;
 
 machine usage(
 ) -> i32
-    reaches |process|::StandardOutput {
+    reaches |process|::StandardOutput
+{
     |console|::Console::write_line("Usage: particles (to-png | to-tiff) [directory]");
     transition {
         _ -> 2
@@ -32,7 +31,8 @@ machine cli(
 ) -> i32
     reaches |auth|::FilesystemContentRead + |auth|::FilesystemContentWrite + |auth|::FilesystemMetadataMutation + |auth|::FilesystemNamespaceMutation + |auth|::DirectoryEnumeration + |auth|::FilesystemMetadataQuery + |process|::StandardOutput + |codec|::Native + |process|::ProcessArguments
     blocks?
-    terminates? {
+    terminates?
+{
     mutable mode: [u8; 16];
     mutable root: [u8; 4096];
     mutable extra: [u8; 1];
@@ -47,7 +47,7 @@ machine cli(
                             0
                         },
                         verb == "to-png" || verb == "to-tiff" -> {
-                            let png: bool = verb == "to-png";
+                            let png: bool8 = verb == "to-png";
                             match |arguments|::ProcessArgumentReader::read_argument(3, @mutable extra[..]) {
                                 |arguments|::ArgumentRead::End -> {
                                     match |arguments|::ProcessArgumentReader::read_argument(2, @mutable root[..]) {
@@ -78,11 +78,12 @@ machine cli(
 machine convert(
     path: @[u8],
     work: @mutable Storage,
-    png: bool
+    png: bool8
 ) -> i32
     reaches |auth|::FilesystemContentRead + |auth|::FilesystemContentWrite + |auth|::FilesystemMetadataMutation + |auth|::FilesystemNamespaceMutation + |auth|::DirectoryEnumeration + |auth|::FilesystemMetadataQuery + |process|::StandardOutput + |codec|::Native
     blocks?
-    terminates? {
+    terminates?
+{
     let result: i32 = match blocks? |tree|::scan(@mutable work.queue, path, @mutable work.work, png) {
         true -> 0,
         false -> 1
@@ -95,39 +96,39 @@ public machine main()
     blocks?
     terminates?
     crashes? Abort
-    crashes? Trap {
-    let size: u64 = |vm|::page_round_up_4k(size_of::<Storage>());
-    match |vm|::VirtualMemoryHost::try_allocate(size) {
-        |vm|::VirtualMemoryResult::Ok { extent } -> blocks? start(move extent),
-        |vm|::VirtualMemoryResult::Failed { code } -> {
-            |exit|::ProcessExit::exit_process(1);
-        }
-    };
+    crashes? Trap
+{
+    let allocation: |pages|::ZeroedAllocation<Storage> = |pages|::allocate_zeroed::<Storage>(1);
+    transition allocation {
+        |pages|::ZeroedAllocation::Ready { storage } -> blocks? start(move storage),
+        |pages|::ZeroedAllocation::Failed -> |exit|::ProcessExit::exit_process(1)
+    }
 
     machine start(
-        storage: |extent|::Extent in |extent|::Extent::Granted & |extent|::Extent::Vacant
+        storage: |pages|::PageBuffer<Storage>
     )
         blocks?
         terminates?
         crashes? Abort
-        crashes? Trap {
-        mutable pages: |run|::Run<Storage in PagePlacement, Storage> in |run|::Run::Live<Storage in PagePlacement, Storage> = |run|::Run::initialize_zeroed::<Storage in PagePlacement, Storage>(move storage);
+        crashes? Trap
+    {
+        mutable pages: |pages|::PageBuffer<Storage> = move storage;
         let status: i32 = blocks? execute(@mutable pages);
-        let vacant: |extent|::Extent in |extent|::Extent::Granted & |extent|::Extent::Vacant = |run|::Run::retire_plain::<Storage in PagePlacement, Storage>(move pages);
-        |vm|::VirtualMemoryHost::deallocate(move vacant);
+        |pages|::release_plain::<Storage>(move pages);
         |exit|::ProcessExit::exit_process(status);
     }
 
     machine execute(
-        pages: @mutable |run|::Run<Storage in PagePlacement, Storage> in |run|::Run::Live<Storage in PagePlacement, Storage>
+        pages: @mutable |pages|::PageBuffer<Storage>
     ) -> i32
         blocks?
         terminates?
         crashes? Abort
-        crashes? Trap {
-        let view: @mutable [Storage] = |run|::Run::as_mut_slice(pages);
+        crashes? Trap
+    {
+        let view: @mutable [Storage] = |pages|::as_mut_slice(pages);
         let result: i32 = match {
-            view.length == 1 -> blocks? invoke(view),
+            view.length == 1 -> blocks? invoke (view),
             _ -> 1
         };
         result
@@ -138,7 +139,8 @@ public machine main()
     ) -> i32
         blocks?
         terminates?
-        requires view.length == 1 {
+        requires view.length == 1
+    {
         let result: i32 = blocks? cli(@mutable view[0]);
         transition {
             _ -> result
