@@ -3300,37 +3300,21 @@ public machine has_platform(
     }
 }
 
+// LiquidNode lowers the top of its collision box below the drawn surface.
+const WATER_COLLISION_OFFSET: f32 = 128.0;
+
+public machine in_water(
+    level: @Level
+) -> bool {
+    let body: |collision|::Body = |collision|::movement(level.position.x, level.position.y, 0.0);
+    level.waterline > 0.0 && body.y - body.half_height <= level.waterline - WATER_COLLISION_OFFSET && (level.lake.surface.width == 0.0 || (body.x + body.half_width >= level.lake.surface.left
+        && body.x - body.half_width <= level.lake.surface.left + level.lake.surface.width))
+}
+
 machine immersed(
     level: @Level
 ) -> bool {
-    level.air_swim || (level.waterline > 0.0 && level.position.y <= level.waterline + 112.0 && (level.lake.surface.width == 0.0 || (level.position.x >= level.lake.surface.left
-        && level.position.x <= level.lake.surface.left + level.lake.surface.width)))
-}
-
-machine stroke(
-    level: @Level,
-    alive: bool,
-    dt: f32
-) -> f32 {
-    // A held upward stroke at the surface carries Squally over the bank.
-    transition {
-        alive && level.air_swim && (level.rise || level.dive) ->
-            match level.rise {
-                true -> 720.0,
-                false -> -720.0
-            },
-        alive && level.rise && level.position.y + 420.0 * dt >= level.waterline + 112.0 -> 720.0,
-        alive && (level.rise || level.dive) -> {
-            let thrust: f32 = match level.rise {
-                true -> 420.0,
-                false -> -420.0
-            };
-            transition {
-                _ -> clamp(level.velocity_y + thrust * dt, -420.0, 420.0)
-            }
-        },
-        _ -> (clamp(level.velocity_y, -420.0, 420.0) * clamp(1.0 - 6.0 * dt, 0.0, 1.0))
-    }
+    level.air_swim || in_water(level)
 }
 
 machine movement_feet(
@@ -3360,7 +3344,7 @@ machine settle_after_death(
             let posture: f32 = |collision|::update(progress, false, dt);
             let swimming: bool = immersed(level);
             let feet: f32 = movement_feet(level, swimming);
-            resolve_vertical(level, x, depth, feet, posture, swimming, dt);
+            resolve_vertical(level, x, depth, feet, posture, swimming, 0.0, dt);
             level.passage.navigation.portals.crouch_progress = posture;
             sync(level, 0.0);
         },
@@ -3434,6 +3418,7 @@ machine move_player(
         _ -> 64.0
     };
     let swimming: bool = immersed(level);
+    let physics_ticks: f32 = |movement|::ticks(@level.horizontal, dt);
     let travel: f32 = match locked {
         true -> {
             |movement|::stop(@mutable level.horizontal);
@@ -3475,8 +3460,8 @@ machine move_player(
         level.passage.zone == |sea|::MINES_2_3 -> |cavern|::tunnel_side(@level.passage.mine.cave, level.position.x, guarded, level.position.y),
         _ -> |sea|::mine_side(@level.passage, level.position.x, guarded)
     };
-    let wet: bool = level.position.y <= level.waterline + 112.0;
-    resolve_vertical(level, next, depth, feet, posture, swimming, dt);
+    let wet: bool = in_water(level);
+    resolve_vertical(level, next, depth, feet, posture, swimming, physics_ticks, dt);
     match level.position.x != desired {
         true -> {
             level.horizontal.velocity = 0.0;
@@ -3493,6 +3478,7 @@ machine resolve_vertical(
     feet: f32,
     posture: f32,
     swimming: bool,
+    physics_ticks: f32,
     dt: f32
 )
     terminates?
@@ -3600,8 +3586,20 @@ machine resolve_vertical(
     let alive: bool = level.life.health > 0 && !level.fallen;
     let launch: bool = alive && (level.jump || (|zones|::polygon_terrain(level.passage.zone) && level.rise)) && level.grounded && !level.encounter.active;
     let gust: f32 = |wind|::acceleration(@level.wind, x, level.position.y, 0);
+    let stroke: |movement|::Stroke = match swimming && alive {
+        true -> {
+            let direction: f32 = match {
+                level.encounter.active -> 0.0,
+                level.rise -> 1.0,
+                level.dive -> -1.0,
+                _ -> 0.0
+            };
+            |movement|::swim(|movement|::Stroke { velocity: level.velocity_y, distance: 0.0 }, direction, physics_ticks)
+        },
+        false -> |movement|::Stroke { velocity: 0.0, distance: 0.0 }
+    };
     let vy: f32 = match {
-        swimming -> stroke(level, alive, dt),
+        swimming && alive -> stroke.velocity,
         !alive -> clamp(level.velocity_y - level.gravity * dt, -840.0, 720.0),
         launch -> 720.0,
         |zones|::polygon_terrain(level.passage.zone) && |developer_terrain|::hovering(@level.developer_terrain, |collision|::movement(x, level.position.y, depth), level.passage.navigation.portals.crouch_progress, feet) ->
@@ -3610,7 +3608,10 @@ machine resolve_vertical(
             clamp(|collision|::lift(level.velocity_y, dt), 0.0, 720.0),
         _ -> clamp(level.velocity_y + (gust - level.gravity) * dt, -840.0, 720.0)
     };
-    let y: f32 = level.position.y + vy * dt;
+    let y: f32 = level.position.y + match swimming && alive {
+        true -> stroke.distance,
+        false -> vy * dt
+    };
 
     let limit_y: f32 = match {
         level.passage.zone == |sea|::MINES_3_4 || level.passage.zone == |sea|::MINES_3_5 ->
@@ -3704,7 +3705,15 @@ machine finish_move(
         true -> |lava_geyser|::tick(@mutable level.lava_geysers, @mutable level.scene, dt),
         false -> {}
     };
-    |water|::tick(@mutable level.lake, dt, x, wet, level.position.y <= level.waterline + 112.0);
+    let submerged: bool = in_water(level);
+    // EntityCollisionBehaviorBase boosts only an upward exit with up held.
+    match wet && !submerged && level.rise && level.velocity_y > 0.0 {
+        true -> {
+            level.velocity_y = |movement|::MAX_LAUNCH_SPEED;
+        },
+        false -> {}
+    };
+    |water|::tick(@mutable level.lake, dt, x, wet, submerged);
     level.jump = false;
     briefing(level);
     sync(level, dx);
@@ -6161,22 +6170,32 @@ public machine overlay(
 
 // Squally starts with Idle, Walk, Jump and AttackOverworldPunch. As in the Rust
 // platformer system, the descending arc resumes locomotion immediately.
-public machine motion_clip(
+machine swimming_clip(
     level: @Level
 ) -> u64 {
     transition {
+        level.left == level.right && !level.rise && !level.dive -> 0,
+        level.life.equipment.mainhand != 0 -> |movement|::SWIM_WITH_WEAPON,
+        _ -> |movement|::SWIM
+    }
+}
+
+public machine motion_clip(
+    level: @Level
+) -> u64 {
+    let clip: u64 = match {
         |discovery|::posing(@level.discovery) -> |discovery|::DISCOVER_CLIP,
         level.encounter.active -> 0,
         level.battle.item.remaining > 1.0 -> 7,
         level.battle.punch > 0.0 -> 6,
         level.attacking && level.attack_time < |overworld_attack|::duration(level.life.equipment.mainhand) ->
             |overworld_attack|::clip(level.life.equipment.mainhand),
-        immersed(level) && level.left != level.right -> 4,
-        immersed(level) -> 5,
+        immersed(level) -> swimming_clip(level),
         !level.grounded && level.velocity_y > 0.01 -> 2,
         level.left != level.right -> 1,
         _ -> 0
-    }
+    };
+    clip
 }
 
 public machine bind_statue(
