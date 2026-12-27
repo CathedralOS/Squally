@@ -2048,7 +2048,11 @@ const RESCUE_PREFIX: u64 = 6;
 const CHEST_PREFIX: u64 = RESCUE_PREFIX + 4;
 // SQAU appends the checked Tier 2 roll from the Underflow inn to SQAC.
 const INN_CHEST_PREFIX: u64 = CHEST_PREFIX + 6;
-public const SAVE_CAPACITY: u64 = INN_CHEST_PREFIX + WARP_PREFIX + DECK_CAPACITY;
+// Six checked quantity pairs and a checked room selector follow the SQ4S tag.
+const VALGRIND_SHOP_PREFIX: u64 = 32;
+const ALCH_SHOP: u16 = 1;
+const SMITH_SHOP: u16 = 2;
+public const SAVE_CAPACITY: u64 = VALGRIND_SHOP_PREFIX + INN_CHEST_PREFIX + WARP_PREFIX + DECK_CAPACITY;
 public const READ_CAPACITY: u64 = SAVE_CAPACITY + 1;
 
 public machine legacy_xp(
@@ -2386,7 +2390,29 @@ machine reward_prefix(
     prefix_size
 }
 
+machine valgrind_header(
+    bytes: @[u8]
+) -> bool8 {
+    bytes.length >= VALGRIND_SHOP_PREFIX && @bytes[0..4] == "SQ4S"
+}
+
 public machine save_size(
+    bytes: @[u8]
+) -> u64 {
+    let size: u64 = match {
+        valgrind_header(bytes) && bytes.length >= VALGRIND_SHOP_PREFIX -> {
+            let nested: u64 = campaign_size(@bytes[VALGRIND_SHOP_PREFIX..bytes.length]);
+            match nested >= 8 && nested <= SAVE_CAPACITY - VALGRIND_SHOP_PREFIX {
+                true -> VALGRIND_SHOP_PREFIX + nested,
+                false -> 0
+            }
+        },
+        _ -> campaign_size(bytes)
+    };
+    size
+}
+
+machine campaign_size(
     bytes: @[u8]
 ) -> u64 {
     let offset: u64 = reward_prefix(bytes);
@@ -2471,7 +2497,67 @@ machine write_deck(
     }
 }
 
+machine has_valgrind_stock(
+    purchases: |shop|::Purchases
+) -> bool8 {
+    purchases.gold_weed != 0 || purchases.rat_tail != 0 || purchases.pepper != 0 || purchases.gunpowder_t4 != 0 || purchases.dark_seed != 0 || purchases.sand_root != 0
+        || purchases.strong_chitin != 0 || purchases.gunpowder_t3 != 0 || purchases.mithril != 0 || purchases.sapphire != 0 || purchases.gold != 0
+        || purchases.dark_wood != 0
+}
+
+// Keep the existing campaign record intact. The room selector disambiguates
+// the two interiors from the town without renumbering any saved map.
 public machine encode(
+    position: f32,
+    progress: Slot,
+    bytes: @mutable [u8]
+) -> u16
+    requires bytes.length >= 18
+{
+    let room: u16 = match progress.zone {
+        |sea_zones|::CASTLE_ALCH -> ALCH_SHOP,
+        |sea_zones|::CASTLE_SMITH -> SMITH_SHOP,
+        _ -> 0
+    };
+    let capacity: u64 = bytes.length;
+    let saved: u16 = match {
+        room == 0 && !has_valgrind_stock(progress.purchases) -> encode_campaign(position, progress, bytes),
+        capacity >= VALGRIND_SHOP_PREFIX + 18 && |shop|::valid(progress.purchases) -> {
+            mutable base: Slot = progress;
+            match room != 0 {
+                true -> {
+                    base.zone = |sea|::CASTLE_TOWN;
+                },
+                false -> {}
+            };
+            write_tag(bytes, "SQ4S");
+            save_quantity(bytes, 4, room);
+            save_quantity(bytes, 8, shopping_pair(progress.purchases.gold_weed, progress.purchases.rat_tail));
+            save_quantity(bytes, 12, shopping_pair(progress.purchases.pepper, progress.purchases.gunpowder_t4));
+            save_quantity(bytes, 16, shopping_pair(progress.purchases.dark_seed, progress.purchases.sand_root));
+            save_quantity(bytes, 20, shopping_pair(progress.purchases.strong_chitin, progress.purchases.gunpowder_t3));
+            save_quantity(bytes, 24, shopping_pair(progress.purchases.mithril, progress.purchases.sapphire));
+            save_quantity(bytes, 28, shopping_pair(progress.purchases.gold, progress.purchases.dark_wood));
+            base.purchases.gold_weed = 0;
+            base.purchases.rat_tail = 0;
+            base.purchases.pepper = 0;
+            base.purchases.gunpowder_t4 = 0;
+            base.purchases.dark_seed = 0;
+            base.purchases.sand_root = 0;
+            base.purchases.strong_chitin = 0;
+            base.purchases.gunpowder_t3 = 0;
+            base.purchases.mithril = 0;
+            base.purchases.sapphire = 0;
+            base.purchases.gold = 0;
+            base.purchases.dark_wood = 0;
+            encode_campaign(position, base, @mutable bytes[VALGRIND_SHOP_PREFIX..capacity])
+        },
+        _ -> 0
+    };
+    saved
+}
+
+machine encode_campaign(
     position: f32,
     progress: Slot,
     bytes: @mutable [u8]
@@ -2654,6 +2740,45 @@ public machine validate_position(
 
 // Save selection needs the zone before it can read the playable bounds.
 public machine decode_unchecked_position(
+    bytes: @[u8]
+) -> Slot {
+    let decoded: Slot = match {
+        !valgrind_header(bytes) -> decode_campaign(bytes),
+        bytes.length >= VALGRIND_SHOP_PREFIX && save_size(bytes) == bytes.length && valid_quantity(bytes, 4) && valid_quantity(bytes, 8) && valid_quantity(bytes, 12) && valid_quantity(bytes, 16) && valid_quantity(bytes, 20) && valid_quantity(bytes, 24) && valid_quantity(bytes, 28) -> {
+            mutable slot: Slot = decode_campaign(@bytes[VALGRIND_SHOP_PREFIX..bytes.length]);
+            let room: u16 = quantity(bytes, 4);
+            slot.purchases.gold_weed = bytes[8] as u16;
+            slot.purchases.rat_tail = bytes[9] as u16;
+            slot.purchases.pepper = bytes[12] as u16;
+            slot.purchases.gunpowder_t4 = bytes[13] as u16;
+            slot.purchases.dark_seed = bytes[16] as u16;
+            slot.purchases.sand_root = bytes[17] as u16;
+            slot.purchases.strong_chitin = bytes[20] as u16;
+            slot.purchases.gunpowder_t3 = bytes[21] as u16;
+            slot.purchases.mithril = bytes[24] as u16;
+            slot.purchases.sapphire = bytes[25] as u16;
+            slot.purchases.gold = bytes[28] as u16;
+            slot.purchases.dark_wood = bytes[29] as u16;
+            match {
+                slot.unavailable || !|shop|::valid(slot.purchases) -> decode_profile(@bytes[0..0]),
+                room == 0 && has_valgrind_stock(slot.purchases) -> slot,
+                slot.zone == |sea|::CASTLE_TOWN && room == ALCH_SHOP -> {
+                    slot.zone = |sea_zones|::CASTLE_ALCH;
+                    slot
+                },
+                slot.zone == |sea|::CASTLE_TOWN && room == SMITH_SHOP -> {
+                    slot.zone = |sea_zones|::CASTLE_SMITH;
+                    slot
+                },
+                _ -> decode_profile(@bytes[0..0])
+            }
+        },
+        _ -> decode_profile(@bytes[0..0])
+    };
+    decoded
+}
+
+machine decode_campaign(
     bytes: @[u8]
 ) -> Slot {
     let offset: u64 = reward_prefix(bytes);
@@ -8747,6 +8872,18 @@ machine decode_inventory(
                     true -> bytes[29] as u16,
                     false -> 0
                 },
+                gold_weed: 0,
+                rat_tail: 0,
+                pepper: 0,
+                gunpowder_t4: 0,
+                dark_seed: 0,
+                sand_root: 0,
+                strong_chitin: 0,
+                gunpowder_t3: 0,
+                mithril: 0,
+                sapphire: 0,
+                gold: 0,
+                dark_wood: 0,
                 cards: cards
             };
             match {
