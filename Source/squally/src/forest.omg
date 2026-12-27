@@ -585,7 +585,8 @@ public data Level {
     rails: |rails|::Field;
     electricity: |electricity|::Field;
     vases: |vase|::Arena;
-    lake: |water|::Lake;
+    water_left: f32;
+    water_width: f32;
     lava: |lava|::Lava;
     rising: |rising|::State;
     escape: |lava_escape|::Quest;
@@ -831,8 +832,8 @@ public machine apply_record(
             level.bank_end = |floats|::F32::from_u16(word(bytes, at + 12));
             level.shaft_wall = |floats|::F32::from_u16(word(bytes, at + 6));
             level.waterline = |floats|::F32::from_u16(w);
-            level.lake.surface.left = |floats|::F32::from_u16(word(bytes, at + 10)) - 32768.0;
-            level.lake.surface.width = |floats|::F32::from_u16(word(bytes, at + 8));
+            level.water_left = |floats|::F32::from_u16(word(bytes, at + 10)) - 32768.0;
+            level.water_width = |floats|::F32::from_u16(word(bytes, at + 8));
             true
         },
         kind == 25 && level.objects.pending == 0 && word(bytes, at + 8) <= 1 -> {
@@ -2408,7 +2409,7 @@ machine respawn(
     level.on_summit = level.summit_count > 0 && id == 2;
     level.on_gallery = !level.on_summit && level.gallery_count > 0 && id == 2;
     let upper: bool8 = level.on_summit || level.on_gallery || (platform (level, target.x, 0) > 0.0 && target.y > level.waterline && ((level.waterline > 0.0
-        && level.lake.surface.left <= target.x) || target.y >= platform (level, target.x, 0)));
+        && level.water_left <= target.x) || target.y >= platform (level, target.x, 0)));
     place_party(level, target, id, joined, upper);
 }
 
@@ -2491,7 +2492,6 @@ machine place_party(
         level.viking.resident > 0 && !level.passage.rear -> |viking_ship|::floor(@level.viking, target.x, level.viking.y, surface) + 176.0,
         _ -> surface + 176.0
     };
-    |water|::reset(@mutable level.lake);
     match level.rising.bound {
         true -> {
             |rising|::reset(@mutable level.rising, @mutable level.lava, @mutable level.scene);
@@ -3193,15 +3193,19 @@ public machine has_platform(
     (platform (level, x, 0) > 0.0)
 }
 
-// LiquidNode lowers the top of its collision box below the drawn surface.
-const WATER_COLLISION_OFFSET: f32 = 128.0;
-
 public machine in_water(
     level: @Level
 ) -> bool8 {
-    let body: |collision|::Body = |collision|::movement(level.position.x, level.position.y, 0.0);
-    level.waterline > 0.0 && body.y - body.half_height <= level.waterline - WATER_COLLISION_OFFSET && (level.lake.surface.width == 0.0 || (body.x + body.half_width >= level.lake.surface.left
-        && body.x - body.half_width <= level.lake.surface.left + level.lake.surface.width))
+    let wet: bool8 = match level.lava.count > 0 {
+        true -> |water|::immersed(@level.lava, level.position.x, level.position.y, |sea|::depth(@level.passage)),
+        false -> {
+            // A route can be restored before the map objects are attached.
+            let body: |collision|::Body = |collision|::movement(level.position.x, level.position.y, 0.0);
+            level.waterline > 0.0 && body.y - body.half_height <= level.waterline - |lava|::COLLISION_OFFSET && (level.water_width == 0.0 || (body.x + body.half_width >= level.water_left
+                && body.x - body.half_width <= level.water_left + level.water_width))
+        }
+    };
+    wet
 }
 
 machine immersed(
@@ -3618,7 +3622,6 @@ machine finish_move(
         },
         false -> {}
     };
-    |water|::tick(@mutable level.lake, dt, x, wet, submerged);
     level.jump = false;
     briefing(level);
     sync(level, dx);
@@ -5736,7 +5739,7 @@ public machine render(
     let lens: |camera|::Camera = world_camera(level);
     match level.lava.count > 0 {
         true -> draw_lava(level, pixels, arena, pool, size, lens, waves, |camera|::resolve(@level.scene, lens, size.width, size.height), 0, 0),
-        false -> draw_scene(level, pixels, arena, pool, size, lens)
+        false -> |renderer|::render(pixels, size, @level.scene, arena, pool, lens)
     };
     draw_wind(level, pixels);
     |curse|::flash(@level.curse, pixels);
@@ -6373,7 +6376,7 @@ machine draw_lava(
     match index < level.lava.count && index < level.lava.pools.length {
         true -> {
             let region: |lava|::Pool = level.lava.pools[index];
-            let split: u64 = |water|::layer(@level.scene, region.layer.index, start);
+            let split: u64 = |liquid_node|::layer(@level.scene, region.layer.index, start);
             |renderer|::render_range(pixels, size, @level.scene, arena, pool, lens, start, split);
             match split < level.scene.count && split < level.scene.draw_order.length {
                 true -> {
@@ -6384,28 +6387,6 @@ machine draw_lava(
             }
         },
         false -> |renderer|::render_range(pixels, size, @level.scene, arena, pool, lens, start, level.scene.count)
-    };
-}
-
-machine draw_scene(
-    level: @Level,
-    pixels: @mutable [u32],
-    arena: @|sprites|::SpriteArena,
-    pool: @[u32],
-    size: |renderer|::Size,
-    lens: |camera|::Camera
-)
-    terminates?
-{
-    let eye: u64 = level.eye.index;
-    match level.lake.layer.index > 0 && eye > 0 && eye < 4096 {
-        true -> {
-            let split: u64 = |water|::layer(@level.scene, level.lake.layer.index, 0);
-            |renderer|::render_range(pixels, size, @level.scene, arena, pool, lens, 0, split);
-            |water|::draw(@level.lake, pixels, level.scene.nodes[eye].position.x, level.scene.nodes[eye].position.y, level.waterline);
-            |renderer|::render_range(pixels, size, @level.scene, arena, pool, lens, split, level.scene.count)
-        },
-        false -> |renderer|::render(pixels, size, @level.scene, arena, pool, lens)
     };
 }
 
