@@ -42,8 +42,7 @@ public machine bind(
     width: f32,
     height: f32
 ) -> bool
-    terminates?
-{
+    terminates? {
     transition {
         slot < state.targets.length -> |soul|::bind(@mutable state.targets[slot], map, object, root, width, height),
         _ -> false
@@ -103,19 +102,40 @@ machine select_target(
     defeated: u8,
     index: u64
 ) -> bool
-    terminates?
-{
-    transition {
-        index >= state.targets.length -> false,
-        index < state.targets.length && |soul|::visible(@state.targets[index], defeated, state.harvested, true) && |soul|::hit(@state.targets[index], scene, view, x, y, depth) -> {
-            state.target = index + 1;
-            state.remaining = TIMEOUT_MS;
-            transition {
-                _ -> true
-            }
-        },
-        _ -> select_target(state, scene, view, x, y, depth, defeated, index + 1)
+    terminates? {
+    transition index < state.targets.length {
+        true -> check_target(state, scene, view, x, y, depth, defeated, index),
+        false -> false
     }
+}
+
+machine check_target(
+    state: @mutable State,
+    scene: @|nodes|::NodeArena,
+    view: |camera|::View,
+    x: u64,
+    y: u64,
+    depth: f32,
+    defeated: u8,
+    index: u64
+) -> bool
+    terminates?
+    requires index < state.targets.length {
+    let hit: bool = |soul|::visible(@state.targets[index], defeated, state.harvested, true) && |soul|::hit(@state.targets[index], scene, view, x, y, depth);
+    transition hit {
+        true -> begin_harvest(state, index),
+        false -> select_target(state, scene, view, x, y, depth, defeated, index + 1)
+    }
+}
+
+machine begin_harvest(
+    state: @mutable State,
+    index: u64
+) -> bool
+    requires index < state.targets.length {
+    state.target = index + 1;
+    state.remaining = TIMEOUT_MS;
+    true
 }
 
 public machine click(
@@ -130,21 +150,33 @@ public machine click(
     depth: f32,
     defeated: u8
 ) -> bool
-    terminates?
-{
-    transition shift && active && state.target == 0 && !busy(state) && |nodes|::valid(scene, eye) {
-        true -> {
-            mutable lens: |camera|::Camera = |camera|::perspective(eye);
-            lens.zoom = match camera_distance > 0.0 {
-                true -> 1.0 / camera_distance,
-                false -> 1.0
-            };
-            let view: |camera|::View = |camera|::resolve(scene, lens, 960, 540);
-            transition {
-                _ -> select_target(state, scene, view, x, y, depth, defeated, 0)
-            }
-        },
+    terminates? {
+    let eligible: bool = shift && active && state.target == 0 && !busy(state) && |nodes|::valid(scene, eye);
+    transition eligible {
+        true -> pick_visible_target(state, scene, eye, camera_distance, x, y, depth, defeated),
         false -> false
+    }
+}
+
+machine pick_visible_target(
+    state: @mutable State,
+    scene: @|nodes|::NodeArena,
+    eye: |nodes|::NodeHandle,
+    camera_distance: f32,
+    x: u64,
+    y: u64,
+    depth: f32,
+    defeated: u8
+) -> bool
+    terminates? {
+    mutable lens: |camera|::Camera = |camera|::perspective(eye);
+    lens.zoom = match camera_distance > 0.0 {
+        true -> 1.0 / camera_distance,
+        false -> 1.0
+    };
+    let view: |camera|::View = |camera|::resolve(scene, lens, 960, 540);
+    transition {
+        _ -> select_target(state, scene, view, x, y, depth, defeated, 0)
     }
 }
 
@@ -192,14 +224,14 @@ public machine tick(
     scene: @|nodes|::NodeArena,
     ms: f32
 ) -> bool
-    terminates?
-{
-    transition state.target > 0 && state.target <= state.targets.length && ms >= 0.0 {
+    terminates? {
+    let handled: bool = match
+    state.target > 0 && state.target <= state.targets.length && ms >= 0.0 {
         true -> {
             let index: u64 = state.target -1;
             let root: |nodes|::NodeHandle = state.targets[index].root;
             let mask: u8 = state.targets[index].mask;
-            transition |nodes|::valid(scene, root) && mask > 0 && (state.harvested & mask) == 0 {
+            match |nodes|::valid(scene, root) && mask > 0 && (state.harvested & mask) == 0 {
                 true -> {
                     let elapsed: f32 = match ms <
                     state.remaining {
@@ -223,7 +255,7 @@ public machine tick(
                                     state.page = state.cards[collected - 1];
                                 },
                                 false -> {}
-                            };
+                            }
                         },
                         state.remaining <= 0.0 -> {
                             cancel(state);
@@ -231,20 +263,17 @@ public machine tick(
                         },
                         _ -> {}
                     };
-                    transition {
-                        _ -> true
-                    }
+                    true
                 },
                 false -> {
                     cancel(state);
-                    transition {
-                        _ -> false
-                    }
+                    false
                 }
             }
-        },
-        false -> false
+        }, false -> false
     }
+    ;
+    handled
 }
 
 machine visibility(
@@ -255,18 +284,28 @@ machine visibility(
     dt: f32,
     index: u64
 )
-    terminates?
-{
+    terminates? {
     transition index < state.targets.length {
-        true -> {
-            let show: bool = |soul|::visible(@state.targets[index], defeated, state.harvested, active);
-            let sprite: |sprites|::SpriteHandle = state.particle;
-            |soul|::update(@mutable state.targets[index], scene, sprite, show, dt);
-            transition {
-                _ -> visibility(state, scene, defeated, active, dt, index + 1)
-            }
-        },
+        true -> update_target(state, scene, defeated, active, dt, index),
         false -> {}
+    }
+}
+
+machine update_target(
+    state: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    defeated: u8,
+    active: bool,
+    dt: f32,
+    index: u64
+)
+    terminates?
+    requires index < state.targets.length {
+    let show: bool = |soul|::visible(@state.targets[index], defeated, state.harvested, active);
+    let sprite: |sprites|::SpriteHandle = state.particle;
+    |soul|::update(@mutable state.targets[index], scene, sprite, show, dt);
+    transition {
+        _ -> visibility(state, scene, defeated, active, dt, index + 1)
     }
 }
 
@@ -280,8 +319,7 @@ public machine update(
     depth: f32,
     dt: f32
 )
-    terminates?
-{
+    terminates? {
     match !active {
         true -> cancel(state),
         false -> {}
@@ -289,7 +327,7 @@ public machine update(
     visibility(state, scene, defeated, active, dt, 0);
     let curse: u64 = state.curse_node.index;
     let heal: u64 = state.heal_node.index;
-    transition curse < scene.nodes.length && heal < scene.nodes.length && |nodes|::valid(scene, state.curse_node) && |nodes|::valid(scene, state.heal_node) {
+    match curse < scene.nodes.length && heal < scene.nodes.length && |nodes|::valid(scene, state.curse_node) && |nodes|::valid(scene, state.heal_node) {
         true -> {
             scene.nodes[curse].opacity = 0;
             scene.nodes[heal].opacity = 0;
@@ -321,5 +359,5 @@ public machine update(
             };
         },
         false -> {}
-    }
+    };
 }
