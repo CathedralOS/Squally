@@ -1,0 +1,244 @@
+use {omega}/language/core/float/float.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/memory/unsafe.omg as trust;
+
+// Wind::updateWind exposes two MOVSS stores and two ASM_NOP16 blocks.
+// XMM0 and XMM1 hold the map object's defaults. RAX and RBX address
+// the two components, which start at zero on each update.
+public const CAPACITY: u64 = 40;
+const NOP: u8 = 0x90;
+const STORE_IMMEDIATE: u8 = 0xc7;
+const SCALAR: u8 = 0xf3;
+const X_ADDRESS: u8 = 0;
+const Y_ADDRESS: u8 = 3;
+
+public data Code {
+    bytes: [u8; CAPACITY];
+    remaining: f32;
+}
+
+public machine install(
+    slot: @Code,
+    bytes: @[u8; CAPACITY]
+)
+    reaches |trust|::BorrowMutabilityUpgrade
+{
+    let code: @mutable Code = |trust|::upgrade_mutability::<Code>(slot);
+    code.bytes = $bytes;
+    code.remaining = 12.0;
+}
+
+public machine original(
+) -> @[u8] {
+    "movss [rax], xmm0\nmovss [rbx], xmm1\n"
+}
+
+public machine wind_down(
+) -> @[u8] {
+    "mov dword ptr [rax], 0.0f\nmov dword ptr [rbx], -1.0f\n"
+}
+
+public machine assemble(
+    source: @[u8],
+    bytes: @mutable [u8; CAPACITY]
+) -> u64
+    terminates?
+{
+    mutable line: [u8; 32];
+    transition {
+        _ -> parse(source, bytes, @mutable line, 0, 0, 0, false)
+    }
+}
+
+machine parse(
+    source: @[u8],
+    bytes: @mutable [u8; CAPACITY],
+    line: @mutable [u8; 32],
+    at: u64,
+    length: u64,
+    used: u64,
+    comment: bool8
+) -> u64
+    terminates?
+{
+    let result: u64 = match {
+        at > source.length -> 0,
+        at == source.length || (at < source.length && source[at] == 10) -> {
+            let next: u64 = match {
+                length == 0 -> used,
+                length <= line.length -> encode(@line[0..length], bytes, used),
+                _ -> CAPACITY + 1
+            };
+            match {
+                next > CAPACITY -> 0,
+                at < source.length -> parse(source, bytes, line, at + 1, 0, next, false),
+                _ -> pad(bytes, next, next)
+            }
+        },
+        _ -> {
+            let ch: u8 = source[at];
+            match {
+                comment || ch == 59 -> parse(source, bytes, line, at + 1, length, used, true),
+                ch == 32 || ch == 9 || ch == 13 -> parse(source, bytes, line, at + 1, length, used, false),
+                length < line.length -> {
+                    line[length] = match ch >= 65 && ch <= 90 {
+                        true -> ch + 32,
+                        false -> ch
+                    };
+                    parse(source, bytes, line, at + 1, length + 1, used, false)
+                },
+                _ -> 0
+            }
+        }
+    };
+    result
+}
+
+machine pad(
+    bytes: @mutable [u8; CAPACITY],
+    used: u64,
+    index: u64
+) -> u64
+    terminates?
+{
+    let result: u64 = match index < bytes.length {
+        true -> {
+            bytes[index] = NOP;
+            pad(bytes, used, index + 1)
+        },
+        false -> used
+    };
+    result
+}
+
+machine encode(
+    line: @[u8],
+    bytes: @mutable [u8; CAPACITY],
+    used: u64
+) -> u64
+    terminates?
+{
+    let result: u64 = match {
+        used < CAPACITY && line == "nop" -> {
+            bytes[used] = NOP;
+            used + 1
+        },
+        used <= CAPACITY - 4 && (line == "movss[rax],xmm0" || line == "movss[rbx],xmm1" || line == "movss[rax],xmm1" || line == "movss[rbx],xmm0") -> {
+            bytes[used] = SCALAR;
+            bytes[used + 1] = 0x0f;
+            bytes[used + 2] = 0x11;
+            bytes[used + 3] = match {
+                line == "movss[rax],xmm0" -> X_ADDRESS,
+                line == "movss[rbx],xmm0" -> Y_ADDRESS,
+                line == "movss[rax],xmm1" -> 8 + X_ADDRESS,
+                _ -> 8 + Y_ADDRESS
+            };
+            used + 4
+        },
+        used <= CAPACITY - 6 && line.length > 17 && (@line[0..17] == "movdwordptr[rax]," || @line[0..17] == "movdwordptr[rbx],") -> {
+            bytes[used] = STORE_IMMEDIATE;
+            bytes[used + 1] = match line[13] == 97 {
+                true -> X_ADDRESS,
+                false -> Y_ADDRESS
+            };
+            let negative: bool8 = line[17] == 45;
+            let start: u64 = match negative || line[17] == 43 {
+                true -> 18,
+                false -> 17
+            };
+            literal(line, bytes, used, start, negative, 0.0, 0.0, false)
+        },
+        _ -> CAPACITY + 1
+    };
+    result
+}
+
+machine literal(
+    line: @[u8],
+    bytes: @mutable [u8; CAPACITY],
+    used: u64,
+    index: u64,
+    negative: bool8,
+    value: f32,
+    divisor: f32,
+    digits: bool8
+) -> u64
+    terminates?
+{
+    let result: u64 = match {
+        index < line.length && line[index] >= 48 && line[index] <= 57 -> {
+            let digit: f32 = |floats|::F32::from_u64((line[index] - 48) as u64);
+            literal(line, bytes, used, index + 1, negative, value * 10.0 + digit, divisor * 10.0, true)
+        },
+        index < line.length && line[index] == 46 && divisor == 0.0 -> literal(line, bytes, used, index + 1, negative, value, 1.0, digits),
+        digits && used <= CAPACITY - 6 && (index == line.length || (index < line.length && index + 1 == line.length && line[index] == 102)) -> {
+            let magnitude: f32 = match divisor > 0.0 {
+                true -> value / divisor,
+                false -> value
+            };
+            let bits: u32 = |float|::to_bits(
+                match negative {
+                    true -> -magnitude,
+                    false -> magnitude
+                }
+            );
+            bytes[used + 2] = (bits % 256) as u8;
+            bytes[used + 3] = ((bits / 256) % 256) as u8;
+            bytes[used + 4] = ((bits / 65536) % 256) as u8;
+            bytes[used + 5] = (bits / 16777216) as u8;
+            used + 6
+        },
+        _ -> CAPACITY + 1
+    };
+    result
+}
+
+public machine speed(
+    code: @Code,
+    horizontal: bool8,
+    default_x: f32,
+    default_y: f32
+) -> f32
+    terminates?
+{
+    transition {
+        code.remaining <= 0.0 && horizontal -> default_x,
+        code.remaining <= 0.0 -> default_y,
+        horizontal -> execute(@code.bytes, X_ADDRESS, default_x, default_y, 0, 0.0),
+        _ -> execute(@code.bytes, Y_ADDRESS, default_x, default_y, 0, 0.0)
+    }
+}
+
+machine execute(
+    bytes: @[u8; CAPACITY],
+    address: u8,
+    default_x: f32,
+    default_y: f32,
+    offset: u64,
+    value: f32
+) -> f32
+    terminates?
+{
+    let result: f32 = match {
+        offset <= CAPACITY - 4 && bytes[offset] == SCALAR -> {
+            let operand: u8 = bytes[offset + 3];
+            let next: f32 = match {
+                operand == address -> default_x,
+                (operand & 7) == address && (operand & 8) != 0 -> default_y,
+                _ -> value
+            };
+            execute(bytes, address, default_x, default_y, offset + 4, next)
+        },
+        offset <= CAPACITY - 6 && bytes[offset] == STORE_IMMEDIATE -> {
+            let bits: u32 = (bytes[offset + 2] as u32) + (bytes[offset + 3] as u32) * 256 + (bytes[offset + 4] as u32) * 65536 + (bytes[offset + 5] as u32) * 16777216;
+            let next: f32 = match bytes[offset + 1] == address {
+                true -> |float|::from_bits(bits),
+                false -> value
+            };
+            execute(bytes, address, default_x, default_y, offset + 6, next)
+        },
+        offset < CAPACITY && bytes[offset] == NOP -> execute(bytes, address, default_x, default_y, offset + 1, value),
+        _ -> value
+    };
+    result
+}
