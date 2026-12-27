@@ -1,0 +1,505 @@
+use src/Resources/tmx.omg;
+use src/Resources/xml.omg;
+use src/Resources/contours.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/numeric/numeric_policy.omg as numeric;
+use {omega}/language/core/math/math.omg;
+
+// MiniMap's 320 by 224 clipping node at half render resolution.
+const WIDTH: u64 = 160;
+const HEIGHT: u64 = 112;
+const SCALE: f32 = 0.065 * 0.5;
+const DEPTH_THRESHOLD: f32 = 12.0;
+const TOP_RIGHT: u8 = 0;
+const TOP_LEFT: u8 = 1;
+const BOTTOM_LEFT: u8 = 2;
+const BOTTOM_RIGHT: u8 = 3;
+
+data Point [copy] {
+    x: f32;
+    y: f32;
+}
+
+data Shape [copy] {
+    left: f32;
+    right: f32;
+    top: f32;
+    bottom: f32;
+    depth: f32;
+    color: u32;
+    first: u64;
+    count: u64;
+    circle: bool8;
+}
+
+public data MiniMap {
+    shapes: [Shape; 192];
+    points: [Point; 2048];
+    count: u64;
+    used: u64;
+    visible: bool8;
+    relocator: Shape;
+    position: u8;
+}
+
+data Clip [copy] {
+    left: u64;
+    top: u64;
+    origin_x: f32;
+    origin_y: f32;
+    depth: f32;
+}
+
+// MiniMapObjectDeserializer only registers a subset of platformer objects.
+public machine object_color(
+    name: @[u8]
+) -> u32 {
+    let color: u32 = match {
+        name == "add-door" || name == "dragon-door" || name == "edge-portal" || name == "gate" || name == "lantern-gate" || name == "edge-lantern-gate" || name == "hell-gate" || name == "mage-portal" || name == "mayan-door" || name == "mul-door" || name == "portal" || name == "screaming-door" || name == "temple-door" || name == "warp-gate-bp" || name == "warp-gate-cv" || name == "warp-gate-ff" || name == "warp-gate-dm" || name == "warp-gate-ef" || name == "warp-gate-lc" || name == "warp-gate-ur" || name == "warp-gate-vs" ->
+            0xffff0000,
+        name == "alchemy-lab" || name == "ancient-anvil" || name == "anvil" || name == "cart-lift" || name == "castle-gate" || name == "catapult" || name == "chest" || name == "cipher-chest" || name == "dart-launcher" || name == "dart-tripod-launcher" || name == "dart-tripod-launcher-squalr" || name == "electricity-beam" || name == "fire-launcher" || name == "fire-launcher-squalr" || name == "floating-asteroid" || name == "floating-bomb" || name == "floating-crate" || name == "floating-rock" || name == "float-tutorial-portal" || name == "floating-wooden-beam" || name == "glass-display-item" || name == "logic-gate" || name == "icicle" || name == "iou" || name == "iou-5" || name == "iou-10" || name == "iou-25" || name == "heaven-hug" || name == "help-totem-attacking" || name == "help-totem-cold-water" || name == "help-totem-end-of-demo" || name == "help-totem-equipment" || name == "help-totem-hacking" || name == "help-totem-hexus-cards" || name == "help-totem-pick-pocket" || name == "help-totem-potions" || name == "help-totem-swim-hack" || name == "laser" || name == "mana-orb" || name == "metal-chest" || name == "metal-spikes" || name == "mechanical-flail" || name == "mine-cart-lootable" || name == "mine-elevator" || name == "pendulum-blade" || name == "perceptron-unarmored" || name == "ram" || name == "reactor" || name == "register-stone" || name == "reward-item" || name == "sarcophagus" || name == "ship-wheel" || name == "shop-item" || name == "spiked-ball" || name == "spiked-log" || name == "spiked-log-railed" || name == "squally-ship" || name == "stalactite" || name == "stone-button" || name == "stone-stack" || name == "tent" || name == "trap-door" || name == "trap-door-frame" || name == "vase" || name == "wooden-crate" || name == "wooden-gate" || name == "wooden-spikes" ->
+            0xffffa500,
+        name == "breakable-barrel" || name == "breakable-cage" -> 0xff663826,
+        name == "logic-torch" || name == "lever" || name == "switch" -> 0xff4c79a6,
+        name == "hackable-warp" || name == "option-warp" || name == "warp" -> 0xffa00b0b,
+        name == "life-stone" -> 0xff7aa300,
+        name == "water" -> 0xc0489cbd,
+        name == "wind" -> 0x80ffffff,
+        name.length > 6 && @name[0..6] == "caged-" -> 0xffffa500,
+        _ -> 0
+    };
+    color
+}
+
+machine color(
+    map: @|tmx|::Map,
+    item: |tmx|::Object
+) -> u32
+    terminates?
+{
+    let start: u64 = item.name.start;
+    let end: u64 = item.name.end;
+    let base: u32 = match {
+        |tmx|::typed(map, item, "terrain") ->
+            match {
+                |tmx|::named(map, item, "mines") -> 0xff0e0502,
+                |tmx|::named(map, item, "lava") || |tmx|::named(map, item, "magma") || |tmx|::named(map, item, "obsidean") -> 0xff570f16,
+                _ -> 0xff0b1e27
+            },
+        |tmx|::typed(map, item, "collision") && |tmx|::has(map, item, "mini-map-visible", "true") -> 0xff7e7e7e,
+        |tmx|::typed(map, item, "object") && start < end && end <= map.bytes.length -> object_color(@map.bytes[start..end]),
+        _ -> 0
+    };
+    let result: u32 = match {
+        base == 0 || |tmx|::has(map, item, "mini-map-hidden", "true") -> 0,
+        |tmx|::typed(map, item, "terrain") -> base,
+        |tmx|::has(map, item, "mini-map-color", "red") -> 0xffff0000,
+        |tmx|::has(map, item, "mini-map-color", "blue") -> 0xff0000ff,
+        |tmx|::has(map, item, "mini-map-color", "green") -> 0xff00ff00,
+        |tmx|::has(map, item, "mini-map-color", "yellow") -> 0xffffff00,
+        |tmx|::has(map, item, "mini-map-color", "magenta") -> 0xffff00ff,
+        |tmx|::has(map, item, "mini-map-color", "purple") -> 0xffa020f0,
+        |tmx|::has(map, item, "mini-map-color", "orange") -> 0xffff7f00,
+        _ -> base
+    };
+    result
+}
+
+public machine load(
+    mini: @mutable MiniMap,
+    map: @|tmx|::Map,
+    scratch: @mutable |contours|::Shape,
+    origin: f64
+) -> bool8
+    terminates?
+{
+    mini.count = 0;
+    mini.used = 0;
+    mini.position = TOP_RIGHT;
+    mini.visible = !map.hide_mini_map;
+    transition {
+        map.hide_mini_map -> true,
+        _ -> collect(mini, map, scratch, origin, 1)
+    }
+}
+
+machine collect(
+    mini: @mutable MiniMap,
+    map: @|tmx|::Map,
+    scratch: @mutable |contours|::Shape,
+    origin: f64,
+    index: u64
+) -> bool8
+    terminates?
+{
+    let result: bool8 = match {
+        index > map.count -> true,
+        index >= map.objects.length -> false,
+        _ -> {
+            let item: |tmx|::Object = map.objects[index];
+            let tint: u32 = color(map, item);
+            let relocate: bool8 = |tmx|::named(map, item, "mini-map-relocator");
+            match {
+                tint == 0 && !relocate -> collect(mini, map, scratch, origin, index + 1),
+                !add(mini, map, scratch, origin, item, tint, relocate) -> false,
+                _ -> collect(mini, map, scratch, origin, index + 1)
+            }
+        }
+    };
+    result
+}
+
+machine add(
+    mini: @mutable MiniMap,
+    map: @|tmx|::Map,
+    scratch: @mutable |contours|::Shape,
+    origin: f64,
+    item: |tmx|::Object,
+    tint: u32,
+    relocate: bool8
+) -> bool8
+    terminates?
+{
+    mutable shape: Shape;
+    shape.depth = |floats|::F32::from_f64(item.z + |xml|::value(@map.bytes[..], |tmx|::prop(map, item, "depth"), 0.0) - origin);
+    shape.color = tint;
+    let width: f64 = match item.width > 0.0 {
+        true -> item.width,
+        false -> 16.0
+    };
+    let height: f64 = match item.height > 0.0 {
+        true -> item.height,
+        false -> 16.0
+    };
+    shape.left = |floats|::F32::from_f64(item.x);
+    shape.right = |floats|::F32::from_f64(item.x + width);
+    shape.top = |floats|::F32::from_f64(map.height - item.y);
+    shape.bottom = |floats|::F32::from_f64(map.height - item.y - height);
+    let terrain: bool8 = |tmx|::typed(map, item, "terrain");
+    let slot: u64 = mini.count;
+    let result: bool8 = match {
+        relocate -> {
+            mini.relocator = shape;
+            mini.position = match {
+                |tmx|::has(map, item, "position", "top-left") -> TOP_LEFT,
+                |tmx|::has(map, item, "position", "bottom-left") -> BOTTOM_LEFT,
+                |tmx|::has(map, item, "position", "bottom-right") -> BOTTOM_RIGHT,
+                _ -> TOP_RIGHT
+            };
+            true
+        },
+        terrain && !|contours|::polygon(scratch, map, item, false) -> false,
+        slot < mini.shapes.length -> {
+            shape.first = mini.used;
+            match {
+                terrain && scratch.count >= 3 -> {
+                    shape.count = scratch.count;
+                    shape.left = |floats|::F32::from_f64(scratch.left);
+                    shape.right = |floats|::F32::from_f64(scratch.right);
+                    shape.top = |floats|::F32::from_f64(scratch.top);
+                    shape.bottom = |floats|::F32::from_f64(scratch.bottom);
+                },
+                !terrain && |tmx|::has(map, item, "shape", "circle") -> {
+                    let radius: f32 = match width > height {
+                        true -> |floats|::F32::from_f64(width),
+                        false -> |floats|::F32::from_f64(height)
+                    };
+                    let x: f32 = (shape.left + shape.right) * 0.5;
+                    let y: f32 = (shape.top + shape.bottom) * 0.5;
+                    shape.left = x - radius;
+                    shape.right = x + radius;
+                    shape.top = y + radius;
+                    shape.bottom = y - radius;
+                    shape.circle = true;
+                },
+                _ -> {}
+            };
+            mini.shapes[slot] = shape;
+            mini.count = slot + 1;
+            match shape.count > 0 {
+                true -> copy_points(mini, scratch, 0),
+                false -> true
+            }
+        },
+        _ -> false
+    };
+    result
+}
+
+machine copy_points(
+    mini: @mutable MiniMap,
+    shape: @|contours|::Shape,
+    index: u64
+) -> bool8
+    terminates?
+{
+    let slot: u64 = mini.used;
+    let result: bool8 = match {
+        index == shape.count -> true,
+        slot < mini.points.length && index < shape.p.length -> {
+            mini.points[slot] = Point {
+                x: |floats|::F32::from_f64(shape.p[index].x),
+                y: |floats|::F32::from_f64(shape.p[index].y)
+            };
+            mini.used = slot + 1;
+            copy_points(mini, shape, index + 1)
+        },
+        _ -> false
+    };
+    result
+}
+
+use {squally_engine}/src/rendering/renderer.omg;
+
+machine pixel(
+    value: f32
+) -> u64 {
+    let rounded: u16 in |numeric|::Saturating = |floats|::U16::from_f32(value + 0.5);
+    let index: u16 = rounded as - |numeric|::Saturating;
+    index as u64
+}
+
+machine span(
+    pixels: @mutable [u32],
+    clip: Clip,
+    row: u64,
+    x: u64,
+    end: u64,
+    tint: u32
+)
+    terminates?
+{
+    match clip.top <= 540 - HEIGHT && clip.left <= 960 - WIDTH && row < HEIGHT && x < WIDTH && x < end {
+        true -> {
+            let slot: u64 = (clip.top + row) * 960 + clip.left + x;
+            match slot < pixels.length {
+                true -> {
+                    pixels[slot] = |renderer|::blend(tint | 0xff000000, pixels[slot], (tint / 16777216) as u8);
+                    span(pixels, clip, row, x + 1, end, tint)
+                },
+                false -> {}
+            }
+        },
+        false -> {}
+    };
+}
+
+// Toggle at each edge crossing, including crossings left of the clip.
+// The even-odd fill handles concave terrain and either Tiled winding.
+machine crossings(
+    mini: @MiniMap,
+    shape: Shape,
+    clip: Clip,
+    y: f32,
+    toggles: @mutable [bool8; WIDTH],
+    index: u64
+)
+    terminates?
+{
+    match index < shape.count && shape.count <= 512 && shape.first < mini.points.length {
+        true -> {
+            let next: u64 = match index + 1 < shape.count {
+                true -> index + 1,
+                false -> 0
+            };
+            let a: u64 = shape.first + index;
+            let b: u64 = shape.first + next;
+            match a < mini.points.length && b < mini.points.length {
+                true -> {
+                    let start: Point = mini.points[a];
+                    let finish: Point = mini.points[b];
+                    match (start.y > y) != (finish.y > y) {
+                        true -> {
+                            let x: f32 = start.x + (finish.x - start.x) * ((y - start.y) / (finish.y - start.y));
+                            let column: u64 = pixel(clip.origin_x + x * SCALE);
+                            match column < toggles.length {
+                                true -> {
+                                    toggles[column] = !toggles[column];
+                                },
+                                false -> {}
+                            }
+                        },
+                        false -> {}
+                    };
+                    crossings(mini, shape, clip, y, toggles, index + 1)
+                },
+                false -> {}
+            }
+        },
+        false -> {}
+    };
+}
+
+machine fill_polygon(
+    pixels: @mutable [u32],
+    clip: Clip,
+    row: u64,
+    tint: u32,
+    toggles: @[bool8; WIDTH],
+    index: u64,
+    start: u64
+)
+    terminates?
+{
+    match {
+        index >= WIDTH -> span(pixels, clip, row, start, WIDTH, tint),
+        index < WIDTH && toggles[index] && start < WIDTH -> {
+            span(pixels, clip, row, start, index, tint);
+            fill_polygon(pixels, clip, row, tint, toggles, index + 1, WIDTH)
+        },
+        index < WIDTH && toggles[index] -> fill_polygon(pixels, clip, row, tint, toggles, index + 1, index),
+        index < WIDTH -> fill_polygon(pixels, clip, row, tint, toggles, index + 1, start),
+        _ -> {}
+    };
+}
+
+machine row_pixels(
+    mini: @MiniMap,
+    shape: Shape,
+    clip: Clip,
+    pixels: @mutable [u32],
+    row: u64
+)
+    terminates?
+{
+    let y: f32 = |floats|::F32::from_u64(row) + 0.5;
+    match {
+        shape.count > 0 -> {
+            mutable toggles: [bool8; WIDTH];
+            crossings(mini, shape, clip, (clip.origin_y - y) / SCALE, @mutable toggles, 0);
+            fill_polygon(pixels, clip, row, shape.color, @toggles, 0, WIDTH)
+        },
+        shape.circle -> {
+            let center: f32 = clip.origin_x + (shape.left + shape.right) * 0.5 * SCALE;
+            let dy: f32 = clip.origin_y - (shape.top + shape.bottom) * 0.5 * SCALE - y;
+            let radius: f32 = (shape.right - shape.left) * 0.5 * SCALE;
+            let square: f32 = radius * radius - dy * dy;
+            match square > 0.0 {
+                true -> {
+                    let half: f32 = |math|::sqrt_f32(square);
+                    span(pixels, clip, row, pixel(center - half), pixel(center + half), shape.color)
+                },
+                false -> {}
+            }
+        },
+        _ -> span(pixels, clip, row, pixel(clip.origin_x + shape.left * SCALE), pixel(clip.origin_x + shape.right * SCALE), shape.color)
+    };
+}
+
+machine rows(
+    mini: @MiniMap,
+    shape: Shape,
+    clip: Clip,
+    pixels: @mutable [u32],
+    row: u64,
+    end: u64
+)
+    terminates?
+{
+    match row < HEIGHT && row < end {
+        true -> {
+            row_pixels(mini, shape, clip, pixels, row);
+            rows(mini, shape, clip, pixels, row + 1, end)
+        },
+        false -> {}
+    };
+}
+
+machine paint(
+    mini: @MiniMap,
+    shape: Shape,
+    clip: Clip,
+    pixels: @mutable [u32]
+)
+    terminates?
+{
+    let top: u64 = pixel(clip.origin_y - shape.top * SCALE);
+    let bottom: u64 = pixel(clip.origin_y - shape.bottom * SCALE);
+    match top < HEIGHT && bottom > top && clip.origin_x + shape.right * SCALE > 0.0 && clip.origin_x + shape.left * SCALE < 160.0 {
+        true -> rows(mini, shape, clip, pixels, top, bottom),
+        false -> {}
+    };
+}
+
+machine draw_layers(
+    mini: @MiniMap,
+    clip: Clip,
+    pixels: @mutable [u32],
+    index: u64
+)
+    terminates?
+{
+    match index < mini.count && index < mini.shapes.length {
+        true -> {
+            let shape: Shape = mini.shapes[index];
+            let delta: f32 = shape.depth - clip.depth;
+            match delta >= -DEPTH_THRESHOLD && delta <= DEPTH_THRESHOLD {
+                true -> paint(mini, shape, clip, pixels),
+                false -> {}
+            };
+            draw_layers(mini, clip, pixels, index + 1)
+        },
+        false -> {}
+    };
+}
+
+machine backdrop(
+    clip: Clip,
+    pixels: @mutable [u32],
+    row: u64
+)
+    terminates?
+{
+    match row < HEIGHT {
+        true -> {
+            span(pixels, clip, row, 0, WIDTH, 0x80000000);
+            backdrop(clip, pixels, row + 1)
+        },
+        false -> {}
+    };
+}
+
+public machine draw(
+    mini: @MiniMap,
+    pixels: @mutable [u32],
+    camera_x: f32,
+    camera_y: f32,
+    player_x: f32,
+    player_y: f32,
+    depth: f32
+)
+    terminates?
+{
+    match mini.visible {
+        true -> {
+            let trigger: Shape = mini.relocator;
+            let location: u8 = match player_x >= trigger.left && player_x <= trigger.right && player_y >= trigger.bottom && player_y <= trigger.top
+                    && depth >= trigger.depth - DEPTH_THRESHOLD && depth <= trigger.depth + DEPTH_THRESHOLD {
+                true -> mini.position,
+                false -> TOP_RIGHT
+            };
+            mutable clip: Clip;
+            clip.left = match location == TOP_LEFT || location == BOTTOM_LEFT {
+                true -> 16,
+                false -> 784
+            };
+            clip.top = match location == BOTTOM_LEFT || location == BOTTOM_RIGHT {
+                true -> 404,
+                false -> 24
+            };
+            clip.origin_x = 80.0 - camera_x * SCALE;
+            clip.origin_y = 56.0 + camera_y * SCALE;
+            clip.depth = depth;
+            backdrop(clip, pixels, 0);
+            draw_layers(mini, clip, pixels, 0);
+            mutable marker: Shape;
+            marker.color = 0xffff00ff;
+            marker.left = player_x - 64.0;
+            marker.right = player_x + 64.0;
+            marker.top = player_y + 64.0;
+            marker.bottom = player_y - 64.0;
+            paint(mini, marker, clip, pixels)
+        },
+        false -> {}
+    };
+}
