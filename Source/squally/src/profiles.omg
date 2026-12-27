@@ -3111,10 +3111,10 @@ machine purchase_header(
     bytes: @[u8]
 ) -> u64 {
     transition {
-        bytes.length >= SMITHING_HEADER && @bytes[0..4] == "SQSM" -> SMITHING_HEADER,
-        bytes.length >= ALCHEMY_HEADER && @bytes[0..4] == "SQAL" -> ALCHEMY_HEADER,
-        bytes.length >= CARD_HEADER && @bytes[0..4] == "SQSC" -> CARD_HEADER,
-        bytes.length >= PURCHASE_HEADER && @bytes[0..4] == "SQSH" -> PURCHASE_HEADER,
+        bytes.length >= SMITHING_HEADER && (@bytes[0..4] == "SQSM" || @bytes[0..4] == "SQ2M") -> SMITHING_HEADER,
+        bytes.length >= ALCHEMY_HEADER && (@bytes[0..4] == "SQAL" || @bytes[0..4] == "SQ2A") -> ALCHEMY_HEADER,
+        bytes.length >= CARD_HEADER && (@bytes[0..4] == "SQSC" || @bytes[0..4] == "SQ2C") -> CARD_HEADER,
+        bytes.length >= PURCHASE_HEADER && (@bytes[0..4] == "SQSH" || @bytes[0..4] == "SQ2H") -> PURCHASE_HEADER,
         _ -> 0
     }
 }
@@ -3136,6 +3136,16 @@ machine inventory_size(
     record_length
 }
 
+// The IOU limit allows at most 202 purchases. SQ2 records use one byte
+// per count in each checked word, preserving the nested adventure offsets.
+// Old records still decode the entire u16 so corrupt counts remain invalid.
+machine shopping_pair(
+    forest: u16,
+    ruins: u16
+) -> u16 {
+    (forest % 256) | ((ruins % 256) * 256)
+}
+
 machine encode_inventory(
     position: f32,
     progress: Slot,
@@ -3145,6 +3155,8 @@ machine encode_inventory(
 {
     let capacity: u64 = bytes.length;
     let cards: u64 = progress.purchases.cards;
+    let tier_two: bool8 = progress.purchases.acorn != 0 || progress.purchases.honey != 0 || progress.purchases.weak_chitin != 0 || progress.purchases.gunpowder_t2 != 0
+        || progress.purchases.bamboo != 0 || progress.purchases.iron != 0 || progress.purchases.emerald != 0;
     let crafted: bool8 = |inventory|::has_crafts(progress.crafts);
     let header: u64 = match {
         |inventory|::smithing_total(progress.crafts) > 0 -> SMITHING_HEADER,
@@ -3157,13 +3169,26 @@ machine encode_inventory(
         capacity >= 166 && header <= SMITHING_HEADER && capacity >= header + 134 && progress.elriel_rescued && |inventory|::valid_crafts(progress.crafts) && |shop|::valid(progress.purchases) -> {
             let x: u16 = encode_adventure(position, progress, @mutable bytes[header..capacity]);
             match header == PURCHASE_HEADER {
-                true -> write_tag(bytes, "SQSH"),
+                true ->
+                    write_tag(
+                        bytes,
+                        match tier_two {
+                            true -> "SQ2H",
+                            false -> "SQSH"
+                        }
+                    ),
                 false -> {
                     match crafted && capacity >= ALCHEMY_HEADER {
                         true -> {
                             match header == SMITHING_HEADER && capacity >= SMITHING_HEADER {
                                 true -> {
-                                    write_tag(bytes, "SQSM");
+                                    write_tag(
+                                        bytes,
+                                        match tier_two {
+                                            true -> "SQ2M",
+                                            false -> "SQSM"
+                                        }
+                                    );
                                     save_quantity(bytes, 76, progress.crafts.forged[0]);
                                     save_quantity(bytes, 80, progress.crafts.forged[1]);
                                     save_quantity(bytes, 84, progress.crafts.forged[2]);
@@ -3175,7 +3200,14 @@ machine encode_inventory(
                                     save_quantity(bytes, 108, progress.crafts.forged[8]);
                                     save_quantity(bytes, 112, progress.crafts.forged[9]);
                                 },
-                                false -> write_tag(bytes, "SQAL")
+                                false ->
+                                    write_tag(
+                                        bytes,
+                                        match tier_two {
+                                            true -> "SQ2A",
+                                            false -> "SQAL"
+                                        }
+                                    )
                             };
                             save_quantity(bytes, 44, progress.crafts.made[0]);
                             save_quantity(bytes, 48, progress.crafts.made[1]);
@@ -3186,20 +3218,27 @@ machine encode_inventory(
                             save_quantity(bytes, 68, progress.crafts.used_health);
                             save_quantity(bytes, 72, progress.crafts.used_mana);
                         },
-                        false -> write_tag(bytes, "SQSC")
+                        false ->
+                            write_tag(
+                                bytes,
+                                match tier_two {
+                                    true -> "SQ2C",
+                                    false -> "SQSC"
+                                }
+                            )
                     };
                     save_quantity(bytes, 32, (cards % 65536) as u16);
                     save_quantity(bytes, 36, ((cards / 65536) % 65536) as u16);
                     save_quantity(bytes, 40, ((cards / 4294967296) % 65536) as u16);
                 }
             };
-            save_quantity(bytes, 4, progress.purchases.clover);
-            save_quantity(bytes, 8, progress.purchases.feather);
-            save_quantity(bytes, 12, progress.purchases.gunpowder);
-            save_quantity(bytes, 16, progress.purchases.copper);
-            save_quantity(bytes, 20, progress.purchases.quartz);
-            save_quantity(bytes, 24, progress.purchases.wood);
-            save_quantity(bytes, 28, progress.purchases.coal);
+            save_quantity(bytes, 4, shopping_pair(progress.purchases.clover, progress.purchases.acorn));
+            save_quantity(bytes, 8, shopping_pair(progress.purchases.feather, progress.purchases.honey));
+            save_quantity(bytes, 12, shopping_pair(progress.purchases.gunpowder, progress.purchases.weak_chitin));
+            save_quantity(bytes, 16, shopping_pair(progress.purchases.copper, progress.purchases.gunpowder_t2));
+            save_quantity(bytes, 20, shopping_pair(progress.purchases.quartz, progress.purchases.bamboo));
+            save_quantity(bytes, 24, shopping_pair(progress.purchases.wood, progress.purchases.iron));
+            save_quantity(bytes, 28, shopping_pair(progress.purchases.coal, progress.purchases.emerald));
             x
         },
         _ -> 0
@@ -8650,14 +8689,64 @@ machine decode_inventory(
                 },
                 false -> !crafted
             };
+            let tier_two: bool8 = @bytes[0..3] == "SQ2";
             let purchases: |shop|::Purchases = |shop|::Purchases {
-                clover: quantity(bytes, 4),
-                feather: quantity(bytes, 8),
-                gunpowder: quantity(bytes, 12),
-                copper: quantity(bytes, 16),
-                quartz: quantity(bytes, 20),
-                wood: quantity(bytes, 24),
-                coal: quantity(bytes, 28),
+                clover: match tier_two {
+                    true -> bytes[4] as u16,
+                    false -> quantity(bytes, 4)
+                },
+                acorn: match tier_two {
+                    true -> bytes[5] as u16,
+                    false -> 0
+                },
+                feather: match tier_two {
+                    true -> bytes[8] as u16,
+                    false -> quantity(bytes, 8)
+                },
+                honey: match tier_two {
+                    true -> bytes[9] as u16,
+                    false -> 0
+                },
+                gunpowder: match tier_two {
+                    true -> bytes[12] as u16,
+                    false -> quantity(bytes, 12)
+                },
+                weak_chitin: match tier_two {
+                    true -> bytes[13] as u16,
+                    false -> 0
+                },
+                copper: match tier_two {
+                    true -> bytes[16] as u16,
+                    false -> quantity(bytes, 16)
+                },
+                gunpowder_t2: match tier_two {
+                    true -> bytes[17] as u16,
+                    false -> 0
+                },
+                quartz: match tier_two {
+                    true -> bytes[20] as u16,
+                    false -> quantity(bytes, 20)
+                },
+                bamboo: match tier_two {
+                    true -> bytes[21] as u16,
+                    false -> 0
+                },
+                wood: match tier_two {
+                    true -> bytes[24] as u16,
+                    false -> quantity(bytes, 24)
+                },
+                iron: match tier_two {
+                    true -> bytes[25] as u16,
+                    false -> 0
+                },
+                coal: match tier_two {
+                    true -> bytes[28] as u16,
+                    false -> quantity(bytes, 28)
+                },
+                emerald: match tier_two {
+                    true -> bytes[29] as u16,
+                    false -> 0
+                },
                 cards: cards
             };
             match {
