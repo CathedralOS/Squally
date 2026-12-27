@@ -1,0 +1,194 @@
+use src/Engine/Particles/RadiusEmitter.omg as particles;
+use src/Resources/drawing.omg;
+use src/Resources/HelperNotificationResources.omg as strings;
+use src/Menus/Dialogue/PlatformerDialogueBox.omg as typography;
+use {squally_engine}/src/rendering/renderer.omg;
+use {squally_engine}/src/rendering/sprites.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/numeric/numeric_policy.omg as numeric;
+use {omega}/language/core/authority/filesystem_authority.omg as fs;
+use {omega}/language/core/authority/presentation_authority.omg as presentation;
+
+const PREVIEW_RADIUS: f32 = 156.0;
+const LABEL_DISTANCE: f32 = (PREVIEW_RADIUS - 24.0) * 0.5;
+const GENERIC_OFFSET: f32 = (PREVIEW_RADIUS - 192.0) * 0.5;
+const PARTICLE_SCALE: f32 = 0.4 * 0.5;
+const REGISTER: u32 = 0xff569cd6;
+
+// WindGenericPreview and WindSetSpeedPreview never coexist on screen.
+public data Preview {
+    emitter: |particles|::Emitter;
+    texture: |sprites|::SpriteHandle;
+    labels: |sprites|::SpriteHandle;
+    texture_width: f32;
+}
+
+machine equation(
+    canvas: @mutable |drawing|::Canvas,
+    register: @[u8],
+    value: @[u8],
+    x: f32,
+    y: f32
+) -> bool8
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    mutable pointer: [u8; 32];
+    mutable pattern: [u8; 128];
+    mutable text: [u8; 128];
+    let length: u64 = |strings|::formatted(canvas, "../Common/Brackets.json", register, @mutable pointer[..]);
+    let first: u64 = match length > 0 && length <= pointer.length {
+        true -> |strings|::formatted(canvas, "../Common/XEqualsYBiDi.json", @pointer[0..length], @mutable pattern[..]),
+        false -> 0
+    };
+    let size: u64 = match first > 0 && first <= pattern.length {
+        true -> |drawing|::replace(@mutable text[..], @pattern[0..first], "%s2", value, 0, 0),
+        false -> 0
+    };
+    size > 0 && size <= text.length && |typography|::label(canvas, @text[0..size], 10.0, x - 40.0, y - 7.0, 80.0, 16.0, |typography|::CENTER, true, 0xff000000)
+        && |typography|::label(canvas, @text[0..size], 10.0, x - 40.0, y - 8.0, 80.0, 16.0, |typography|::CENTER, true, REGISTER)
+}
+
+machine labels(
+    canvas: @mutable |drawing|::Canvas,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32]
+) -> |sprites|::SpriteHandle
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let painted: bool8 = |drawing|::begin(canvas, 212, 160, 0) && equation(canvas, "rax", "-1.0f", 106.0 - LABEL_DISTANCE, 80.0) && equation(
+        canvas,
+        "rax",
+        "1.0f",
+        106.0 + LABEL_DISTANCE,
+        80.0
+    ) && equation(canvas, "rbx", "-1.0f", 106.0, 80.0 + LABEL_DISTANCE) && equation(canvas, "rbx", "1.0f", 106.0, 80.0 - LABEL_DISTANCE);
+    let closed: bool8 = |drawing|::finish(canvas);
+    transition {
+        painted && closed && canvas.pixels.length >= 135680 -> |sprites|::upload_bgra(arena, pool, 212, 160, @canvas.pixels[0..135680]),
+        _ -> |sprites|::SpriteHandle { index: 0 }
+    }
+}
+
+public machine load(
+    preview: @mutable Preview,
+    canvas: @mutable |drawing|::Canvas,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32]
+) -> bool8
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let end: u64 = |drawing|::read_particle(canvas, "../../Public/Particles/Gust.plist");
+    let result: bool8 = match end > 0 && end <= canvas.json.length && |particles|::configure_gravity(@mutable preview.emitter, @canvas.json[0..end], 1)
+            && |drawing|::decode_particle(canvas, end) {
+        true -> {
+            let width: u64 = canvas.decoder.image.width;
+            let height: u64 = canvas.decoder.image.height;
+            match width > 0 && width == height && width <= 65535 && height <= 65535 {
+                true -> {
+                    let size: u64 = ((width as u16) as u64) * ((height as u16) as u64) * 4;
+                    preview.texture = match size <= canvas.decoded.length {
+                        true -> |sprites|::upload_bgra(arena, pool, width as u16, height as u16, @canvas.decoded[0..size]),
+                        false -> |sprites|::SpriteHandle { index: 0 }
+                    };
+                    preview.texture_width = |floats|::F32::from_u64(width);
+                    preview.labels = labels(canvas, arena, pool);
+                    preview.texture.index > 0 && preview.labels.index > 0
+                },
+                false -> false
+            }
+        },
+        false -> false
+    };
+    result
+}
+
+public machine start(
+    preview: @mutable Preview
+) {
+    preview.emitter.variance_x = PREVIEW_RADIUS;
+    preview.emitter.variance_y = PREVIEW_RADIUS;
+    preview.emitter.elapsed = 0.0;
+    preview.emitter.emit_counter = 0.0;
+    preview.emitter.count = 0;
+}
+
+public machine tick(
+    preview: @mutable Preview,
+    seconds: f32
+)
+    terminates?
+{
+    |particles|::tick(@mutable preview.emitter, seconds)
+}
+
+machine pixel(
+    value: f32
+) -> i32 {
+    let position: i32 in |numeric|::Saturating = |floats|::I32::from_f32(value + 0.5);
+    position as - |numeric|::Saturating
+}
+
+machine gust(
+    preview: @Preview,
+    pixels: @mutable [u32],
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32],
+    center_x: f32,
+    center_y: f32,
+    index: u64
+)
+    terminates?
+{
+    match index < preview.emitter.count && index < preview.emitter.particles.length && preview.texture_width > 0.0 {
+        true -> {
+            let particle: |particles|::Particle = preview.emitter.particles[index];
+            // Gust fades from black to white with SRC_ALPHA, ONE blending.
+            let intensity: u8 in |numeric|::Saturating = |floats|::U8::from_f32(255.0 * particle.red * particle.alpha + 0.5);
+            let scale: f32 = particle.size * PARTICLE_SCALE / preview.texture_width;
+            let draw: |renderer|::Draw = |renderer|::Draw {
+                sprite: preview.texture,
+                x: pixel(center_x + particle.x * PARTICLE_SCALE),
+                y: pixel(center_y - particle.y * PARTICLE_SCALE),
+                opacity: intensity as - |numeric|::Saturating,
+                additive: true,
+                multiply: false,
+                flip_x: false,
+                flip_y: false
+            };
+            |renderer|::blit_transformed(pixels, |renderer|::Size { width: 960, height: 540 }, arena, pool, draw, scale, scale, particle.rotation * 57.29578);
+            gust(preview, pixels, arena, pool, center_x, center_y, index + 1)
+        },
+        false -> {}
+    };
+}
+
+public machine draw(
+    preview: @Preview,
+    editing: bool8,
+    pixels: @mutable [u32],
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32]
+)
+    terminates?
+{
+    match editing {
+        true -> {
+            gust(preview, pixels, arena, pool, 855.0, 94.0, 0);
+            let draw: |renderer|::Draw = |renderer|::Draw {
+                sprite: preview.labels,
+                x: 749,
+                y: 14,
+                opacity: 255,
+                additive: false,
+                multiply: false,
+                flip_x: false,
+                flip_y: false
+            };
+            |renderer|::blit(pixels, |renderer|::Size { width: 960, height: 540 }, arena, pool, draw)
+        },
+        false -> gust(preview, pixels, arena, pool, 480.0, 270.0 - GENERIC_OFFSET, 0)
+    };
+}
