@@ -267,7 +267,6 @@ use src/hexus.omg;
 use src/sarude.omg;
 use src/Scenes/Platformer/Level/Huds/Components/QuickWarp.omg as tornado;
 use src/Menus/Confirmation/ConfirmationMenu.omg as confirmation_menu;
-use src/Objects/Platformer/Physics/Wind/WindSetSpeedPreview.omg as gusts;
 use src/hacker_mode.omg as hacking;
 use src/Engine/Hackables/HackerMode.omg as hacker_hud;
 use src/scrappy.omg;
@@ -2789,7 +2788,16 @@ machine launch(
             game.playing && hacker_visible(@game.zones[zone_index(game.zone)]) && (kind == 256 || kind == 257 || (kind >= 512 && kind <= 522)) -> {
                 let current: u64 = zone_index(game.zone);
                 let view: |camera|::View = world_view(@game.zones[current]);
-                |hacker_hud|::event(@mutable game.hacker, @mutable game.zones[current].corridor, view, kind, key, game.message.words[3]);
+                |hacker_hud|::event(
+                    @mutable game.hacker,
+                    @mutable game.zones[current].corridor,
+                    @game.zones[current].wind,
+                    game.zones[|zones|::LIANA].spellbook.acquired,
+                    view,
+                    kind,
+                    key,
+                    game.message.words[3]
+                );
                 InputResult::Handled
             },
             game.playing && game.experience.victory.active && (kind == 256 || kind == 257 || (kind >= 512 && kind <= 522)) -> {
@@ -3201,17 +3209,6 @@ machine launch(
                 match (kind == 256 && (game.message.words[3] & 1073741824) == 0) || kind == 514 || kind == 512 {
                     true -> {
                         handle_warp(game, kind, key);
-                        InputResult::Handled
-                    },
-                    false -> InputResult::Handled
-                }
-            },
-            game.playing && (game.zones[zone_index(game.zone)].wind.control.editing || (kind == 256 && key == 71 && game.zones[15].spellbook.acquired && game.zones[zone_index(game.zone)].wind.count > 0 && !game.swim.editing && !game.potion.open && free(@game.zones[zone_index(game.zone)]))) -> {
-                match kind == 256 && (game.message.words[3] & 1073741824) == 0 {
-                    true -> {
-                        let zone: u64 = zone_index(game.zone);
-                        wind_input(game, zone, key);
-                        stop_movement(game, zone);
                         InputResult::Handled
                     },
                     false -> InputResult::Handled
@@ -7207,7 +7204,6 @@ machine render_screen(
             pocket_hint(game);
             keeper_hint(game);
             hexus_speech(game);
-            wind_hint(game);
             match game.zone == |sea|::ZONE_1_3 && !game.potion.open && !game.warp.open && !game.swim.editing && !game.inventory_menu.open && rail_hint(@game.zones[|sea|::ZONE_1_3]) {
                 true -> |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[|sea|::ZONE_1_3].rails.hint, 376, 88),
                 false -> {}
@@ -7308,10 +7304,6 @@ machine render_screen(
                             ),
                         false -> {}
                     };
-                },
-                game.zones[zone_index(game.zone)].wind.control.editing -> {
-                    let panel: u64 = |gusts|::panel(@game.zones[zone_index(game.zone)].wind.control);
-                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[11].wind.panels.images[panel], 225, 152);
                 },
                 game.swim.editing -> {
                     let line: u64 = match game.swim.enabled {
@@ -7717,7 +7709,16 @@ machine overworld(
     );
     match hacking {
         true ->
-            |hacker_hud|::draw(@game.hacker, @game.zones[zone].corridor, world_view(@game.zones[zone]), @mutable game.pixels[..], @game.sprites, @game.pool[..]),
+            |hacker_hud|::draw(
+                @game.hacker,
+                @game.zones[zone].corridor,
+                @game.zones[zone].wind,
+                game.zones[|zones|::LIANA].spellbook.acquired,
+                world_view(@game.zones[zone]),
+                @mutable game.pixels[..],
+                @game.sprites,
+                @game.pool[..]
+            ),
         false -> |forest|::overlay(@game.zones[zone], @mutable game.pixels[..], @game.sprites, @game.pool[..])
     };
 }
@@ -8074,40 +8075,6 @@ machine warp_hud(
             |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.warp_art.panels[frame], 17, 149);
         },
         _ -> {}
-    };
-}
-
-machine wind_input(
-    game: @mutable Game,
-    zone: u64,
-    key: u64
-)
-    requires zone < |zones|::ZONE_COUNT
-{
-    let count: u64 = game.zones[zone].wind.count;
-    let acquired: bool8 = game.zones[15].spellbook.acquired;
-    transition game.zones[zone].wind.control.editing {
-        true -> |gusts|::input(@mutable game.zones[zone].wind.control, key),
-        _ -> |gusts|::open(@mutable game.zones[zone].wind.control, acquired, count)
-    }
-}
-
-machine wind_hint(
-    game: @mutable Game
-)
-    terminates?
-{
-    let zone: u64 = zone_index(game.zone);
-    match game.zones[15].spellbook.acquired && game.zones[zone].wind.count > 0 && !game.swim.editing && !game.potion.open && !game.inventory_menu.open
-            && free(@game.zones[zone]) {
-        true -> {
-            let i: u64 = match game.zones[zone].wind.control.remaining > 0.0 {
-                true -> 10,
-                false -> 9
-            };
-            |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[11].wind.panels.images[i], 376, 144);
-        },
-        false -> {}
     };
 }
 
@@ -12086,7 +12053,13 @@ machine animate(
                     }
                 },
                 hacker_visible(@game.zones[current_zone]) -> {
-                    match |hacker_hud|::prepare(@mutable game.hacker, @mutable game.resources.canvas, @mutable game.sprites, @mutable game.pool[..]) {
+                    match |hacker_hud|::prepare_world(
+                            @mutable game.hacker,
+                            @mutable game.resources.canvas,
+                            @mutable game.sprites,
+                            @mutable game.pool[..],
+                            game.zones[|zones|::LIANA].spellbook.acquired && game.zones[current_zone].wind.count > 0
+                        ) {
                         true -> |hacker_hud|::update(@mutable game.hacker, |floats|::F32::from_u64(budget) * 0.001),
                         false -> {
                             game.map_error = 806;
@@ -12115,7 +12088,7 @@ machine animate(
                 game.zone == 38 && game.zones[38].formation.engaged -> siege_frame(game, budget),
                 game.zone == 30 && game.zones[30].formation.engaged -> combat_frame(game, budget),
                 game.zones[zone_index(game.zone)].mine_cart.editing || game.zones[zone_index(game.zone)].upper_cart.editing -> {},
-                game.shortcut.explaining || game.warp.open || game.zones[zone_index(game.zone)].wind.control.editing || game.swim.editing || game.potion.open -> {},
+                game.shortcut.explaining || game.warp.open || game.swim.editing || game.potion.open -> {},
                 game.zones[zone_index(game.zone)].table.active -> |sarude|::tick(@mutable game.zones[zone_index(game.zone)].table, elapsed),
                 game.zones[zone_index(game.zone)].gauntlet.comparison.editing || game.zones[zone_index(game.zone)].rails.editing || game.zones[zone_index(game.zone)].corridor.open || game.zones[zone_index(game.zone)].challenge.active -> {},
                 game.pursuit.page != 0 -> cinematic(game, |floats|::F32::from_u64(budget)),
@@ -12341,12 +12314,12 @@ machine free(
     level.escape.page == 0 && !level.table.offering && !|keeper|::busy(@level.shopkeeper) && !|forest|::mines_busy(level) && !|curse|::busy(@level.curse)
         && !|mirror|::busy(@level.mirror) && level.horus.page == 0 && level.cure.page == 0 && level.raise_bridge.page == 0 && level.zeus.page == 0
         && level.medusa.page == 0 && level.poseidon.page == 0 && level.rupert.page == 0 && level.hera.page == 0 && level.aphrodite.page == 0 && !level.garin.speaking
-        && !level.train.moving && level.bancroft.page.index == 0 && !level.ship_wheel.open && level.sail.page == 0 && level.puzzle.page == 0 && !level.wind.control.editing
-        && !level.after_fight.speaking && level.return_to_queen_again.page == 0 && !level.ambush.approach.started && !level.formation.engaged
-        && !level.addition.editing && level.life.health > 0 && !level.table.active && !level.battle.active && !|athens|::busy(@level.athens) && !|forest|::cinematic(level)
-        && !level.mine_cart.editing && !level.upper_cart.editing && !level.rails.editing && !level.corridor.open && !level.challenge.active && !level.encounter.active
-        && !level.passage.navigation.business.speaking && !level.guard.speaking && !level.arrival.speaking && level.greeting.page == 0 && level.pocket.page == 0
-        && !|guano|::busy(@level.cell) && level.warning.phase != 3
+        && !level.train.moving && level.bancroft.page.index == 0 && !level.ship_wheel.open && level.sail.page == 0 && level.puzzle.page == 0 && !level.after_fight.speaking
+        && level.return_to_queen_again.page == 0 && !level.ambush.approach.started && !level.formation.engaged && !level.addition.editing && level.life.health > 0
+        && !level.table.active && !level.battle.active && !|athens|::busy(@level.athens) && !|forest|::cinematic(level) && !level.mine_cart.editing
+        && !level.upper_cart.editing && !level.rails.editing && !level.corridor.open && !level.challenge.active && !level.encounter.active && !level.passage.navigation.business.speaking
+        && !level.guard.speaking && !level.arrival.speaking && level.greeting.page == 0 && level.pocket.page == 0 && !|guano|::busy(@level.cell)
+        && level.warning.phase != 3
 }
 
 machine stock(
@@ -12734,7 +12707,7 @@ machine stop_movement(
     requires zone < |zones|::ZONE_COUNT
 {
     match game.swap.open || game.pause_menu.open || game.inventory_menu.open || game.crafting.open || |shop|::busy(@game.zones[zone].shop) || game.pursuit.page != 0
-            || |help_arrow|::hijacked(@game.shortcut) || game.warp.open || game.zones[zone].wind.control.editing || game.swim.editing || game.potion.open {
+            || |help_arrow|::hijacked(@game.shortcut) || game.warp.open || game.swim.editing || game.potion.open {
         true -> {
             game.zones[zone].left = false;
             game.zones[zone].right = false;

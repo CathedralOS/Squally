@@ -13,7 +13,12 @@ use {omega}/language/core/float/float_operations.omg as floats;
 use {omega}/language/core/numeric/numeric_policy.omg as numeric;
 use {omega}/language/core/memory/unsafe.omg as trust;
 
+use src/Objects/Platformer/Physics/Wind/Wind.omg as wind;
+use src/Engine/Hackables/WindCode.omg as wind_code;
+
 public data Hud {
+    wind_selected: bool8;
+    wind_editor: |code_hud|::Editor;
     rain: |rain|::Rain;
     background: |sprites|::SpriteHandle;
     button: |sprites|::SpriteHandle;
@@ -89,6 +94,7 @@ public machine update(
     |rain|::update(@mutable hud.rain, seconds);
     transition {
         hud.editing && hud.combat_open && hud.spell < |code_hud|::SPELL_COUNT -> |code_hud|::tick(@mutable hud.combat_editors[hud.spell], seconds),
+        hud.editing && hud.wind_selected -> |code_hud|::tick(@mutable hud.wind_editor, seconds),
         hud.editing -> |code_hud|::tick(@mutable hud.editor, seconds),
         hud.selected -> |radial|::update(@mutable hud.radial, seconds),
         _ -> {}
@@ -168,6 +174,7 @@ machine dismiss(
 ) {
     hud.combat_open = false;
     hud.selected = false;
+    hud.wind_selected = false;
     hud.editing = false;
     hud.sidebar_pressed = PASS_THROUGH;
     hud.item = |radial|::NONE;
@@ -215,9 +222,77 @@ public machine sidebar_pointer(
     result
 }
 
+public machine prepare_world(
+    hud: @mutable Hud,
+    canvas: @mutable |drawing|::Canvas,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32],
+    wind_available: bool8
+) -> bool8
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    transition {
+        wind_available -> prepare_spell(hud, canvas, arena, pool, |code_hud|::WIND),
+        _ -> prepare(hud, canvas, arena, pool)
+    }
+}
+
+machine wind_button(
+    view: |camera|::View,
+    column: |wind|::Column
+) -> |camera|::Projection {
+    |camera|::project(view, |nodes|::Vec3 { x: (column.left + column.right) * 0.25, y: (column.bottom + column.top) * 0.25, z: 0.0 }, false)
+}
+
+public machine wind_hit(
+    hud: @Hud,
+    air: @|wind|::Field,
+    view: |camera|::View,
+    unlocked: bool8
+) -> bool8
+    terminates?
+{
+    transition {
+        unlocked -> find_wind(hud, air, view, 0),
+        _ -> false
+    }
+}
+
+machine find_wind(
+    hud: @Hud,
+    air: @|wind|::Field,
+    view: |camera|::View,
+    index: u64
+) -> bool8
+    terminates?
+{
+    let result: bool8 = match {
+        index >= air.count || index >= air.columns.length -> false,
+        index < air.columns.length && hit(hud, wind_button(view, air.columns[index])) -> true,
+        _ -> find_wind(hud, air, view, index + 1)
+    };
+    result
+}
+
+machine validate_wind(
+    editor: @mutable |code_hud|::Editor
+)
+    terminates?
+{
+    let length: u64 = editor.length;
+    editor.byte_count = match length <= editor.source.length {
+        true -> |wind_code|::assemble(@editor.source[0..length], @mutable editor.wind_bytes),
+        false -> 0
+    };
+    editor.valid = editor.byte_count > 0;
+}
+
 public machine event(
     hud: @mutable Hud,
     field: @mutable |hacking|::Corridor,
+    air: @|wind|::Field,
+    wind_unlocked: bool8,
     view: |camera|::View,
     kind: u64,
     key: u64,
@@ -243,6 +318,22 @@ public machine event(
         !mouse && key == 17 -> {
             hud.control = down;
         },
+        hud.editing && hud.wind_selected -> {
+            match {
+                mouse -> |code_hud|::pointer(@mutable hud.wind_editor, hud.mouse_x, hud.mouse_y, click),
+                down -> |code_hud|::key(@mutable hud.wind_editor, key, hud.shift, hud.control),
+                _ -> {}
+            };
+            validate_wind(@mutable hud.wind_editor);
+            match {
+                hud.wind_editor.cancel -> close(hud, field),
+                hud.wind_editor.apply && hud.wind_editor.valid && wind_unlocked -> {
+                    |wind_code|::install(@air.control, @hud.wind_editor.wind_bytes);
+                    close(hud, field);
+                },
+                _ -> {}
+            }
+        },
         hud.editing -> {
             match {
                 mouse -> |code_hud|::pointer(@mutable hud.editor, hud.mouse_x, hud.mouse_y, click),
@@ -264,6 +355,11 @@ public machine event(
             hud.item = |radial|::hit(hud.mouse_x, hud.mouse_y);
             match {
                 click && hud.item == |radial|::EXIT -> close(hud, field),
+                click && hud.item == |radial|::ABILITY && hud.wind_selected -> {
+                    hud.editing = true;
+                    |code_hud|::open_spell(@mutable hud.wind_editor, @hud.window, |code_hud|::WIND);
+                    validate_wind(@mutable hud.wind_editor);
+                },
                 click && hud.item == |radial|::TIMER -> {
                     hud.editing = true;
                     |code_hud|::open(@mutable hud.editor);
@@ -271,6 +367,11 @@ public machine event(
                 },
                 _ -> {}
             }
+        },
+        click && wind_hit(hud, air, view, wind_unlocked) -> {
+            hud.selected = true;
+            hud.wind_selected = true;
+            |radial|::open_spell(@mutable hud.radial, |code_hud|::WIND);
         },
         click && find(hud, field, view, 0) -> {
             hud.selected = true;
@@ -310,6 +411,8 @@ public machine backdrop(
 public machine draw(
     hud: @Hud,
     field: @|hacking|::Corridor,
+    air: @|wind|::Field,
+    wind_unlocked: bool8,
     view: |camera|::View,
     pixels: @mutable [u32],
     arena: @|sprites|::SpriteArena,
@@ -318,11 +421,38 @@ public machine draw(
     terminates?
 {
     |hacking|::draw(pixels, arena, pool, hud.background, 0, 0);
-    transition {
+    match {
+        hud.editing && hud.wind_selected -> |code_hud|::draw(@hud.window, @hud.wind_editor, pixels, arena, pool),
         hud.editing -> |code_hud|::draw(@hud.window, @hud.editor, pixels, arena, pool),
         hud.selected -> |radial|::draw(@hud.radial, hud.item, pixels, arena, pool),
-        _ -> buttons(hud, field, view, pixels, arena, pool, 0)
-    }
+        _ -> {
+            buttons(hud, field, view, pixels, arena, pool, 0);
+            match wind_unlocked {
+                true -> wind_buttons(hud, air, view, pixels, arena, pool, 0),
+                false -> {}
+            }
+        }
+    };
+}
+
+machine wind_buttons(
+    hud: @Hud,
+    air: @|wind|::Field,
+    view: |camera|::View,
+    pixels: @mutable [u32],
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32],
+    index: u64
+)
+    terminates?
+{
+    match index < air.count && index < air.columns.length {
+        true -> {
+            draw_button(hud, wind_button(view, air.columns[index]), pixels, arena, pool);
+            wind_buttons(hud, air, view, pixels, arena, pool, index + 1)
+        },
+        false -> {}
+    };
 }
 
 machine draw_button(
