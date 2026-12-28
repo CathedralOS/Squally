@@ -24,6 +24,8 @@ use src/Engine/Hackables/WindCode.omg as wind_code;
 use src/Objects/Platformer/Physics/Wind/WindSetSpeedPreview.omg as wind_preview;
 public data Hud {
     effects: |hackable|::Effects<3>;
+    bars: [|hackable|::TimeRemainingBars; 3];
+    bar_art: |hackable|::BarArt;
     gust: |wind_preview|::Preview;
     wind_selected: bool8;
     wind_editor: |code_hud|::Editor;
@@ -566,13 +568,21 @@ machine prepare_spell(
         hud.combat_loaded[spell] -> true,
         !prepare(hud, canvas, arena, pool) -> false,
         _ -> {
-            let loaded: bool8 = |radial|::load_spell(canvas, @mutable hud.radial, arena, pool, spell) && |code_hud|::load_spell(
+            match hud.bar_art.frame.index == 0 {
+                true -> {
+                    hud.bar_art.frame = image(canvas, arena, pool, "../UI/HUD/StatFrame.png");
+                    hud.bar_art.green = image(canvas, arena, pool, "../UI/HUD/FillGreen.png");
+                    hud.bar_art.purple = image(canvas, arena, pool, "../UI/HUD/FillPurple.png");
+                },
+                false -> {}
+            };
+            let loaded: bool8 = hud.bar_art.frame.index > 0 && hud.bar_art.green.index > 0 && hud.bar_art.purple.index > 0 && |radial|::load_spell(
                 canvas,
-                @mutable hud.window,
+                @mutable hud.radial,
                 arena,
                 pool,
                 spell
-            );
+            ) && |code_hud|::load_spell(canvas, @mutable hud.window, arena, pool, spell);
             hud.combat_loaded[spell] = loaded;
             loaded
         }
@@ -605,49 +615,133 @@ public machine can_edit_combat(
     |combat|::visible(party) && !party.timeline.won && !party.timeline.lost && (affected(party, 0) || affected(party, 1) || affected(party, FIRST_ENEMY))
 }
 
-// Once an edit is running, HackableObject tracks its duration instead of
-// advertising the same actor with new particles.
-machine tracking(
-    party: @|combat|::Formation,
-    target: u64
-) -> bool8 {
+// HackableCode starts the clock on Apply. Debuffs unregister when the
+// underlying buff expires, even if the edit started late in its lifetime.
+machine debuff_progress(
+    remaining: f32,
+    remaining_at_edit: f32,
+    duration: f32
+) -> f32 {
     transition {
-        target == FIRST_ENEMY -> party.timeline.training_heal.edited > 0.0,
-        target >= 2 -> false,
-        party.timeline.channeling.active[target] > 0 && party.timeline.channeling.instruction.remaining > 0.0 -> true,
-        party.timeline.restoration.active[target] > 0 && party.timeline.restoration.instruction.remaining > 0.0 -> true,
-        party.skeletal_cleavers -> party.timeline.unholy_blade[target].remaining > 0.0 && party.timeline.unholy_blade[target].used > 0,
-        party.skeletal_knights -> party.timeline.cursed_blade[target].remaining > 0.0 && party.timeline.cursed_blade[target].used > 0,
-        party.king_zul && party.timeline.daze[target].remaining > 0.0 && party.timeline.daze[target].used > 0 -> true,
-        party.king_zul || party.skeletal_priestesses -> party.timeline.binding[target].remaining > 0.0 && party.timeline.binding[target].used > 0,
-        _ -> false
+        remaining <= 0.0 || remaining_at_edit <= 0.0 || duration <= 0.0 -> 0.0,
+        _ -> (1.0 - (remaining_at_edit - remaining) / duration)
     }
 }
 
-public machine refresh_particles(
+machine update_bars(
+    bars: @mutable |hackable|::TimeRemainingBars,
+    art: @|hackable|::BarArt,
+    radial: @|radial|::Art,
+    party: @|combat|::Formation,
+    target: u64
+)
+    terminates?
+{
+    match {
+        !affected(party, target) -> {
+            bars.count = 0;
+        },
+        target == FIRST_ENEMY -> track(bars, radial, |code_hud|::TRAINING_HEAL, party.timeline.training_heal.edited / |training_heal|::HACK_DURATION, art.green),
+        target < 2 -> {
+            let dazed: @|daze|::Debuff = @party.timeline.daze[target];
+            let bound: @|binding|::Debuff = @party.timeline.binding[target];
+            let unholy_blade: @|unholy|::Debuff = @party.timeline.unholy_blade[target];
+            let cursed_blade: @|cursed|::Debuff = @party.timeline.cursed_blade[target];
+            match party.king_zul || party.skeletal_priestesses {
+                true -> {
+                    track(bars, radial, |code_hud|::DAZE, debuff_progress(dazed.remaining, dazed.remaining_at_edit, |daze|::DURATION), art.purple);
+                    track(bars, radial, |code_hud|::BINDING, debuff_progress(bound.remaining, bound.remaining_at_edit, |binding|::DURATION), art.purple);
+                },
+                false -> {}
+            };
+            match {
+                party.skeletal_cleavers ->
+                    track(
+                        bars,
+                        radial,
+                        |code_hud|::UNHOLY_BLADE,
+                        debuff_progress(unholy_blade.remaining, unholy_blade.remaining_at_edit, |unholy|::DURATION),
+                        art.purple
+                    ),
+                party.skeletal_knights ->
+                    track(
+                        bars,
+                        radial,
+                        |code_hud|::CURSED_BLADE,
+                        debuff_progress(cursed_blade.remaining, cursed_blade.remaining_at_edit, |cursed|::DURATION),
+                        art.purple
+                    ),
+                _ -> {}
+            };
+            let mana: f32 = match party.timeline.channeling.active[target] > 0 {
+                true -> party.timeline.channeling.instruction.remaining / |flask_ticks|::HACK_DURATION,
+                false -> 0.0
+            };
+            let health: f32 = match party.timeline.restoration.active[target] > 0 {
+                true -> party.timeline.restoration.instruction.remaining / |flask_ticks|::HACK_DURATION,
+                false -> 0.0
+            };
+            track(bars, radial, |code_hud|::INCREMENT_MANA, mana, art.green);
+            track(bars, radial, |code_hud|::INCREMENT_HEALTH, health, art.green);
+        },
+        _ -> {}
+    };
+
+    machine track(
+        bars: @mutable |hackable|::TimeRemainingBars,
+        radial: @|radial|::Art,
+        spell: u64,
+        progress: f32,
+        fill: |sprites|::SpriteHandle
+    )
+        terminates?
+    {
+        |hackable|::track(bars, |hackable|::TimedHack { spell: spell, progress: progress, icon: |radial|::spell_icon(radial, spell), fill: fill })
+    }
+}
+
+public machine refresh_effects(
     hud: @mutable Hud,
     party: @|combat|::Formation,
     seconds: f32
 )
     terminates?
 {
-    match {
-        !|combat|::visible(party) -> {
-            |hackable|::clear(@mutable hud.effects.rain[0]);
-            |hackable|::clear(@mutable hud.effects.rain[1]);
-            |hackable|::clear(@mutable hud.effects.rain[FIRST_ENEMY]);
-        },
-        !hud.combat_open && hud.effects.loaded -> {
-            let available: bool8 = can_edit_combat(party);
-            |hackable|::refresh(@mutable hud.effects.rain[0], available && affected(party, 0) && !tracking(party, 0), seconds);
-            |hackable|::refresh(@mutable hud.effects.rain[1], available && affected(party, 1) && !tracking(party, 1), seconds);
-            |hackable|::refresh(@mutable hud.effects.rain[FIRST_ENEMY], available && affected(party, FIRST_ENEMY) && !tracking(party, FIRST_ENEMY), seconds);
-        },
-        _ -> {}
+    match !hud.combat_open {
+        true -> refresh(hud, party, seconds, 0),
+        false -> {}
     };
+
+    machine refresh(
+        hud: @mutable Hud,
+        party: @|combat|::Formation,
+        seconds: f32,
+        target: u64
+    )
+        terminates?
+    {
+        match target < hud.bars.length && target < hud.effects.rain.length {
+            true -> {
+                match {
+                    !|combat|::visible(party) || party.timeline.won || party.timeline.lost -> {
+                        hud.bars[target].count = 0;
+                        |hackable|::clear(@mutable hud.effects.rain[target]);
+                    },
+                    hud.effects.loaded -> {
+                        update_bars(@mutable hud.bars[target], @hud.bar_art, @hud.radial, party, target);
+                        let show_rain: bool8 = affected(party, target) && hud.bars[target].count == 0;
+                        |hackable|::refresh(@mutable hud.effects.rain[target], show_rain, seconds);
+                    },
+                    _ -> {}
+                };
+                refresh(hud, party, seconds, target + 1)
+            },
+            false -> {}
+        };
+    }
 }
 
-public machine draw_particles(
+public machine draw_effects(
     hud: @Hud,
     party: @|combat|::Formation,
     view: |camera|::View,
@@ -657,25 +751,35 @@ public machine draw_particles(
 )
     terminates?
 {
-    match hud.effects.loaded && !hud.selected && !hud.editing {
-        true -> {
-            |hackable|::draw(@hud.effects, 0, center(party, view, 0), pixels, arena, pool);
-            |hackable|::draw(@hud.effects, 1, center(party, view, 1), pixels, arena, pool);
-            |hackable|::draw(@hud.effects, FIRST_ENEMY, center(party, view, FIRST_ENEMY), pixels, arena, pool);
-        },
+    match hud.effects.loaded && !hud.selected && !hud.editing && !party.timeline.won && !party.timeline.lost {
+        true -> draw_target(hud, party, view, pixels, arena, pool, 0),
         false -> {}
     };
 
-    machine center(
+    machine draw_target(
+        hud: @Hud,
         party: @|combat|::Formation,
         view: |camera|::View,
+        pixels: @mutable [u32],
+        arena: @|sprites|::SpriteArena,
+        pool: @[u32],
         target: u64
-    ) -> |camera|::Projection
-        requires target <= FIRST_ENEMY
+    )
+        terminates?
     {
-        mutable point: |combat|::Spawn = party.points[target];
-        point.floor = point.floor + |entity_size|::height(party, target) * 0.5;
-        |choices|::project(view, point)
+        match target <= FIRST_ENEMY && target < hud.bars.length {
+            true -> {
+                mutable point: |combat|::Spawn = party.points[target];
+                point.floor = point.floor + |entity_size|::height(party, target) * 0.5;
+                |hackable|::draw(@hud.effects, target, |choices|::project(view, point), pixels, arena, pool);
+                match hud.bars[target].count > 0 {
+                    true -> |hackable|::draw_bars(@hud.bars[target], @hud.bar_art, entity_button(party, view, target), pixels, arena, pool),
+                    false -> {}
+                };
+                draw_target(hud, party, view, pixels, arena, pool, target + 1)
+            },
+            false -> {}
+        };
     }
 }
 
@@ -707,7 +811,12 @@ machine entity_button(
     requires target <= FIRST_ENEMY
 {
     mutable point: |combat|::Spawn = party.points[target];
-    point.floor = point.floor + |entity_size|::height(party, target);
+    // Squally::getButtonOffset overrides PlatformerEntity's height.
+    let offset: f32 = match target == 0 {
+        true -> 72.0,
+        false -> |entity_size|::height(party, target)
+    };
+    point.floor = point.floor + offset;
     |choices|::project(view, point)
 }
 
