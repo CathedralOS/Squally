@@ -261,6 +261,7 @@ use src/Scenes/Platformer/Level/Huds/Components/CinematicIndicator.omg as indica
 use src/Scenes/Platformer/Level/Huds/GameHud.omg as game_hud;
 use src/Scenes/Platformer/Level/Huds/Components/RuneBar.omg as rune_bar;
 use src/Scenes/Platformer/Components/Entities/Stats/EntityRuneBehavior.omg as runes;
+use src/Scenes/Platformer/Components/Entities/Squally/Abilities/SquallyHackingBehavior.omg as squally_hacking;
 use src/Scenes/Platformer/Level/Combat/TimelineBar.omg as timeline_bar;
 use src/Scenes/Platformer/Level/Combat/EndianForestCombat.omg as forest_combat;
 use src/Scenes/Platformer/Components/Combat/Tutorials/TrainingHealTutorialBehavior.omg as heal_tutorial;
@@ -2912,14 +2913,9 @@ machine launch(
                 };
                 InputResult::Handled
             },
-            game.playing && (kind == 256 || kind == 257 || (kind >= 512 && kind <= 522)) && (game.hacker.combat_open || (kind == 256 && key == 9 && (game.message.words[3] & 1073741824) == 0 && !game.potion.open && !game.pause_menu.open && |hacker_hud|::can_edit_combat(@game.zones[zone_index(game.zone)].formation))) -> {
+            game.playing && (kind == 256 || kind == 257 || (kind >= 512 && kind <= 522)) && (game.hacker.combat_open || (kind == 256 && key == 9 && (game.message.words[3] & 1073741824) == 0 && !game.potion.open && !game.pause_menu.open && !game.experience.victory.active && !game.zones[zone_index(game.zone)].battle.open && |squally_hacking|::can_enter(@game.zones[zone_index(game.zone)].formation))) -> {
                 let active_zone: u64 = zone_index(game.zone);
-                let dummy: bool8 = game.zones[active_zone].formation.timeline.training_dummy;
-                match dummy && !game.hacker.combat_open {
-                    true -> |heal_tutorial|::input(@mutable game.combat_menu.tutorial, key),
-                    false -> {}
-                };
-                match !dummy || game.combat_menu.tutorial.allowed {
+                match game.hacker.combat_open || enter_combat_hacker_mode(game, active_zone) {
                     true -> {
                         let was_selected: bool8 = game.hacker.selected;
                         |hacker_hud|::combat_event(
@@ -6552,6 +6548,47 @@ machine draw_rewards(
 
 // Opening and later encounters share the same combat controls and HUD.
 // Legacy scripted fights still use their own battle controller.
+machine enter_combat_hacker_mode(
+    game: @mutable Game,
+    zone: u64
+) -> bool8
+    terminates?
+    requires zone < |zones|::ZONE_COUNT
+{
+    let activation: |squally_hacking|::Activation = |squally_hacking|::enter(@mutable game.zones[zone].formation, @mutable game.combat_menu.tutorial);
+    match activation {
+        |squally_hacking|::Activation::Consumed -> |effects|::use_rune(@mutable game.sounds),
+        _ -> {}
+    };
+    let opened: bool8 = match activation {
+        |squally_hacking|::Activation::Denied -> false,
+        _ -> {
+            game.zones[zone].formation.timeline.camera_target = |timeline|::MAP_FOCUS;
+            // Let abilities still owned by their encounter handle the same
+            // key press. A registered radial ability takes precedence.
+            match !|hacker_hud|::can_edit_combat(@game.zones[zone].formation) {
+                true -> {
+                    match uses_choices(@game.zones[zone]) {
+                        true -> |forest_combat|::input(@mutable game.combat_menu, @mutable game.zones[zone], 9),
+                        false -> {
+                            game.zones[zone].life.mana = |training|::action(
+                                @mutable game.zones[zone].battle,
+                                9,
+                                game.zones[zone].life.rank,
+                                game.zones[zone].life.mana,
+                                game.zones[zone].seed
+                            );
+                        }
+                    };
+                },
+                false -> {}
+            };
+            !game.zones[zone].battle.open && !game.zones[zone].formation.timeline.editing && !|fireball|::paused(@game.zones[zone].formation.timeline.fire)
+        }
+    };
+    opened
+}
+
 machine uses_choices(
     level: @|forest|::Level
 ) -> bool8 {
@@ -6678,7 +6715,7 @@ machine draw_combat_stats(
         @game.pool[..],
         @game.battle_camera.bar
     );
-    |rune_bar|::draw(@game.hud.eyes, @game.runes, 169, 30, @mutable game.pixels[..], @game.sprites, @game.pool[..]);
+    |rune_bar|::draw(@game.hud.eyes, @formation.runes, 169, 30, @mutable game.pixels[..], @game.sprites, @game.pool[..]);
 }
 
 machine draw_combat_hud(
@@ -11504,7 +11541,10 @@ machine forest_battle_frame(
             };
         },
         true -> {
-            |combat|::advance(@mutable game.zones[zone].formation, budget);
+            match game.zones[zone].battle.open {
+                true -> |runes|::update_hud(@mutable game.zones[zone].formation.runes, |floats|::F32::from_u64(budget) * 0.001),
+                false -> |combat|::advance(@mutable game.zones[zone].formation, budget)
+            };
             match game.zones[zone].formation.training_heal_tutorial {
                 true ->
                     |heal_tutorial|::tick(
@@ -12394,6 +12434,7 @@ machine animate(
                         true -> {
                             let elapsed_ms: f32 = |floats|::F32::from_u64(budget);
                             |hacker_hud|::update(@mutable game.hacker, elapsed_ms * 0.001);
+                            |runes|::update_hud(@mutable game.zones[current_zone].formation.runes, elapsed_ms * 0.001);
                             match game.hacker.selected && !game.hacker.editing {
                                 true -> {
                                     let index: u64 = |battlefield|::actor_rig(@game.zones[current_zone].formation, game.hacker.target);
@@ -12406,7 +12447,6 @@ machine animate(
                             };
                             match game.zones[current_zone].formation.endian_forest {
                                 true -> {
-                                    game.zones[current_zone].formation.timeline.camera_target = |timeline|::MAP_FOCUS;
                                     |battlefield|::track(@mutable game.forest_stage.scene, @game.zones[current_zone].formation, elapsed_ms);
                                 },
                                 false -> {}
@@ -12425,7 +12465,11 @@ machine animate(
                             @mutable game.pool[..],
                             game.zones[|zones|::LIANA].spellbook.acquired && game.zones[current_zone].wind.count > 0
                         ) {
-                        true -> |hacker_hud|::update(@mutable game.hacker, |floats|::F32::from_u64(budget) * 0.001),
+                        true -> {
+                            let seconds: f32 = |floats|::F32::from_u64(budget) * 0.001;
+                            |hacker_hud|::update(@mutable game.hacker, seconds);
+                            |runes|::update_hud(@mutable game.runes, seconds);
+                        },
                         false -> {
                             game.map_error = 806;
                         }
