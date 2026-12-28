@@ -1,3 +1,5 @@
+use src/Scenes/Platformer/Inventory/Items/Consumables/Combat/ThrowBomb.omg as bombs;
+use src/Objects/Platformer/ItemPools/RecipePools/EndianForest/AlchemyPoolEF.omg as ef_alchemy;
 use src/Scenes/Platformer/Inventory/Items/Consumables/Mana/IncrementManaFlask/IncrementMana.omg as channel;
 use src/Objects/Platformer/ItemPools/Tiered/Tier2/Tier2.omg as items;
 use src/Objects/Platformer/ItemPools/RecipePools/DataMines/AlchemyPoolDM.omg as dm_alchemy;
@@ -121,6 +123,9 @@ public const AXE_CLEAVE: u64 = 19;
 public const THROW_HEALTH: u64 = 16;
 public const THROW_MANA: u64 = 17;
 public const THROW_INCREMENT_MANA: u64 = 33;
+public const THROW_SMALL_BOMB: u64 = 34;
+public const THROW_STEEL_BOMB: u64 = 35;
+public const THROW_LARGE_BOMB: u64 = 36;
 const NO_TARGET: u64 = 5;
 const SHARPENED_BLADE: u64 = 14;
 const FIRST_LION: u64 = 2;
@@ -271,6 +276,9 @@ public data Timeline {
     heal_applied: bool8;
     equipment: |equipment|::Loadout;
     spent_item: u8;
+    bomb_serial: u8;
+    bomb_label: u64;
+    bomb_target: u64;
     channeling: |channel|::Effects;
     desert: bool8;
     tigress: bool8;
@@ -2644,10 +2652,16 @@ machine edit_desert(
     };
 }
 
+public machine bomb(
+    action: Cast
+) -> bool8 {
+    action.label == THROW_SMALL_BOMB || action.label == THROW_STEEL_BOMB || action.label == THROW_LARGE_BOMB
+}
+
 public machine throwing(
     action: Cast
 ) -> bool8 {
-    action.label == THROW_HEALTH || action.label == THROW_MANA || action.label == THROW_INCREMENT_MANA
+    action.label == THROW_HEALTH || action.label == THROW_MANA || action.label == THROW_INCREMENT_MANA || bomb(action)
 }
 
 // The item stays in inventory until Consumable's attack-complete callback.
@@ -2671,23 +2685,30 @@ public machine can_throw(
         false -> 0
     };
     let flask: bool8 = item == |dm_alchemy|::INCREMENT_MANA_FLASK && t.channeling.count < |channel|::CAPACITY - reserved;
-    (potion || flask) && t.choosing && !t.casting && !t.editing && !t.won && !t.lost && actor < 2 && target < 2 && available > reserved && fighters[actor].health > 0
+    let valid_target: bool8 = match |bombs|::is_bomb(item) {
+        true -> target >= FIRST_ENEMY && target < 5,
+        false -> (potion || flask) && target < FIRST_ENEMY
+    };
+    valid_target && t.choosing && !t.casting && !t.editing && !t.won && !t.lost && actor < 2 && target < 5 && available > reserved && fighters[actor].health > 0
         && fighters[target].health > 0
 }
 
-public machine throw_potion(
+public machine throw_item(
     t: @mutable Timeline,
     target: u64,
     item: u8
 ) {
     let actor: u64 = t.actor;
-    match t.choosing && actor < 2 && target < 2 {
+    match t.choosing && actor < 2 && target < 5 && ((target >= FIRST_ENEMY) == |bombs|::is_bomb(item)) {
         true -> {
             mutable action: Cast;
             // GreaterHealthPotion::createAssociatedAttack also returns ThrowHealthPotion.
             action.label = match {
                 item == |items|::MANA_POTION -> THROW_MANA,
                 item == |dm_alchemy|::INCREMENT_MANA_FLASK -> THROW_INCREMENT_MANA,
+                item == |ef_alchemy|::SMALL_BOMB -> THROW_SMALL_BOMB,
+                item == |dm_alchemy|::STEEL_BOMB -> THROW_STEEL_BOMB,
+                item == |dm_alchemy|::LARGE_BOMB -> THROW_LARGE_BOMB,
                 _ -> THROW_HEALTH
             };
             action.clip = match actor == 0 {
@@ -3069,6 +3090,7 @@ machine ready(
             t.entries[i].action.target = match {
                 i == 0 && targets_enemy_team(t.entries[i].action.label) -> FIRST_ENEMY,
                 target < 5 && v[target].health > 0 -> target,
+                i < 2 && bomb(t.entries[i].action) -> first_enemy(v),
                 i < 2 && throwing(t.entries[i].action) -> i,
                 (forest_party(t) || t.minotaur) && i >= 2 && t.entries[i].action.label == THROW_FLASK -> i,
                 i >= 2 && v[0].health > 0 -> 0,
@@ -3837,6 +3859,15 @@ machine resolve(
         !t.hit && arrived && i == 0 && (a.label == AXE_SWING || a.label == BOW_SHOOT || a.label == SWORD_SLASH || a.label == SWORD_EXECUTE || a.label == MACE_SWING || a.label == MACE_SMASH || a.label == WAND_SWING || a.label == WAND_ENERGY_BOLT) -> {
             t.hit = true;
             weapon_hit(t, v, a, a.target);
+        },
+        !t.hit && arrived && bomb(a) -> {
+            mutable explosion: Cast = a;
+            let item: u8 = t.entries[i].item;
+            explosion.damage = |bombs|::damage(item, roll(t));
+            apply(t, v, explosion);
+            t.bomb_serial = (((t.bomb_serial as u16) + 1) % 256) as u8;
+            t.bomb_label = a.label;
+            t.bomb_target = a.target;
         },
         !t.hit && arrived -> apply(t, v, a),
         t.hit && t.follow_up && t.elapsed >= a.impact + weave -> {
