@@ -81,7 +81,7 @@ public data GuardVisual {
     bell: |nodes|::NodeHandle;
 }
 
-public data ChannelVisual {
+public data SequenceVisual {
     effect: |nodes|::NodeHandle;
     serial: u8;
     elapsed_ms: f32;
@@ -89,7 +89,8 @@ public data ChannelVisual {
 }
 
 public data Scene {
-    channeling: [ChannelVisual; 2];
+    channeling: [SequenceVisual; 2];
+    explosion: SequenceVisual;
     defend: GuardVisual;
     helper_defend: GuardVisual;
     ghost_bolts: |ghost_bolt|::State;
@@ -305,8 +306,10 @@ public machine bind_party(
 {
     mutable squally_guard: GuardVisual;
     mutable helper_guard: GuardVisual;
-    mutable channeling: [ChannelVisual; 2];
+    mutable channeling: [SequenceVisual; 2];
     s.channeling = channeling;
+    mutable explosion: SequenceVisual;
+    s.explosion = explosion;
     s.defend = squally_guard;
     s.helper_defend = helper_guard;
     mutable eye: |nodes|::Node;
@@ -470,7 +473,7 @@ machine distract(
 // the sequence is running does not rewind it.
 machine channeling_effect(
     arena: @mutable |nodes|::NodeArena,
-    visual: @mutable ChannelVisual,
+    visual: @mutable SequenceVisual,
     formation: @|combat|::Formation,
     target: u64,
     ms: f32
@@ -1683,7 +1686,7 @@ machine animate_group(
     terminates?
 {
     track(s, f, ms);
-    potion_flight(s, f, f.flask);
+    item_flight(s, f, f.flask, ms);
     animate_guards(s, f, ms);
     match f.lazarus {
         true -> {
@@ -1814,41 +1817,100 @@ machine animate_group(
     }
 }
 
-public machine potion_flight(
+// The explosion outlives the thrower's recovery. The serial also catches an
+// impact when the simulation completes the throw between rendered frames.
+machine explode(
+    arena: @mutable |nodes|::NodeArena,
+    visual: @mutable SequenceVisual,
+    formation: @|combat|::Formation,
+    ms: f32
+) {
+    let target: u64 = formation.timeline.bomb_target;
+    match {
+        visual.serial != formation.timeline.bomb_serial && target < formation.points.length -> {
+            visual.serial = formation.timeline.bomb_serial;
+            visual.elapsed_ms = 0.0;
+            visual.playing = true;
+            match !|nodes|::valid(arena, visual.effect) {
+                true -> {
+                    mutable effect: |nodes|::Node;
+                    visual.effect = |nodes|::insert(arena, effect);
+                },
+                false -> {}
+            }
+        },
+        visual.playing -> {
+            visual.elapsed_ms = visual.elapsed_ms + ms;
+        },
+        _ -> {}
+    };
+    let index: u64 = visual.effect.index;
+    match visual.playing && target < formation.points.length && index < arena.nodes.length && |nodes|::valid(arena, visual.effect) {
+        true -> {
+            let current: u64 = frame(visual.elapsed_ms * 0.001);
+            let label: u64 = formation.timeline.bomb_label;
+            let art: @|combat|::BombArt = @formation.bomb_explosion;
+            let sprite: |sprites|::SpriteHandle = match {
+                label == |timeline|::THROW_SMALL_BOMB && current < art.flash.length -> art.flash[current],
+                label == |timeline|::THROW_LARGE_BOMB && current < art.bomb.length -> art.bomb[current],
+                label == |timeline|::THROW_STEEL_BOMB && current < art.small.length -> art.small[current],
+                _ -> |sprites|::SpriteHandle { index: 0 }
+            };
+            let center: |nodes|::Vec3 = |combat|::center(formation.points[target], target);
+            arena.nodes[index].position = |nodes|::Vec3 { x: center.x * 0.5, y: center.y * 0.5, z: center.z * 0.5 };
+            arena.nodes[index].sprite = sprite;
+            visual.playing = sprite.index > 0;
+            arena.nodes[index].opacity = match visual.playing {
+                true -> 255,
+                false -> 0
+            };
+        },
+        false -> {}
+    };
+}
+
+public machine item_flight(
     scene: @mutable Scene,
     formation: @|combat|::Formation,
-    flask: |sprites|::SpriteHandle
+    flask: |sprites|::SpriteHandle,
+    ms: f32
 ) {
+    explode(@mutable scene.arena, @mutable scene.explosion, formation, ms);
     let handle: u64 = scene.bottle.index;
     let actor: u64 = formation.timeline.actor;
-    match handle > 0 && handle < 4096 {
+    match handle < scene.arena.nodes.length && |nodes|::valid(@scene.arena, scene.bottle) {
         true -> {
             scene.arena.nodes[handle].opacity = 0;
-            let enemy_flask: bool8 = formation.minotaur || |combat|::forest_party(formation);
-            match actor < 5 && (actor < 2 || enemy_flask) && formation.timeline.casting && !formation.timeline.hit {
+            match actor < 5 && formation.timeline.casting && !formation.timeline.hit {
                 true -> {
                     let action: |timeline|::Cast = formation.timeline.entries[actor].action;
                     let target: u64 = action.target;
                     let age: f32 = formation.timeline.elapsed - |potion|::RELEASE;
                     let duration: f32 = action.impact - |potion|::RELEASE;
-                    let friendly: bool8 = target < 2 && actor < 2 && |timeline|::throwing(action);
-                    let hostile: bool8 = enemy_flask && actor >= 2 && target >= 2 && action.label == |timeline|::THROW_FLASK;
-                    match (friendly || hostile) && age >= 0.0 && age < duration && duration > 0.0 && actor < formation.points.length && target < formation.points.length {
+                    let party_item: bool8 = actor < 2 && |timeline|::throwing(action);
+                    let enemy_flask: bool8 = actor >= 2 && target >= 2 && action.label == |timeline|::THROW_FLASK;
+                    match (party_item || enemy_flask) && age >= 0.0 && age < duration && duration > 0.0 && actor < formation.points.length && target < formation.points.length {
                         true -> {
                             let start: |combat|::Spawn = formation.points[actor];
                             let end: |combat|::Spawn = formation.points[target];
                             let progress: f32 = age / duration;
                             let height: f32 = match actor == target {
                                 true -> 768.0 * progress * (1.0 - progress),
-                                false -> 192.0 * age * (duration - age)
+                                false -> 0.5 * |thrown_weapon|::height(age, duration)
                             };
+                            let center: |nodes|::Vec3 = |combat|::center(end, target);
+                            let end_y: f32 = match |timeline|::bomb(action) {
+                                true -> center.y * 0.5,
+                                false -> end.floor * 0.5 + 64.0
+                            };
+                            let start_y: f32 = start.floor * 0.5 + 64.0;
                             scene.arena.nodes[handle].sprite = match actor < 2 {
                                 true -> formation.bottles[actor],
                                 false -> flask
                             };
                             scene.arena.nodes[handle].position = |nodes|::Vec3 {
                                 x: (start.x + (end.x - start.x) * progress) * 0.5,
-                                y: 64.0 + (start.floor + (end.floor - start.floor) * progress) * 0.5 + height,
+                                y: start_y + (end_y - start_y) * progress + height,
                                 z: (start.depth + (end.depth - start.depth) * progress) * 0.5
                             };
                             scene.arena.nodes[handle].rotation_deg = match start.x > end.x {
