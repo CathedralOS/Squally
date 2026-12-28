@@ -2049,10 +2049,12 @@ const CHEST_PREFIX: u64 = RESCUE_PREFIX + 4;
 // SQAU appends the checked Tier 2 roll from the Underflow inn to SQAC.
 const INN_CHEST_PREFIX: u64 = CHEST_PREFIX + 6;
 // Six checked quantity pairs and a checked room selector follow the SQ4S tag.
-const VALGRIND_SHOP_PREFIX: u64 = 32;
-const ALCH_SHOP: u16 = 1;
-const SMITH_SHOP: u16 = 2;
-public const SAVE_CAPACITY: u64 = VALGRIND_SHOP_PREFIX + INN_CHEST_PREFIX + WARP_PREFIX + DECK_CAPACITY;
+const SHOP_PREFIX: u64 = 32;
+const VALGRIND_ALCH_SHOP: u16 = 1;
+const VALGRIND_SMITH_SHOP: u16 = 2;
+const MINES_ALCH_SHOP: u16 = 3;
+const MINES_SMITH_SHOP: u16 = 4;
+public const SAVE_CAPACITY: u64 = SHOP_PREFIX + INN_CHEST_PREFIX + WARP_PREFIX + DECK_CAPACITY;
 public const READ_CAPACITY: u64 = SAVE_CAPACITY + 1;
 
 public machine legacy_xp(
@@ -2390,20 +2392,20 @@ machine reward_prefix(
     prefix_size
 }
 
-machine valgrind_header(
+machine shop_header(
     bytes: @[u8]
 ) -> bool8 {
-    bytes.length >= VALGRIND_SHOP_PREFIX && @bytes[0..4] == "SQ4S"
+    bytes.length >= SHOP_PREFIX && @bytes[0..4] == "SQ4S"
 }
 
 public machine save_size(
     bytes: @[u8]
 ) -> u64 {
     let size: u64 = match {
-        valgrind_header(bytes) && bytes.length >= VALGRIND_SHOP_PREFIX -> {
-            let nested: u64 = campaign_size(@bytes[VALGRIND_SHOP_PREFIX..bytes.length]);
-            match nested >= 8 && nested <= SAVE_CAPACITY - VALGRIND_SHOP_PREFIX {
-                true -> VALGRIND_SHOP_PREFIX + nested,
+        shop_header(bytes) && bytes.length >= SHOP_PREFIX -> {
+            let nested: u64 = campaign_size(@bytes[SHOP_PREFIX..bytes.length]);
+            match nested >= 8 && nested <= SAVE_CAPACITY - SHOP_PREFIX {
+                true -> SHOP_PREFIX + nested,
                 false -> 0
             }
         },
@@ -2497,16 +2499,16 @@ machine write_deck(
     }
 }
 
-machine has_valgrind_stock(
+machine has_extended_stock(
     purchases: |shop|::Purchases
 ) -> bool8 {
     purchases.gold_weed != 0 || purchases.rat_tail != 0 || purchases.pepper != 0 || purchases.gunpowder_t4 != 0 || purchases.dark_seed != 0 || purchases.sand_root != 0
         || purchases.strong_chitin != 0 || purchases.gunpowder_t3 != 0 || purchases.mithril != 0 || purchases.sapphire != 0 || purchases.gold != 0
-        || purchases.dark_wood != 0
+        || purchases.dark_wood != 0 || purchases.silver != 0
 }
 
-// Keep the existing campaign record intact. The room selector disambiguates
-// the two interiors from the town without renumbering any saved map.
+// Shop interiors use their town as the nested campaign location. SQ4S
+// originally stored only a room number. Its unused high byte is zero in old saves.
 public machine encode(
     position: f32,
     progress: Slot,
@@ -2515,23 +2517,28 @@ public machine encode(
     requires bytes.length >= 18
 {
     let room: u16 = match progress.zone {
-        |sea_zones|::CASTLE_ALCH -> ALCH_SHOP,
-        |sea_zones|::CASTLE_SMITH -> SMITH_SHOP,
+        |sea_zones|::CASTLE_ALCH -> VALGRIND_ALCH_SHOP,
+        |sea_zones|::CASTLE_SMITH -> VALGRIND_SMITH_SHOP,
+        |sea_zones|::MINES_ALCH -> MINES_ALCH_SHOP,
+        |sea_zones|::MINES_SMITH -> MINES_SMITH_SHOP,
         _ -> 0
     };
     let capacity: u64 = bytes.length;
     let saved: u16 = match {
-        room == 0 && !has_valgrind_stock(progress.purchases) -> encode_campaign(position, progress, bytes),
-        capacity >= VALGRIND_SHOP_PREFIX + 18 && |shop|::valid(progress.purchases) -> {
+        room == 0 && !has_extended_stock(progress.purchases) -> encode_campaign(position, progress, bytes),
+        capacity >= SHOP_PREFIX + 18 && |shop|::valid(progress.purchases) -> {
             mutable base: Slot = progress;
             match room != 0 {
                 true -> {
-                    base.zone = |sea|::CASTLE_TOWN;
+                    base.zone = match |sea_zones|::mines_shop(progress.zone) {
+                        true -> |sea|::MINES_TOWN,
+                        false -> |sea|::CASTLE_TOWN
+                    };
                 },
                 false -> {}
             };
             write_tag(bytes, "SQ4S");
-            save_quantity(bytes, 4, room);
+            save_quantity(bytes, 4, shopping_pair(room, progress.purchases.silver));
             save_quantity(bytes, 8, shopping_pair(progress.purchases.gold_weed, progress.purchases.rat_tail));
             save_quantity(bytes, 12, shopping_pair(progress.purchases.pepper, progress.purchases.gunpowder_t4));
             save_quantity(bytes, 16, shopping_pair(progress.purchases.dark_seed, progress.purchases.sand_root));
@@ -2550,7 +2557,8 @@ public machine encode(
             base.purchases.sapphire = 0;
             base.purchases.gold = 0;
             base.purchases.dark_wood = 0;
-            encode_campaign(position, base, @mutable bytes[VALGRIND_SHOP_PREFIX..capacity])
+            base.purchases.silver = 0;
+            encode_campaign(position, base, @mutable bytes[SHOP_PREFIX..capacity])
         },
         _ -> 0
     };
@@ -2743,10 +2751,11 @@ public machine decode_unchecked_position(
     bytes: @[u8]
 ) -> Slot {
     let decoded: Slot = match {
-        !valgrind_header(bytes) -> decode_campaign(bytes),
-        bytes.length >= VALGRIND_SHOP_PREFIX && save_size(bytes) == bytes.length && valid_quantity(bytes, 4) && valid_quantity(bytes, 8) && valid_quantity(bytes, 12) && valid_quantity(bytes, 16) && valid_quantity(bytes, 20) && valid_quantity(bytes, 24) && valid_quantity(bytes, 28) -> {
-            mutable slot: Slot = decode_campaign(@bytes[VALGRIND_SHOP_PREFIX..bytes.length]);
-            let room: u16 = quantity(bytes, 4);
+        !shop_header(bytes) -> decode_campaign(bytes),
+        bytes.length >= SHOP_PREFIX && save_size(bytes) == bytes.length && valid_quantity(bytes, 4) && valid_quantity(bytes, 8) && valid_quantity(bytes, 12) && valid_quantity(bytes, 16) && valid_quantity(bytes, 20) && valid_quantity(bytes, 24) && valid_quantity(bytes, 28) -> {
+            mutable slot: Slot = decode_campaign(@bytes[SHOP_PREFIX..bytes.length]);
+            let room: u16 = bytes[4] as u16;
+            slot.purchases.silver = bytes[5] as u16;
             slot.purchases.gold_weed = bytes[8] as u16;
             slot.purchases.rat_tail = bytes[9] as u16;
             slot.purchases.pepper = bytes[12] as u16;
@@ -2761,12 +2770,20 @@ public machine decode_unchecked_position(
             slot.purchases.dark_wood = bytes[29] as u16;
             match {
                 slot.unavailable || !|shop|::valid(slot.purchases) -> decode_profile(@bytes[0..0]),
-                room == 0 && has_valgrind_stock(slot.purchases) -> slot,
-                slot.zone == |sea|::CASTLE_TOWN && room == ALCH_SHOP -> {
+                room == 0 && has_extended_stock(slot.purchases) -> slot,
+                slot.zone == |sea|::MINES_TOWN && room == MINES_ALCH_SHOP -> {
+                    slot.zone = |sea_zones|::MINES_ALCH;
+                    slot
+                },
+                slot.zone == |sea|::MINES_TOWN && room == MINES_SMITH_SHOP -> {
+                    slot.zone = |sea_zones|::MINES_SMITH;
+                    slot
+                },
+                slot.zone == |sea|::CASTLE_TOWN && room == VALGRIND_ALCH_SHOP -> {
                     slot.zone = |sea_zones|::CASTLE_ALCH;
                     slot
                 },
-                slot.zone == |sea|::CASTLE_TOWN && room == SMITH_SHOP -> {
+                slot.zone == |sea|::CASTLE_TOWN && room == VALGRIND_SMITH_SHOP -> {
                     slot.zone = |sea_zones|::CASTLE_SMITH;
                     slot
                 },
@@ -3265,10 +3282,10 @@ machine inventory_size(
 // per count in each checked word, preserving the nested adventure offsets.
 // Old records still decode the entire u16 so corrupt counts remain invalid.
 machine shopping_pair(
-    forest: u16,
-    ruins: u16
+    low: u16,
+    high: u16
 ) -> u16 {
-    (forest % 256) | ((ruins % 256) * 256)
+    (low % 256) | ((high % 256) * 256)
 }
 
 machine encode_inventory(
@@ -8872,6 +8889,7 @@ machine decode_inventory(
                     true -> bytes[29] as u16,
                     false -> 0
                 },
+                silver: 0,
                 gold_weed: 0,
                 rat_tail: 0,
                 pepper: 0,
