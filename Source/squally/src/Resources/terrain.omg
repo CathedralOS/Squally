@@ -1,3 +1,4 @@
+use src/Scenes/Platformer/Terrain/SurfaceOffsets.omg as offsets;
 use src/Resources/RuinsGrayTexture.omg as stone;
 use src/Resources/drawing.omg as d;
 use src/Resources/effects.omg;
@@ -326,7 +327,7 @@ public machine grass_borders(
         true -> "Terrain/DarkGrass/Bottom.png",
         false -> "Terrain/BlueGrass/Bottom.png"
     };
-    grass_walls(canvas, poly, dark, 0) && polygon_borders(canvas, poly, top, bottom)
+    polygon_borders(canvas, poly, top, bottom)
 }
 
 // TerrainObject draws connectors over the tiled strips, then corner caps over
@@ -342,8 +343,15 @@ public machine polygon_borders(
 {
     let width: u32 = canvas.width;
     let height: u32 = canvas.height;
-    width <= 8192 && height <= 2048 && border(canvas, poly, bottom, width as i32, height as i32, 8) && border(canvas, poly, top, width as i32, height as i32, 7)
-        && joins(canvas, poly, top, false, 0) && joins(canvas, poly, top, true, 0)
+    let path: @[u8] = top_resource(top);
+    width <= 8192 && height <= 2048 && walls(canvas, poly, path, 0) && border(canvas, poly, bottom, width as i32, height as i32, 8) && floor_strip(
+        canvas,
+        poly,
+        path,
+        width as i32,
+        height as i32,
+        |offsets|::top_offset(top)
+    ) && joins(canvas, poly, top, false, 0) && joins(canvas, poly, top, true, 0)
 }
 
 public data Edge [copy] {
@@ -395,24 +403,32 @@ public machine join_name(
     }
 }
 
-public machine join_offset(
-    top: @[u8],
-    name: @[u8]
-) -> f32 {
-    let castle: bool8 = top == "Terrain/Castle/Top.png";
-    let temple: bool8 = top == "Terrain/Temple/Top.png";
-    transition {
-        name == "TopConnectorConcave" && castle -> -6.0,
-        name == "TopConnectorConcave" -> -4.0,
-        name == "TopConnectorConcaveDeep" && castle -> -16.0,
-        name == "TopConnectorConcaveDeep" -> -6.0,
-        name == "TopConnectorConvex" && (castle || temple) -> 6.0,
-        name == "TopConnectorConvex" -> 2.0,
-        name == "TopConnectorConvexDeep" && castle -> 12.0,
-        name == "TopConnectorConvexDeep" && temple -> 8.0,
-        name == "TopConnectorConvexDeep" -> 14.0,
-        _ -> 0.0
+// Magma shares Obsidean's sprites but uses its own surface offsets.
+machine top_resource(
+    top: @[u8]
+) -> @[u8] {
+    transition top == "magma" {
+        true -> "Terrain/Obsidean/Top.png",
+        false -> top
     }
+}
+
+machine floor_strip(
+    canvas: @mutable |d|::Canvas,
+    poly: @Polygon,
+    path: @[u8],
+    width: i32,
+    height: i32,
+    offset: f32
+) -> bool8
+    reaches |d|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    mutable state: u32;
+    let saved: bool8 = |d|::Native::GdipSaveGraphics(canvas.context, @mutable state) == 0;
+    let drawn: bool8 = saved && |d|::Native::GdipTranslateWorldTransform(canvas.context, 0.0, offset, 0) == 0 && border(canvas, poly, path, width, height, 7);
+    let restored: bool8 = saved && |d|::Native::GdipRestoreGraphics(canvas.context, state) == 0;
+    drawn && restored
 }
 
 machine joins(
@@ -481,7 +497,7 @@ machine place_join(
         _ -> 0.5
     };
     mutable path: [u8; 128];
-    let length: u64 = |d|::replace(@mutable path[..], top, "Top", name, 0, 0);
+    let length: u64 = |d|::replace(@mutable path[..], top_resource(top), "Top", name, 0, 0);
     let image: u64 = match length > 0 && length <= path.length {
         true -> |d|::terrain_image(canvas, @path[0..length]),
         false -> 0
@@ -494,35 +510,29 @@ machine place_join(
         && |d|::Native::GdipSaveGraphics(context, @mutable state) == 0;
     let w: f32 = |f|::F32::from_u32(width);
     let h: f32 = |f|::F32::from_u32(height);
-    let drawn: bool8 = saved && |d|::Native::GdipTranslateWorldTransform(context, x, y + join_offset(top, name), 0) == 0 && |d|::Native::GdipRotateWorldTransform(
-        context,
-        angle,
-        0
-    ) == 0 && stamp(context, image, -anchor * w, -0.5 * h, w, h);
+    let drawn: bool8 = saved && |d|::Native::GdipTranslateWorldTransform(context, x + |offsets|::join_x(top, name), y + |offsets|::join_y(top, name), 0) == 0
+        && |d|::Native::GdipRotateWorldTransform(context, angle, 0) == 0 && stamp(context, image, -anchor * w, -0.5 * h, w, h);
     let restored: bool8 = saved && |d|::Native::GdipRestoreGraphics(context, state) == 0;
     drawn && restored
 }
 
 // Contours are clockwise in bitmap coordinates. TerrainObject treats
 // normals within 60 degrees of vertical as floor or ceiling.
-public machine grass_wall(
+public machine wall_name(
     dx: f32,
-    dy: f32,
-    dark: bool8
+    dy: f32
 ) -> @[u8] {
     transition {
         dy * dy <= 3.0 * dx * dx -> "",
-        dark && dy > 0.0 -> "Terrain/DarkGrass/Right.png",
-        dark -> "Terrain/DarkGrass/Left.png",
-        dy > 0.0 -> "Terrain/BlueGrass/Right.png",
-        _ -> "Terrain/BlueGrass/Left.png"
+        dy > 0.0 -> "Right",
+        _ -> "Left"
     }
 }
 
-machine grass_walls(
+machine walls(
     canvas: @mutable |d|::Canvas,
     poly: @Polygon,
-    dark: bool8,
+    top: @[u8],
     index: u64
 ) -> bool8
     reaches |d|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
@@ -541,10 +551,15 @@ machine grass_walls(
                     let y: f32 = poly.points[index * 2 + 1];
                     let dx: f32 = poly.points[next * 2] - x;
                     let dy: f32 = poly.points[next * 2 + 1] - y;
-                    let path: @[u8] = grass_wall(dx, dy, dark);
+                    let side: @[u8] = wall_name(dx, dy);
+                    mutable path: [u8; 128];
+                    let length: u64 = match side.length > 0 {
+                        true -> |d|::replace(@mutable path[..], top, "Top", side, 0, 0),
+                        false -> 0
+                    };
                     match {
-                        path.length == 0 -> grass_walls(canvas, poly, dark, index + 1),
-                        wall_strip(canvas, path, x, y, dx, dy) -> grass_walls(canvas, poly, dark, index + 1),
+                        side.length == 0 -> walls(canvas, poly, top, index + 1),
+                        length > 0 && length <= path.length && wall_strip(canvas, @path[0..length], x, y, dx, dy) -> walls(canvas, poly, top, index + 1),
                         _ -> false
                     }
                 },
