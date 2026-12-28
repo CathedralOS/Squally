@@ -28,7 +28,7 @@ To edit maps, download [Tiled](https://www.mapeditor.org/). Maps are kept in [Re
 
 Compiling Squally
 ------------
-Use a development build of [Omega](https://github.com/CathedralOS/Omega) with workspace support.
+Use a development build of [Omega](https://github.com/CathedralOS/Omega) with support for named application executables.
 
 ```sh
 git clone git@github.com:CathedralOS/Squally.git
@@ -41,7 +41,7 @@ Build Squally with `omega build Source/squally/build.omg`.
 
 ```sh
 cd Source/squally/build
-./omega-program.exe
+./squally.exe
 ```
 
 Getting the Resource Folder
