@@ -3,7 +3,8 @@ use src/Menus/Crafting/CraftingMenuBase.omg as menu;
 use src/Scenes/Platformer/Inventory/Items/Recipes/Recipe.omg as recipe_data;
 use src/Objects/Platformer/ItemPools/RecipePools/EndianForest/SmithingPoolEF.omg as smith;
 use src/Objects/Platformer/ItemPools/RecipePools/EndianForest/AlchemyPoolEF.omg as alchemy;
-use src/Objects/Platformer/ItemPools/Tiered/Tier2/Tier2.omg as items;
+use src/Objects/Platformer/ItemPools/RecipePools/DataMines/SmithingPoolDM.omg as mines_smith;
+use src/Objects/Platformer/ItemPools/RecipePools/DataMines/AlchemyPoolDM.omg as mines_alchemy;
 use src/Resources/MapLoader.omg as loader;
 use src/Resources/drawing.omg as d;
 use src/Menus/Interact/InteractMenu.omg as interact_menu;
@@ -24,7 +25,8 @@ public data StationArt {
     bench: |sprites|::SpriteHandle;
     craft: |sprites|::SpriteHandle;
     filters: [|sprites|::SpriteHandle; 6];
-    recipes: [RecipeArt; |smith|::COUNT];
+    recipes: [RecipeArt; |mines_smith|::TOTAL_COUNT];
+    mines_loaded: bool8;
 }
 
 public data Art {
@@ -323,8 +325,38 @@ public machine load(
         arena,
         pool,
         true
-    ) && ingredients(resources, art, arena, pool, |items|::CLOVER) && ancient_anvil(resources, art, arena, pool) && digits(resources, art, arena, pool, 0)
-        && frames(resources, art, arena, pool, 0)
+    ) && recipes(resources, art, arena, pool, false, 0, |alchemy|::COUNT) && recipes(resources, art, arena, pool, true, 0, |smith|::COUNT) && ancient_anvil(
+        resources,
+        art,
+        arena,
+        pool
+    ) && digits(resources, art, arena, pool, 0) && frames(resources, art, arena, pool, 0)
+}
+
+// Both towns share their station backgrounds, filters and earlier recipes.
+public machine load_mines(
+    resources: @mutable |loader|::Workspace,
+    art: @mutable Art,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32],
+    smithing: bool8
+) -> bool8
+    reaches |d|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let result: bool8 = match smithing {
+        true -> {
+            let loaded: bool8 = art.smithing.mines_loaded || recipes(resources, art, arena, pool, true, |smith|::COUNT, |mines_smith|::TOTAL_COUNT);
+            art.smithing.mines_loaded = loaded;
+            loaded
+        },
+        false -> {
+            let loaded: bool8 = art.alchemy.mines_loaded || recipes(resources, art, arena, pool, false, |alchemy|::COUNT, |mines_alchemy|::TOTAL_COUNT);
+            art.alchemy.mines_loaded = loaded;
+            loaded
+        }
+    };
+    result
 }
 
 machine ancient_anvil(
@@ -337,8 +369,7 @@ machine ancient_anvil(
     terminates?
 {
     let recipe: |recipe_data|::Recipe = |menu|::station_recipe(true, true, 0);
-    recipe_art(resources, @mutable art.demon_heart, arena, pool, true, 0, @recipe) && ingredient(resources, art, arena, pool, recipe.reagents[0].item)
-        && ingredient(resources, art, arena, pool, recipe.reagents[1].item)
+    recipe_art(resources, @mutable art.demon_heart, arena, pool, true, 0, @recipe) && ingredients(resources, art, arena, pool, @recipe, 0)
 }
 
 machine ingredient(
@@ -368,15 +399,26 @@ machine ingredients(
     art: @mutable Art,
     arena: @mutable |sprites|::SpriteArena,
     pool: @mutable [u32],
-    item: u8
+    recipe: @|recipe_data|::Recipe,
+    index: u64
 ) -> bool8
     reaches |d|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
     terminates?
 {
-    let result: bool8 = match {
-        item > |items|::QUARTZ -> true,
-        !ingredient(resources, art, arena, pool, item) -> false,
-        _ -> ingredients(resources, art, arena, pool, item + 1)
+    let result: bool8 = match index < recipe.count && index < recipe.reagents.length {
+        true -> {
+            let item: u8 = recipe.reagents[index].item;
+            let slot: u64 = item as u64;
+            slot < art.ingredients.length && (art.ingredients[slot].index > 0 || ingredient(resources, art, arena, pool, item)) && ingredients(
+                resources,
+                art,
+                arena,
+                pool,
+                recipe,
+                index + 1
+            )
+        },
+        false -> true
     };
     result
 }
@@ -402,7 +444,7 @@ machine station(
         false -> |d|::picture(@mutable resources.canvas, "../UI/Menus/CraftingMenu/Table.png", 0, 11, 69, 126)
     };
     art.bench = |loader|::finish_image(resources, arena, pool, bench);
-    art.craft.index > 0 && art.bench.index > 0 && filters(resources, art, arena, pool, smithing, 0) && recipes(resources, art, arena, pool, smithing, 0)
+    art.craft.index > 0 && art.bench.index > 0 && filters(resources, art, arena, pool, smithing, 0)
 }
 
 machine last_filter(
@@ -472,24 +514,29 @@ machine recipe_art(
 
 machine recipes(
     resources: @mutable |loader|::Workspace,
-    art: @mutable StationArt,
+    art: @mutable Art,
     arena: @mutable |sprites|::SpriteArena,
     pool: @mutable [u32],
     smithing: bool8,
-    index: u64
+    index: u64,
+    end: u64
 ) -> bool8
     reaches |d|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
     terminates?
 {
-    let result: bool8 = match index < art.recipes.length && index < |menu|::count(smithing) {
+    let result: bool8 = match index < end && index < art.smithing.recipes.length && index < art.alchemy.recipes.length {
         true -> {
-            let recipe: |recipe_data|::Recipe = |menu|::recipe(smithing, index);
-            match {
-                !recipe_art(resources, @mutable art.recipes[index], arena, pool, smithing, index, @recipe) -> false,
-                _ -> recipes(resources, art, arena, pool, smithing, index + 1)
-            }
+            let recipe: |recipe_data|::Recipe = match smithing {
+                true -> |mines_smith|::stored_recipe(index),
+                false -> |mines_alchemy|::stored_recipe(index)
+            };
+            let painted: bool8 = match smithing {
+                true -> recipe_art(resources, @mutable art.smithing.recipes[index], arena, pool, true, index, @recipe),
+                false -> recipe_art(resources, @mutable art.alchemy.recipes[index], arena, pool, false, index, @recipe)
+            };
+            painted && ingredients(resources, art, arena, pool, @recipe, 0) && recipes(resources, art, arena, pool, smithing, index + 1, end)
         },
-        false -> true
+        false -> index == end
     };
     result
 }
@@ -645,7 +692,7 @@ machine recipe_list(
 {
     match {
         index >= station_art.recipes.length || index >= |menu|::pool_size(state) || row >= |menu|::VISIBLE_ROWS -> {},
-        state.filter != |alchemy|::ALL && |menu|::category(state.smithing, index) != state.filter ->
+        state.filter != |alchemy|::ALL && |menu|::pool_category(state, index) != state.filter ->
             recipe_list(art, station_art, state, bag, pixels, arena, pool, index + 1, row, skip),
         skip > 0 -> recipe_list(art, station_art, state, bag, pixels, arena, pool, index + 1, row, skip - 1),
         _ -> {
@@ -665,11 +712,12 @@ machine recipe_list(
                     ),
                 false -> {}
             };
-            let entry: |sprites|::SpriteHandle = match state.ancient {
-                true -> art.demon_heart.row,
-                false -> station_art.recipes[index].row
+            let slot: u64 = |menu|::persistent_index(state, index);
+            match {
+                state.ancient -> |ui|::draw(pixels, arena, pool, art.demon_heart.row, 400, y - 19),
+                slot < station_art.recipes.length -> |ui|::draw(pixels, arena, pool, station_art.recipes[slot].row, 400, y - 19),
+                _ -> {}
             };
-            |ui|::draw(pixels, arena, pool, entry, 400, y - 19);
             let available: u64 = |menu|::available(state, bag, index);
             number(art, available, available == 0, 558, y - 9, pixels, arena, pool);
             recipe_list(art, station_art, state, bag, pixels, arena, pool, index + 1, row + 1, 0)
@@ -749,17 +797,18 @@ machine draw_station(
         true -> |ui|::draw(pixels, arena, pool, art.more_above, 468, 140),
         false -> {}
     };
-    match state.smithing && !state.ancient && state.filter == |smith|::ALL && state.scroll < |smith|::COUNT - |menu|::VISIBLE_ROWS {
+    match |menu|::more_below(state) {
         true -> |ui|::draw(pixels, arena, pool, art.more_below, 468, 417),
         false -> {}
     };
     let index: u64 = state.selected;
-    match index < station_art.recipes.length && index < |menu|::pool_size(state) {
+    let slot: u64 = |menu|::persistent_index(state, index);
+    match slot < station_art.recipes.length && index < |menu|::pool_size(state) {
         true -> {
-            let recipe: |recipe_data|::Recipe = |menu|::station_recipe(state.smithing, state.ancient, index);
+            let recipe: |recipe_data|::Recipe = |menu|::pool_recipe(state, index);
             let output: |sprites|::SpriteHandle = match state.ancient {
                 true -> art.demon_heart.output,
-                false -> station_art.recipes[index].output
+                false -> station_art.recipes[slot].output
             };
             |ui|::draw(pixels, arena, pool, output, 598, 114);
             preview(art, @recipe, bag, pixels, arena, pool, 0);
