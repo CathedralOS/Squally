@@ -95,7 +95,6 @@ use src/Scenes/Platformer/Components/Entities/Enemies/Combat/UnderflowRuins/Merm
 use src/Scenes/Platformer/Level/Combat/Attacks/Debuffs/ManaDrain/ManaDrain.omg as mana_drain;
 use src/Scenes/Platformer/Components/Entities/Enemies/Combat/UnderflowRuins/MinotaurCombatBehavior.omg as minotaur;
 use src/Scenes/Platformer/Level/Combat/Attacks/Buffs/HealthLink/HealthLink.omg as health_link;
-use src/Scenes/Platformer/Inventory/Items/Consumables/Health/IncrementHealthFlask/IncrementHealth.omg as increment;
 public const THROW_FLASK: u64 = 12;
 const EDIT_HEALTH_LINK: u64 = 0;
 use src/Scenes/Platformer/Components/Entities/Enemies/Combat/UnderflowRuins/MedusaCombatBehavior.omg as medusa;
@@ -351,7 +350,6 @@ public data Timeline {
     minotaur: bool8;
     linked_bypassed: bool8;
     spent_flask: [bool8; 5];
-    healing: [|increment|::Buff; 5];
     drains: [|mana_drain|::Debuff; 2];
     brittle_bones: [|brittle|::Debuff; 2];
     ancients: [|ancients|::Buff; 5];
@@ -1210,9 +1208,7 @@ machine initialize(
     t.minotaur = false;
     t.linked_bypassed = false;
     mutable spent: [bool8; 5];
-    mutable healing: [|increment|::Buff; 5];
     t.spent_flask = spent;
-    t.healing = healing;
     mutable clear_drains: [|mana_drain|::Debuff; 2];
     t.drains = clear_drains;
     mutable clear_fear: [|fear|::Debuff; 2];
@@ -2386,9 +2382,6 @@ public machine desert_hack(
         t.osiris && fighters[PRIEST_ALLY].health > 0 && t.defenses[PRIEST_ALLY].reflect > 0.0 && !|mummy|::edited(@t.defenses[PRIEST_ALLY]) -> EDIT_ALLY_REFLECT,
         t.medusa && t.rain.remaining > 0 && !t.rain.redirected -> EDIT_MEDUSA_RAIN,
         t.minotaur && !t.linked_bypassed -> EDIT_HEALTH_LINK,
-        t.minotaur && fighters[2].health > 0 && t.healing[2].hack_time > 0.0 && !t.healing[2].bypassed -> 2,
-        t.minotaur && fighters[3].health > 0 && t.healing[3].hack_time > 0.0 && !t.healing[3].bypassed -> 3,
-        t.minotaur && fighters[4].health > 0 && t.healing[4].hack_time > 0.0 && !t.healing[4].bypassed -> 4,
         fighters[0].health > 0 && t.drains[0].remaining > 0 && !t.drains[0].bypassed -> 0,
         fighters[1].health > 0 && t.drains[1].remaining > 0 && !t.drains[1].bypassed -> 1,
         fighters[0].health > 0 && t.fear[0].remaining > 0.0 && !t.fear[0].bypassed -> 0,
@@ -2601,10 +2594,6 @@ machine edit_desert(
         },
         t.minotaur && t.affected == EDIT_HEALTH_LINK && key == 13 && t.typed == 3 -> {
             t.linked_bypassed = true;
-            t.editing = false;
-        },
-        t.minotaur && t.affected >= 2 && t.affected < 5 && key == 13 && t.typed == 3 -> {
-            t.healing[t.affected].bypassed = true;
             t.editing = false;
         },
         t.medusa && t.affected == EDIT_MEDUSA_RAIN && key == 13 && t.typed == 1 -> {
@@ -3340,7 +3329,7 @@ machine apply(
         forest_party(t) && (t.actor == 2 || t.actor == 3) && a.label == THROW_FLASK && (j == 2 || j == 3) -> {
             let caster: u64 = t.actor;
             t.spent_flask[caster] = true;
-            t.healing[j] = |increment|::start();
+            |flask_ticks|::cast(@mutable t.restoration, j, t.entries[j].progress);
         },
         (forest_party(t) || t.thugs) && t.actor >= 2 && (a.label == SLASH || a.label == THROW_WEAPON) && j < 2 -> party_damage(t, v, j, a.damage),
         ((t.troll && t.actor == 2) || (t.warrior_party && t.actor == 3)) && a.label == CAST_FORTITUDE -> {
@@ -3358,7 +3347,7 @@ machine apply(
         },
         (t.orc_grunt || t.troll) && t.actor == 2 && a.label == THROW_FLASK -> {
             t.spent_flask[2] = true;
-            t.healing[2] = |increment|::start();
+            |flask_ticks|::cast(@mutable t.restoration, 2, t.entries[2].progress);
         },
         t.training_dummy && t.actor == 2 && a.label == CAST_TRAINING_HEAL -> {
             t.training_heal = |training_heal|::start();
@@ -3462,7 +3451,7 @@ machine apply(
         t.mummy && t.actor == PRIEST && a.label == REFLECT -> |mummy|::cast(@mutable t.defenses[PRIEST]),
         t.minotaur && t.actor >= 2 && t.actor < 5 && j >= 2 && j < 5 && a.label == THROW_FLASK -> {
             t.spent_flask[t.actor] = true;
-            t.healing[j] = |increment|::cast();
+            |flask_ticks|::cast(@mutable t.restoration, j, t.entries[j].progress);
         },
         j < 2 && a.label == THROW_HEALTH -> {
             let amount: i64 = (t.limits[j].health as i64) * 3 / 5;
@@ -4092,47 +4081,6 @@ machine report_heal(
     }
 }
 
-machine advance_flask(
-    battle: @mutable Timeline,
-    fighters: @mutable [|stats|::Vitals; 5],
-    target: u64,
-    dt: f32
-)
-    requires target < 5
-    terminates?
-{
-    let health: u16 = fighters[target].health;
-    let maximum: u16 = battle.limits[target].health;
-    match battle.minotaur {
-        true -> {
-            let before: u8 = battle.healing[target].ticks;
-            fighters[target].health = |increment|::advance(@mutable battle.healing[target], health, maximum, dt);
-            let after: u8 = battle.healing[target].ticks;
-            match before > after {
-                true -> {
-                    let restored: u16 = fighters[target].health;
-                    let pulses: u8 = match {
-                        !battle.healing[target].bypassed -> before - after,
-                        restored > health && restored - health < 256 -> (restored - health) as u8,
-                        _ -> 0
-                    };
-                    report_heals(battle, target, health, 1, pulses);
-                },
-                false -> {}
-            };
-        },
-        false -> {
-            let pulses: u8 = |increment|::tick(@mutable battle.healing[target], battle.entries[target].progress, dt);
-            let amount: i64 = match battle.healing[target].hack_time > 0.0 {
-                true -> -1,
-                false -> 1
-            };
-            report_heals(battle, target, health, amount, pulses);
-            fighters[target].health = |increment|::apply(battle.healing[target], health, maximum, pulses);
-        }
-    };
-}
-
 machine report_drain(
     battle: @mutable Timeline,
     target: u64,
@@ -4330,14 +4278,6 @@ machine advance_desert(
     |mummy|::advance(@mutable t.defenses[WARRIOR], dt);
     |sharpened|::advance(@mutable t.sharpened[FIRST_LION], dt);
     |sharpened|::advance(@mutable t.sharpened[SECOND_LION], dt);
-    match t.minotaur {
-        true -> {
-            advance_flask(t, fighters, 2, dt);
-            advance_flask(t, fighters, 3, dt);
-            advance_flask(t, fighters, 4, dt);
-        },
-        false -> {}
-    };
     let player_mana: u16 = fighters[0].mana;
     let helper_mana: u16 = fighters[1].mana;
     fighters[0].mana = |mana_drain|::advance(@mutable t.drains[0], player_mana, dt);
@@ -4462,7 +4402,7 @@ machine restore_ticks(
     pulses: u8,
     mana: bool8
 )
-    requires target < 2
+    requires target < 5
     terminates?
 {
     match pulses > 0 && fighters[target].health > 0 {
@@ -4512,7 +4452,7 @@ machine advance_flasks(
     target: u64,
     previous: f32
 )
-    requires target < 2
+    requires target < 5
     terminates?
 {
     let current: f32 = battle.entries[target].progress;
@@ -4556,10 +4496,9 @@ public machine tick(
 )
     terminates?
 {
-    t.restoration.pulses[0] = 0;
-    t.restoration.pulses[1] = 0;
-    t.channeling.pulses[0] = 0;
-    t.channeling.pulses[1] = 0;
+    mutable no_pulses: [u8; |flask_ticks|::RECIPIENTS];
+    t.restoration.pulses = no_pulses;
+    t.channeling.pulses = no_pulses;
     let i: u64 = t.actor;
     match t.lazarus && (t.ghosts.bolts[0].launched || t.ghosts.bolts[1].launched) && !t.editing && !t.choosing && !t.won && !t.lost && dt > 0.0 {
         true -> advance_ghosts(t, v, dt),
@@ -4573,11 +4512,17 @@ public machine tick(
             |flask_ticks|::elapse(@mutable t.channeling, dt);
             let player_progress: f32 = t.entries[0].progress;
             let helper_progress: f32 = t.entries[1].progress;
+            let leader_progress: f32 = t.entries[2].progress;
+            let ally_progress: f32 = t.entries[3].progress;
+            let second_ally_progress: f32 = t.entries[4].progress;
             move (t, v, dt, 0);
             match t.restoration.count > 0 || t.channeling.count > 0 {
                 true -> {
                     advance_flasks(t, v, 0, player_progress);
                     advance_flasks(t, v, 1, helper_progress);
+                    advance_flasks(t, v, 2, leader_progress);
+                    advance_flasks(t, v, 3, ally_progress);
+                    advance_flasks(t, v, 4, second_ally_progress);
                     t.lost = v[0].health == 0 && v[1].health == 0;
                 },
                 false -> {}
@@ -4588,13 +4533,10 @@ public machine tick(
                         true -> |fortitude|::advance(@mutable t.fortitude, dt),
                         false -> |strength|::advance(@mutable t.strength, dt)
                     };
-                    advance_flask(t, v, 2, dt);
-                    advance_flask(t, v, 3, dt);
                     t.won = v[2].health == 0 && v[3].health == 0;
                 },
                 t.orc_grunt || t.troll -> {
                     |fortitude|::advance(@mutable t.fortitude, dt);
-                    advance_flask(t, v, 2, dt);
                     t.won = v[2].health == 0;
                 },
                 t.training_dummy -> advance_training_heal(t, v, dt),
