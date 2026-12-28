@@ -1,3 +1,4 @@
+use src/Scenes/Platformer/Level/Combat/CombatFocus.omg as focus;
 use src/Resources/BombExplosions.omg as explosions;
 use src/Scenes/Platformer/Inventory/Items/Misc/Keys/EndianForest/RamWheel.omg as ram_wheel;
 use src/Scenes/Platformer/Quests/EndianForest/SaveTown/RepairRam.omg as repair_ram;
@@ -449,7 +450,6 @@ data Game {
     hud: |game_hud|::Art;
     hacker: |hacker_hud|::Hud;
     runes: |runes|::State;
-    bar: |timeline_bar|::Art;
     combat_menu: |forest_combat|::State;
     forest_fields: |map_loader|::ForestFields;
     lazarus_battle: |battlefield|::Scene;
@@ -704,7 +704,7 @@ machine launch(
                     !|exp_bar|::load(@mutable game.resources.canvas, @mutable game.exp_bars, @mutable game.sprites, @mutable game.pool[..]) -> 805,
                     !|combat_text|::load(@mutable game.resources.canvas, @mutable game.battle_camera.text, @mutable game.sprites, @mutable game.pool[..]) -> 806,
                     !|game_hud|::load(@mutable game.resources.canvas, @mutable game.hud, @mutable game.sprites, @mutable game.pool[..]) -> 802,
-                    !|timeline_bar|::load(@mutable game.bar, @mutable game.resources.canvas, @mutable game.sprites, @mutable game.pool[..]) -> 803,
+                    !|timeline_bar|::load(@mutable game.battle_camera.bar, @mutable game.resources.canvas, @mutable game.sprites, @mutable game.pool[..]) -> 803,
                     !|choices|::load(@mutable game.resources, @mutable game.choices_art, @mutable game.sprites, @mutable game.pool[..]) -> 800,
                     !|heal_tutorial|::load(@mutable game.combat_menu.tutorial, @mutable game.resources.canvas, @mutable game.sprites, @mutable game.pool[..], @game.scrappy_rig, @game.rigs[|actor_rigs|::SQUALLY]) ->
                         801,
@@ -5929,7 +5929,7 @@ machine launch(
                         @game.zones[|sea|::CASTLE_TOWN].torches,
                         @game.rigs,
                         game.hud.stats.glow,
-                        game.bar.defend
+                        game.battle_camera.bar.defend
                     ) && |combat|::enter_forest(@mutable game.zones[current].formation) {
                     true -> {
                         |forest|::pause_for_dialogue(@mutable game.zones[current]);
@@ -5981,6 +5981,7 @@ machine launch(
                     false -> {}
                 };
                 animate(game, elapsed);
+                update_combat_focus(game, elapsed);
                 match game.playing && game.zones[current].station.icon.index != 0 {
                     true -> {
                         let visible: bool8 = near_crafting_station(game);
@@ -6140,6 +6141,9 @@ machine create_window(
 }
 
 data BattleCamera {
+    bar: |timeline_bar|::Art;
+    focus: |focus|::Focus;
+    show_hud: bool8;
     view: |camera|::View;
     text: |combat_text|::Art;
 }
@@ -6263,8 +6267,23 @@ machine render_stage(
             |hacker_hud|::draw_combat(hacker, formation, camera_state.view, pixels, arena, pool);
         },
         false -> {
-            |renderer|::render(pixels, |renderer|::Size { width: 960, height: 540 }, @scene.arena, arena, pool, lens);
-            draw_labels(camera_state, formation, pixels, arena, pool, 0)
+            let menu: u8 = camera_state.focus.menu;
+            match menu == |choices|::CLOSED {
+                true -> |renderer|::render(pixels, |renderer|::Size { width: 960, height: 540 }, @scene.arena, arena, pool, lens),
+                false -> |focus|::layer(scene, formation, menu, false, camera_state.view, pixels, arena, pool, 0)
+            };
+            draw_labels(camera_state, formation, pixels, arena, pool, 0);
+            match camera_state.show_hud {
+                true -> {
+                    |timeline_bar|::background(@camera_state.bar, @formation.timeline, pixels, arena, pool);
+                    |focus|::shade(pixels, camera_state.focus.opacity);
+                    match menu != |choices|::CLOSED {
+                        true -> |focus|::layer(scene, formation, menu, true, camera_state.view, pixels, arena, pool, 0),
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
         }
     };
 }
@@ -6351,7 +6370,7 @@ machine prepare_guards(
     requires zone < |zones|::ZONE_COUNT
 {
     game.zones[zone].formation.guard_glow = game.hud.stats.glow;
-    game.zones[zone].formation.guard_shield = game.bar.defend;
+    game.zones[zone].formation.guard_shield = game.battle_camera.bar.defend;
     match game.guard_aura.index == 0 {
         true -> {
             game.guard_aura = match game.zones[zone].formation.defend_aura.index > 0 {
@@ -6391,7 +6410,7 @@ machine prepare_combat_hud(
         |inventory|::mana_flasks_left(game.zones[4].rewards.crafts) > 0 && !|desert_resources|::channeling_frames(@mutable game.resources, @mutable game.channel_frames, @mutable game.sprites, @mutable game.pool[..]) ->
             false,
         !|combat|::opening_encounter(@game.zones[zone].formation) && !prepare_guards(game, zone) -> false,
-        !|timeline_bar|::prepare(@mutable game.bar, @game.zones[zone].formation, @mutable game.resources.canvas, @mutable game.sprites, @mutable game.pool[..]) ->
+        !|timeline_bar|::prepare(@mutable game.battle_camera.bar, @game.zones[zone].formation, @mutable game.resources.canvas, @mutable game.sprites, @mutable game.pool[..]) ->
             false,
         _ -> {
             match !|combat|::opening_encounter(@game.zones[zone].formation) {
@@ -6409,6 +6428,29 @@ machine prepare_combat_hud(
         }
     };
     result
+}
+
+machine update_combat_focus(
+    game: @mutable Game,
+    elapsed: u64
+) {
+    let zone: u64 = zone_index(game.zone);
+    let shown: bool8 = game.playing && uses_choices(@game.zones[zone]) && |combat|::visible(@game.zones[zone].formation) && !game.experience.victory.active
+        && !game.hacker.combat_open;
+    game.battle_camera.show_hud = shown;
+    match shown {
+        true -> {
+            let menu: u8 = match game.zones[zone].formation.timeline.editing || |fireball|::paused(@game.zones[zone].formation.timeline.fire) {
+                true -> |choices|::CLOSED,
+                false -> game.combat_menu.menu
+            };
+            |focus|::advance(@mutable game.battle_camera.focus, menu, elapsed);
+        },
+        false -> {
+            mutable cleared: |focus|::Focus;
+            game.battle_camera.focus = cleared;
+        }
+    };
 }
 
 machine draw_combat_hud(
@@ -6439,10 +6481,18 @@ machine draw_combat_hud(
         @mutable game.pixels[..],
         @game.sprites,
         @game.pool[..],
-        @game.bar
+        @game.battle_camera.bar
     );
     |rune_bar|::draw(@game.hud.eyes, @game.runes, 169, 30, @mutable game.pixels[..], @game.sprites, @game.pool[..]);
-    |timeline_bar|::draw(@game.bar, @formation.timeline, @formation.fighters, selected, @mutable game.pixels[..], @game.sprites, @game.pool[..]);
+    |timeline_bar|::entries(
+        @game.battle_camera.bar,
+        @formation.timeline,
+        @formation.fighters,
+        selected,
+        @mutable game.pixels[..],
+        @game.sprites,
+        @game.pool[..]
+    );
     |choices|::draw_hover_view(
         @game.choices_art,
         menu,
@@ -12544,16 +12594,16 @@ machine refresh_combat_items(
         |quick|::count(bag, true),
         health_bottle,
         mana_bottle,
-        game.bar.mana_flask
+        game.battle_camera.bar.mana_flask
     );
     |combat_items|::add_bombs(
         @mutable game.zones[zone].formation.items,
         |inventory|::small_bombs_left(game.zones[4].rewards.crafts) as u64,
         |inventory|::large_bombs_left(game.zones[4].rewards.crafts) as u64,
         |inventory|::steel_bombs_left(game.zones[4].rewards.crafts) as u64,
-        game.bar.small_bomb,
-        game.bar.large_bomb,
-        game.bar.steel_bomb
+        game.battle_camera.bar.small_bomb,
+        game.battle_camera.bar.large_bomb,
+        game.battle_camera.bar.steel_bomb
     );
 }
 
