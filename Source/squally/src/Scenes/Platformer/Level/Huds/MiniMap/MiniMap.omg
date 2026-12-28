@@ -1,3 +1,7 @@
+use src/Objects/Platformer/Interactables/Puzzles/LogicPuzzleController.omg as logic;
+use src/Objects/Platformer/Switches/StoneButton/StoneButton.omg as button;
+use src/Resources/logic.omg as gate_map;
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
 use src/Resources/IOUDropResources.omg as pickup;
 use src/Resources/tmx.omg;
 use src/Resources/xml.omg;
@@ -34,9 +38,35 @@ data Shape [copy] {
     pickup_bit: u8;
 }
 
+const TERRAIN_POINTS: u64 = 2048;
+const MAX_CHAINS: u64 = 16;
+const POINTS: u64 = TERRAIN_POINTS + MAX_CHAINS * 4;
+
+data Marker [copy] {
+    slot: u64;
+    rest: Shape;
+    active: bool8;
+}
+
+data Chain [copy] {
+    marker: Marker;
+    source: u64;
+    tip: |nodes|::NodeHandle;
+    up: bool8;
+}
+
+data Bindings {
+    chains: [Chain; MAX_CHAINS];
+    count: u64;
+    gates: [Marker; 4];
+    hatch: Marker;
+    flipped: bool8;
+}
+
 public data MiniMap {
+    bindings: Bindings;
     shapes: [Shape; 192];
-    points: [Point; 2048];
+    points: [Point; POINTS];
     count: u64;
     used: u64;
     visible: bool8;
@@ -116,6 +146,8 @@ public machine load(
 ) -> bool8
     terminates?
 {
+    mutable bindings: Bindings;
+    mini.bindings = bindings;
     mini.count = 0;
     mini.used = 0;
     mini.position = TOP_RIGHT;
@@ -144,7 +176,7 @@ machine collect(
             let relocate: bool8 = |tmx|::named(map, item, "mini-map-relocator");
             match {
                 tint == 0 && !relocate -> collect(mini, map, scratch, origin, index + 1),
-                !add(mini, map, scratch, origin, item, tint, relocate) -> false,
+                !add(mini, map, scratch, origin, item, index, tint, relocate) -> false,
                 _ -> collect(mini, map, scratch, origin, index + 1)
             }
         }
@@ -158,6 +190,7 @@ machine add(
     scratch: @mutable |contours|::Shape,
     origin: f64,
     item: |tmx|::Object,
+    source: u64,
     tint: u32,
     relocate: bool8
 ) -> bool8
@@ -227,6 +260,10 @@ machine add(
             };
             mini.shapes[slot] = shape;
             mini.count = slot + 1;
+            match !terrain && |tmx|::typed(map, item, "object") {
+                true -> remember(mini, map, item, source, Marker { slot: slot, rest: shape, active: true }),
+                false -> {}
+            };
             match shape.count > 0 {
                 true -> copy_points(mini, scratch, 0),
                 false -> true
@@ -247,7 +284,7 @@ machine copy_points(
     let slot: u64 = mini.used;
     let result: bool8 = match {
         index == shape.count -> true,
-        slot < mini.points.length && index < shape.p.length -> {
+        slot < TERRAIN_POINTS && slot < mini.points.length && index < shape.p.length -> {
             mini.points[slot] = Point {
                 x: |floats|::F32::from_f64(shape.p[index].x),
                 y: |floats|::F32::from_f64(shape.p[index].y)
@@ -261,6 +298,220 @@ machine copy_points(
 }
 
 use {squally_engine}/src/rendering/renderer.omg;
+
+machine remember(
+    mini: @mutable MiniMap,
+    map: @|tmx|::Map,
+    item: |tmx|::Object,
+    source: u64,
+    marker: Marker
+)
+    terminates?
+{
+    let index: u64 = mini.bindings.count;
+    match {
+        |tmx|::named(map, item, "logic-gate") -> {
+            let lane: u64 = |gate_map|::lane_index(map, item);
+            match lane < mini.bindings.gates.length {
+                true -> {
+                    mini.bindings.gates[lane] = marker;
+                },
+                false -> {}
+            };
+        },
+        |tmx|::named(map, item, "trap-door") && |tmx|::has(map, item, "listen-event", "door-open") -> {
+            mini.bindings.hatch = marker;
+            mini.bindings.flipped = |tmx|::has(map, item, "flip-x", "true") || |tmx|::has(map, item, "flip-x", "1");
+        },
+        index < mini.bindings.chains.length && (|tmx|::named(map, item, "pendulum-blade") || |tmx|::named(map, item, "mechanical-flail")) -> {
+            mini.bindings.chains[index].marker = marker;
+            mini.bindings.chains[index].source = source;
+            mini.bindings.chains[index].up = |tmx|::named(map, item, "mechanical-flail");
+            mini.bindings.count = index + 1;
+        },
+        _ -> {}
+    };
+}
+
+// A hidden object can still have a live chain. Match by TMX index, never draw order.
+public machine bind_chain(
+    mini: @mutable MiniMap,
+    source: u64,
+    tip: |nodes|::NodeHandle
+)
+    terminates?
+{
+    bind(mini, source, tip, 0);
+
+    machine bind(
+        mini: @mutable MiniMap,
+        source: u64,
+        tip: |nodes|::NodeHandle,
+        index: u64
+    )
+        terminates?
+    {
+        match {
+            index >= mini.bindings.count || index >= mini.bindings.chains.length -> {},
+            mini.bindings.chains[index].source == source -> {
+                mini.bindings.chains[index].tip = tip;
+            },
+            _ -> bind(mini, source, tip, index + 1)
+        };
+    }
+}
+
+machine magnitude(
+    value: f32
+) -> f32 {
+    transition value < 0.0 {
+        true -> 0.0 - value,
+        false -> value
+    }
+}
+
+// The blade hangs from the top edge and the flail rises from the bottom.
+// Keep the TMX rectangle independent of the sprite size and link spacing.
+machine rotate_chain(
+    mini: @mutable MiniMap,
+    chain: Chain,
+    degrees: f32,
+    first: u64
+) {
+    let slot: u64 = chain.marker.slot;
+    match slot < mini.shapes.length && first <= mini.points.length - 4 {
+        true -> {
+            mutable shape: Shape = chain.marker.rest;
+            let pivot_x: f32 = (shape.left + shape.right) * 0.5;
+            let pivot_y: f32 = match chain.up {
+                true -> shape.bottom,
+                false -> shape.top
+            };
+            let length: f32 = match chain.up {
+                true -> shape.top - shape.bottom,
+                false -> shape.bottom - shape.top
+            };
+            let half_width: f32 = (shape.right - shape.left) * 0.5;
+            let angle: f64 = |floats|::F64::from_f32(degrees) * 0.017453292519943295f64;
+            let cosine: f32 = |floats|::F32::from_f64(|math|::cos(angle));
+            let sine: f32 = |floats|::F32::from_f64(|math|::sin(angle));
+            let edge_x: f32 = half_width * cosine;
+            let edge_y: f32 = half_width * sine;
+            let offset_x: f32 = 0.0 - length * sine;
+            let offset_y: f32 = length * cosine;
+            mini.points[first] = Point { x: pivot_x - edge_x, y: pivot_y - edge_y };
+            mini.points[first + 1] = Point { x: pivot_x + edge_x, y: pivot_y + edge_y };
+            mini.points[first + 2] = Point {
+                x: pivot_x + edge_x + offset_x,
+                y: pivot_y + edge_y + offset_y
+            };
+            mini.points[first + 3] = Point {
+                x: pivot_x - edge_x + offset_x,
+                y: pivot_y - edge_y + offset_y
+            };
+            let center_x: f32 = pivot_x + offset_x * 0.5;
+            let center_y: f32 = pivot_y + offset_y * 0.5;
+            let radius_x: f32 = magnitude(edge_x) + magnitude(offset_x) * 0.5;
+            let radius_y: f32 = magnitude(edge_y) + magnitude(offset_y) * 0.5;
+            shape.left = center_x - radius_x;
+            shape.right = center_x + radius_x;
+            shape.top = center_y + radius_y;
+            shape.bottom = center_y - radius_y;
+            shape.first = first;
+            shape.count = 4;
+            mini.shapes[slot] = shape;
+        },
+        false -> {}
+    };
+}
+
+machine update_chains(
+    mini: @mutable MiniMap,
+    scene: @|nodes|::NodeArena,
+    index: u64
+)
+    terminates?
+{
+    match index < mini.bindings.count && index < mini.bindings.chains.length {
+        true -> {
+            let chain: Chain = mini.bindings.chains[index];
+            let slot: u64 = chain.marker.slot;
+            let tip: u64 = chain.tip.index;
+            match {
+                |nodes|::valid(scene, chain.tip) && tip < scene.nodes.length ->
+                    rotate_chain(mini, chain, scene.nodes[tip].rotation_deg, TERRAIN_POINTS + index * 4),
+                slot < mini.shapes.length -> {
+                    mini.shapes[slot] = chain.marker.rest;
+                },
+                _ -> {}
+            };
+            update_chains(mini, scene, index + 1)
+        },
+        false -> {}
+    };
+}
+
+machine update_gates(
+    mini: @mutable MiniMap,
+    scene: @|nodes|::NodeArena,
+    puzzle: @|logic|::Puzzle,
+    lane: u64
+)
+    terminates?
+{
+    match lane < mini.bindings.gates.length && lane < puzzle.lanes.length {
+        true -> {
+            let marker: Marker = mini.bindings.gates[lane];
+            let gate: |nodes|::NodeHandle = puzzle.lanes[lane].gate;
+            match marker.active && marker.slot < mini.shapes.length {
+                true -> {
+                    mutable shape: Shape = marker.rest;
+                    match |nodes|::valid(scene, gate) {
+                        true -> {
+                            let center: |nodes|::Vec3 = |nodes|::world_position(scene, gate);
+                            let width: f32 = shape.right - shape.left;
+                            let height: f32 = shape.top - shape.bottom;
+                            shape.left = center.x * 2.0 - width * 0.5;
+                            shape.right = shape.left + width;
+                            shape.bottom = center.y * 2.0 - height * 0.5;
+                            shape.top = shape.bottom + height;
+                        },
+                        false -> {}
+                    };
+                    mini.shapes[marker.slot] = shape;
+                },
+                false -> {}
+            };
+            update_gates(mini, scene, puzzle, lane + 1)
+        },
+        false -> {}
+    };
+}
+
+public machine update(
+    mini: @mutable MiniMap,
+    scene: @|nodes|::NodeArena,
+    puzzle: @|logic|::Puzzle,
+    link: @|button|::Link
+)
+    terminates?
+{
+    update_chains(mini, scene, 0);
+    update_gates(mini, scene, puzzle, 0);
+    let hatch: Marker = mini.bindings.hatch;
+    match hatch.active && hatch.slot < mini.shapes.length {
+        true -> {
+            let offset: f32 = match {
+                !|nodes|::valid(scene, link.hatch) -> 0.0,
+                mini.bindings.flipped -> 0.0 - |button|::destination(link),
+                _ -> |button|::destination(link)
+            };
+            mini.shapes[hatch.slot].left = hatch.rest.left + offset;
+            mini.shapes[hatch.slot].right = hatch.rest.right + offset;
+        },
+        false -> {}
+    };
+}
 
 machine pixel(
     value: f32
