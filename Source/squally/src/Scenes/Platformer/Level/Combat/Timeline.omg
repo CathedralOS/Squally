@@ -1,3 +1,4 @@
+use src/Scenes/Platformer/Inventory/Items/Consumables/Mana/IncrementManaFlask/IncrementMana.omg as channel;
 use src/Objects/Platformer/ItemPools/Tiered/Tier2/Tier2.omg as items;
 use src/Objects/Platformer/ItemPools/RecipePools/DataMines/AlchemyPoolDM.omg as dm_alchemy;
 use src/Scenes/Platformer/Components/Entities/Enemies/Combat/LambdaCrypts/SkeletalCleaverCombatBehavior.omg as skeletal_cleaver;
@@ -119,6 +120,7 @@ public const AXE_SWING: u64 = 18;
 public const AXE_CLEAVE: u64 = 19;
 public const THROW_HEALTH: u64 = 16;
 public const THROW_MANA: u64 = 17;
+public const THROW_INCREMENT_MANA: u64 = 33;
 const NO_TARGET: u64 = 5;
 const SHARPENED_BLADE: u64 = 14;
 const FIRST_LION: u64 = 2;
@@ -269,6 +271,7 @@ public data Timeline {
     heal_applied: bool8;
     equipment: |equipment|::Loadout;
     spent_item: u8;
+    channeling: |channel|::Effects;
     desert: bool8;
     tigress: bool8;
     tiger_man: bool8;
@@ -1091,6 +1094,8 @@ machine initialize(
     mutable empty_heal: |training_heal|::Buff;
     t.training_heal = empty_heal;
     t.spent_item = 0;
+    mutable clear_channeling: |channel|::Effects;
+    t.channeling = clear_channeling;
     t.desert = false;
     t.tigress = false;
     t.tiger_man = false;
@@ -2642,7 +2647,7 @@ machine edit_desert(
 public machine throwing(
     action: Cast
 ) -> bool8 {
-    action.label == THROW_HEALTH || action.label == THROW_MANA
+    action.label == THROW_HEALTH || action.label == THROW_MANA || action.label == THROW_INCREMENT_MANA
 }
 
 // The item stays in inventory until Consumable's attack-complete callback.
@@ -2665,7 +2670,8 @@ public machine can_throw(
         true -> 1,
         false -> 0
     };
-    potion && t.choosing && !t.casting && !t.editing && !t.won && !t.lost && actor < 2 && target < 2 && available > reserved && fighters[actor].health > 0
+    let flask: bool8 = item == |dm_alchemy|::INCREMENT_MANA_FLASK && t.channeling.count < |channel|::CAPACITY - reserved;
+    (potion || flask) && t.choosing && !t.casting && !t.editing && !t.won && !t.lost && actor < 2 && target < 2 && available > reserved && fighters[actor].health > 0
         && fighters[target].health > 0
 }
 
@@ -2679,9 +2685,10 @@ public machine throw_potion(
         true -> {
             mutable action: Cast;
             // GreaterHealthPotion::createAssociatedAttack also returns ThrowHealthPotion.
-            action.label = match item == |items|::MANA_POTION {
-                true -> THROW_MANA,
-                false -> THROW_HEALTH
+            action.label = match {
+                item == |items|::MANA_POTION -> THROW_MANA,
+                item == |dm_alchemy|::INCREMENT_MANA_FLASK -> THROW_INCREMENT_MANA,
+                _ -> THROW_HEALTH
             };
             action.clip = match actor == 0 {
                 true -> 7,
@@ -3432,6 +3439,13 @@ machine apply(
                 false -> {}
             };
             v[j].health = |potion|::combat_restore(v[j].health, t.limits[j].health, false);
+        },
+        j < 2 && a.label == THROW_INCREMENT_MANA -> {
+            let progress: f32 = t.entries[j].progress;
+            match v[j].health > 0 {
+                true -> |channel|::cast(@mutable t.channeling, j, progress),
+                false -> {}
+            };
         },
         j < 2 && a.label == THROW_MANA -> {
             let amount: i64 = (t.limits[j].mana as i64) * 2 / 5;
@@ -4390,6 +4404,45 @@ machine advance_desert(
     t.lost = fighters[0].health == 0 && fighters[1].health == 0;
 }
 
+machine restore_mana_ticks(
+    battle: @mutable Timeline,
+    fighters: @mutable [|stats|::Vitals; 5],
+    target: u64,
+    pulses: u8
+)
+    requires target < 2
+    terminates?
+{
+    match pulses > 0 {
+        true -> {
+            match fighters[target].mana < battle.limits[target].mana {
+                true -> {
+                    fighters[target].mana = fighters[target].mana + 1;
+                },
+                false -> {}
+            };
+            |overlay|::mana(@mutable battle.overlays, target, 1, true, false);
+            restore_mana_ticks(battle, fighters, target, pulses - 1)
+        },
+        false -> {}
+    };
+}
+
+machine advance_channeling(
+    battle: @mutable Timeline,
+    fighters: @mutable [|stats|::Vitals; 5],
+    target: u64,
+    previous: f32
+)
+    requires target < 2
+    terminates?
+{
+    let current: f32 = battle.entries[target].progress;
+    |channel|::advance(@mutable battle.channeling, target, previous, current, fighters[target].health > 0);
+    let pulses: u8 = battle.channeling.pulses[target];
+    restore_mana_ticks(battle, fighters, target, pulses)
+}
+
 machine advance_training_heal(
     t: @mutable Timeline,
     fighters: @mutable [|stats|::Vitals; 5],
@@ -4422,6 +4475,8 @@ public machine tick(
 )
     terminates?
 {
+    t.channeling.pulses[0] = 0;
+    t.channeling.pulses[1] = 0;
     let i: u64 = t.actor;
     match t.lazarus && (t.ghosts.bolts[0].launched || t.ghosts.bolts[1].launched) && !t.editing && !t.choosing && !t.won && !t.lost && dt > 0.0 {
         true -> advance_ghosts(t, v, dt),
@@ -4431,7 +4486,16 @@ public machine tick(
         t.editing || |fireball|::paused(@t.fire) || t.choosing || t.won || t.lost || dt <= 0.0 -> {},
         t.casting && i < 5 -> resolve(t, v, i, dt),
         _ -> {
+            let player_progress: f32 = t.entries[0].progress;
+            let helper_progress: f32 = t.entries[1].progress;
             move (t, v, dt, 0);
+            match t.channeling.count > 0 {
+                true -> {
+                    advance_channeling(t, v, 0, player_progress);
+                    advance_channeling(t, v, 1, helper_progress);
+                },
+                false -> {}
+            };
             match {
                 forest_party(t) -> {
                     match t.warrior_party {
