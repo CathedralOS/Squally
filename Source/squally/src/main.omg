@@ -241,6 +241,7 @@ use src/Scenes/Platformer/Components/Entities/Friendly/EndianForest/LycanBehavio
 use src/Scenes/Platformer/Quests/EndianForest/SkyShipToTemple/SkyShipUnlocked.omg as sky;
 
 use src/pocket.omg;
+use src/Scenes/Platformer/Components/Entities/EntitySelectionBehavior.omg as selection;
 use src/Scenes/Hexus/CardData/CardList.omg as card_list;
 use src/Scenes/Hexus/HelpMenus/HelpMenu.omg as examples;
 use src/inventory.omg;
@@ -3606,21 +3607,10 @@ machine launch(
                 );
                 InputResult::Handled
             },
-            game.playing && game.zone == |sea|::CASTLE_THRONE_ROOM && kind == 514 && (key & 4) != 0 && game.zones[10].cell.joined && free(@game.zones[|sea|::CASTLE_THRONE_ROOM]) -> {
-                let packed: u64 = game.message.words[3];
-                court_click(@mutable game.zones[|sea|::CASTLE_THRONE_ROOM], packed & 65535, (packed / 65536) & 65535, game.last_ms);
-                InputResult::Handled
-            },
-            game.playing && game.zone == |sea|::CRYPTS_CHURCH_UPSTAIRS && kind == 514 && (key & 4) != 0 && game.zones[10].cell.joined && free(@game.zones[|sea|::CRYPTS_CHURCH_UPSTAIRS]) -> {
-                let packed: u64 = game.message.words[3];
-                upstairs_click(@mutable game.zones[|sea|::CRYPTS_CHURCH_UPSTAIRS], packed & 65535, (packed / 65536) & 65535, game.last_ms);
-                InputResult::Handled
-            },
-            game.playing && can_pick_pocket(@game.zones[zone_index(game.zone)], game.zone) && kind == 514 && (key & 4) != 0 && game.zones[10].cell.joined && free(@game.zones[zone_index(game.zone)]) -> {
+            game.playing && kind == 514 && (key & 4) != 0 && game.zones[10].cell.joined && free(@game.zones[zone_index(game.zone)]) && (game.zones[zone_index(game.zone)].party.current in |recruitable|::Helper::Guano) -> {
                 let zone: u64 = zone_index(game.zone);
                 let packed: u64 = game.message.words[3];
-                let eye: |nodes|::NodeHandle = game.zones[zone].eye;
-                |pocket|::click(@mutable game.zones[zone].pocket, @game.zones[zone].scene, eye, packed & 65535, (packed / 65536) & 65535, game.last_ms);
+                pick_pocket(@mutable game.zones[zone], packed & 65535, (packed / 65536) & 65535, game.last_ms);
                 InputResult::Handled
             },
             game.playing && kind == 514 && game.zones[zone_index(game.zone)].table.active -> {
@@ -7511,7 +7501,7 @@ machine render_screen(
                 false -> {}
             };
             swim_hint(game);
-            pocket_hint(game);
+            pocket_icons(@game.zones[zone_index(game.zone)], @mutable game.pixels[..], @game.sprites, @game.pool[..]);
             keeper_hint(game);
             hexus_speech(game);
             match game.zone == |sea|::ZONE_1_3 && !game.potion.open && !game.warp.open && !game.swim.editing && !game.inventory_menu.open && rail_hint(@game.zones[|sea|::ZONE_1_3]) {
@@ -7990,7 +7980,68 @@ machine court_reward(
     residents.king_pocket.notice > 0.0 || residents.opal_pocket.notice > 0.0
 }
 
-machine court_click(
+data PocketTarget [copy] {
+    case None;
+    case Resident;
+    case King;
+    case Opal;
+    case Nebea;
+}
+
+// Resident playback uses half-resolution sprites. Convert the authored
+// animation scale back to design units for the entity hitbox.
+machine resident_scale(
+    level: @|forest|::Level,
+    root: |nodes|::NodeHandle,
+    index: u64
+) -> f32
+    terminates?
+{
+    let result: f32 = match {
+        index >= level.resident_count || index >= level.residents.length -> 1.0,
+        level.residents[index].patrol.root.index == root.index -> level.residents[index].playback.appearance.scale * 2.0,
+        _ -> resident_scale(level, root, index + 1)
+    };
+    result
+}
+
+machine pocket_hit(
+    level: @|forest|::Level,
+    task: @|pocket|::Task,
+    view: |camera|::View,
+    x: u64,
+    y: u64
+) -> bool8
+    terminates?
+{
+    let scale: f32 = resident_scale(level, task.root, 0);
+    let depth: f32 = |sea|::depth(@level.passage);
+    |pocket|::hit(task, @level.scene, view, scale, x, y, depth)
+}
+
+// The mouse cursor and the release event must select the same entity.
+// Guano can reach a target outside the player's dialogue radius.
+machine pocket_target(
+    level: @|forest|::Level,
+    x: u64,
+    y: u64
+) -> PocketTarget
+    terminates?
+{
+    let view: |camera|::View = |selection|::view(@level.scene, level.eye, level.camera_distance);
+    let result: PocketTarget = match {
+        !(level.party.current in |recruitable|::Helper::Guano) || !|nodes|::valid(@level.scene, level.eye) -> PocketTarget::None,
+        court_stealing(@level.court) || court_reward(@level.court) || level.nebea_pocket.remaining > 0.0 || level.pocket.remaining > 0.0 -> PocketTarget::None,
+        level.court.cured && pocket_hit(level, @level.court.king_pocket, view, x, y) -> PocketTarget::King,
+        level.court.cured && pocket_hit(level, @level.court.opal_pocket, view, x, y) -> PocketTarget::Opal,
+        pocket_hit(level, @level.nebea_pocket, view, x, y) -> PocketTarget::Nebea,
+        pocket_hit(level, @level.pocket, view, x, y) -> PocketTarget::Resident,
+        _ -> PocketTarget::None
+    };
+    result
+}
+
+machine pick_pocket(
     level: @mutable |forest|::Level,
     x: u64,
     y: u64,
@@ -7998,38 +8049,32 @@ machine court_click(
 )
     terminates?
 {
-    let eye: |nodes|::NodeHandle = level.eye;
-    match level.court.cured && !court_stealing(@level.court) && !court_reward(@level.court) {
-        true -> {
-            |pocket|::click(@mutable level.court.king_pocket, @level.scene, eye, x, y, seed);
-            match level.court.king_pocket.remaining <= 0.0 {
-                true -> |pocket|::click(@mutable level.court.opal_pocket, @level.scene, eye, x, y, seed),
-                false -> {}
-            }
-        },
-        false -> {}
+    let target: PocketTarget = pocket_target(level, x, y);
+    match target {
+        PocketTarget::King -> |pocket|::request(@mutable level.court.king_pocket, seed),
+        PocketTarget::Opal -> |pocket|::request(@mutable level.court.opal_pocket, seed),
+        PocketTarget::Nebea -> |pocket|::request(@mutable level.nebea_pocket, seed),
+        PocketTarget::Resident -> |pocket|::request(@mutable level.pocket, seed),
+        PocketTarget::None -> {}
     };
 }
 
-machine upstairs_click(
-    level: @mutable |forest|::Level,
-    x: u64,
-    y: u64,
-    seed: u64
+machine pocket_icons(
+    level: @|forest|::Level,
+    pixels: @mutable [u32],
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32]
 )
     terminates?
 {
-    let eye: |nodes|::NodeHandle = level.eye;
-    match level.nebea_pocket.remaining <= 0.0 && level.pocket.remaining <= 0.0 {
+    match (level.party.current in |recruitable|::Helper::Guano) && |nodes|::valid(@level.scene, level.eye) && (|pocket|::visible(@level.pocket)
+            || |pocket|::visible(@level.nebea_pocket) || |pocket|::visible(@level.court.king_pocket) || |pocket|::visible(@level.court.opal_pocket)) {
         true -> {
-            match |forest|::near_nebea(level) {
-                true -> |pocket|::click(@mutable level.nebea_pocket, @level.scene, eye, x, y, seed),
-                false -> {}
-            };
-            match level.nebea_pocket.remaining <= 0.0 && |forest|::near_johann(level) {
-                true -> |pocket|::click(@mutable level.pocket, @level.scene, eye, x, y, seed),
-                false -> {}
-            };
+            let view: |camera|::View = |selection|::view(@level.scene, level.eye, level.camera_distance);
+            |pocket|::icon(@level.pocket, @level.scene, view, pixels, arena, pool);
+            |pocket|::icon(@level.nebea_pocket, @level.scene, view, pixels, arena, pool);
+            |pocket|::icon(@level.court.king_pocket, @level.scene, view, pixels, arena, pool);
+            |pocket|::icon(@level.court.opal_pocket, @level.scene, view, pixels, arena, pool);
         },
         false -> {}
     };
@@ -8045,82 +8090,6 @@ machine near_elric(
     level: @|forest|::Level
 ) -> bool8 {
     !level.passage.rear && |plea|::near(@level.elric, level.position.x, level.position.y)
-}
-
-machine pocket_hint(
-    game: @mutable Game
-)
-    terminates?
-{
-    let zone: u64 = zone_index(game.zone);
-    let y: i32 = match {
-        zone == |sea|::CASTLE_2_1 -> 116,
-        zone == |sea|::CRYPTS_1_1_A || zone == |sea|::CRYPTS_2_0 || zone == |sea|::CRYPTS_TOWN || zone == |sea|::CRYPTS_4_0 || zone == |sea|::CRYPTS_3_0 || zone == |sea|::CRYPTS_CHURCH ->
-            76,
-        _ ->
-            match zone == 28 || zone == |zones|::EF_INN {
-                true -> 76,
-                false -> 36
-            }
-    };
-    let player_x: f32 = game.zones[zone].position.x;
-    match {
-        |shop|::busy(@game.zones[zone].shop) || game.swim.editing || game.potion.open || game.inventory_menu.open || !free(@game.zones[zone]) -> {},
-        zone == |sea|::CASTLE_THRONE_ROOM && game.zones[zone].court.cured && !court_reward(@game.zones[zone].court) -> {
-            let king_x: f32 = game.zones[zone].court.king_pocket.x;
-            match {
-                game.zones[zone].court.king_pocket.remaining > 0.0 || (game.zones[zone].court.opal_pocket.remaining <= 0.0 && game.zones[zone].court.king_pocket.loot == 0 && player_x > king_x - 192.0 && player_x < king_x + 192.0) ->
-                    |pocket|::prompt(@game.zones[zone].court.king_pocket, player_x, y, @mutable game.pixels[..], @game.sprites, @game.pool[..]),
-                _ -> |pocket|::prompt(@game.zones[zone].court.opal_pocket, player_x, y, @mutable game.pixels[..], @game.sprites, @game.pool[..])
-            }
-        },
-        zone == |sea|::CRYPTS_CHURCH_UPSTAIRS && (game.zones[|sea|::CRYPTS_CHURCH_UPSTAIRS].nebea_pocket.remaining > 0.0 || (game.zones[|sea|::CRYPTS_CHURCH_UPSTAIRS].pocket.remaining <= 0.0 && game.zones[|sea|::CRYPTS_CHURCH_UPSTAIRS].nebea_pocket.loot == 0 && |forest|::near_nebea(@game.zones[|sea|::CRYPTS_CHURCH_UPSTAIRS]))) ->
-            |pocket|::prompt(@game.zones[|sea|::CRYPTS_CHURCH_UPSTAIRS].nebea_pocket, player_x, y, @mutable game.pixels[..], @game.sprites, @game.pool[..]),
-        game.zones[zone].pocket.generic && (zone != |sea|::CRYPTS_CHURCH_UPSTAIRS || |forest|::near_johann(@game.zones[|sea|::CRYPTS_CHURCH_UPSTAIRS])) && (zone != |sea|::CRYPTS_4_0 || |forest|::near_roger(@game.zones[zone])) && (zone != |sea|::CRYPTS_3_0 || |forest|::near_zelina(@game.zones[zone])) && (zone != |sea|::CRYPTS_TOWN || |forest|::near_thion(@game.zones[zone])) && (zone != |sea|::CRYPTS_CHURCH || near_amelia(@game.zones[zone])) && (zone != |sea|::CRYPTS_2_0 || near_elric(@game.zones[zone])) && (zone != |sea|::CASTLE_2_1 || |forest|::near_tyracius(@game.zones[zone])) && (zone != |sea|::CRYPTS_1_1_A || |forest|::near_ursula(@game.zones[zone])) ->
-            |pocket|::prompt(@game.zones[zone].pocket, player_x, y, @mutable game.pixels[..], @game.sprites, @game.pool[..]),
-        _ -> {}
-    };
-}
-
-// A single mouse move can leave one shortcut and enter another. Deliver
-// mouse-out before the next shortcut claims the event.
-machine can_pick_pocket(
-    level: @|forest|::Level,
-    zone: u64
-) -> bool8 {
-    level.pocket.root.index > 0 && (zone != |sea|::CASTLE_2_1 || |forest|::near_tyracius(level)) && (zone != |sea|::CRYPTS_4_0 || |forest|::near_roger(level))
-        && (zone != |sea|::CRYPTS_3_0 || |forest|::near_zelina(level)) && (zone != |sea|::CRYPTS_TOWN || |forest|::near_thion(level)) && (zone != |sea|::CRYPTS_CHURCH
-        || near_amelia(level)) && (zone != |sea|::CRYPTS_2_0 || near_elric(level)) && (zone != |sea|::CRYPTS_1_1_A || |forest|::near_ursula(level))
-}
-
-machine pick_pocket_hover(
-    level: @|forest|::Level,
-    zone: u64,
-    x: u64,
-    y: u64
-) -> bool8
-    terminates?
-{
-    let result: bool8 = match {
-        zone == |sea|::CASTLE_THRONE_ROOM ->
-            level.court.cured && !court_stealing(@level.court) && !court_reward(@level.court) && (|pocket|::hit(
-                @level.court.king_pocket,
-                @level.scene,
-                level.eye,
-                x,
-                y
-            ) || |pocket|::hit(@level.court.opal_pocket, @level.scene, level.eye, x, y)),
-        zone == |sea|::CRYPTS_CHURCH_UPSTAIRS ->
-            level.nebea_pocket.remaining <= 0.0 && level.pocket.remaining <= 0.0 && ((|forest|::near_nebea(level) && |pocket|::hit(
-                @level.nebea_pocket,
-                @level.scene,
-                level.eye,
-                x,
-                y
-            )) || (|forest|::near_johann(level) && |pocket|::hit(@level.pocket, @level.scene, level.eye, x, y))),
-        _ -> can_pick_pocket(level, zone) && |pocket|::hit(@level.pocket, @level.scene, level.eye, x, y)
-    };
-    result
 }
 
 machine world_cursor(
@@ -8149,7 +8118,7 @@ machine world_cursor(
             |mouse|::sprite(@game.mouse, game.cursors.soul_harvest, true),
         game.mouse.shift && level.repairable.object_id > 0 && (game.zone != |sea|::CASTLE_STUDY || level.mabel.completed) && (level.party.current in |recruitable|::Helper::Gecky) && ((!level.upper_repairable.task.repairing && |repairable|::hit(@level.repairable, @level.scene, level.eye, level.camera_distance, x, y, true, true, depth)) || (game.zone == |sea|::MINES_3_5 && !level.repairable.task.repairing && |repairable|::hit(@level.upper_repairable, @level.scene, level.eye, level.camera_distance, x, y, true, true, depth))) ->
             |mouse|::sprite(@game.mouse, game.cursors.repair, true),
-        game.mouse.shift && game.zones[10].cell.joined && (level.party.current in |recruitable|::Helper::Guano) && pick_pocket_hover(level, game.zone, x, y) ->
+        game.mouse.shift && game.zones[10].cell.joined && (level.party.current in |recruitable|::Helper::Guano) && !(pocket_target(level, x, y) in PocketTarget::None) ->
             |mouse|::sprite(@game.mouse, game.cursors.pick_pocket, true),
         _ -> |mouse|::sprite(@game.mouse, game.cursors.normal, false)
     };
@@ -8194,6 +8163,7 @@ machine cursor_sprite(
     result
 }
 
+// Deliver mouse-out before the next shortcut claims the same movement.
 machine leave_shortcuts(
     game: @mutable Game,
     point: u64,
