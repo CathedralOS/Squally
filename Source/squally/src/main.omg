@@ -322,6 +322,8 @@ use {system}/filesystem/platforms/windows/filesystem_host.omg as files;
 use {system}/window/platforms/windows/gui_host.omg as gui;
 use src/Platform/Windows/WindowMessages.omg as window_messages;
 use src/Platform/Windows/VideoSettings.omg as display;
+use src/Engine/UI/Mouse.omg as mouse;
+use src/Menus/CursorSets.omg as cursors;
 use src/Engine/Config/ConfigManager.omg as config_manager;
 use src/Menus/SaveSelect/SaveSlotPreview.omg as slot_preview;
 use src/Menus/MusicOverlay/MusicOverlay.omg as music_overlay;
@@ -409,6 +411,9 @@ data InputResult [copy] {
 }
 
 data Game {
+    mouse: |mouse|::State;
+    cursors: |cursors|::Sets;
+    tracking_mouse: bool8;
     liana_unlocked: bool8;
     developer: |developer|::Scene;
     escape_dialogue: |escape_dialogue|::Art;
@@ -2186,6 +2191,7 @@ machine launch(
     {
         let result: WindowStep = match {
             !|drawing|::initialize(@mutable game.resources.canvas) -> WindowStep::Exit { status: 3 },
+            !|cursors|::load(@mutable game.cursors, @mutable game.resources, @mutable game.sprites, @mutable game.pool[..]) -> WindowStep::Exit { status: 7 },
             !|menu_resources|::load(@mutable game.resources.canvas, @mutable game.title.menu, @mutable game.title.scene, @mutable game.sprites, @mutable game.pool[..], @mutable game.menu_background, false) ->
                 WindowStep::Exit { status: 7 },
             !|menu_resources|::load_stab(@mutable game.menu_background, @mutable game.resources, @mutable game.sprites, @mutable game.pool[..]) || !bind_title(game) ->
@@ -2197,6 +2203,14 @@ machine launch(
                     game.options.settings.video.fullscreen,
                     game.options.settings.video.resolution
                 );
+                let initial: u64 = |display|::cursor_position(game.window);
+                |mouse|::move (@mutable game.mouse, initial & 65535, (initial / 65536) & 65535, false, false);
+                match game.mouse.visible {
+                    true -> {
+                        game.tracking_mouse = |display|::software_cursor(game.window, false);
+                    },
+                    false -> {}
+                };
                 game.last_ms = Clock::milliseconds();
                 match {
                     game.window == 0 -> WindowStep::Exit { status: 2 },
@@ -2653,7 +2667,13 @@ machine launch(
         blocks?
         terminates?
     {
-        let result: WindowStep = match display(game) {
+        mutable under: [u32; 576];
+        let sprite: |sprites|::SpriteHandle = cursor_sprite(game);
+        |mouse|::transfer(@game.mouse, @mutable game.pixels[..], @mutable under[..], false, 0);
+        |mouse|::draw(@game.mouse, sprite, @mutable game.pixels[..], @game.sprites, @game.pool[..]);
+        let copied: bool8 = display(game);
+        |mouse|::transfer(@game.mouse, @mutable game.pixels[..], @mutable under[..], true, 0);
+        let result: WindowStep = match copied {
             true -> WindowStep::Continue,
             false -> blocks? finish(game, 5)
         };
@@ -2693,6 +2713,33 @@ machine launch(
         result
     }
 
+    machine track_mouse(
+        game: @mutable Game,
+        kind: u64,
+        key: u64
+    ) {
+        match {
+            kind >= 512 && kind <= 522 -> {
+                let point: u64 = game.message.words[3];
+                |mouse|::move (@mutable game.mouse, point & 65535, (point / 65536) & 65535, kind == 513 || (kind != 514 && (key & 1) != 0), (key & 4) != 0);
+                match game.mouse.visible {
+                    true -> {
+                        game.tracking_mouse = |display|::software_cursor(game.window, game.tracking_mouse);
+                    },
+                    false -> {}
+                };
+            },
+            kind == |display|::WM_MOUSELEAVE || kind == 8 -> {
+                game.tracking_mouse = false;
+                |mouse|::leave(@mutable game.mouse);
+            },
+            (kind == 256 || kind == 257) && key == 16 -> {
+                game.mouse.shift = kind == 256;
+            },
+            _ -> {}
+        };
+    }
+
     machine pump(
         game: @mutable Game
     ) -> WindowStep
@@ -2711,6 +2758,10 @@ machine launch(
             true -> {
                 game.message.words[3] = |display|::remap(game.window, kind, game.message.words[3]);
             },
+            false -> {}
+        };
+        match event && |gui|::windows_message_window(@game.message) == game.window {
+            true -> track_mouse(game, kind, key),
             false -> {}
         };
         let sidebar_action: u8 = match event && |gui|::windows_message_window(@game.message) == game.window && game.playing && !game.lexicon.menu.open
@@ -3565,7 +3616,7 @@ machine launch(
                 upstairs_click(@mutable game.zones[|sea|::CRYPTS_CHURCH_UPSTAIRS], packed & 65535, (packed / 65536) & 65535, game.last_ms);
                 InputResult::Handled
             },
-            game.playing && game.zones[zone_index(game.zone)].pocket.root.index > 0 && (game.zone != |sea|::CASTLE_2_1 || |forest|::near_tyracius(@game.zones[|sea|::CASTLE_2_1])) && (game.zone != |sea|::CRYPTS_4_0 || |forest|::near_roger(@game.zones[|sea|::CRYPTS_4_0])) && (game.zone != |sea|::CRYPTS_3_0 || |forest|::near_zelina(@game.zones[|sea|::CRYPTS_3_0])) && (game.zone != |sea|::CRYPTS_TOWN || |forest|::near_thion(@game.zones[|sea|::CRYPTS_TOWN])) && (game.zone != |sea|::CRYPTS_CHURCH || near_amelia(@game.zones[|sea|::CRYPTS_CHURCH])) && (game.zone != |sea|::CRYPTS_2_0 || near_elric(@game.zones[|sea|::CRYPTS_2_0])) && (game.zone != |sea|::CRYPTS_1_1_A || |forest|::near_ursula(@game.zones[|sea|::CRYPTS_1_1_A])) && kind == 514 && (key & 4) != 0 && game.zones[10].cell.joined && free(@game.zones[zone_index(game.zone)]) -> {
+            game.playing && can_pick_pocket(@game.zones[zone_index(game.zone)], game.zone) && kind == 514 && (key & 4) != 0 && game.zones[10].cell.joined && free(@game.zones[zone_index(game.zone)]) -> {
                 let zone: u64 = zone_index(game.zone);
                 let packed: u64 = game.message.words[3];
                 let eye: |nodes|::NodeHandle = game.zones[zone].eye;
@@ -8033,6 +8084,116 @@ machine pocket_hint(
 
 // A single mouse move can leave one shortcut and enter another. Deliver
 // mouse-out before the next shortcut claims the event.
+machine can_pick_pocket(
+    level: @|forest|::Level,
+    zone: u64
+) -> bool8 {
+    level.pocket.root.index > 0 && (zone != |sea|::CASTLE_2_1 || |forest|::near_tyracius(level)) && (zone != |sea|::CRYPTS_4_0 || |forest|::near_roger(level))
+        && (zone != |sea|::CRYPTS_3_0 || |forest|::near_zelina(level)) && (zone != |sea|::CRYPTS_TOWN || |forest|::near_thion(level)) && (zone != |sea|::CRYPTS_CHURCH
+        || near_amelia(level)) && (zone != |sea|::CRYPTS_2_0 || near_elric(level)) && (zone != |sea|::CRYPTS_1_1_A || |forest|::near_ursula(level))
+}
+
+machine pick_pocket_hover(
+    level: @|forest|::Level,
+    zone: u64,
+    x: u64,
+    y: u64
+) -> bool8
+    terminates?
+{
+    let result: bool8 = match {
+        zone == |sea|::CASTLE_THRONE_ROOM ->
+            level.court.cured && !court_stealing(@level.court) && !court_reward(@level.court) && (|pocket|::hit(
+                @level.court.king_pocket,
+                @level.scene,
+                level.eye,
+                x,
+                y
+            ) || |pocket|::hit(@level.court.opal_pocket, @level.scene, level.eye, x, y)),
+        zone == |sea|::CRYPTS_CHURCH_UPSTAIRS ->
+            level.nebea_pocket.remaining <= 0.0 && level.pocket.remaining <= 0.0 && ((|forest|::near_nebea(level) && |pocket|::hit(
+                @level.nebea_pocket,
+                @level.scene,
+                level.eye,
+                x,
+                y
+            )) || (|forest|::near_johann(level) && |pocket|::hit(@level.pocket, @level.scene, level.eye, x, y))),
+        _ -> can_pick_pocket(level, zone) && |pocket|::hit(@level.pocket, @level.scene, level.eye, x, y)
+    };
+    result
+}
+
+machine world_cursor(
+    game: @Game,
+    level: @|forest|::Level,
+    x: u64,
+    y: u64
+) -> |sprites|::SpriteHandle
+    terminates?
+{
+    let depth: f32 = |sea|::depth(@level.passage);
+    let result: |sprites|::SpriteHandle = match {
+        level.shop.insufficient -> |mouse|::sprite(@game.mouse, game.cursors.normal, |shop_resources|::okay(x, y)),
+        level.shop.confirming -> |mouse|::sprite(@game.mouse, game.cursors.normal, |shop_resources|::yes(x, y) || |shop_resources|::no(x, y)),
+        (game.warp.buttons.hovered != 0 && warp_available(game)) || (game.swap.buttons.hovered != 0 && swap_available(game)) || (game.potion.hover && potion_available(game)) ->
+            |mouse|::sprite(@game.mouse, game.cursors.normal, true),
+        uses_choices(level) -> |mouse|::sprite(@game.mouse, game.cursors.normal, game.combat_menu.hover != |choices|::NO_HIT),
+        level.table.active -> |mouse|::sprite(@game.mouse, game.cursors.normal, level.table.control_hover),
+        level.challenge.active -> |mouse|::sprite(@game.mouse, game.cursors.normal, level.challenge.control_hover),
+        !free(level) -> |mouse|::sprite(@game.mouse, game.cursors.normal, false),
+        !game.mouse.shift && level.shop.count > 0 && shop_available(game.zone, level) -> {
+            let world: |nodes|::Vec3 = |shop_resources|::world(@level.scene, level.eye, level.camera_distance, x, y);
+            |mouse|::sprite(@game.mouse, game.cursors.normal, |shop|::hit(@level.shop, world.x, world.y, 0) != 0)
+        },
+        game.mouse.shift && |zones|::haunted_zone(game.zone) && (level.party.current in |recruitable|::Helper::Grim) && |harvest|::hit(@level.harvest, @level.scene, level.eye, level.camera_distance, x, y, true, true, depth, level.haunted.freed) > 0 ->
+            |mouse|::sprite(@game.mouse, game.cursors.soul_harvest, true),
+        game.mouse.shift && level.repairable.object_id > 0 && (game.zone != |sea|::CASTLE_STUDY || level.mabel.completed) && (level.party.current in |recruitable|::Helper::Gecky) && ((!level.upper_repairable.task.repairing && |repairable|::hit(@level.repairable, @level.scene, level.eye, level.camera_distance, x, y, true, true, depth)) || (game.zone == |sea|::MINES_3_5 && !level.repairable.task.repairing && |repairable|::hit(@level.upper_repairable, @level.scene, level.eye, level.camera_distance, x, y, true, true, depth))) ->
+            |mouse|::sprite(@game.mouse, game.cursors.repair, true),
+        game.mouse.shift && game.zones[10].cell.joined && (level.party.current in |recruitable|::Helper::Guano) && pick_pocket_hover(level, game.zone, x, y) ->
+            |mouse|::sprite(@game.mouse, game.cursors.pick_pocket, true),
+        _ -> |mouse|::sprite(@game.mouse, game.cursors.normal, false)
+    };
+    result
+}
+
+machine cursor_sprite(
+    game: @Game
+) -> |sprites|::SpriteHandle
+    terminates?
+{
+    let x: u64 = game.mouse.x;
+    let y: u64 = game.mouse.y;
+    let normal: |mouse|::CursorSet = game.cursors.normal;
+    let result: |sprites|::SpriteHandle = match {
+        !game.mouse.visible -> normal.idle,
+        game.options.settings.open ->
+            |mouse|::sprite(
+                @game.mouse,
+                normal,
+                game.options.settings.hover != |options|::NONE || game.options.settings.language_hover != 0 || game.options.settings.video.hover != |video_tab|::NONE
+                    || game.options.pane.hover != 0
+            ),
+        game.tutorials.store.open -> |mouse|::sprite(@game.mouse, normal, game.tutorials.store.hover != |tutorial_store|::NONE),
+        game.tutorials.menu.open -> |mouse|::sprite(@game.mouse, normal, game.tutorials.menu.hover != |tutorial_menu|::NONE),
+        game.lexicon.menu.open -> |mouse|::sprite(@game.mouse, normal, game.lexicon.menu.hover != 0),
+        !game.playing && game.developer_open -> |mouse|::sprite(@game.mouse, normal, |developer|::clickable(@game.developer)),
+        !game.playing && game.selecting -> |mouse|::sprite(@game.mouse, normal, |menus|::hit(@game.selector.menu, x, y, 0) != 0),
+        !game.playing -> |mouse|::sprite(@game.mouse, normal, |menus|::hit(@game.title.menu, x, y, 0) != 0),
+        |help_arrow|::hijacked(@game.shortcut) -> |mouse|::sprite(@game.mouse, normal, game.shortcut.okay.hovered != 0),
+        game.experience.victory.active -> |mouse|::sprite(@game.mouse, normal, game.experience.victory.hovered),
+        game.swap.open -> |mouse|::sprite(@game.mouse, normal, game.swap.buttons.hovered != 0),
+        game.warp.open -> |mouse|::sprite(@game.mouse, normal, game.warp.buttons.hovered != 0),
+        game.potion.open -> |mouse|::sprite(@game.mouse, normal, game.potion.hover || |quick|::over_close(x, y) || |quick|::over_bottle(x, y)),
+        game.party.open -> |mouse|::sprite(@game.mouse, normal, |party|::clickable(@game.party, x, y)),
+        game.inventory_menu.open -> |mouse|::sprite(@game.mouse, normal, |inventory_menu|::clickable(@game.inventory_menu, x, y)),
+        game.cards_menu.open || game.cards_menu.help -> |mouse|::sprite(@game.mouse, normal, |cards_menu|::clickable(@game.cards_menu, x, y)),
+        game.crafting.open -> |mouse|::sprite(@game.mouse, normal, |crafting_menu|::clickable(@game.crafting, x, y)),
+        game.pause_menu.open -> |mouse|::sprite(@game.mouse, normal, game.pause_menu.hovered != |pause_menu|::NONE),
+        _ -> world_cursor(game, @game.zones[zone_index(game.zone)], x, y)
+    };
+    result
+}
+
 machine leave_shortcuts(
     game: @mutable Game,
     point: u64,

@@ -1,0 +1,137 @@
+use {squally_engine}/src/rendering/sprites.omg;
+use {squally_engine}/src/rendering/renderer.omg;
+
+public data CursorSet [copy] {
+    idle: |sprites|::SpriteHandle;
+    point: |sprites|::SpriteHandle;
+    pressed: |sprites|::SpriteHandle;
+    drag: |sprites|::SpriteHandle;
+}
+
+public data State {
+    visible: bool8;
+    x: u64;
+    y: u64;
+    down: bool8;
+    start_x: u64;
+    start_y: u64;
+    dragging: bool8;
+    shift: bool8;
+}
+
+// Input::MinDragDistance is four design pixels on either axis.
+const DRAG_DISTANCE: u64 = 2;
+
+public machine leave(
+    mouse: @mutable State
+) {
+    mouse.visible = false;
+    mouse.down = false;
+    mouse.dragging = false;
+    mouse.shift = false;
+}
+
+public machine move(
+    mouse: @mutable State,
+    x: u64,
+    y: u64,
+    held: bool8,
+    shift: bool8
+) {
+    match x < 960 && y < 540 {
+        true -> {
+            mouse.visible = true;
+            mouse.x = x;
+            mouse.y = y;
+            mouse.shift = shift;
+            match held && !mouse.down {
+                true -> {
+                    mouse.start_x = x;
+                    mouse.start_y = y;
+                },
+                false -> {}
+            };
+            mouse.down = held;
+            mouse.dragging = held && (x + DRAG_DISTANCE <= mouse.start_x || y + DRAG_DISTANCE <= mouse.start_y || (x >= DRAG_DISTANCE && x - DRAG_DISTANCE >= mouse.start_x)
+                || (y >= DRAG_DISTANCE && y - DRAG_DISTANCE >= mouse.start_y));
+        },
+        false -> leave(mouse)
+    };
+}
+
+public machine sprite(
+    mouse: @State,
+    cursors: CursorSet,
+    clickable: bool8
+) -> |sprites|::SpriteHandle {
+    transition {
+        mouse.dragging -> cursors.drag,
+        mouse.down && clickable -> cursors.pressed,
+        clickable -> cursors.point,
+        _ -> cursors.idle
+    }
+}
+
+// Presentation can repeat a cached frame. Keep its pixels intact between
+// presents, including the edges of a cursor clipped by the viewport.
+public const MAX_SIDE: u64 = 24;
+
+public machine transfer(
+    mouse: @State,
+    pixels: @mutable [u32],
+    under: @mutable [u32],
+    restore: bool8,
+    offset: u64
+)
+    terminates?
+{
+    match mouse.visible && mouse.x < 960 && mouse.y < 540 && offset < MAX_SIDE * MAX_SIDE && offset < under.length {
+        true -> {
+            let x: u64 = mouse.x + offset % MAX_SIDE;
+            let y: u64 = mouse.y + offset / MAX_SIDE;
+            let index: u64 = y * 960 + x;
+            match x < 960 && y < 540 && index < pixels.length {
+                true -> {
+                    match restore {
+                        true -> {
+                            pixels[index] = under[offset];
+                        },
+                        false -> {
+                            under[offset] = pixels[index];
+                        }
+                    };
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition mouse.visible && offset < under.length && offset < MAX_SIDE * MAX_SIDE {
+        true -> transfer(mouse, pixels, under, restore, offset + 1),
+        false -> {}
+    }
+}
+
+// Mouse::setSpriteToCursorPosition anchors the top-left pixel at the click.
+public machine draw(
+    mouse: @State,
+    handle: |sprites|::SpriteHandle,
+    pixels: @mutable [u32],
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32]
+)
+    terminates?
+{
+    match mouse.visible && mouse.x < 960 && mouse.y < 540 && handle.index > 0 && handle.index < arena.sprites.length && handle.index <= arena.count
+            && (arena.sprites[handle.index].width as u64) <= MAX_SIDE && (arena.sprites[handle.index].height as u64) <= MAX_SIDE {
+        true -> {
+            mutable item: |renderer|::Draw;
+            item.sprite = handle;
+            item.opacity = 255;
+            item.x = mouse.x as i32;
+            item.y = mouse.y as i32;
+            |renderer|::blit(pixels, |renderer|::Size { width: 960, height: 540 }, arena, pool, item);
+        },
+        false -> {}
+    };
+}
