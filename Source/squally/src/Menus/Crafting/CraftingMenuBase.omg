@@ -3,6 +3,8 @@ use src/Scenes/Platformer/Inventory/Items/Recipes/Recipe.omg as recipe_data;
 use src/Objects/Platformer/ItemPools/RecipePools/EndianForest/AlchemyPoolEF.omg as alchemy;
 use src/Objects/Platformer/ItemPools/RecipePools/EndianForest/SmithingPoolEF.omg as smith;
 use src/Objects/Platformer/ItemPools/RecipePools/DataMines/SmithingPoolDemonHeart.omg as demon_heart;
+use src/Objects/Platformer/ItemPools/RecipePools/DataMines/SmithingPoolDM.omg as mines_smith;
+use src/Objects/Platformer/ItemPools/RecipePools/DataMines/AlchemyPoolDM.omg as mines_alchemy;
 
 public const CRAFT_DURATION: f32 = 1.5;
 public const VISIBLE_ROWS: u64 = 6;
@@ -11,6 +13,7 @@ public data State {
     open: bool8;
     smithing: bool8;
     ancient: bool8;
+    mines: bool8;
     filters: bool8;
     filter: u64;
     selected: u64;
@@ -56,12 +59,21 @@ public machine show(
     menu.open = true;
     menu.smithing = smithing;
     menu.ancient = false;
+    menu.mines = false;
     menu.filters = true;
     menu.filter = 0;
     menu.selected = 0;
     menu.row = 0;
     menu.scroll = 0;
     cancel(menu);
+}
+
+public machine show_mines(
+    menu: @mutable State,
+    smithing: bool8
+) {
+    show(menu, smithing);
+    menu.mines = true;
 }
 
 public machine show_ancient(
@@ -77,6 +89,8 @@ public machine pool_size(
     menu: @State
 ) -> u64 {
     transition {
+        menu.mines && menu.smithing -> |mines_smith|::COUNT,
+        menu.mines -> |mines_alchemy|::COUNT,
         !menu.ancient -> count(menu.smithing),
         menu.filter == |smith|::ALL -> 1,
         _ -> 0
@@ -94,6 +108,40 @@ public machine station_recipe(
     }
 }
 
+// A plan shared between towns has one inventory entry and one cached image.
+public machine persistent_index(
+    menu: @State,
+    index: u64
+) -> u64 {
+    transition {
+        menu.mines && menu.smithing -> |mines_smith|::persistent_index(index),
+        menu.mines -> |mines_alchemy|::persistent_index(index),
+        _ -> index
+    }
+}
+
+public machine pool_category(
+    menu: @State,
+    index: u64
+) -> u64 {
+    transition {
+        menu.mines && menu.smithing -> |mines_smith|::category(index),
+        menu.mines -> |mines_alchemy|::category(index),
+        _ -> category(menu.smithing, index)
+    }
+}
+
+public machine pool_recipe(
+    menu: @State,
+    index: u64
+) -> |recipe_data|::Recipe {
+    transition {
+        menu.mines && menu.smithing -> |mines_smith|::recipe(index),
+        menu.mines -> |mines_alchemy|::recipe(index),
+        _ -> station_recipe(menu.smithing, menu.ancient, index)
+    }
+}
+
 public machine available(
     menu: @State,
     bag: @|inventory|::Bag,
@@ -104,7 +152,7 @@ public machine available(
     let result: u64 = match {
         index >= pool_size(menu) -> 0,
         menu.ancient -> |inventory|::can_craft_heart(bag),
-        _ -> |inventory|::craftable(bag, menu.smithing, index)
+        _ -> |inventory|::craftable(bag, menu.smithing, persistent_index(menu, index))
     };
     result
 }
@@ -119,22 +167,21 @@ machine cancel(
 // Keep the stable pool index separate from the row in the current filter.
 // A smithing filter can select two entries five places apart.
 machine find_row(
-    smithing: bool8,
-    filter: u64,
+    menu: @State,
     row: u64,
     index: u64
 ) -> u64
     terminates?
 {
     let result: u64 = match {
-        index >= count(smithing) || index >= |smith|::COUNT -> index,
-        filter == 0 || category(smithing, index) == filter -> {
+        index >= pool_size(menu) || index >= |mines_smith|::COUNT -> index,
+        menu.filter == 0 || pool_category(menu, index) == menu.filter -> {
             match {
                 row == 0 -> index,
-                _ -> find_row(smithing, filter, row - 1, index + 1)
+                _ -> find_row(menu, row - 1, index + 1)
             }
         },
-        _ -> find_row(smithing, filter, row, index + 1)
+        _ -> find_row(menu, row, index + 1)
     };
     result
 }
@@ -145,10 +192,7 @@ machine select_row(
 )
     terminates?
 {
-    let index: u64 = match menu.ancient {
-        true -> row,
-        false -> find_row(menu.smithing, menu.filter, row, 0)
-    };
+    let index: u64 = find_row(menu, row, 0);
     match index < pool_size(menu) {
         true -> {
             menu.selected = index;
@@ -207,13 +251,20 @@ public machine input(
         menu.filters && down && filter < last -> select_filter(menu, filter + 1),
         menu.filters -> {},
         up && row > 0 -> select_row(menu, row - 1),
-        down && row < |smith|::COUNT -> select_row(menu, row + 1),
+        down && row < |mines_smith|::COUNT -> select_row(menu, row + 1),
         key == 32 && available(menu, bag, menu.selected) > 0 -> {
             menu.elapsed = 0.0;
             menu.crafting = true;
         },
         _ -> {}
     };
+}
+
+public machine more_below(
+    menu: @State
+) -> bool8 {
+    let count: u64 = pool_size(menu);
+    menu.filter == 0 && count > VISIBLE_ROWS && menu.scroll < count - VISIBLE_ROWS
 }
 
 public machine pointer(
@@ -238,16 +289,16 @@ public machine pointer(
         (x >= 744 && x <= 797 && y >= 60 && y <= 113) || (x >= 424 && x <= 536 && y >= 478 && y <= 534) -> input(menu, bag, 27),
         x >= 677 && x <= 739 && y >= 393 && y <= 435 -> input(menu, bag, 32),
         menu.crafting -> {},
-        menu.smithing && !menu.ancient && menu.filter == |smith|::ALL && x >= 468 && x < 492 && y >= 140 && y < 156 && scroll > 0 -> {
+        x >= 468 && x < 492 && y >= 140 && y < 156 && scroll > 0 -> {
             menu.filters = false;
             select_row(menu, scroll - 1);
         },
-        menu.smithing && !menu.ancient && menu.filter == |smith|::ALL && x >= 468 && x < 492 && y >= 417 && y < 433 && scroll < |smith|::COUNT - VISIBLE_ROWS -> {
+        more_below(menu) && x >= 468 && x < 492 && y >= 417 && y < 433 && scroll < |mines_smith|::COUNT -> {
             menu.filters = false;
             select_row(menu, scroll + VISIBLE_ROWS);
         },
         x >= 230 && x <= 390 && y >= top && y <= bottom && (y - top) % 48 <= 40 -> select_filter(menu, (y - top) / 48),
-        x >= 400 && x <= 560 && y >= 158 && y <= 416 && (y - 158) % 44 <= 38 && scroll < |smith|::COUNT -> {
+        x >= 400 && x <= 560 && y >= 158 && y <= 416 && (y - 158) % 44 <= 38 && scroll < |mines_smith|::COUNT -> {
             let row: u64 = scroll + (y - 158) / 44;
             select_row(menu, row);
             match menu.row == row && menu.selected < pool_size(menu) {
@@ -278,7 +329,7 @@ public machine tick(
             cancel(menu);
             match {
                 menu.ancient -> |inventory|::craft_heart(bag),
-                _ -> |inventory|::craft(bag, menu.smithing, menu.selected)
+                _ -> |inventory|::craft(bag, menu.smithing, persistent_index(menu, menu.selected))
             }
         }
     };
