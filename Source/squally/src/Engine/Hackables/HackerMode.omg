@@ -23,7 +23,11 @@ use src/Engine/Hackables/WindCode.omg as wind_code;
 
 use src/Objects/Platformer/Physics/Wind/WindSetSpeedPreview.omg as wind_preview;
 use src/Scenes/Platformer/Hackables/ScrappyClippy.omg as clippy;
+use src/swing.omg;
+use src/Objects/Platformer/Traps/SetAnglePreview.omg as angle_preview;
 public data Hud {
+    angle: |angle_preview|::Preview;
+    swing_selected: bool8;
     clippy: |clippy|::ScrappyClippy;
     effects: |hackable|::Effects<|flask_ticks|::RECIPIENTS>;
     bars: [|hackable|::TimeRemainingBars; |flask_ticks|::RECIPIENTS];
@@ -108,12 +112,14 @@ public machine update(
     terminates?
 {
     |rain|::update(@mutable hud.rain, seconds);
-    match hud.wind_selected {
-        true -> |wind_preview|::tick(@mutable hud.gust, seconds),
-        false -> {}
+    match {
+        hud.swing_selected -> |angle_preview|::tick(@mutable hud.angle, seconds, hud.editing),
+        hud.wind_selected -> |wind_preview|::tick(@mutable hud.gust, seconds),
+        _ -> {}
     };
     transition {
-        hud.editing && hud.combat_open && hud.spell < |code_hud|::SPELL_COUNT -> |code_hud|::tick(@mutable hud.combat_editors[hud.spell], seconds),
+        hud.editing && (hud.combat_open || hud.swing_selected) && hud.spell < |code_hud|::SPELL_COUNT ->
+            |code_hud|::tick(@mutable hud.combat_editors[hud.spell], seconds),
         hud.editing && hud.wind_selected -> |code_hud|::tick(@mutable hud.wind_editor, seconds),
         hud.editing -> |code_hud|::tick(@mutable hud.editor, seconds),
         hud.selected -> |radial|::update(@mutable hud.radial, seconds),
@@ -196,6 +202,7 @@ machine dismiss(
     |clippy|::open(@mutable hud.clippy, |clippy|::Hint::None);
     hud.selected = false;
     hud.wind_selected = false;
+    hud.swing_selected = false;
     hud.editing = false;
     hud.sidebar_pressed = PASS_THROUGH;
     hud.item = |radial|::NONE;
@@ -213,7 +220,7 @@ machine deleting_script(
 ) -> bool8 {
     let spell: u64 = hud.spell;
     transition {
-        hud.combat_open && spell < hud.combat_editors.length -> hud.combat_editors[spell].delete_index != 0,
+        (hud.combat_open || hud.swing_selected) && spell < hud.combat_editors.length -> hud.combat_editors[spell].delete_index != 0,
         hud.wind_selected -> hud.wind_editor.delete_index != 0,
         _ -> hud.editor.delete_index != 0
     }
@@ -259,7 +266,8 @@ public machine prepare_world(
     canvas: @mutable |drawing|::Canvas,
     arena: @mutable |sprites|::SpriteArena,
     pool: @mutable [u32],
-    wind_available: bool8
+    wind_available: bool8,
+    swings_available: bool8
 ) -> bool8
     reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
     terminates?
@@ -274,7 +282,60 @@ public machine prepare_world(
             )),
         false -> prepare(hud, canvas, arena, pool)
     };
-    result
+    result && (!swings_available || (prepare_spell(hud, canvas, arena, pool, |code_hud|::PENDULUM_BLADE) && prepare_spell(
+        hud,
+        canvas,
+        arena,
+        pool,
+        |code_hud|::MECHANICAL_FLAIL
+    ) && load_angles(@mutable hud.angle, canvas, arena, pool)))
+}
+
+machine load_angles(
+    preview: @mutable |angle_preview|::Preview,
+    canvas: @mutable |drawing|::Canvas,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32]
+) -> bool8
+    reaches |drawing|::Native + |fs|::FilesystemContentRead
+    terminates?
+{
+    match preview.blade.index == 0 {
+        true -> {
+            preview.blade = image(canvas, arena, pool, "Objects/Traps/PendulumBlade/PreviewBlade.png");
+            preview.flail = image(canvas, arena, pool, "Objects/Traps/MechanicalFlail/PreviewFlail.png");
+            preview.joint = image(canvas, arena, pool, "Objects/Traps/MechanicalFlail/PreviewJoint.png");
+        },
+        false -> {}
+    };
+    preview.blade.index > 0 && preview.flail.index > 0 && preview.joint.index > 0
+}
+
+machine swing_button(
+    view: |camera|::View,
+    field: @|swing|::Field,
+    index: u64
+) -> |camera|::Projection
+    requires index < field.items.length
+{
+    |camera|::project(view, |nodes|::Vec3 { x: field.items[index].button_x, y: field.items[index].button_y, z: 0.0 }, false)
+}
+
+public machine swing_at(
+    hud: @Hud,
+    field: @|swing|::Field,
+    view: |camera|::View,
+    index: u64
+) -> u64
+    terminates?
+{
+    let spell: u64 = match {
+        index >= field.count || index >= field.items.length -> |code_hud|::SPELL_COUNT,
+        !hit(hud, swing_button(view, field, index)) -> swing_at(hud, field, view, index + 1),
+        field.items[index].up -> |code_hud|::MECHANICAL_FLAIL,
+        _ -> |code_hud|::PENDULUM_BLADE
+    };
+    spell
 }
 
 machine wind_button(
@@ -350,12 +411,28 @@ public machine event(
         },
         false -> {}
     };
+    let angle_spell: u64 = match click && !hud.selected && !hud.editing {
+        true -> swing_at(hud, @field.swings, view, 0),
+        false -> |code_hud|::SPELL_COUNT
+    };
+    let spell: u64 = hud.spell;
     match {
         !mouse && key == 16 -> {
             hud.shift = down;
         },
         !mouse && key == 17 -> {
             hud.control = down;
+        },
+        hud.editing && hud.swing_selected && spell < hud.combat_editors.length -> {
+            match {
+                mouse -> |code_hud|::pointer(@mutable hud.combat_editors[spell], hud.mouse_x, hud.mouse_y, click),
+                down -> |code_hud|::key(@mutable hud.combat_editors[spell], key, hud.shift, hud.control),
+                _ -> {}
+            };
+            match hud.combat_editors[spell].cancel {
+                true -> close(hud, field),
+                false -> {}
+            }
         },
         hud.editing && hud.wind_selected -> {
             match {
@@ -394,6 +471,11 @@ public machine event(
             hud.item = |radial|::hit(hud.mouse_x, hud.mouse_y);
             match {
                 click && hud.item == |radial|::EXIT -> close(hud, field),
+                click && hud.item == |radial|::ABILITY && hud.swing_selected && spell < hud.combat_editors.length -> {
+                    hud.editing = true;
+                    hud.angle.elapsed = 0.0;
+                    |code_hud|::open_spell(@mutable hud.combat_editors[spell], @hud.window, spell);
+                },
                 click && hud.item == |radial|::ABILITY && hud.wind_selected -> {
                     hud.editing = true;
                     |wind_preview|::start(@mutable hud.gust);
@@ -407,6 +489,13 @@ public machine event(
                 },
                 _ -> {}
             }
+        },
+        angle_spell < hud.combat_loaded.length && hud.combat_loaded[angle_spell] -> {
+            hud.selected = true;
+            hud.swing_selected = true;
+            hud.spell = angle_spell;
+            hud.angle.elapsed = 0.0;
+            |radial|::open_spell(@mutable hud.radial, angle_spell);
         },
         click && wind_hit(hud, air, view, wind_unlocked) -> {
             hud.selected = true;
@@ -463,6 +552,11 @@ public machine draw(
 {
     |hacking|::draw(pixels, arena, pool, hud.background, 0, 0);
     match {
+        hud.editing && hud.swing_selected && hud.spell < hud.combat_editors.length -> {
+            |code_hud|::draw(@hud.window, @hud.combat_editors[hud.spell], pixels, arena, pool);
+            |angle_preview|::draw(@hud.angle, hud.spell == |code_hud|::MECHANICAL_FLAIL, true, @hud.window.font, pixels, arena, pool);
+            |code_hud|::draw_confirmation(@hud.window, @hud.combat_editors[hud.spell], pixels, arena, pool);
+        },
         hud.editing && hud.wind_selected -> {
             |code_hud|::draw(@hud.window, @hud.wind_editor, pixels, arena, pool);
             |wind_preview|::draw(@hud.gust, true, pixels, arena, pool);
@@ -474,19 +568,41 @@ public machine draw(
         },
         hud.selected -> {
             |radial|::background(@hud.radial, pixels, arena, pool);
-            match hud.wind_selected {
-                true -> |wind_preview|::draw(@hud.gust, false, pixels, arena, pool),
-                false -> |radial|::draw_launcher(@hud.radial, pixels, arena, pool)
+            match {
+                hud.swing_selected -> |angle_preview|::draw(@hud.angle, hud.spell == |code_hud|::MECHANICAL_FLAIL, false, @hud.window.font, pixels, arena, pool),
+                hud.wind_selected -> |wind_preview|::draw(@hud.gust, false, pixels, arena, pool),
+                _ -> |radial|::draw_launcher(@hud.radial, pixels, arena, pool)
             };
             |radial|::draw_items(@hud.radial, hud.item, pixels, arena, pool);
         },
         _ -> {
             buttons(hud, field, view, pixels, arena, pool, 0);
+            swing_buttons(hud, @field.swings, view, pixels, arena, pool, 0);
             match wind_unlocked {
                 true -> wind_buttons(hud, air, view, pixels, arena, pool, 0),
                 false -> {}
             }
         }
+    };
+}
+
+machine swing_buttons(
+    hud: @Hud,
+    field: @|swing|::Field,
+    view: |camera|::View,
+    pixels: @mutable [u32],
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32],
+    index: u64
+)
+    terminates?
+{
+    match index < field.count && index < field.items.length {
+        true -> {
+            draw_button(hud, swing_button(view, field, index), pixels, arena, pool);
+            swing_buttons(hud, field, view, pixels, arena, pool, index + 1)
+        },
+        false -> {}
     };
 }
 
