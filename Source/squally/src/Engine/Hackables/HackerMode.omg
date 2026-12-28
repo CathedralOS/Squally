@@ -1,3 +1,5 @@
+use src/Engine/Hackables/IncrementManaCode.omg as mana_code;
+use src/Scenes/Platformer/Inventory/Items/Consumables/Mana/IncrementManaFlask/IncrementMana.omg as channel;
 use src/hacker_mode.omg as hacking;
 use src/Scenes/Platformer/Level/Backgrounds/MatrixRain/MatrixRain.omg as rain;
 use src/Engine/Hackables/Menus/RadialMenu.omg as radial;
@@ -31,6 +33,8 @@ public data Hud {
     combat_editors: [|code_hud|::Editor; |code_hud|::SPELL_COUNT];
     combat_open: bool8;
     both_spells: bool8;
+    channeling: bool8;
+    install_mana: bool8;
     combat_loaded: [bool8; |code_hud|::SPELL_COUNT];
     spell: u64;
     target: u64;
@@ -509,7 +513,8 @@ use src/Scenes/Platformer/Level/Combat/Attacks/Debuffs/Daze/Daze.omg as daze;
 public machine ready(
     hud: @Hud
 ) -> bool8 {
-    hud.spell < hud.combat_loaded.length && hud.combat_loaded[hud.spell] && (!hud.both_spells || (hud.combat_loaded[|code_hud|::BINDING] && hud.combat_loaded[|code_hud|::DAZE]))
+    hud.spell < hud.combat_loaded.length && hud.combat_loaded[hud.spell] && (!hud.channeling || hud.combat_loaded[|code_hud|::INCREMENT_MANA])
+        && (!hud.both_spells || (hud.combat_loaded[|code_hud|::BINDING] && hud.combat_loaded[|code_hud|::DAZE]))
 }
 
 public machine prepare_combat(
@@ -524,6 +529,7 @@ public machine prepare_combat(
     let spell: u64 = hud.spell;
     let result: bool8 = match {
         ready(hud) -> true,
+        hud.channeling && !prepare_spell(hud, canvas, arena, pool, |code_hud|::INCREMENT_MANA) -> false,
         hud.both_spells -> prepare_spell(hud, canvas, arena, pool, |code_hud|::BINDING) && prepare_spell(hud, canvas, arena, pool, |code_hud|::DAZE),
         _ -> prepare_spell(hud, canvas, arena, pool, spell)
     };
@@ -566,6 +572,7 @@ machine affected(
     transition {
         target >= 2 -> false,
         party.fighters[target].health == 0 -> false,
+        party.timeline.channeling.active[target] > 0 -> true,
         party.skeletal_cleavers -> party.timeline.unholy_blade[target].remaining > 0.0,
         party.skeletal_knights -> party.timeline.cursed_blade[target].remaining > 0.0,
         party.king_zul && party.timeline.daze[target].remaining > 0.0 -> true,
@@ -620,6 +627,7 @@ machine validate_spell(
     editor.byte_count = match length <= editor.source.length {
         true ->
             match spell {
+                |code_hud|::INCREMENT_MANA -> |mana_code|::assemble(@editor.source[0..length], @mutable editor.mana_bytes),
                 |code_hud|::DAZE -> |daze_code|::assemble(@editor.source[0..length], @mutable editor.daze_bytes),
                 |code_hud|::UNHOLY_BLADE -> |unholy_code|::assemble(@editor.source[0..length], @mutable editor.spell_bytes),
                 |code_hud|::CURSED_BLADE -> |cursed_code|::assemble(@editor.source[0..length], @mutable editor.spell_bytes),
@@ -639,18 +647,55 @@ machine select_target(
 {
     hud.selected = true;
     hud.target = target;
+    // HackableObject lists the oldest registered instruction first.
     let dazed: f32 = party.timeline.daze[target].remaining;
     let bound: f32 = party.timeline.binding[target].remaining;
-    // HackableObject registers each cast in order. The older spell appears first.
-    match {
-        party.king_zul && dazed > 0.0 && bound > 0.0 -> {
-            match |daze|::DURATION - dazed >= |binding|::DURATION - bound {
-                true -> |radial|::open_pair(@mutable hud.radial, |code_hud|::DAZE, |code_hud|::BINDING),
-                false -> |radial|::open_pair(@mutable hud.radial, |code_hud|::BINDING, |code_hud|::DAZE)
+    let has_daze: bool8 = party.king_zul && dazed > 0.0;
+    let has_binding: bool8 = (party.king_zul || party.skeletal_priestesses) && bound > 0.0;
+    let has_mana: bool8 = party.timeline.channeling.active[target] > 0;
+    let mana_age: f32 = party.timeline.channeling.age[target];
+    let daze_age: f32 = |daze|::DURATION - dazed;
+    let binding_age: f32 = |binding|::DURATION - bound;
+    let mana: u64 = |code_hud|::INCREMENT_MANA;
+    match has_daze && has_binding {
+        true -> {
+            let daze_first: bool8 = daze_age >= binding_age;
+            let first: u64 = match daze_first {
+                true -> |code_hud|::DAZE,
+                false -> |code_hud|::BINDING
+            };
+            let second: u64 = match daze_first {
+                true -> |code_hud|::BINDING,
+                false -> |code_hud|::DAZE
+            };
+            match {
+                !has_mana -> |radial|::open_pair(@mutable hud.radial, first, second),
+                mana_age > binding_age && mana_age > daze_age -> |radial|::open_triple(@mutable hud.radial, mana, first, second),
+                mana_age > binding_age || mana_age > daze_age -> |radial|::open_triple(@mutable hud.radial, first, mana, second),
+                _ -> |radial|::open_triple(@mutable hud.radial, first, second, mana)
             }
         },
-        party.king_zul && dazed > 0.0 -> |radial|::open_spell(@mutable hud.radial, |code_hud|::DAZE),
-        _ -> |radial|::open_spell(@mutable hud.radial, hud.spell)
+        false -> {
+            let spell: u64 = match {
+                has_daze -> |code_hud|::DAZE,
+                has_binding -> |code_hud|::BINDING,
+                party.skeletal_cleavers && party.timeline.unholy_blade[target].remaining > 0.0 -> |code_hud|::UNHOLY_BLADE,
+                party.skeletal_knights && party.timeline.cursed_blade[target].remaining > 0.0 -> |code_hud|::CURSED_BLADE,
+                _ -> mana
+            };
+            let age: f32 = match spell {
+                |code_hud|::DAZE -> daze_age,
+                |code_hud|::BINDING -> binding_age,
+                |code_hud|::UNHOLY_BLADE -> |unholy|::DURATION - party.timeline.unholy_blade[target].remaining,
+                |code_hud|::CURSED_BLADE -> |cursed|::DURATION - party.timeline.cursed_blade[target].remaining,
+                _ -> 0.0
+            };
+            match {
+                !has_mana || spell == mana -> |radial|::open_spell(@mutable hud.radial, spell),
+                mana_age > age -> |radial|::open_pair(@mutable hud.radial, mana, spell),
+                _ -> |radial|::open_pair(@mutable hud.radial, spell, mana)
+            }
+        }
     };
 }
 
@@ -695,12 +740,17 @@ public machine combat_event(
     match {
         !hud.combat_open -> {
             let dazed: bool8 = party.king_zul && (party.timeline.daze[0].remaining > 0.0 || party.timeline.daze[1].remaining > 0.0);
+            hud.channeling = party.timeline.channeling.count > 0;
             hud.both_spells = dazed && (party.timeline.binding[0].remaining > 0.0 || party.timeline.binding[1].remaining > 0.0);
             hud.spell = match {
                 dazed && !hud.both_spells -> |code_hud|::DAZE,
-                party.skeletal_cleavers -> |code_hud|::UNHOLY_BLADE,
-                party.skeletal_knights -> |code_hud|::CURSED_BLADE,
-                _ -> |code_hud|::BINDING
+                party.skeletal_cleavers && (party.timeline.unholy_blade[0].remaining > 0.0 || party.timeline.unholy_blade[1].remaining > 0.0) ->
+                    |code_hud|::UNHOLY_BLADE,
+                party.skeletal_knights && (party.timeline.cursed_blade[0].remaining > 0.0 || party.timeline.cursed_blade[1].remaining > 0.0) ->
+                    |code_hud|::CURSED_BLADE,
+                (party.king_zul || party.skeletal_priestesses) && (party.timeline.binding[0].remaining > 0.0 || party.timeline.binding[1].remaining > 0.0) ->
+                    |code_hud|::BINDING,
+                _ -> |code_hud|::INCREMENT_MANA
             };
             hud.combat_open = can_edit_combat(party);
         },
@@ -722,6 +772,15 @@ public machine combat_event(
             let target: u64 = hud.target;
             match {
                 hud.combat_editors[spell].cancel -> dismiss(hud),
+                spell == |code_hud|::INCREMENT_MANA -> {
+                    match hud.combat_editors[spell].apply && hud.combat_editors[spell].valid && target < 2 && party.timeline.channeling.active[target] > 0 {
+                        true -> {
+                            hud.install_mana = true;
+                            dismiss(hud);
+                        },
+                        false -> {}
+                    };
+                },
                 hud.combat_editors[spell].apply && hud.combat_editors[spell].valid && length <= hud.combat_editors[spell].source.length && target < 2 && apply_edit(spell, party, target, @hud.combat_editors[spell].source[0..length]) ->
                     dismiss(hud),
                 _ -> {}
@@ -735,12 +794,30 @@ public machine combat_event(
                 click && hud.item == |radial|::EXIT -> dismiss(hud),
                 click && hud.item == |radial|::ABILITY -> edit_spell(hud, hud.radial.spell),
                 click && hud.item == |radial|::SECOND_ABILITY -> edit_spell(hud, hud.radial.second_spell),
+                click && hud.item == |radial|::THIRD_ABILITY -> edit_spell(hud, hud.radial.third_spell),
                 _ -> {}
             }
         },
         click && affected(party, 0) && hit(hud, entity_button(party, view, 0)) -> select_target(hud, party, 0),
         click && affected(party, 1) && hit(hud, entity_button(party, view, 1)) -> select_target(hud, party, 1),
         _ -> {}
+    };
+}
+
+// The event handler validates the editor buffer first. Only the game loop
+// holds the authority to replace the shared combat instruction.
+public machine commit_combat(
+    hud: @mutable Hud,
+    party: @|combat|::Formation
+)
+    reaches |trust|::BorrowMutabilityUpgrade
+{
+    match hud.install_mana {
+        true -> {
+            hud.install_mana = false;
+            |channel|::install(@party.timeline.channeling.instruction, @hud.combat_editors[|code_hud|::INCREMENT_MANA].mana_bytes);
+        },
+        false -> {}
     };
 }
 
@@ -757,7 +834,13 @@ public machine draw_combat(
     let spell: u64 = hud.spell;
     |hacking|::draw(pixels, arena, pool, hud.background, 0, 0);
     match {
-        hud.editing && spell < |code_hud|::SPELL_COUNT -> |code_hud|::draw(@hud.window, @hud.combat_editors[spell], pixels, arena, pool),
+        hud.editing && spell < |code_hud|::SPELL_COUNT -> {
+            |code_hud|::draw(@hud.window, @hud.combat_editors[spell], pixels, arena, pool);
+            match spell == |code_hud|::INCREMENT_MANA {
+                true -> |code_hud|::draw_mana_preview(@hud.combat_editors[spell], @party.channel_frames, pixels, arena, pool),
+                false -> {}
+            };
+        },
         hud.selected -> |radial|::draw(@hud.radial, hud.item, pixels, arena, pool),
         _ -> {
             match affected(party, 0) {
