@@ -1,3 +1,4 @@
+use src/Scenes/Platformer/Level/Combat/Attacks/Abilities/TrainingHeal/TrainingHeal.omg as training_heal;
 use src/Engine/Hackables/IncrementFlaskCode.omg as flask_code;
 use src/Scenes/Platformer/Inventory/Items/Consumables/IncrementFlask.omg as flask_ticks;
 use src/hacker_mode.omg as hacking;
@@ -569,11 +570,14 @@ machine prepare_spell(
     result
 }
 
+const FIRST_ENEMY: u64 = 2;
+
 machine affected(
     party: @|combat|::Formation,
     target: u64
 ) -> bool8 {
     transition {
+        target == FIRST_ENEMY -> party.timeline.training_dummy && party.fighters[FIRST_ENEMY].health > 0 && party.timeline.training_heal.remaining > 0,
         target >= 2 -> false,
         party.fighters[target].health == 0 -> false,
         party.timeline.channeling.active[target] > 0 || party.timeline.restoration.active[target] > 0 -> true,
@@ -588,7 +592,7 @@ machine affected(
 public machine can_edit_combat(
     party: @|combat|::Formation
 ) -> bool8 {
-    |combat|::visible(party) && !party.timeline.won && !party.timeline.lost && (affected(party, 0) || affected(party, 1))
+    |combat|::visible(party) && !party.timeline.won && !party.timeline.lost && (affected(party, 0) || affected(party, 1) || affected(party, FIRST_ENEMY))
 }
 
 machine apply_edit(
@@ -600,7 +604,9 @@ machine apply_edit(
     terminates?
 {
     let result: bool8 = match {
-        target >= 2 || !affected(party, target) -> false,
+        !affected(party, target) -> false,
+        target == FIRST_ENEMY && spell == |code_hud|::TRAINING_HEAL -> |training_heal|::apply(@mutable party.timeline.training_heal, source),
+        target >= 2 -> false,
         party.king_zul && spell == |code_hud|::DAZE -> |daze|::commit(@mutable party.timeline.daze[target], source),
         party.skeletal_cleavers -> |unholy|::commit(@mutable party.timeline.unholy_blade[target], source),
         party.skeletal_knights -> |cursed|::commit(@mutable party.timeline.cursed_blade[target], source),
@@ -614,7 +620,7 @@ machine entity_button(
     view: |camera|::View,
     target: u64
 ) -> |camera|::Projection
-    requires target < 2
+    requires target <= FIRST_ENEMY
 {
     mutable point: |combat|::Spawn = party.points[target];
     point.floor = point.floor + |entity_size|::height(party, target);
@@ -631,6 +637,7 @@ machine validate_spell(
     editor.byte_count = match length <= editor.source.length {
         true ->
             match spell {
+                |code_hud|::TRAINING_HEAL -> |training_heal|::instruction(@editor.source[0..length], @mutable editor.heal_bytes),
                 |code_hud|::INCREMENT_MANA -> |flask_code|::assemble(@editor.source[0..length], @mutable editor.flask_bytes),
                 |code_hud|::INCREMENT_HEALTH -> |flask_code|::assemble(@editor.source[0..length], @mutable editor.flask_bytes),
                 |code_hud|::DAZE -> |daze_code|::assemble(@editor.source[0..length], @mutable editor.daze_bytes),
@@ -776,6 +783,7 @@ public machine combat_event(
             hud.restoration = party.timeline.restoration.count > 0;
             hud.both_spells = dazed && (party.timeline.binding[0].remaining > 0.0 || party.timeline.binding[1].remaining > 0.0);
             hud.spell = match {
+                affected(party, FIRST_ENEMY) -> |code_hud|::TRAINING_HEAL,
                 dazed && !hud.both_spells -> |code_hud|::DAZE,
                 party.skeletal_cleavers && (party.timeline.unholy_blade[0].remaining > 0.0 || party.timeline.unholy_blade[1].remaining > 0.0) ->
                     |code_hud|::UNHOLY_BLADE,
@@ -824,7 +832,7 @@ public machine combat_event(
                         false -> {}
                     };
                 },
-                hud.combat_editors[spell].apply && hud.combat_editors[spell].valid && length <= hud.combat_editors[spell].source.length && target < 2 && apply_edit(spell, party, target, @hud.combat_editors[spell].source[0..length]) ->
+                hud.combat_editors[spell].apply && hud.combat_editors[spell].valid && length <= hud.combat_editors[spell].source.length && apply_edit(spell, party, target, @hud.combat_editors[spell].source[0..length]) ->
                     dismiss(hud),
                 _ -> {}
             }
@@ -841,6 +849,11 @@ public machine combat_event(
                 click && hud.item == |radial|::FOURTH_ABILITY -> edit_spell(hud, hud.radial.fourth_spell),
                 _ -> {}
             }
+        },
+        click && affected(party, FIRST_ENEMY) && hit(hud, entity_button(party, view, FIRST_ENEMY)) -> {
+            hud.selected = true;
+            hud.target = FIRST_ENEMY;
+            |radial|::open_spell(@mutable hud.radial, |code_hud|::TRAINING_HEAL);
         },
         click && affected(party, 0) && hit(hud, entity_button(party, view, 0)) -> select_target(hud, party, 0),
         click && affected(party, 1) && hit(hud, entity_button(party, view, 1)) -> select_target(hud, party, 1),
@@ -887,13 +900,19 @@ public machine draw_combat(
     match {
         hud.editing && spell < |code_hud|::SPELL_COUNT -> {
             |code_hud|::draw(@hud.window, @hud.combat_editors[spell], pixels, arena, pool);
-            match spell == |code_hud|::INCREMENT_MANA || spell == |code_hud|::INCREMENT_HEALTH {
-                true -> |code_hud|::draw_flask_preview(@hud.combat_editors[spell], @party.flask_frames, pixels, arena, pool),
-                false -> {}
+            match {
+                spell == |code_hud|::TRAINING_HEAL -> |code_hud|::draw_heal_preview(@hud.combat_editors[spell], @party.heal_frames, pixels, arena, pool),
+                spell == |code_hud|::INCREMENT_MANA || spell == |code_hud|::INCREMENT_HEALTH ->
+                    |code_hud|::draw_heal_preview(@hud.combat_editors[spell], @party.flask_frames, pixels, arena, pool),
+                _ -> {}
             };
         },
         hud.selected -> |radial|::draw(@hud.radial, hud.item, pixels, arena, pool),
         _ -> {
+            match affected(party, FIRST_ENEMY) {
+                true -> draw_button(hud, entity_button(party, view, FIRST_ENEMY), pixels, arena, pool),
+                false -> {}
+            };
             match affected(party, 0) {
                 true -> draw_button(hud, entity_button(party, view, 0), pixels, arena, pool),
                 false -> {}
