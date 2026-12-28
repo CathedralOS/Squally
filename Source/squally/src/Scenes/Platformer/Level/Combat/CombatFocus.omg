@@ -1,0 +1,136 @@
+use src/Scenes/Platformer/Level/Combat/CombatScene.omg as battlefield;
+use src/Scenes/Platformer/Level/Combat/CombatMap.omg as combat;
+use src/Scenes/Platformer/Level/Combat/Menus/ChoicesMenu/ChoicesMenu.omg as choices;
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {squally_engine}/src/rendering/camera.omg;
+use {squally_engine}/src/rendering/renderer.omg;
+use {squally_engine}/src/rendering/sprites.omg;
+
+// CombatMap::EventChangeMenuState uses two FocusTakeOvers. Only the one
+// between the timeline and its entries has a black background.
+const FADE_MS: u64 = 250;
+const TAKEOVER: u64 = 127;
+
+public data Focus {
+    menu: u8;
+    elapsed: u8;
+    start: u8;
+    opacity: u8;
+}
+
+public machine advance(
+    focus: @mutable Focus,
+    menu: u8,
+    ms: u64
+) {
+    match focus.menu != menu {
+        true -> {
+            // FocusTakeOver::focus clears the previous background immediately.
+            // DefendSelect leaves the ActionSelect focus intact.
+            match menu != |choices|::DEFEND && !(focus.menu == |choices|::DEFEND && menu == |choices|::CHOICES) {
+                true -> {
+                    focus.elapsed = 0;
+                    focus.start = match menu == |choices|::CLOSED {
+                        true -> focus.opacity,
+                        false -> 0
+                    };
+                },
+                false -> {}
+            };
+            focus.menu = menu;
+        },
+        false -> {}
+    };
+    let step: u8 = match ms < FADE_MS {
+        true -> ms as u8,
+        false -> FADE_MS as u8
+    };
+    let elapsed: u64 = (focus.elapsed as u64) + (step as u64);
+    let age: u64 = match elapsed < FADE_MS {
+        true -> elapsed,
+        false -> FADE_MS
+    };
+    focus.elapsed = age as u8;
+    focus.opacity = match {
+        age > FADE_MS -> 0,
+        menu == |choices|::CLOSED -> (((focus.start as u64) * (FADE_MS - age)) / FADE_MS) as u8,
+        _ -> ((TAKEOVER * age) / FADE_MS) as u8
+    };
+}
+
+public machine focused(
+    formation: @|combat|::Formation,
+    menu: u8,
+    slot: u64
+) -> bool8 {
+    let target: bool8 = menu == |choices|::TARGET || menu == |choices|::ITEM_TARGET;
+    let enemy: bool8 = |choices|::targets_enemy(menu, formation);
+    transition {
+        menu == |choices|::CLOSED || slot >= formation.fighters.length -> false,
+        target -> formation.fighters[slot].health > 0 && ((slot >= 2) == enemy),
+        _ -> slot == formation.timeline.actor
+    }
+}
+
+machine owner(
+    scene: @|battlefield|::Scene,
+    index: u64,
+    slot: u64
+) -> u64
+    terminates?
+{
+    let result: u64 = match slot < scene.actors.length {
+        true -> {
+            let span: |nodes|::HandleSpan = scene.actors[slot].span;
+            match index >= span.first.index && index - span.first.index < span.length {
+                true -> slot,
+                false -> owner(scene, index, slot + 1)
+            }
+        },
+        false -> scene.actors.length
+    };
+    result
+}
+
+// PositionFreezeFocus lifts actors out of their layer. Walk sorted handles
+// in both passes so the pose, depth and generation of every part stay intact.
+public machine layer(
+    scene: @|battlefield|::Scene,
+    formation: @|combat|::Formation,
+    menu: u8,
+    foreground: bool8,
+    view: |camera|::View,
+    pixels: @mutable [u32],
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32],
+    index: u64
+)
+    terminates?
+{
+    match index < scene.arena.count && index < scene.arena.draw_order.length {
+        true -> {
+            let handle: |nodes|::NodeHandle = scene.arena.draw_order[index];
+            match handle.index < scene.arena.nodes.length && |nodes|::valid(@scene.arena, handle) {
+                true -> {
+                    let slot: u64 = owner(scene, handle.index, 0);
+                    match focused(formation, menu, slot) == foreground {
+                        true -> {
+                            mutable node: |nodes|::Node = scene.arena.nodes[handle.index];
+                            match !foreground && slot < scene.actors.length {
+                                true -> {
+                                    node.opacity = (((node.opacity as u32) * 127) / 255) as u8;
+                                },
+                                false -> {}
+                            };
+                            |renderer|::paint(pixels, |renderer|::Size { width: 960, height: 540 }, @scene.arena, arena, pool, view, handle, node);
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+            layer(scene, formation, menu, foreground, view, pixels, arena, pool, index + 1)
+        },
+        false -> {}
+    };
+}
