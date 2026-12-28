@@ -81,7 +81,15 @@ public data GuardVisual {
     bell: |nodes|::NodeHandle;
 }
 
+public data ChannelVisual {
+    effect: |nodes|::NodeHandle;
+    serial: u8;
+    elapsed_ms: f32;
+    playing: bool8;
+}
+
 public data Scene {
+    channeling: [ChannelVisual; 2];
     defend: GuardVisual;
     helper_defend: GuardVisual;
     ghost_bolts: |ghost_bolt|::State;
@@ -297,6 +305,8 @@ public machine bind_party(
 {
     mutable squally_guard: GuardVisual;
     mutable helper_guard: GuardVisual;
+    mutable channeling: [ChannelVisual; 2];
+    s.channeling = channeling;
     s.defend = squally_guard;
     s.helper_defend = helper_guard;
     mutable eye: |nodes|::Node;
@@ -456,6 +466,68 @@ machine distract(
 }
 
 // Late encounters prepare their sprites after building the arena.
+// IncrementMana plays the 23 Heal frames at 50 ms each. A tick while
+// the sequence is running does not rewind it.
+machine channeling_effect(
+    arena: @mutable |nodes|::NodeArena,
+    visual: @mutable ChannelVisual,
+    formation: @|combat|::Formation,
+    target: u64,
+    ms: f32
+)
+    requires target < 2
+{
+    let alive: bool8 = formation.fighters[target].health > 0 && (target == 0 || formation.timeline.has_helper);
+    match visual.playing {
+        true -> {
+            visual.elapsed_ms = visual.elapsed_ms + ms;
+            visual.playing = alive && visual.elapsed_ms < 1150.0;
+        },
+        false -> {}
+    };
+    // Several simulation ticks can run before one rendered frame.
+    let serial: u8 = formation.timeline.channeling.serial[target];
+    let pulse: bool8 = serial != visual.serial;
+    visual.serial = serial;
+    match alive && !visual.playing && pulse {
+        true -> {
+            match !|nodes|::valid(arena, visual.effect) {
+                true -> {
+                    mutable effect: |nodes|::Node;
+                    visual.effect = |nodes|::insert(arena, effect);
+                },
+                false -> {}
+            };
+            visual.playing = true;
+            visual.elapsed_ms = 0.0;
+        },
+        false -> {}
+    };
+    let index: u64 = visual.effect.index;
+    match |nodes|::valid(arena, visual.effect) && index < arena.nodes.length {
+        true -> {
+            let current: u64 = frame(visual.elapsed_ms * 0.001);
+            match visual.playing && current < formation.channel_frames.length {
+                true -> {
+                    let point: |combat|::Spawn = formation.points[target];
+                    // The original 252px sprite is bottom anchored 12px below the feet.
+                    arena.nodes[index].position = |nodes|::Vec3 {
+                        x: point.x * 0.5,
+                        y: point.floor * 0.5 + 57.0,
+                        z: point.depth * 0.5
+                    };
+                    arena.nodes[index].sprite = formation.channel_frames[current];
+                    arena.nodes[index].opacity = 255;
+                },
+                false -> {
+                    arena.nodes[index].opacity = 0;
+                }
+            }
+        },
+        false -> {}
+    };
+}
+
 public machine animate_guards(
     scene: @mutable Scene,
     formation: @|combat|::Formation,
@@ -466,6 +538,8 @@ public machine animate_guards(
     guard(@mutable scene.arena, @mutable scene.defend, formation, formation.fighters[0].health > 0 && turns.guard.resets_left > 0, ms);
     guard(@mutable scene.arena, @mutable scene.helper_defend, formation, helper && turns.helper_guard.resets_left > 0, ms);
     distract(@mutable scene.arena, @mutable scene.helper_defend, formation.distract_bell, helper && turns.has_guano && turns.distract, ms);
+    channeling_effect(@mutable scene.arena, @mutable scene.channeling[0], formation, 0, ms);
+    channeling_effect(@mutable scene.arena, @mutable scene.channeling[1], formation, 1, ms);
 }
 
 machine build_group(

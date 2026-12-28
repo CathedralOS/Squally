@@ -1,0 +1,151 @@
+use {omega}/language/core/float/float_operations.omg as floats;
+
+public const TICKS: u8 = 8;
+public const CAPACITY: u64 = 16;
+const FIRST_DELAY: f32 = 0.15;
+const INTERVAL: f32 = 0.5;
+const BASE_SPEED_MULTIPLIER: f32 = 0.175;
+const ALL_EVENTS: u8 = 255;
+
+// Each flask registers its own TimelineEventGroup on the recipient. Markers
+// that wrap behind the current turn remain pending until the next crossing.
+public data Group [copy] {
+    target: u64;
+    start: f32;
+    pending: u8;
+}
+
+public data Effects {
+    groups: [Group; CAPACITY];
+    count: u64;
+    pulses: [u8; 2];
+    serial: [u8; 2];
+}
+
+public machine marker(
+    start: f32,
+    index: u8
+) -> f32 {
+    let delay: f32 = FIRST_DELAY + |floats|::F32::from_u32(index as u32) * INTERVAL;
+    let position: f32 = start + delay * BASE_SPEED_MULTIPLIER;
+    transition position >= 1.0 {
+        true -> position - 1.0,
+        false -> position
+    }
+}
+
+public machine cast(
+    effects: @mutable Effects,
+    target: u64,
+    progress: f32
+) {
+    let slot: u64 = effects.count;
+    match target < 2 && slot < CAPACITY {
+        true -> {
+            effects.groups[slot] = Group { target: target, start: progress, pending: ALL_EVENTS };
+            effects.count = slot + 1;
+        },
+        false -> {}
+    };
+}
+
+machine crossing(
+    effects: @mutable Effects,
+    slot: u64,
+    previous: f32,
+    current: f32,
+    index: u8,
+    bit: u8
+)
+    terminates?
+{
+    match slot < CAPACITY && index < TICKS {
+        true -> {
+            let group: Group = effects.groups[slot];
+            let at: f32 = marker(group.start, index);
+            let target: u64 = group.target;
+            match target < 2 && (group.pending & bit) != 0 && previous <= at && at <= current {
+                true -> {
+                    effects.groups[slot].pending = group.pending & (ALL_EVENTS - bit);
+                    match effects.pulses[target] < 255 {
+                        true -> {
+                            effects.pulses[target] = effects.pulses[target] + 1;
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+            match bit < 128 {
+                true -> crossing(effects, slot, previous, current, index + 1, bit * 2),
+                false -> {}
+            }
+        },
+        false -> {}
+    };
+}
+
+machine advance_groups(
+    effects: @mutable Effects,
+    target: u64,
+    previous: f32,
+    current: f32,
+    alive: bool8,
+    remaining: u64
+)
+    terminates?
+{
+    match remaining > 0 && remaining <= effects.count && effects.count <= CAPACITY {
+        true -> {
+            let slot: u64 = remaining - 1;
+            match effects.groups[slot].target == target {
+                true -> {
+                    match alive && previous <= current {
+                        true -> crossing(effects, slot, previous, current, 0, 1),
+                        false -> {}
+                    };
+                    // Scan backwards so a group moved from the end has already been visited.
+                    match (!alive || effects.groups[slot].pending == 0) && effects.count > 0 && effects.count <= CAPACITY {
+                        true -> {
+                            let last: u64 = effects.count - 1;
+                            effects.groups[slot] = effects.groups[last];
+                            effects.count = last;
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+            advance_groups(effects, target, previous, current, alive, slot)
+        },
+        false -> {}
+    };
+}
+
+public machine advance(
+    effects: @mutable Effects,
+    target: u64,
+    previous: f32,
+    current: f32,
+    alive: bool8
+)
+    terminates?
+{
+    let count: u64 = effects.count;
+    match target < 2 {
+        true -> {
+            effects.pulses[target] = 0;
+            advance_groups(effects, target, previous, current, alive, count);
+            match effects.pulses[target] > 0 {
+                true -> {
+                    effects.serial[target] = match effects.serial[target] < 255 {
+                        true -> effects.serial[target] + 1,
+                        false -> 0
+                    };
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+}
