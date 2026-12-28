@@ -6,7 +6,7 @@ Run these commands from the repository root on Windows. The game reads the origi
 
 ```sh
 omega build Source/tools/strings/build.omg
-Source/tools/strings/build/omega-program.exe
+Source/tools/strings/build/squally_strings.exe
 ```
 
 Generates the legacy C++ `Strings.h` and `Strings.cpp` in `Source/tools/strings/build/generated` from the JSON files and templates in `Data/Strings`.
@@ -15,7 +15,7 @@ Generates the legacy C++ `Strings.h` and `Strings.cpp` in `Source/tools/strings/
 
 ```sh
 omega build Source/tools/particles/build.omg
-Source/tools/particles/build/omega-program.exe to-png Resources/Public/Particles
+Source/tools/particles/build/particles.exe to-png Resources/Public/Particles
 ```
 
 Use `to-tiff` for the reverse conversion. The converter rewrites matching particle plists in place, including subdirectories.
@@ -24,7 +24,7 @@ Use `to-tiff` for the reverse conversion. The converter rewrites matching partic
 
 ```sh
 omega build Source/tools/audio/build.omg
-Source/tools/audio/build/omega-program.exe .mp3 Resources/Private
+Source/tools/audio/build/audio.exe .mp3 Resources/Private
 ```
 
 Use `.wav` for WAV sources. Install FFmpeg with the libvorbis encoder and put `ffmpeg.exe` on PATH. The converter searches subdirectories and writes an Ogg Vorbis file beside each input. Successful conversions replace existing files with the same stem and the `.ogg` extension.
