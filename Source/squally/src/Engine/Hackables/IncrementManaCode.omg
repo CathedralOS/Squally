@@ -1,0 +1,269 @@
+// IncrementMana::runRestoreTick clears RDI before its three-byte patch
+// and reads the signed low 32 bits afterwards. There is no extra padding.
+public const CAPACITY: u64 = 3;
+const NOP: u8 = 0x90;
+const REX_W: u8 = 0x48;
+const REX: u8 = 0x40;
+const WORD: u8 = 0x66;
+const INC_DEC: u8 = 0xff;
+const INC_DEC_BYTE: u8 = 0xfe;
+const INC_DI: u8 = 0xc7;
+const DEC_DI: u8 = 0xcf;
+const MOV_DIL: u8 = 0xb7;
+const SIGNED_IMMEDIATE: u8 = 0x83;
+const ADD_EDI: u8 = 0xc7;
+const SUB_EDI: u8 = 0xef;
+const XOR: u8 = 0x31;
+const DI_DI: u8 = 0xff;
+const INVALID: u64 = CAPACITY + 1;
+
+public machine original(
+) -> @[u8] {
+    "inc rdi\n"
+}
+
+public machine default_bytes(
+) -> [u8; CAPACITY] {
+    [REX_W, INC_DEC, INC_DI]
+}
+
+machine digits(
+    token: @[u8],
+    offset: u64,
+    base: u16,
+    value: u16
+) -> u16
+    terminates?
+{
+    let result: u16 = match {
+        value > 255 || base > 16 -> 256,
+        offset >= token.length -> value,
+        _ -> {
+            let ch: u8 = token[offset];
+            let digit: u16 = match {
+                ch >= 48 && ch <= 57 -> (ch - 48) as u16,
+                ch >= 97 && ch <= 102 -> (ch - 87) as u16,
+                _ -> 16
+            };
+            match digit < base {
+                true -> digits(token, offset + 1, base, value * base + digit),
+                false -> 256
+            }
+        }
+    };
+    result
+}
+
+machine immediate(
+    token: @[u8],
+    unsigned_byte: bool8
+) -> u16
+    terminates?
+{
+    let negative: bool8 = token.length > 0 && token[0] == 45;
+    let first: u64 = match negative || (token.length > 0 && token[0] == 43) {
+        true -> 1,
+        false -> 0
+    };
+    let hex: bool8 = first <= 1 && first + 2 <= token.length && @token[first..first + 2] == "0x";
+    let value: u16 = match {
+        hex && first <= 1 && first + 2 < token.length -> digits(token, first + 2, 16, 0),
+        !hex && first < token.length -> digits(token, first, 10, 0),
+        _ -> 256
+    };
+    transition {
+        negative && value > 0 && value <= 128 -> 256 - value,
+        value == 0 || (!negative && (value <= 127 || unsigned_byte)) -> value,
+        _ -> 256
+    }
+}
+
+machine encode(
+    line: @[u8],
+    bytes: @mutable [u8; CAPACITY],
+    used: u64
+) -> u64
+    terminates?
+{
+    let result: u64 = match {
+        line.length == 0 -> used,
+        line == "nop" && used < CAPACITY -> used + 1,
+        used == 0 && line.length > 8 && (@line[0..8] == "add edi," || @line[0..8] == "sub edi," || @line[0..8] == "mov dil,") -> {
+            let mov: bool8 = @line[0..8] == "mov dil,";
+            let value: u16 = immediate(@line[8..line.length], mov);
+            match value <= 255 {
+                true -> {
+                    bytes[0] = match mov {
+                        true -> REX,
+                        false -> SIGNED_IMMEDIATE
+                    };
+                    bytes[1] = match {
+                        mov -> MOV_DIL,
+                        @line[0..8] == "add edi," -> ADD_EDI,
+                        _ -> SUB_EDI
+                    };
+                    bytes[2] = value as u8;
+                    CAPACITY
+                },
+                false -> INVALID
+            }
+        },
+        line.length >= 6 && used <= 1 -> {
+            let operand: @[u8] = @line[4..line.length];
+            let prefix: u8 = match {
+                operand == "rdi" || operand == "rdi,rdi" -> REX_W,
+                operand == "di" -> WORD,
+                operand == "dil" -> REX,
+                _ -> 0
+            };
+            let clear: bool8 = line == "xor rdi,rdi" || line == "xor edi,edi";
+            let unary: bool8 = operand == "rdi" || operand == "edi" || operand == "di" || operand == "dil";
+            let modrm: u8 = match {
+                clear -> DI_DI,
+                unary && @line[0..4] == "inc " -> INC_DI,
+                unary && @line[0..4] == "dec " -> DEC_DI,
+                _ -> 0
+            };
+            let start: u64 = match prefix == 0 {
+                true -> used,
+                false -> 1
+            };
+            match modrm != 0 && start <= 1 && (prefix == 0 || used == 0) {
+                true -> {
+                    match prefix != 0 {
+                        true -> {
+                            bytes[0] = prefix;
+                        },
+                        false -> {}
+                    };
+                    bytes[start] = match {
+                        clear -> XOR,
+                        prefix == REX -> INC_DEC_BYTE,
+                        _ -> INC_DEC
+                    };
+                    bytes[start + 1] = modrm;
+                    start + 2
+                },
+                false -> INVALID
+            }
+        },
+        _ -> INVALID
+    };
+    result
+}
+
+machine parse(
+    source: @[u8],
+    bytes: @mutable [u8; CAPACITY],
+    line: @mutable [u8; 32],
+    at: u64,
+    length: u64,
+    used: u64,
+    space: bool8,
+    comment: bool8
+) -> u64
+    terminates?
+{
+    let result: u64 = match {
+        at > source.length || length > line.length || used > CAPACITY -> 0,
+        at == source.length || (at < source.length && source[at] == 10) -> {
+            let next: u64 = encode(@line[0..length], bytes, used);
+            match {
+                next > CAPACITY -> 0,
+                at < source.length -> parse(source, bytes, line, at + 1, 0, next, false, false),
+                _ -> next
+            }
+        },
+        _ -> {
+            let ch: u8 = source[at];
+            match {
+                comment || ch == 59 -> parse(source, bytes, line, at + 1, length, used, false, true),
+                ch == 32 || ch == 9 || ch == 13 -> parse(source, bytes, line, at + 1, length, used, true, false),
+                length < line.length -> {
+                    let offset: u64 = match space && length > 0 && line[length - 1] != 44 && ch != 44 {
+                        true -> {
+                            line[length] = 32;
+                            length + 1
+                        },
+                        false -> length
+                    };
+                    match offset < line.length {
+                        true -> {
+                            line[offset] = match ch >= 65 && ch <= 90 {
+                                true -> ch + 32,
+                                false -> ch
+                            };
+                            parse(source, bytes, line, at + 1, offset + 1, used, false, false)
+                        },
+                        false -> 0
+                    }
+                },
+                _ -> 0
+            }
+        }
+    };
+    result
+}
+
+public machine assemble(
+    source: @[u8],
+    bytes: @mutable [u8; CAPACITY]
+) -> u64
+    terminates?
+{
+    mutable encoded: [u8; CAPACITY] = [NOP, NOP, NOP];
+    mutable line: [u8; 32];
+    let used: u64 = parse(source, @mutable encoded, @mutable line, 0, 0, 0, false, false);
+    match used > 0 {
+        true -> {
+            bytes[0] = encoded[0];
+            bytes[1] = encoded[1];
+            bytes[2] = encoded[2];
+        },
+        false -> {}
+    };
+    used
+}
+
+public machine validate(
+    source: @[u8]
+) -> u64
+    terminates?
+{
+    mutable bytes: [u8; CAPACITY];
+    transition {
+        _ -> assemble(source, @mutable bytes)
+    }
+}
+
+// Only one instruction besides NOP fits. A decrement of DI or DIL leaves
+// the high bits of EDI clear, so the signed 32-bit result stays positive.
+public machine execute(
+    bytes: @[u8; CAPACITY]
+) -> i64 {
+    let prefix: u8 = bytes[0];
+    let op: u8 = bytes[1];
+    let operand: u8 = bytes[2];
+    let signed: i64 = match operand < 128 {
+        true -> operand as i64,
+        false -> (operand as i64) - 256
+    };
+    let amount: i64 = match {
+        prefix == SIGNED_IMMEDIATE && op == ADD_EDI -> signed,
+        prefix == SIGNED_IMMEDIATE && op == SUB_EDI && operand >= 128 -> 256 - (operand as i64),
+        prefix == SIGNED_IMMEDIATE && op == SUB_EDI -> 0 - (operand as i64),
+        prefix == REX && op == MOV_DIL -> operand as i64,
+        prefix == INC_DEC && operand == NOP && op == INC_DI -> 1,
+        prefix == INC_DEC && operand == NOP && op == DEC_DI -> -1,
+        (prefix == NOP || prefix == REX_W) && op == INC_DEC && operand == INC_DI -> 1,
+        (prefix == NOP || prefix == REX_W) && op == INC_DEC && operand == DEC_DI -> -1,
+        ((prefix == WORD && op == INC_DEC) || (prefix == REX && op == INC_DEC_BYTE)) && operand == INC_DI -> 1,
+        ((prefix == WORD && op == INC_DEC) || (prefix == REX && op == INC_DEC_BYTE)) && operand == DEC_DI -> 2,
+        _ -> 0
+    };
+    transition {
+        amount < -2 -> -2,
+        amount > 2 -> 2,
+        _ -> amount
+    }
+}
