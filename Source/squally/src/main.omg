@@ -294,6 +294,7 @@ use src/Scenes/Platformer/Level/Combat/TimelineHud.omg as timeline_hud;
 use src/forest.omg;
 use src/Objects/Platformer/Interactables/Puzzles/LogicPuzzleController.omg as logic;
 use src/menus.omg;
+use src/Engine/Input/ClickableNode.omg as clickable;
 use src/Scenes/Developer/DeveloperScene.omg as developer;
 use src/Scenes/Developer/DeveloperNavigation.omg as developer_nav;
 use src/Scenes/Platformer/Quests/FirewallFissure/ReleasePressure/LavaEscape.omg as lava_escape;
@@ -2780,11 +2781,24 @@ machine launch(
         blocks?
         terminates?
     {
+        match game.playing && kind >= 512 && kind <= 514 {
+            true -> leave_shortcuts(game, game.message.words[3]),
+            false -> {}
+        };
         let result: InputResult = match {
             game.playing && |help_arrow|::hijacked(@game.shortcut) && (kind == 256 || kind == 257 || (kind >= 512 && kind <= 522)) -> {
                 match {
                     kind == 256 && (game.message.words[3] & 1073741824) == 0 -> |help_arrow|::acknowledge(@mutable game.shortcut, key, 0, false),
-                    kind == 512 || kind == 514 -> |help_arrow|::acknowledge(@mutable game.shortcut, 0, game.message.words[3], kind == 514),
+                    kind >= 512 && kind <= 514 -> {
+                        let feedback: |clickable|::Event = |help_arrow|::mouse(
+                            @mutable game.shortcut,
+                            game.message.words[3],
+                            kind == 513,
+                            kind == 514,
+                            kind == 512 && (key & 1) != 0
+                        );
+                        |effects|::menu_feedback(@mutable game.resources.canvas, @mutable game.sounds, |menus|::button_feedback(feedback, false));
+                    },
                     _ -> {}
                 };
                 InputResult::Handled
@@ -3293,14 +3307,33 @@ machine launch(
             kind == 256 && !game.playing && game.selecting && game.selector.menu.confirming > 0 && (key == 13 || key == 32) && (game.message.words[3] & 1073741824) == 0 ->
                 InputResult::AcceptDelete,
             kind == 256 && key == 27 -> InputResult::Back,
-            game.playing && (game.potion.open || potion_available(game)) && ((kind == 256 && (game.potion.open || (game.zones[zone_index(game.zone)].formation.engaged && key == 72) || (!game.zones[zone_index(game.zone)].formation.engaged && key == 80))) || kind == 512 || (kind == 514 && (game.potion.open || |quick|::icon(game.message.words[3] & 65535, (game.message.words[3] / 65536) & 65535, game.zones[zone_index(game.zone)].battle.active || game.zones[zone_index(game.zone)].formation.engaged)))) -> {
+            game.playing && (game.potion.open || potion_available(game)) && ((kind == 256 && (game.potion.open || (game.zones[zone_index(game.zone)].formation.engaged && key == 72) || (!game.zones[zone_index(game.zone)].formation.engaged && key == 80))) || kind == 512 || ((kind == 513 || kind == 514) && (game.potion.open || game.potion.shortcut.pressed != 0 || |quick|::icon(game.message.words[3] & 65535, (game.message.words[3] / 65536) & 65535, game.zones[zone_index(game.zone)].battle.active || game.zones[zone_index(game.zone)].formation.engaged)))) -> {
                 let point: u64 = game.message.words[3];
                 let zone: u64 = zone_index(game.zone);
-                match !game.zones[zone].battle.active && !game.zones[zone].formation.engaged && !game.potion.open && (kind == 514 || (kind == 256
-                        && (point & 1073741824) == 0)) {
+                match !game.zones[zone].battle.active && !game.zones[zone].formation.engaged && !game.potion.open {
                     true -> {
-                        |inventory_menu|::open_consumables(@mutable game.inventory_menu, @game.zones[4].rewards);
-                        stop_movement(game, zone);
+                        let activate: bool8 = match kind == 256 {
+                            true -> (point & 1073741824) == 0,
+                            false -> {
+                                let event: |clickable|::Event = |quick|::shortcut_pointer(
+                                    @mutable game.potion,
+                                    point & 65535,
+                                    (point / 65536) & 65535,
+                                    kind == 513,
+                                    kind == 514,
+                                    kind == 512 && (key & 1) != 0
+                                );
+                                |effects|::menu_feedback(@mutable game.resources.canvas, @mutable game.sounds, |menus|::button_feedback(event, false));
+                                event.clicked
+                            }
+                        };
+                        match activate {
+                            true -> {
+                                |inventory_menu|::open_consumables(@mutable game.inventory_menu, @game.zones[4].rewards);
+                                stop_movement(game, zone);
+                            },
+                            false -> {}
+                        };
                     },
                     false -> potion_event(game, kind, key, point)
                 };
@@ -4138,7 +4171,7 @@ machine launch(
         |meet_grim|::reset(@mutable game.zones[|sea|::CASTLE_DARK_STUDY].meet_grim, slot.dark_study.explored, slot.dark_study.grim_found);
         game.guano_selected = slot.guano_selected;
         game.swap.open = false;
-        game.swap.hovered = |swap|::NONE;
+        |clickable|::reset(@mutable game.swap.buttons);
         game.zones[|sea|::CASTLE_1_2].book.acquired = slot.arcane_book;
         |arcane_chest|::restore(
             @mutable game.zones[|sea|::CASTLE_STUDY].book,
@@ -7988,6 +8021,35 @@ machine pocket_hint(
     };
 }
 
+// A single mouse move can leave one shortcut and enter another. Deliver
+// mouse-out before the next shortcut claims the event.
+machine leave_shortcuts(
+    game: @mutable Game,
+    point: u64
+) {
+    let x: u64 = point & 65535;
+    let y: u64 = (point / 65536) & 65535;
+    match !game.swap.open && !|swap|::icon(x, y) {
+        true -> {
+            game.swap.buttons.hovered = |clickable|::NONE;
+        },
+        false -> {}
+    };
+    match !game.warp.open && !|tornado|::icon(x, y) {
+        true -> {
+            game.warp.buttons.hovered = |clickable|::NONE;
+        },
+        false -> {}
+    };
+    match game.potion.shortcut.hovered != 0 && !|quick|::icon(x, y, false) {
+        true -> {
+            game.potion.shortcut.hovered = |clickable|::NONE;
+            game.potion.hover = false;
+        },
+        false -> {}
+    };
+}
+
 machine swap_available(
     game: @Game
 ) -> bool8 {
@@ -8003,7 +8065,10 @@ machine swap_event(
     kind: u64
 ) -> bool8 {
     let point: u64 = game.message.words[3];
-    (kind == 514 || kind == 512) && swap_available(game) && (|swap|::icon(point & 65535, (point / 65536) & 65535) || (kind == 512 && game.swap.hovered != |swap|::NONE))
+    kind >= 512 && kind <= 514 && swap_available(game) && game.warp.buttons.pressed == 0 && game.potion.shortcut.pressed == 0 && (|swap|::icon(
+        point & 65535,
+        (point / 65536) & 65535
+    ) || game.swap.buttons.pressed != 0)
 }
 
 machine handle_swap(
@@ -8020,19 +8085,14 @@ machine handle_swap(
     let zone: u64 = zone_index(game.zone);
     match {
         kind == 256 -> |swap|::input(@mutable game.swap, key),
-        kind == 512 -> {
-            let previous: u8 = game.swap.hovered;
-            |swap|::hover(@mutable game.swap, x, y);
-            let cue: |menus|::Feedback = |menus|::rollover(game.swap.hovered != |swap|::NONE && game.swap.hovered != previous, true, (key & 1) != 0);
-            |effects|::menu_feedback(@mutable game.resources.canvas, @mutable game.sounds, cue);
-        },
-        kind == 514 -> {
-            match |swap|::target (@game.swap, x, y) == |swap|::CLOSE {
-                true -> |effects|::menu_feedback(@mutable game.resources.canvas, @mutable game.sounds, |menus|::Feedback::Back),
+        kind >= 512 && kind <= 514 -> {
+            let response: |swap|::Response = |swap|::pointer(@mutable game.swap, x, y, kind == 513, kind == 514, kind == 512 && (key & 1) != 0);
+            |effects|::menu_feedback(@mutable game.resources.canvas, @mutable game.sounds, response.feedback);
+            match response.activated {
+                true -> stop_movement(game, zone),
                 false -> {}
             };
-            let pick: u8 = |swap|::click(@mutable game.swap, x, y);
-            stop_movement(game, zone);
+            let pick: u8 = response.selection;
             match |swap|::is_helper(pick) {
                 true -> {
                     game.grim_selected = pick == |swap|::GRIM;
@@ -8061,8 +8121,8 @@ machine warp_event(
     kind: u64
 ) -> bool8 {
     let point: u64 = game.message.words[3];
-    warp_available(game) && kind >= 512 && kind <= 514 && (|tornado|::icon(point & 65535, (point / 65536) & 65535) || game.warp.pressed_icon || (kind == 512
-        && game.warp.hovered))
+    kind >= 512 && kind <= 514 && warp_available(game) && game.potion.shortcut.pressed == 0 && (|tornado|::icon(point & 65535, (point / 65536) & 65535)
+        || game.warp.buttons.pressed != 0)
 }
 
 machine handle_warp(
@@ -8070,7 +8130,7 @@ machine handle_warp(
     kind: u64,
     key: u64
 )
-    reaches |drawing|::Native + |fs|::FilesystemContentRead + |presentation|::SurfacePresentation + Clock + |time|::ClockObservation
+    reaches |drawing|::Native + |sound|::Native + |fs|::FilesystemContentRead + |presentation|::SurfacePresentation + Clock + |time|::ClockObservation
     terminates?
 {
     let zone: u64 = zone_index(game.zone);
@@ -8078,7 +8138,11 @@ machine handle_warp(
     let open: bool8 = game.warp.open;
     let to: u16 = match kind == 256 {
         true -> |tornado|::input(@mutable game.warp, zone, key, 0, false),
-        false -> |tornado|::pointer(@mutable game.warp, zone, point, kind == 513, kind == 514)
+        false -> {
+            let response: |tornado|::Response = |tornado|::pointer(@mutable game.warp, zone, point, kind == 513, kind == 514, kind == 512 && (key & 1) != 0);
+            |effects|::menu_feedback(@mutable game.resources.canvas, @mutable game.sounds, response.feedback);
+            response.destination
+        }
     };
     match !open && game.warp.open {
         true -> stop_movement(game, zone),
@@ -8107,7 +8171,7 @@ machine warp_hud(
         || game.zones[zone].upper_cart.editing || game.zones[zone].rails.editing;
     match unlocked && !hacking && !game.zones[zone].battle.active {
         true -> {
-            let frame: u64 = match game.warp.hovered && warp_available(game) {
+            let frame: u64 = match !game.warp.open && game.warp.buttons.hovered != 0 && warp_available(game) {
                 true -> 1,
                 false -> 0
             };
@@ -8127,7 +8191,7 @@ machine warp_confirmation(
         false -> 2
     };
     |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.warp_art.panels[page], 0, 0);
-    let selected: u64 = game.warp.selected;
+    let selected: u64 = game.warp.buttons.hovered;
     match selected > 0 && selected <= 3 {
         true -> {
             let x: i32 = match {
