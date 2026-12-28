@@ -1,0 +1,254 @@
+use src/Engine/Particles/RadiusEmitter.omg as particles;
+use src/Resources/drawing.omg;
+use {squally_engine}/src/rendering/camera.omg;
+use {squally_engine}/src/rendering/renderer.omg;
+use {squally_engine}/src/rendering/sprites.omg;
+use {omega}/language/core/authority/filesystem_authority.omg as fs;
+use {omega}/language/core/authority/presentation_authority.omg as presentation;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/numeric/numeric_policy.omg as numeric;
+
+const LAYERS: u64 = 5;
+const STOP_AFTER: f32 = 1.5;
+const TEXTURE_SIZE: f32 = 64.0;
+const SCENE_SCALE: f32 = 0.5;
+
+public data Rain {
+    emitters: [|particles|::Emitter<1>; LAYERS];
+    emitting: bool8;
+    drain_left: f32;
+}
+
+public data Effects<const Owners: u64> {
+    rain: [Rain; Owners];
+    textures: [|sprites|::SpriteHandle; LAYERS];
+    loaded: bool8;
+}
+
+// Each object owns the clocks and particles. The five embedded textures are
+// shared, and each plist is read once before decoding reuses the XML buffer.
+public machine load<const Owners: u64>(
+    effects: @mutable Effects<Owners>,
+    canvas: @mutable |drawing|::Canvas,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32]
+) -> bool8
+    reaches |drawing|::Native + |fs|::FilesystemContentRead + |presentation|::SurfacePresentation
+    terminates?
+{
+    let loaded: bool8 = effects.loaded || layers(effects, canvas, arena, pool, 0);
+    effects.loaded = loaded;
+    loaded
+}
+
+machine layers<const Owners: u64>(
+    effects: @mutable Effects<Owners>,
+    canvas: @mutable |drawing|::Canvas,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32],
+    layer: u64
+) -> bool8
+    reaches |drawing|::Native + |fs|::FilesystemContentRead + |presentation|::SurfacePresentation
+    terminates?
+{
+    let result: bool8 = match {
+        layer >= LAYERS -> true,
+        effects.textures[layer].index > 0 -> layers(effects, canvas, arena, pool, layer + 1),
+        _ -> {
+            let end: u64 = match layer {
+                0 -> |drawing|::read_particle(canvas, "../../Public/Particles/Platformer/Hacking/HackerRain1.plist"),
+                1 -> |drawing|::read_particle(canvas, "../../Public/Particles/Platformer/Hacking/HackerRain2.plist"),
+                2 -> |drawing|::read_particle(canvas, "../../Public/Particles/Platformer/Hacking/HackerRain3.plist"),
+                3 -> |drawing|::read_particle(canvas, "../../Public/Particles/Platformer/Hacking/HackerRain4.plist"),
+                _ -> |drawing|::read_particle(canvas, "../../Public/Particles/Platformer/Hacking/HackerRain5.plist")
+            };
+            let decoded: bool8 = end > 0 && end <= canvas.json.length && configure(@mutable effects.rain[..], @canvas.json[0..end], layer, 0)
+                && |drawing|::particle_image(canvas, end);
+            let closed: bool8 = |drawing|::finish(canvas);
+            match decoded && closed && canvas.width == 64 && canvas.height == 64 {
+                true -> {
+                    green(@mutable canvas.pixels[0..16384], 0);
+                    effects.textures[layer] = |sprites|::upload_bgra(arena, pool, 64, 64, @canvas.pixels[0..16384]);
+                    match effects.textures[layer].index > 0 {
+                        true -> layers(effects, canvas, arena, pool, layer + 1),
+                        false -> false
+                    }
+                },
+                false -> false
+            }
+        }
+    };
+    result
+}
+
+machine configure(
+    rain: @mutable [Rain],
+    bytes: @[u8],
+    layer: u64,
+    owner: u64
+) -> bool8
+    terminates?
+    requires layer < LAYERS
+{
+    let result: bool8 = match {
+        owner >= rain.length -> true,
+        _ -> {
+            let seed: u32 = (((owner % 4294967296) * LAYERS + layer + 1) % 4294967296) as u32;
+            match |particles|::configure_gravity(@mutable rain[owner].emitters[layer], bytes, seed) {
+                true -> configure(rain, bytes, layer, owner + 1),
+                false -> false
+            }
+        }
+    };
+    result
+}
+
+// HackerRain uses ONE, ONE. RGB already includes the texture's alpha.
+// Only the green channel varies over the particle's life.
+machine green(
+    pixels: @mutable [u8],
+    offset: u64
+)
+    terminates?
+{
+    match pixels.length >= 4 && offset <= pixels.length - 4 {
+        true -> {
+            pixels[offset] = 0;
+            pixels[offset + 2] = 0;
+            green(pixels, offset + 4)
+        },
+        false -> {}
+    };
+}
+
+public machine clear(
+    rain: @mutable Rain
+) {
+    rain.emitting = false;
+    rain.drain_left = 0.0;
+}
+
+public machine refresh(
+    rain: @mutable Rain,
+    enabled: bool8,
+    dt: f32
+)
+    terminates?
+{
+    let start: bool8 = enabled && !rain.emitting;
+    match {
+        enabled -> {
+            rain.drain_left = 0.0;
+        },
+        rain.emitting -> {
+            rain.drain_left = STOP_AFTER;
+        },
+        _ -> {}
+    };
+    rain.emitting = enabled;
+    match enabled || rain.drain_left > 0.0 {
+        true -> {
+            advance(rain, start, dt, 0);
+            rain.drain_left = match rain.drain_left > dt {
+                true -> rain.drain_left - dt,
+                false -> 0.0
+            };
+        },
+        false -> {}
+    };
+}
+
+machine advance(
+    rain: @mutable Rain,
+    start: bool8,
+    dt: f32,
+    layer: u64
+)
+    terminates?
+{
+    match layer < LAYERS {
+        true -> {
+            match start {
+                true -> {
+                    rain.emitters[layer].count = 0;
+                    rain.emitters[layer].elapsed = 0.0;
+                    rain.emitters[layer].emit_counter = 0.0;
+                    // HackableObject::refreshParticleFx accelerates layers 2 and 4.
+                    match layer == 1 || layer == 3 {
+                        true -> |particles|::tick(@mutable rain.emitters[layer], 1.0),
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+            match rain.emitting {
+                true -> |particles|::tick(@mutable rain.emitters[layer], dt),
+                false -> |particles|::drain(@mutable rain.emitters[layer], dt)
+            };
+            advance(rain, start, dt, layer + 1)
+        },
+        false -> {}
+    };
+}
+
+machine pixel(
+    value: f32
+) -> i32 {
+    let rounded: i32 in |numeric|::Saturating = |floats|::I32::from_f32(value);
+    rounded as - |numeric|::Saturating
+}
+
+public machine draw<const Owners: u64>(
+    effects: @Effects<Owners>,
+    owner: u64,
+    center: |camera|::Projection,
+    pixels: @mutable [u32],
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32]
+)
+    terminates?
+{
+    match effects.loaded && owner < effects.rain.length && (effects.rain[owner].emitting || effects.rain[owner].drain_left > 0.0) {
+        true -> paint(@effects.rain[owner], @effects.textures, center, pixels, arena, pool, 0),
+        false -> {}
+    };
+}
+
+machine paint(
+    rain: @Rain,
+    textures: @[|sprites|::SpriteHandle; LAYERS],
+    center: |camera|::Projection,
+    pixels: @mutable [u32],
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32],
+    layer: u64
+)
+    terminates?
+{
+    match layer < LAYERS {
+        true -> {
+            match rain.emitters[layer].count > 0 {
+                true -> {
+                    let particle: |particles|::Particle = rain.emitters[layer].particles[0];
+                    let intensity: u8 in |numeric|::Saturating = |floats|::U8::from_f32(255.0 * particle.green);
+                    let unit: f32 = center.scale * SCENE_SCALE;
+                    let size: f32 = particle.size * unit;
+                    let draw: |renderer|::Draw = |renderer|::Draw {
+                        sprite: textures[layer],
+                        x: pixel(center.x + particle.x * unit - size * 0.5),
+                        y: pixel(540.0 - center.y_up - particle.y * unit - size * 0.5),
+                        opacity: intensity as - |numeric|::Saturating,
+                        additive: true,
+                        multiply: false,
+                        flip_x: false,
+                        flip_y: false
+                    };
+                    |renderer|::blit_scaled(pixels, |renderer|::Size { width: 960, height: 540 }, arena, pool, draw, size / TEXTURE_SIZE);
+                },
+                false -> {}
+            };
+            paint(rain, textures, center, pixels, arena, pool, layer + 1)
+        },
+        false -> {}
+    };
+}
