@@ -1,6 +1,7 @@
 use src/Scenes/Platformer/Level/Combat/Attacks/Weapons/Swords/SwordSlash.omg as sword_slash;
 use src/Scenes/Platformer/Level/Combat/Attacks/Weapons/Swords/SwordExecute.omg as sword_execute;
 use src/Scenes/Platformer/Level/Combat/Menus/ChoicesMenu/ItemsMenu.omg as items;
+use src/Objects/Platformer/ItemPools/Tiered/Tier2/Tier2.omg as tier;
 use src/Scenes/Platformer/Level/Combat/Buffs/Distract/CastDistract.omg as distract;
 use src/Scenes/Platformer/Level/Combat/Menus/ChoicesMenu/RadialEntry.omg as radial;
 use src/Scenes/Platformer/Level/Combat/CombatMap.omg as combat;
@@ -40,11 +41,11 @@ public const DEFEND_INDEX: u8 = 2;
 public const BASIC_INDEX: u8 = 3;
 public const TARGET_INDEX: u8 = 4;
 public const GUARD_INDEX: u8 = 5;
-public const FIRST_ITEM_INDEX: u8 = 6;
 public const SECOND_TARGET_INDEX: u8 = 8;
 public const DISTRACT_INDEX: u8 = 9;
 public const SPECIAL_INDEX: u8 = 10;
 public const THIRD_TARGET_INDEX: u8 = 11;
+public const FIRST_ITEM_INDEX: u8 = THIRD_TARGET_INDEX + 1;
 const ITEM_ANGLE: f64 = 0.3490658503988659f64;
 public const NO_HIT: u8 = 255;
 const HALF_BUTTON: f32 = 20.5;
@@ -68,6 +69,8 @@ public data Art {
     hover_item: |radial|::ItemStyle;
     adjacent_item: |radial|::ItemStyle;
     hover_adjacent_item: |radial|::ItemStyle;
+    distant_health: |sprites|::SpriteHandle;
+    distant_mana: |sprites|::SpriteHandle;
     health_target: |sprites|::SpriteHandle;
     mana_target: |sprites|::SpriteHandle;
     items: |radial|::Entry;
@@ -162,6 +165,8 @@ public machine load(
     art.health_target = |loader|::finish_image(resources, arena, pool, health);
     let mana: bool8 = target_banner(@mutable resources.canvas, true, true);
     art.mana_target = |loader|::finish_image(resources, arena, pool, mana);
+    art.distant_health = |radial|::paint(resources, arena, pool, |radial|::items_circle(), |items|::icon(false), "", 31, false);
+    art.distant_mana = |radial|::paint(resources, arena, pool, |radial|::items_circle(), |items|::icon(true), "", 31, false);
     let arrow: bool8 = |drawing|::begin(@mutable resources.canvas, 21, 28, 0) && |drawing|::picture(
         @mutable resources.canvas,
         "../UI/Combat/Arrow.png",
@@ -255,8 +260,14 @@ public machine load(
         |axe_cleave|::COST,
         "Combat/Attacks/CleaveDescription.json",
         |axe_cleave|::DAMAGE_PERCENT
-    ) && art.health_target.index > 0 && art.mana_target.index > 0 && |radial|::load_items(resources, @mutable art.item, arena, pool, true, false)
-        && |radial|::load_items(resources, @mutable art.hover_item, arena, pool, true, true) && |radial|::load_items(
+    ) && art.health_target.index > 0 && art.mana_target.index > 0 && art.distant_health.index > 0 && art.distant_mana.index > 0 && |radial|::load_items(
+        resources,
+        @mutable art.item,
+        arena,
+        pool,
+        true,
+        false
+    ) && |radial|::load_items(resources, @mutable art.hover_item, arena, pool, true, true) && |radial|::load_items(
         resources,
         @mutable art.adjacent_item,
         arena,
@@ -429,6 +440,10 @@ public machine hit_view(
     );
     let choice: u8 = wheel_index(menu, selected);
     let submenu: bool8 = menu == ATTACK || menu == DEFEND || menu == ITEMS;
+    let item: u8 = match menu == ITEMS && items_enabled(formation) {
+        true -> hit_item(anchor, @formation.items, 0, pointer),
+        false -> NO_HIT
+    };
     let result: u8 = match {
         x < 0 || y < 0 || x >= 960 || y >= 540 -> NO_HIT,
         menu == ITEM_TARGET && items_enabled(formation) ->
@@ -437,8 +452,7 @@ public machine hit_view(
                 formation.timeline.has_helper && over_actor(formation, view, pointer, 1) -> SECOND_TARGET_INDEX,
                 _ -> NO_HIT
             },
-        menu == ITEMS && items_enabled(formation) && over_item(anchor, @formation.items, 0, pointer) -> FIRST_ITEM_INDEX,
-        menu == ITEMS && items_enabled(formation) && over_item(anchor, @formation.items, 1, pointer) -> FIRST_ITEM_INDEX + 1,
+        item != NO_HIT -> item,
         menu == TARGET ->
             match {
                 over_actor(formation, view, pointer, 2) -> TARGET_INDEX,
@@ -687,8 +701,7 @@ public machine draw_hover_view(
                     button(pixels, arena, pool, @art.defend, DEFEND_INDEX, choice, submenu, anchor, hover, !formation.no_defend);
                     match {
                         menu == ITEMS -> {
-                            item_button(pixels, arena, pool, art, @formation.items, 0, anchor, hover);
-                            item_button(pixels, arena, pool, art, @formation.items, 1, anchor, hover);
+                            item_buttons(pixels, arena, pool, art, @formation.items, 0, anchor, hover);
                         },
                         menu == ATTACK && has_special(formation) -> {
                             let strong: bool8 = formation.select_special;
@@ -797,18 +810,43 @@ machine item_center(
     }
 }
 
-machine over_item(
+// RadialScrollMenu::positionButtons hides labels two rows away from the
+// selection and hides the entire button beyond that.
+machine row_distance(
+    index: u8,
+    selected: u8
+) -> u8 {
+    transition index >= selected {
+        true -> index - selected,
+        false -> selected - index
+    }
+}
+
+machine hit_item(
     anchor: Point,
     menu: @|items|::Menu,
     index: u8,
     pointer: Point
-) -> bool8 {
-    let center: Point = item_center(anchor, index, menu.selected);
-    let half: f32 = match index == menu.selected {
-        true -> HALF_BUTTON,
-        false -> HALF_BUTTON * 0.85
+) -> u8
+    terminates?
+{
+    let result: u8 = match index < menu.count && index < |items|::CAPACITY {
+        true -> {
+            let distance: u8 = row_distance(index, menu.selected);
+            let center: Point = item_center(anchor, index, menu.selected);
+            let half: f32 = match distance {
+                0 -> HALF_BUTTON,
+                1 -> HALF_BUTTON * 0.85,
+                _ -> HALF_BUTTON * 0.75
+            };
+            match distance <= 2 && pointer.x >= center.x - half && pointer.x <= center.x + half && pointer.y >= center.y - half && pointer.y <= center.y + half {
+                true -> FIRST_ITEM_INDEX + index,
+                false -> hit_item(anchor, menu, index + 1, pointer)
+            }
+        },
+        false -> NO_HIT
     };
-    index < menu.count && pointer.x >= center.x - half && pointer.x <= center.x + half && pointer.y >= center.y - half && pointer.y <= center.y + half
+    result
 }
 
 machine over_actor(
@@ -859,7 +897,7 @@ machine over_skill(
     pointer.x >= point.x - half && pointer.x <= point.x + half && pointer.y >= point.y - half && pointer.y <= point.y + half
 }
 
-machine item_button(
+machine item_buttons(
     pixels: @mutable [u32],
     arena: @|sprites|::SpriteArena,
     pool: @[u32],
@@ -871,17 +909,27 @@ machine item_button(
 )
     terminates?
 {
-    match index < menu.count && index < 2 {
+    match index < menu.count && index < |items|::CAPACITY {
         true -> {
             let point: Point = item_center(anchor, index, menu.selected);
             let hovered: bool8 = hover == FIRST_ITEM_INDEX + index;
             let entry: |items|::Entry = menu.entries[index];
+            let distance: u8 = row_distance(index, menu.selected);
             match {
+                distance > 2 -> {},
+                distance == 2 -> {
+                    let sprite: |sprites|::SpriteHandle = match entry.item == |tier|::MANA_POTION {
+                        true -> art.distant_mana,
+                        false -> art.distant_health
+                    };
+                    blit(pixels, arena, pool, sprite, point.x - 20.0, point.y - 20.0, 64, false);
+                },
                 index == menu.selected && hovered -> item_label(pixels, arena, pool, @art.hover_item, entry, point, true),
                 index == menu.selected -> item_label(pixels, arena, pool, @art.item, entry, point, true),
                 hovered -> item_label(pixels, arena, pool, @art.hover_adjacent_item, entry, point, false),
                 _ -> item_label(pixels, arena, pool, @art.adjacent_item, entry, point, false)
-            }
+            };
+            item_buttons(pixels, arena, pool, art, menu, index + 1, anchor, hover)
         },
         false -> {}
     };
@@ -898,7 +946,7 @@ machine item_label(
 )
     terminates?
 {
-    let title: |radial|::ItemLabel = match entry.mana {
+    let title: |radial|::ItemLabel = match entry.item == |tier|::MANA_POTION {
         true -> style.mana,
         false -> style.health
     };
