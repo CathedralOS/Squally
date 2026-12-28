@@ -6445,7 +6445,7 @@ machine tick_combat(
 {
     |combat|::tick(@mutable game.zones[zone].formation, seconds);
     |forest_combat|::sync_choices(@mutable game.combat_menu, @game.zones[zone].formation);
-    match game.zones[zone].formation.timeline.potion_spent {
+    match game.zones[zone].formation.timeline.spent_item != 0 {
         true -> {
             settle_potion(game, zone);
             refresh_combat_items(game, zone);
@@ -11154,7 +11154,7 @@ machine forest_battle_frame(
                 false -> {}
             };
             advance_forest_battle(@mutable game.zones[zone], @mutable game.combat_menu, budget);
-            match |combat|::opening_encounter(@game.zones[zone].formation) && game.zones[zone].formation.timeline.potion_spent {
+            match |combat|::opening_encounter(@game.zones[zone].formation) && game.zones[zone].formation.timeline.spent_item != 0 {
                 true -> {
                     settle_potion(game, zone);
                     refresh_combat_items(game, zone);
@@ -12433,14 +12433,10 @@ machine open_party(
     };
 }
 
-machine consume_item(
-    game: @mutable Game
-)
-    reaches |drawing|::Native + |fs|::FilesystemContentRead
-    terminates?
-{
-    let item: u8 = game.party.item;
-    let zone: u64 = zone_index(game.zone);
+machine remove_consumable(
+    game: @mutable Game,
+    item: u8
+) -> bool8 {
     let mana: bool8 = item == |items|::MANA_POTION;
     let before: |quick|::Stock = stock(game);
     let removed: bool8 = match {
@@ -12450,7 +12446,18 @@ machine consume_item(
         },
         _ -> |inventory|::consume_crafted(@mutable game.zones[4].rewards.crafts, item)
     };
-    match removed {
+    removed
+}
+
+machine consume_item(
+    game: @mutable Game
+)
+    reaches |drawing|::Native + |fs|::FilesystemContentRead
+    terminates?
+{
+    let item: u8 = game.party.item;
+    let zone: u64 = zone_index(game.zone);
+    match remove_consumable(game, item) {
         true -> {
             |effects|::drink_potion(@mutable game.resources.canvas, @mutable game.sounds);
             game.zones[zone].life.health = game.party.members[|party|::PLAYER].health;
@@ -12514,8 +12521,10 @@ machine refresh_combat_items(
     let bag: |quick|::Stock = stock(game);
     let health_bottle: |sprites|::SpriteHandle = game.zones[|zones|::HIGH_TRAIL].potions.images[|quick|::HEALTH_BOTTLE];
     let mana_bottle: |sprites|::SpriteHandle = game.zones[|zones|::HIGH_TRAIL].potions.images[|quick|::MANA_BOTTLE];
+    let greater: u64 = |inventory|::greater_health_left(game.zones[4].rewards.crafts) as u64;
     |combat_items|::build_item_list(
         @mutable game.zones[zone].formation.items,
+        greater,
         |quick|::count(bag, false),
         |quick|::count(bag, true),
         health_bottle,
@@ -12529,14 +12538,18 @@ machine settle_potion(
 )
     requires zone < |zones|::ZONE_COUNT
 {
-    match {
-        game.zones[zone].formation.timeline.potion_spent -> {
-            let remaining: |quick|::Stock = |quick|::consume(stock(game), game.zones[zone].formation.timeline.mana_potion);
-            set_stock(game, remaining);
-            game.zones[zone].formation.timeline.potion_spent = false;
-            game.potion.pending = true;
+    let item: u8 = game.zones[zone].formation.timeline.spent_item;
+    match item != 0 {
+        true -> {
+            game.zones[zone].formation.timeline.spent_item = 0;
+            match remove_consumable(game, item) {
+                true -> {
+                    game.potion.pending = true;
+                },
+                false -> {}
+            };
         },
-        _ -> {}
+        false -> {}
     };
 }
 
@@ -12594,7 +12607,10 @@ machine potion_event(
                     let staged: bool8 = |combat|::throw_potion(
                         @mutable game.zones[zone].formation,
                         game.potion_target,
-                        mana,
+                        match mana {
+                            true -> |items|::MANA_POTION,
+                            false -> |items|::HEALTH_POTION
+                        },
                         bottle,
                         |quick|::count(before, mana)
                     );
