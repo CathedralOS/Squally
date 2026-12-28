@@ -1,0 +1,161 @@
+use src/Engine/Dialogue/SpeechBubble.omg as speech;
+use src/Entities/Platformer/EntityPreview.omg as entity;
+use src/Resources/drawing.omg;
+use src/Resources/HelperNotificationResources.omg as strings;
+use {squally_engine}/src/animation.omg;
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {squally_engine}/src/rendering/sprites.omg;
+use {omega}/language/core/authority/filesystem_authority.omg as fs;
+use {omega}/language/core/authority/presentation_authority.omg as presentation;
+
+public data Hint [copy] {
+    case None;
+    case TrainingHeal;
+    case IncrementHealth;
+}
+
+data Line {
+    language: u8;
+    frame: |sprites|::SpriteHandle;
+    bubble: |speech|::Bubble;
+}
+
+public data ScrappyClippy {
+    hint: Hint;
+    starting: bool8;
+    elapsed: f32;
+    training: Line;
+    flask: Line;
+}
+
+public machine open(
+    help: @mutable ScrappyClippy,
+    hint: Hint
+) {
+    help.hint = hint;
+    help.elapsed = 0.0;
+    help.starting = match hint {
+        Hint::None -> false,
+        _ -> true
+    };
+}
+
+// Clippy::runDialogue has infinite sustain. These tutorials provide no
+// unique-run key, so each visit restarts the typewriter and voice.
+public machine prepare(
+    help: @mutable ScrappyClippy,
+    canvas: @mutable |drawing|::Canvas,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32]
+) -> bool8
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let result: bool8 = match help.hint {
+        Hint::TrainingHeal -> load(@mutable help.training, canvas, arena, pool, "../Menus/Hacking/ClippyHelp/Abilities/TrainingHeal/TrainingHealAdd.json"),
+        Hint::IncrementHealth ->
+            load(@mutable help.flask, canvas, arena, pool, "../Menus/Hacking/ClippyHelp/Items/IncrementHealthFlask/IncrementHealthInc.json"),
+        _ -> true
+    };
+    result
+}
+
+machine load(
+    line: @mutable Line,
+    canvas: @mutable |drawing|::Canvas,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32],
+    path: @[u8]
+) -> bool8
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let loaded: bool8 = match {
+        line.frame.index > 0 && line.language == canvas.language -> true,
+        _ -> {
+            mutable text: [u8; 1024];
+            let size: u64 = |strings|::formatted(canvas, path, "", @mutable text[..]);
+            let painted: bool8 = size > 0 && size <= text.length && |speech|::layout(canvas, @mutable line.bubble, @text[0..size], arena, pool, true);
+            let closed: bool8 = |drawing|::finish(canvas);
+            match painted && closed {
+                true -> {
+                    line.language = canvas.language;
+                    line.frame = |sprites|::upload_bgra(arena, pool, 176, 160, @canvas.pixels[0..176 * 160 * 4]);
+                    line.frame.index > 0
+                },
+                false -> false
+            }
+        }
+    };
+    loaded
+}
+
+// CodeHud replaces the radial entity with a flipped Scrappy rig at
+// (visibleWidth - 420/2, visibleHeight/2 - 480) in the 1920x1080 UI.
+machine bind(
+    preview: @mutable |entity|::Preview,
+    rig: @|animation|::Rig
+) -> bool8
+    terminates?
+{
+    mutable node: |nodes|::Node;
+    node.position.x = 375.0;
+    node.position.y = -240.0;
+    node.render_at_camera = true;
+    node.opacity = 255;
+    let root: |nodes|::NodeHandle = |nodes|::insert(@mutable preview.scene, node);
+    preview.idle.appearance = |animation|::Appearance { scale: 0.5, offset_y: 0.0, equipped: false };
+    preview.idle.elapsed = 0.0;
+    preview.idle.clip = 0;
+    root.index > 0 && rig.clip_count > 0 && |animation|::bind_parts(rig, @mutable preview.scene, @mutable preview.idle, root, true)
+}
+
+public machine tick(
+    help: @mutable ScrappyClippy,
+    preview: @mutable |entity|::Preview,
+    rig: @|animation|::Rig,
+    elapsed_ms: f32
+)
+    terminates?
+{
+    match help.hint {
+        Hint::None -> {},
+        _ -> {
+            match help.starting {
+                true -> {
+                    help.starting = false;
+                    preview.visible = |nodes|::reset(@mutable preview.scene) && bind(preview, rig);
+                },
+                false -> {}
+            };
+            help.elapsed = help.elapsed + elapsed_ms * 0.001;
+            match preview.visible {
+                true -> |animation|::play(rig, @mutable preview.scene, @mutable preview.idle, 0, elapsed_ms, true),
+                false -> {}
+            }
+        }
+    };
+}
+
+public machine draw(
+    help: @ScrappyClippy,
+    preview: @|entity|::Preview,
+    pixels: @mutable [u32],
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32]
+)
+    terminates?
+{
+    match help.hint {
+        Hint::None -> {},
+        _ -> {
+            |entity|::draw(preview, pixels, arena, pool);
+            let line: @Line = match help.hint {
+                Hint::TrainingHeal -> @help.training,
+                _ -> @help.flask
+            };
+            // Bubble origin +112, text baseline +32, stem tip -48.
+            |speech|::show(@line.bubble, line.frame, 855.0, 462.0, help.elapsed, help.elapsed, pixels, arena, pool)
+        }
+    };
+}
