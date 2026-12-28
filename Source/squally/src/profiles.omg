@@ -1971,6 +1971,10 @@ const SMITHING_HEADER: u64 = 116;
 // SQ2D keeps SQ2M's checked fields and appends counts for the four new
 // alchemy recipes and thirteen new plans. Shared recipes stay in their EF slots.
 const MINES_CRAFT_HEADER: u64 = SMITHING_HEADER + 4 * (4 + 13);
+// SQ2P appends consumption counts after the SQ2D recipe history.
+const GREATER_HEALTH_USED: u64 = MINES_CRAFT_HEADER;
+const MANA_FLASKS_USED: u64 = GREATER_HEALTH_USED + 4;
+const MINES_POTION_HEADER: u64 = MANA_FLASKS_USED + 4;
 // Equipped slots wrap the unmodified shop, crafting and adventure formats.
 // The last two fields keep the portion of current HP/MP supplied by gear.
 // The enclosed adventure still validates against the original rank limits.
@@ -2041,7 +2045,7 @@ const PRIESTESS_START: u64 = ROGER_RECORD + 6;
 const KNIGHT_START: u64 = PRIESTESS_START + 6;
 const GREATER_PATROL_RECORD: u64 = KNIGHT_START + 6;
 const ADVENTURE_CAPACITY: u64 = GREATER_PATROL_RECORD + INN_HEXUS + LIONESS_HEADER;
-const EQUIPPED_CAPACITY: u64 = ADVENTURE_CAPACITY + MINES_CRAFT_HEADER + EQUIPMENT_HEADER;
+const EQUIPPED_CAPACITY: u64 = ADVENTURE_CAPACITY + MINES_POTION_HEADER + EQUIPMENT_HEADER;
 const PARTY_CAPACITY: u64 = EQUIPPED_CAPACITY + EXTENDED_EXPERIENCE_HEADER;
 const DECK_PREFIX: u64 = 6;
 // Older profiles share the return-map byte with the lake checkpoint. Keep
@@ -3263,6 +3267,7 @@ machine purchase_header(
     bytes: @[u8]
 ) -> u64 {
     transition {
+        bytes.length >= MINES_POTION_HEADER && @bytes[0..4] == "SQ2P" -> MINES_POTION_HEADER,
         bytes.length >= MINES_CRAFT_HEADER && @bytes[0..4] == "SQ2D" -> MINES_CRAFT_HEADER,
         bytes.length >= SMITHING_HEADER && (@bytes[0..4] == "SQSM" || @bytes[0..4] == "SQ2M") -> SMITHING_HEADER,
         bytes.length >= ALCHEMY_HEADER && (@bytes[0..4] == "SQAL" || @bytes[0..4] == "SQ2A") -> ALCHEMY_HEADER,
@@ -3277,7 +3282,7 @@ machine inventory_size(
 ) -> u64 {
     let header: u64 = purchase_header(bytes);
     let record_length: u64 = match {
-        header > 0 && header <= MINES_CRAFT_HEADER && header <= bytes.length -> {
+        header > 0 && header <= MINES_POTION_HEADER && header <= bytes.length -> {
             let size: u64 = adventure_size(@bytes[header..bytes.length]);
             match {
                 size >= 134 && size <= ADVENTURE_CAPACITY -> size + header,
@@ -3307,13 +3312,26 @@ machine mines_crafted(
         || crafts.forged[18] != 0 || crafts.forged[19] != 0 || crafts.forged[20] != 0 || crafts.forged[21] != 0 || crafts.forged[22] != 0
 }
 
+machine used_mines_potions(
+    crafts: @|inventory|::Crafts
+) -> bool8 {
+    crafts.used_greater_health != 0 || crafts.used_mana_flasks != 0
+}
+
 machine save_mines_crafts(
     bytes: @mutable [u8],
     crafts: |inventory|::Crafts
 )
     requires bytes.length >= MINES_CRAFT_HEADER
 {
-    write_tag(bytes, "SQ2D");
+    match used_mines_potions(@crafts) && bytes.length >= MINES_POTION_HEADER {
+        true -> {
+            write_tag(bytes, "SQ2P");
+            save_quantity(bytes, GREATER_HEALTH_USED, crafts.used_greater_health);
+            save_quantity(bytes, MANA_FLASKS_USED, crafts.used_mana_flasks);
+        },
+        false -> write_tag(bytes, "SQ2D")
+    };
     save_quantity(bytes, 116, crafts.made[6]);
     save_quantity(bytes, 120, crafts.made[7]);
     save_quantity(bytes, 124, crafts.made[8]);
@@ -3356,8 +3374,22 @@ machine load_mines_crafts(
     crafts.forged[20] = quantity(bytes, 172);
     crafts.forged[21] = quantity(bytes, 176);
     crafts.forged[22] = quantity(bytes, 180);
-    valid_quantity(bytes, 116) && valid_quantity(bytes, 120) && valid_quantity(bytes, 124) && valid_quantity(bytes, 128) && valid_quantity(bytes, 132)
-        && valid_quantity(bytes, 136) && valid_quantity(bytes, 140) && valid_quantity(bytes, 144) && valid_quantity(bytes, 148) && valid_quantity(bytes, 152)
+    let valid_usage: bool8 = match @bytes[0..4] == "SQ2P" {
+        true ->
+            match bytes.length >= MINES_POTION_HEADER {
+                true -> {
+                    crafts.used_greater_health = quantity(bytes, GREATER_HEALTH_USED);
+                    crafts.used_mana_flasks = quantity(bytes, MANA_FLASKS_USED);
+                    valid_quantity(bytes, GREATER_HEALTH_USED) && valid_quantity(bytes, MANA_FLASKS_USED) && used_mines_potions(crafts)
+                },
+                false -> false
+            },
+        false -> true
+    };
+    valid_usage && valid_quantity(bytes, 116) && valid_quantity(bytes, 120) && valid_quantity(bytes, 124) && valid_quantity(bytes, 128) && valid_quantity(
+        bytes,
+        132
+    ) && valid_quantity(bytes, 136) && valid_quantity(bytes, 140) && valid_quantity(bytes, 144) && valid_quantity(bytes, 148) && valid_quantity(bytes, 152)
         && valid_quantity(bytes, 156) && valid_quantity(bytes, 160) && valid_quantity(bytes, 164) && valid_quantity(bytes, 168) && valid_quantity(bytes, 172)
         && valid_quantity(bytes, 176) && valid_quantity(bytes, 180) && mines_crafted(crafts)
 }
@@ -3375,6 +3407,7 @@ machine encode_inventory(
         || progress.purchases.bamboo != 0 || progress.purchases.iron != 0 || progress.purchases.emerald != 0;
     let crafted: bool8 = |inventory|::has_crafts(progress.crafts);
     let header: u64 = match {
+        used_mines_potions(@progress.crafts) -> MINES_POTION_HEADER,
         mines_crafted(@progress.crafts) -> MINES_CRAFT_HEADER,
         |inventory|::smithing_total(progress.crafts) > 0 -> SMITHING_HEADER,
         crafted -> ALCHEMY_HEADER,
@@ -3382,8 +3415,9 @@ machine encode_inventory(
         _ -> CARD_HEADER
     };
     let saved_position: u16 = match {
+        !crafted && header == MINES_POTION_HEADER -> 0,
         !crafted && cards == 0 && |shop|::spent(progress.purchases) == 0 -> encode_adventure(position, progress, bytes),
-        capacity >= 166 && header <= MINES_CRAFT_HEADER && capacity >= header + 134 && progress.elriel_rescued && |inventory|::valid_crafts(progress.crafts) && |shop|::valid(progress.purchases) -> {
+        capacity >= 166 && header <= MINES_POTION_HEADER && capacity >= header + 134 && progress.elriel_rescued && |inventory|::valid_crafts(progress.crafts) && |shop|::valid(progress.purchases) -> {
             let x: u16 = encode_adventure(position, progress, @mutable bytes[header..capacity]);
             match header == PURCHASE_HEADER {
                 true ->
@@ -3400,7 +3434,7 @@ machine encode_inventory(
                             match header >= SMITHING_HEADER && capacity >= SMITHING_HEADER {
                                 true -> {
                                     match {
-                                        header == MINES_CRAFT_HEADER && capacity >= MINES_CRAFT_HEADER -> save_mines_crafts(bytes, progress.crafts),
+                                        header >= MINES_CRAFT_HEADER && capacity >= MINES_CRAFT_HEADER -> save_mines_crafts(bytes, progress.crafts),
                                         tier_two -> write_tag(bytes, "SQ2M"),
                                         _ -> write_tag(bytes, "SQSM")
                                     };
@@ -3466,7 +3500,7 @@ machine save_quantity(
     start: u64,
     quantity: u16
 )
-    requires bytes.length >= 4 && start <= MINES_CRAFT_HEADER - 4 && start + 3 < bytes.length
+    requires bytes.length >= 4 && start <= MINES_POTION_HEADER - 4 && start + 3 < bytes.length
 {
     bytes[start] = (quantity % 256) as u8;
     bytes[start + 1] = (quantity / 256) as u8;
@@ -3478,7 +3512,7 @@ machine quantity(
     bytes: @[u8],
     start: u64
 ) -> u16
-    requires bytes.length >= 4 && start <= MINES_CRAFT_HEADER - 4 && start + 3 < bytes.length
+    requires bytes.length >= 4 && start <= MINES_POTION_HEADER - 4 && start + 3 < bytes.length
 {
     (bytes[start] as u16) | ((bytes[start + 1] as u16) * 256)
 }
@@ -3487,7 +3521,7 @@ machine valid_quantity(
     bytes: @[u8],
     start: u64
 ) -> bool8
-    requires bytes.length >= 4 && start <= MINES_CRAFT_HEADER - 4 && start + 3 < bytes.length
+    requires bytes.length >= 4 && start <= MINES_POTION_HEADER - 4 && start + 3 < bytes.length
 {
     bytes[start + 2] == 255 - bytes[start] && bytes[start + 3] == 255 - bytes[start + 1]
 }
@@ -8882,7 +8916,7 @@ machine decode_inventory(
                     ) && valid_quantity(bytes, 96) && valid_quantity(bytes, 100) && valid_quantity(bytes, 104) && valid_quantity(bytes, 108) && valid_quantity(
                         bytes,
                         112
-                    ) && match header == MINES_CRAFT_HEADER && bytes.length >= MINES_CRAFT_HEADER {
+                    ) && match header >= MINES_CRAFT_HEADER && bytes.length >= MINES_CRAFT_HEADER {
                         true -> load_mines_crafts(bytes, @mutable slot.crafts),
                         false -> |inventory|::smithing_total(slot.crafts) > 0
                     }
