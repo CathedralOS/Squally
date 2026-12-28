@@ -1,3 +1,6 @@
+use src/Menus/Confirmation/ConfirmationMenu.omg as confirmation;
+use src/Resources/ConfirmationResources.omg as confirmation_art;
+use src/Engine/Localization/LocalizedLabel.omg as localized;
 use src/Scenes/Platformer/Level/Combat/Attacks/Abilities/TrainingHeal/TrainingHeal.omg as training_heal;
 use src/Engine/Hackables/DazeCode.omg as daze_code;
 use src/Engine/Hackables/IncrementFlaskCode.omg as flask_code;
@@ -27,7 +30,7 @@ public const SPELL_COUNT: u64 = 8;
 const HEAL_FRAME_TIME: f32 = 0.05;
 const HEAL_PREVIEW_PERIOD: f32 = 23.0 * HEAL_FRAME_TIME + 1.5;
 const MAX_SCRIPTS: u64 = 9;
-data Script {
+data Script [copy] {
     source: [u8; |window|::CAPACITY];
     length: u64;
     number: u64;
@@ -51,6 +54,8 @@ public data Editor {
     scripts: [Script; MAX_SCRIPTS];
     count: u64;
     selected: u64;
+    // Row zero is always read-only and cannot be a pending deletion.
+    delete_index: u64;
     mouse_x: u64;
     mouse_y: u64;
     countdown: f32;
@@ -67,10 +72,15 @@ public machine open(
 )
     terminates?
 {
+    editor.delete_index = 0;
     editor.cancel = false;
     editor.apply = false;
     editor.combat = false;
     editor.countdown = 4.0;
+    match editor.count == 1 {
+        true -> add_script(editor, 0),
+        false -> {}
+    };
     match editor.count == 0 {
         true -> {
             let source: @[u8] = original();
@@ -139,6 +149,13 @@ machine wind_example(
     editor.combat && editor.spell == WIND && index == 1
 }
 
+machine editable_script(
+    editor: @Editor,
+    index: u64
+) -> bool8 {
+    index > 0 && index < editor.count && index < editor.scripts.length && !wind_example(editor, index)
+}
+
 machine save(
     editor: @mutable Editor
 )
@@ -189,10 +206,69 @@ machine add_script(
             select_script(editor, base);
             editor.count = index + 1;
             editor.selected = index;
-            editor.scripts[index].number = index;
+            editor.scripts[index].number = match wind_example(editor, 1) {
+                true -> index - 1,
+                false -> index
+            };
             save(editor);
         },
         false -> {}
+    };
+}
+
+// ScriptList::deleteScript keeps a surviving selection. When removing the
+// active row it opens the row that slid into its place, or the new last row.
+machine remove_row(
+    editor: @mutable Editor,
+    index: u64
+)
+    terminates?
+{
+    match index < editor.count && index < MAX_SCRIPTS - 1 {
+        true -> {
+            editor.scripts[index] = editor.scripts[index + 1];
+            remove_row(editor, index + 1)
+        },
+        false -> {}
+    };
+}
+
+machine confirm_delete(
+    editor: @mutable Editor
+)
+    terminates?
+{
+    let index: u64 = editor.delete_index;
+    editor.delete_index = 0;
+    match editable_script(editor, index) && editor.count > 1 && editor.count <= MAX_SCRIPTS {
+        true -> {
+            editor.count = editor.count - 1;
+            remove_row(editor, index);
+            match {
+                editor.selected > index -> {
+                    editor.selected = editor.selected - 1;
+                },
+                editor.selected == index && index < editor.count -> select_script(editor, index),
+                editor.selected == index -> select_script(editor, index - 1),
+                _ -> {}
+            };
+        },
+        false -> {}
+    };
+}
+
+machine delete_input(
+    editor: @mutable Editor,
+    target: u64
+)
+    terminates?
+{
+    match {
+        target == |confirmation|::ACCEPT -> confirm_delete(editor),
+        target == |confirmation|::CLOSE || target == |confirmation|::CANCEL -> {
+            editor.delete_index = 0;
+        },
+        _ -> {}
     };
 }
 
@@ -205,6 +281,15 @@ public machine key(
     terminates?
 {
     match {
+        editor.delete_index != 0 ->
+            delete_input(
+                editor,
+                match {
+                    code == 27 -> |confirmation|::CANCEL,
+                    code == 13 || code == 32 -> |confirmation|::ACCEPT,
+                    _ -> 0
+                }
+            ),
         code == 27 -> {
             editor.cancel = true;
         },
@@ -259,12 +344,17 @@ public machine pointer(
     let selected: u64 = editor.selected;
     let size: u64 = editor.length;
     match {
-        !clicked || lexicon_hit(x, y) || stuck_hit(x, y) -> {},
+        !clicked -> {},
+        editor.delete_index != 0 -> delete_input(editor, |confirmation|::control(x, y)),
+        lexicon_hit(x, y) || stuck_hit(x, y) -> {},
         inside(x, y, 347, 490, 453, 514) -> {
             editor.cancel = true;
         },
         inside(x, y, 507, 490, 613, 514) && editor.valid -> {
             editor.apply = true;
+        },
+        inside(x, y, 664, 46, 680, 62) && editable_script(editor, selected) -> {
+            editor.delete_index = selected;
         },
         inside(x, y, 684, 46, 700, 62) -> {
             save(editor);
@@ -274,9 +364,12 @@ public machine pointer(
             let index: u64 = (y - 218) / 24;
             save(editor);
             match {
-                index < count && x >= 185 -> add_script(editor, index),
-                index < count -> select_script(editor, index),
-                index == count && y >= 222 + count * 24 -> add_script(editor, 0),
+                index < count && inside(x, y, 190, 222 + index * 24, 206, 238 + index * 24) -> add_script(editor, index),
+                editable_script(editor, index) && inside(x, y, 170, 222 + index * 24, 186, 238 + index * 24) -> {
+                    editor.delete_index = index;
+                },
+                index < count && (x < 166 || (x < 188 && !editable_script(editor, index))) -> select_script(editor, index),
+                y >= 222 + count * 24 && y < 246 + count * 24 -> add_script(editor, 0),
                 _ -> {}
             }
         },
@@ -310,8 +403,14 @@ public data Art {
     readonly_body: |sprites|::SpriteHandle;
     canon: |sprites|::SpriteHandle;
     dart: |sprites|::SpriteHandle;
-    trash: |sprites|::SpriteHandle;
-    copy: |sprites|::SpriteHandle;
+    trash: [|sprites|::SpriteHandle; 2];
+    copy: [|sprites|::SpriteHandle; 2];
+    glow: |sprites|::SpriteHandle;
+    copy_hint: |sprites|::SpriteHandle;
+    trash_hint: |sprites|::SpriteHandle;
+    delete_dialog: |sprites|::SpriteHandle;
+    delete_labels: [|sprites|::SpriteHandle; MAX_SCRIPTS];
+    delete_highlights: [|sprites|::SpriteHandle; 4];
     slider: |sprites|::SpriteHandle;
 }
 
@@ -618,6 +717,69 @@ machine entry(
     }
 }
 
+machine script_name(
+    canvas: @mutable |drawing|::Canvas,
+    index: u64,
+    name: @mutable [u8]
+) -> u64
+    reaches |drawing|::Native + |fs|::FilesystemContentRead
+    terminates?
+{
+    let path: @[u8] = match index == 0 || index == MAX_SCRIPTS {
+        true -> "../Menus/Hacking/CodeEditor/OriginalCode.json",
+        false -> "../Menus/Hacking/CodeEditor/MyNewScript.json"
+    };
+    let length: u64 = |strings|::formatted(canvas, path, "", name);
+    let size: u64 = match {
+        length == 0 || length > 126 || length + 2 > name.length || index > MAX_SCRIPTS -> 0,
+        index == 0 || index == MAX_SCRIPTS -> length,
+        _ -> {
+            name[length] = 32;
+            name[length + 1] = (48 + index) as u8;
+            length + 2
+        }
+    };
+    size
+}
+
+machine delete_label(
+    canvas: @mutable |drawing|::Canvas,
+    index: u64
+) -> bool8
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    mutable name: [u8; 128];
+    mutable message: [u8; 512];
+    let size: u64 = script_name(canvas, index, @mutable name[..]);
+    let length: u64 = match size > 0 && size <= name.length {
+        true -> |strings|::formatted(canvas, "../Menus/Hacking/CodeEditor/DeleteConfirmation.json", @name[0..size], @mutable message[..]),
+        false -> 0
+    };
+    let painted: bool8 = match {
+        length > 0 && length <= message.length ->
+            |drawing|::begin(canvas, 280, 112, 0) && |localized|::outlined(
+                canvas,
+                @message[0..length],
+                |localized|::H3,
+                [0.0, 0.0, 280.0, 112.0],
+                |typography|::CENTER
+            ),
+        _ -> false
+    };
+    painted
+}
+
+machine tooltip(
+    canvas: @mutable |drawing|::Canvas,
+    path: @[u8]
+) -> bool8
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    |drawing|::begin(canvas, 128, 24, 0xc4000000) && label(canvas, path, "", 0.0, 0.0, 128.0, 24.0, |localized|::P, WHITE, true)
+}
+
 machine name_label(
     canvas: @mutable |drawing|::Canvas,
     index: u64
@@ -626,21 +788,11 @@ machine name_label(
     terminates?
 {
     mutable name: [u8; 128];
-    let path: @[u8] = match index == 0 || index == MAX_SCRIPTS {
-        true -> "../Menus/Hacking/CodeEditor/OriginalCode.json",
-        false -> "../Menus/Hacking/CodeEditor/MyNewScript.json"
-    };
-    let length: u64 = |strings|::formatted(canvas, path, "", @mutable name[..]);
+    let size: u64 = script_name(canvas, index, @mutable name[..]);
     let result: bool8 = match {
-        length > 0 && length <= 126 && index <= MAX_SCRIPTS && |drawing|::begin(canvas, 156, 24, 0) -> {
-            name[length] = 32;
-            name[length + 1] = (48 + index) as u8;
-            let size: u64 = match index == 0 {
-                true -> length,
-                false -> length + 2
-            };
+        size > 0 && size <= name.length && |drawing|::begin(canvas, 156, 24, 0) -> {
             match {
-                index == MAX_SCRIPTS -> label(canvas, "../Menus/Hacking/CodeEditor/Readonly.json", @name[0..length], 0.0, 0.0, 156.0, 24.0, 12.0, WHITE, false),
+                index == MAX_SCRIPTS -> label(canvas, "../Menus/Hacking/CodeEditor/Readonly.json", @name[0..size], 0.0, 0.0, 156.0, 24.0, 12.0, WHITE, false),
                 _ -> |typography|::label(canvas, @name[0..size], 12.0, 0.0, 0.0, 156.0, 24.0, |typography|::LEFT, true, WHITE)
             }
         },
@@ -675,8 +827,17 @@ public machine load(
     art.panel = finish(canvas, arena, pool, painted);
     art.canon = picture(canvas, arena, pool, "Objects/Traps/DartLauncher/CANON.png");
     art.dart = picture(canvas, arena, pool, "Objects/Traps/DartTripodLauncher/DART.png");
-    art.copy = picture(canvas, arena, pool, "../UI/Menus/HackerModeMenu/Copy.png");
-    art.trash = picture(canvas, arena, pool, "../UI/Menus/HackerModeMenu/TrashCan.png");
+    art.copy[0] = picture(canvas, arena, pool, "../UI/Menus/HackerModeMenu/Copy.png");
+    art.copy[1] = picture(canvas, arena, pool, "../UI/Menus/HackerModeMenu/CopySelected.png");
+    art.trash[0] = picture(canvas, arena, pool, "../UI/Menus/HackerModeMenu/TrashCan.png");
+    art.trash[1] = picture(canvas, arena, pool, "../UI/Menus/HackerModeMenu/TrashCanSelected.png");
+    art.glow = picture(canvas, arena, pool, "../UI/HUD/EmblemGlow.png");
+    let copy_hint: bool8 = tooltip(canvas, "../Menus/Hacking/CodeEditor/CopyScript.json");
+    art.copy_hint = finish(canvas, arena, pool, copy_hint);
+    let trash_hint: bool8 = tooltip(canvas, "../Menus/Hacking/CodeEditor/DeleteScript.json");
+    art.trash_hint = finish(canvas, arena, pool, trash_hint);
+    let dialog: bool8 = |confirmation_art|::frame(canvas);
+    art.delete_dialog = finish(canvas, arena, pool, dialog);
     art.slider = picture(canvas, arena, pool, "../UI/Menus/Buttons/SliderButton.png");
     let body: bool8 = |drawing|::begin(canvas, 456, 400, 0xff46420a);
     art.readonly_body = finish(canvas, arena, pool, body);
@@ -684,8 +845,12 @@ public machine load(
     art.readonly_title = finish(canvas, arena, pool, title);
     let new_entry: bool8 = entry(canvas, 2);
     art.new_script = finish(canvas, arena, pool, new_entry);
-    art.panel.index > 0 && art.canon.index > 0 && art.dart.index > 0 && art.copy.index > 0 && art.trash.index > 0 && art.slider.index > 0 && art.readonly_body.index > 0
-        && art.readonly_title.index > 0 && art.new_script.index > 0 && |code_font|::load(canvas, @mutable art.font) && variants(canvas, art, arena, pool, 0)
+    art.panel.index > 0 && art.canon.index > 0 && art.dart.index > 0 && art.copy[0].index > 0 && art.copy[1].index > 0 && art.trash[0].index > 0
+        && art.trash[1].index > 0 && art.glow.index > 0 && art.copy_hint.index > 0 && art.trash_hint.index > 0 && art.delete_dialog.index > 0
+        && art.slider.index > 0 && art.readonly_body.index > 0 && art.readonly_title.index > 0 && art.new_script.index > 0 && |code_font|::load(
+        canvas,
+        @mutable art.font
+    ) && variants(canvas, art, arena, pool, 0)
 }
 
 machine append_text(
@@ -923,7 +1088,7 @@ public machine open_spell(
             store_script(@mutable editor.scripts[0], |wind_code|::original());
             store_script(@mutable editor.scripts[1], @art.wind_example.source[0..art.wind_example.length]);
             editor.count = 2;
-            add_script(editor, 0);
+            select_script(editor, 1);
         },
         false -> {}
     };
@@ -939,9 +1104,14 @@ machine open_original(
 )
     terminates?
 {
+    editor.delete_index = 0;
     editor.cancel = false;
     editor.apply = false;
     let length: u64 = original.length;
+    match editor.count == 1 && length > 0 && !wind_example(editor, 1) {
+        true -> add_script(editor, 0),
+        false -> {}
+    };
     match editor.count == 0 && length > 0 && length <= original.source.length {
         true -> {
             store_script(@mutable editor.scripts[0], @original.source[0..length]);
@@ -965,6 +1135,20 @@ machine variants(
 {
     let result: bool8 = match index < art.names.length {
         true -> {
+            match index > 0 && index < art.delete_highlights.length {
+                true -> {
+                    let painted: bool8 = |confirmation_art|::highlight(canvas, index);
+                    art.delete_highlights[index] = finish(canvas, arena, pool, painted);
+                },
+                false -> {}
+            };
+            match index > 0 && index < art.delete_labels.length {
+                true -> {
+                    let painted: bool8 = delete_label(canvas, index);
+                    art.delete_labels[index] = finish(canvas, arena, pool, painted);
+                },
+                false -> {}
+            };
             let named: bool8 = name_label(canvas, index);
             art.names[index] = finish(canvas, arena, pool, named);
             match index < 2 {
@@ -993,6 +1177,8 @@ machine variants(
                 index < 2 && (art.cancel[index].index == 0 || art.script[index].index == 0 || art.lexicon[index].index == 0 || art.stuck[index].index == 0) ->
                     false,
                 index < 3 && (art.apply[index].index == 0 || art.status[index].index == 0) -> false,
+                index > 0 && index < art.delete_highlights.length && art.delete_highlights[index].index == 0 -> false,
+                index > 0 && index < art.delete_labels.length && art.delete_labels[index].index == 0 -> false,
                 art.names[index].index > 0 -> variants(canvas, art, arena, pool, index + 1),
                 _ -> false
             }
@@ -1018,6 +1204,86 @@ public machine blit(
     item.sprite = sprite;
     item.opacity = 255;
     |renderer|::blit(pixels, |renderer|::Size { width: 960, height: 540 }, arena, pool, item);
+}
+
+machine script_buttons(
+    art: @Art,
+    editor: @Editor,
+    index: u64,
+    title: bool8,
+    pixels: @mutable [u32],
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32]
+)
+    terminates?
+{
+    let left: u64 = match title {
+        true -> 684,
+        false -> 190
+    };
+    let top: u64 = match {
+        title -> 46,
+        index < MAX_SCRIPTS -> 222 + index * 24,
+        _ -> 222
+    };
+    let copy_hover: bool8 = editor.delete_index == 0 && inside(editor.mouse_x, editor.mouse_y, left, top, left + 16, top + 16);
+    let trash_hover: bool8 = editor.delete_index == 0 && inside(editor.mouse_x, editor.mouse_y, left - 20, top, left - 4, top + 16);
+    let x: i32 = left as i32;
+    let y: i32 = top as i32;
+    match {
+        editable_script(editor, index) -> {
+            let trash: |sprites|::SpriteHandle = match trash_hover {
+                true -> art.trash[1],
+                false -> art.trash[0]
+            };
+            blit(trash, x - 20, y, pixels, arena, pool);
+            match trash_hover {
+                true -> blit(art.trash_hint, x - 76, y - 28, pixels, arena, pool),
+                false -> {}
+            };
+        },
+        title -> blit(art.glow, x - 22, y - 22, pixels, arena, pool),
+        _ -> {}
+    };
+    let copy: |sprites|::SpriteHandle = match copy_hover {
+        true -> art.copy[1],
+        false -> art.copy[0]
+    };
+    blit(copy, x, y, pixels, arena, pool);
+    match copy_hover {
+        true -> blit(art.copy_hint, x - 56, y - 28, pixels, arena, pool),
+        false -> {}
+    };
+}
+
+public machine draw_confirmation(
+    art: @Art,
+    editor: @Editor,
+    pixels: @mutable [u32],
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32]
+)
+    terminates?
+{
+    let index: u64 = editor.delete_index;
+    match index > 0 && index < editor.count && index < editor.scripts.length {
+        true -> {
+            let number: u64 = editor.scripts[index].number;
+            blit(art.delete_dialog, 0, 0, pixels, arena, pool);
+            match number < art.delete_labels.length {
+                true -> blit(art.delete_labels[number], 339, 197, pixels, arena, pool),
+                false -> {}
+            };
+            let control: u64 = |confirmation|::control(editor.mouse_x, editor.mouse_y);
+            match {
+                control == |confirmation|::CANCEL -> blit(art.delete_highlights[|confirmation|::CANCEL], 344, 338, pixels, arena, pool),
+                control == |confirmation|::ACCEPT -> blit(art.delete_highlights[|confirmation|::ACCEPT], 504, 338, pixels, arena, pool),
+                control == |confirmation|::CLOSE -> blit(art.delete_highlights[|confirmation|::CLOSE], 566, 138, pixels, arena, pool),
+                _ -> {}
+            };
+        },
+        false -> {}
+    };
 }
 
 machine script_rows(
@@ -1049,7 +1315,7 @@ machine script_rows(
                 name < art.names.length -> blit(art.names[name], left, y, pixels, arena, pool),
                 _ -> {}
             };
-            blit(art.copy, 190, y + 4, pixels, arena, pool);
+            script_buttons(art, editor, index, false, pixels, arena, pool);
             script_rows(art, editor, pixels, arena, pool, index + 1)
         },
         index < MAX_SCRIPTS -> blit(art.new_script, 0, 222 + (index as i32) * 24, pixels, arena, pool),
@@ -1242,7 +1508,7 @@ public machine draw(
         },
         _ -> {}
     };
-    blit(art.copy, 684, 46, pixels, arena, pool);
+    script_buttons(art, editor, selected, true, pixels, arena, pool);
     let book: |sprites|::SpriteHandle = match lexicon_hit(x, y) {
         true -> art.lexicon[1],
         false -> art.lexicon[0]
