@@ -13,13 +13,18 @@ use {omega}/language/core/numeric/numeric_policy.omg as numeric;
 
 use src/Scenes/Platformer/Components/Entities/EntitySelectionBehavior.omg as selection;
 
-public const GENERIC_IMAGES: u64 = 12;
-public const LYCAN_IMAGES: u64 = 15;
+use src/Scenes/Platformer/Components/Entities/Squally/Inventory/SquallyReceiveItemBehavior.omg as receive;
+use src/Resources/InventoryItems.omg as inventory_items;
+use src/Objects/Platformer/ItemPools/Tiered/Tier2/Tier2.omg as forest_items;
+use src/Objects/Platformer/ItemPools/Tiered/Tier3/Tier3.omg as mines_items;
+use src/Objects/Platformer/ItemPools/Tiered/Tier4/Tier4.omg as castle_items;
+use src/Objects/Platformer/ItemPools/Tiered/Tier5/Tier5.omg as crypt_items;
+use src/Scenes/Platformer/Inventory/Items/Misc/Keys/EndianForest/TownKey.omg as town_key;
+
 public const GENERIC_ICON: u64 = 0;
-public const GENERIC_NOTICE: u64 = 1;
 public const LYCAN_ICON: u64 = 3;
-public const TOWN_KEY: u64 = 4;
-public const FIRST_MATERIAL: u64 = 5;
+public const GENERIC_IMAGES: u64 = GENERIC_ICON + 1;
+public const LYCAN_IMAGES: u64 = LYCAN_ICON + 1;
 
 public data Task {
     width: f32;
@@ -31,7 +36,6 @@ public data Task {
     mines: bool8;
     crypts: bool8;
     castle: bool8;
-    mine_labels: [|sprites|::SpriteHandle; 20];
     generic: bool8;
     enabled: bool8;
     page: u64;
@@ -222,45 +226,75 @@ public machine return_to_party(
     };
 }
 
-public machine materials(
-    t: @Task,
-    inventory: bool8,
-    pixels: @mutable [u32],
-    arena: @|sprites|::SpriteArena,
-    pool: @[u32]
+machine material(
+    task: @Task,
+    second: bool8
+) -> u8
+    terminates?
+{
+    let code: u8 = task.loot;
+    let index: u64 = |merged|::material(code, second);
+    let slot: u8 = match second {
+        true -> code / 16,
+        false -> code % 16
+    };
+    let result: u8 = match {
+        task.mines && index > 0 -> |mines_items|::item(index - 1),
+        task.castle && index > 0 -> |castle_items|::item(index - 1),
+        task.crypts && index > 0 -> |crypt_items|::item(index - 1),
+        task.generic && slot > 0 && slot <= 10 -> |forest_items|::CLOVER + (slot - 1),
+        !task.generic && code > 0 && code <= 24 && second -> |forest_items|::WOOD + (code - 1) % 4,
+        !task.generic && code > 0 && code <= 24 -> |forest_items|::CLOVER + (code - 1) / 4,
+        _ -> 0
+    };
+    result
+}
+
+// Both rolls are without replacement. SquallyReceiveItemBehavior posts by
+// identifier, so the guard's guaranteed town-key comes just before wood.
+machine post_rewards(
+    notices: @mutable |receive|::Notifications,
+    order: @[u8],
+    first: u8,
+    second: u8,
+    key: bool8,
+    index: u64
 )
     terminates?
 {
-    let y: i32 = match inventory {
-        true -> 396,
-        false -> 88
-    };
-    let row: i32 = match inventory {
-        true -> 433,
-        false -> 125
-    };
-    let a: u64 = GENERIC_NOTICE + ((t.loot % 16) as u64);
-    let b: u64 = GENERIC_NOTICE + ((t.loot / 16) as u64);
-    let first: u64 = |merged|::material(t.loot, false);
-    let second: u64 = |merged|::material(t.loot, true);
-    match {
-        (t.crypts || t.mines || t.castle) && first > 0 && first <= 18 -> {
-            |ui|::draw(pixels, arena, pool, t.images[GENERIC_NOTICE], 248, y);
-            |ui|::draw(pixels, arena, pool, t.mine_labels[first - 1], 266, row);
-            match second > 0 && second <= 18 {
-                true -> |ui|::draw(pixels, arena, pool, t.mine_labels[second - 1], 424, row),
+    match index < order.length {
+        true -> {
+            let item: u8 = order[index];
+            match key && item == |forest_items|::WOOD {
+                true -> |receive|::post_item(notices, |town_key|::ITEM, false),
                 false -> {}
             };
-        },
-        !t.crypts && !t.mines && !t.castle && t.generic && a > GENERIC_NOTICE && a < GENERIC_IMAGES && b < GENERIC_IMAGES -> {
-            |ui|::draw(pixels, arena, pool, t.images[GENERIC_NOTICE], 248, y);
-            |ui|::draw(pixels, arena, pool, t.images[a], 266, row);
-            match b > GENERIC_NOTICE && b < GENERIC_IMAGES {
-                true -> |ui|::draw(pixels, arena, pool, t.images[b], 424, row),
+            match item == first || item == second {
+                true -> |receive|::post_item(notices, item, first == second),
                 false -> {}
             };
+            post_rewards(notices, order, first, second, key, index + 1)
         },
-        _ -> {}
+        false -> {}
+    };
+}
+
+public machine collect(
+    task: @mutable Task,
+    helper: @mutable |guano|::Follower,
+    notices: @mutable |receive|::Notifications,
+    ms: f32
+)
+    terminates?
+{
+    let empty: bool8 = task.loot == 0;
+    move_to_guard(task, helper, ms);
+    match empty && task.loot != 0 {
+        true -> {
+            let order: [u8; 37] = |inventory_items|::chest_order();
+            post_rewards(notices, @order[..], material(task, false), material(task, true), !task.generic, 0);
+        },
+        false -> {}
     };
 }
 
@@ -294,32 +328,6 @@ public machine icon(
             };
             match point.scale > 0.0 {
                 true -> |ui|::draw(pixels, arena, pool, icon, pixel(point.x - 11.5), pixel(540.0 - point.y_up - 12.0)),
-                false -> {}
-            };
-        },
-        false -> {}
-    };
-}
-
-public machine rewards(
-    t: @Task,
-    pixels: @mutable [u32],
-    arena: @|sprites|::SpriteArena,
-    pool: @[u32]
-)
-    terminates?
-{
-    let pair: u64 = t.loot as u64;
-    match pair > 0 && pair <= 24 {
-        true -> {
-            |ui|::draw(pixels, arena, pool, t.images[TOWN_KEY], 602, 212);
-            let a: u64 = FIRST_MATERIAL + (pair - 1) / 4;
-            let b: u64 = FIRST_MATERIAL + 6 + (pair - 1) % 4;
-            match a < t.images.length && b < t.images.length {
-                true -> {
-                    |ui|::draw(pixels, arena, pool, t.images[a], 678, 252);
-                    |ui|::draw(pixels, arena, pool, t.images[b], 818, 252);
-                },
                 false -> {}
             };
         },
