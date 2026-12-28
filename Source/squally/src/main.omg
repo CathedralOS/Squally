@@ -280,6 +280,8 @@ use src/Scenes/Platformer/Level/Huds/Components/QuickWarp.omg as tornado;
 use src/Menus/Confirmation/ConfirmationMenu.omg as confirmation_menu;
 use src/hacker_mode.omg as hacking;
 use src/Engine/Hackables/HackerMode.omg as hacker_hud;
+use src/Engine/Hackables/Menus/CodeEditor/ScriptList.omg as script_list;
+use src/Engine/Save/ValueMap.omg as value_map;
 use src/Engine/Hackables/HackableObject.omg as hackable_object;
 use src/scrappy.omg;
 use src/Scenes/Platformer/Components/Entities/Helpers/Scrappy/ScrappyRopeCarryBehavior.omg as rope_carry;
@@ -473,6 +475,7 @@ data Game {
     hud: |game_hud|::Art;
     hud_state: |game_hud|::Presentation;
     hacker: |hacker_hud|::Hud;
+    script_profile: |script_list|::Profile;
     hack_preview: |entity_preview|::Preview;
     runes: |runes|::State;
     combat_menu: |forest_combat|::State;
@@ -1837,6 +1840,7 @@ machine launch(
         let moved: i32 = blocks? |files|::WindowsFilesystemHost::move_file(temp, path, 9);
         let result: bool8 = match moved == 0 {
             true -> {
+                blocks? flush_scripts(@mutable game.script_profile, id);
                 game.slots[id] = progress;
                 |menus|::occupied(@mutable game.selector.menu, @mutable game.selector.scene, id, false);
                 true
@@ -1931,6 +1935,69 @@ machine launch(
         };
     }
 
+    machine read_scripts(
+        profile: @mutable |script_list|::Profile,
+        slot: u64
+    )
+        blocks?
+        terminates?
+    {
+        profile.dirty = false;
+        profile.length = 0;
+        match slot {
+            0 -> blocks? read_archive(profile, "Profile_0.sqa" as + |paths|::Path),
+            1 -> blocks? read_archive(profile, "Profile_1.sqa" as + |paths|::Path),
+            2 -> blocks? read_archive(profile, "Profile_2.sqa" as + |paths|::Path),
+            _ -> {}
+        };
+    }
+
+    machine read_archive(
+        profile: @mutable |script_list|::Profile,
+        path: @[u8] in |paths|::Path
+    )
+        blocks?
+    {
+        let file: u64 = blocks? |files|::WindowsFilesystemHost::create_file(path, 2147483648, 1, 3, 128);
+        match {
+            file != 18446744073709551615 && file != 0 -> {
+                let count: i64 = blocks? |files|::WindowsFilesystemHost::read_file(file, @mutable profile.bytes[..], |value_map|::CAPACITY + 1);
+                let closed: i32 = blocks? |files|::WindowsFilesystemHost::close_handle(file);
+                match closed == 0 && count >= 8 && count <= (|value_map|::CAPACITY as i64) {
+                    true -> {
+                        profile.length = count as u64;
+                    },
+                    false -> {}
+                };
+            },
+            |files|::WindowsFilesystemHost::last_error() == 2 -> |script_list|::fresh(profile),
+            _ -> {}
+        };
+    }
+
+    machine flush_scripts(
+        profile: @mutable |script_list|::Profile,
+        slot: u64
+    )
+        blocks?
+        terminates?
+    {
+        let length: u64 = profile.length;
+        match profile.dirty && length >= 8 && length <= |value_map|::CAPACITY {
+            true -> {
+                let data_bytes: @[u8] = @profile.bytes[0..length];
+                let written: bool8 = match slot {
+                    0 -> blocks? publish_settings("Profile_0.sqa" as + |paths|::Path, "Profile_0.sqa.tmp" as + |paths|::Path, data_bytes),
+                    1 -> blocks? publish_settings("Profile_1.sqa" as + |paths|::Path, "Profile_1.sqa.tmp" as + |paths|::Path, data_bytes),
+                    2 -> blocks? publish_settings("Profile_2.sqa" as + |paths|::Path, "Profile_2.sqa.tmp" as + |paths|::Path, data_bytes),
+                    _ -> false
+                };
+                profile.dirty = !written;
+            },
+            false -> {}
+        };
+    }
+
     machine write_settings(
         path: @[u8] in |paths|::Path,
         temp: @[u8] in |paths|::Path,
@@ -1939,8 +2006,19 @@ machine launch(
         blocks?
         terminates?
     {
+        _ = blocks? publish_settings(path, temp, bytes);
+    }
+
+    machine publish_settings(
+        path: @[u8] in |paths|::Path,
+        temp: @[u8] in |paths|::Path,
+        bytes: @[u8]
+    ) -> bool8
+        blocks?
+        terminates?
+    {
         let file: u64 = blocks? |files|::WindowsFilesystemHost::create_file(temp, 1073741824, 0, 2, 128);
-        match file != 18446744073709551615 && file != 0 {
+        let saved: bool8 = match file != 18446744073709551615 && file != 0 {
             true -> {
                 let written: i64 = blocks? |files|::WindowsFilesystemHost::write_file(file, bytes);
                 let flushed: i32 = blocks? |files|::WindowsFilesystemHost::flush_file_buffers(file);
@@ -1948,12 +2026,14 @@ machine launch(
                 match written >= 0 && (written as u64) == bytes.length && flushed == 0 && closed == 0 {
                     true -> {
                         let moved: i32 = blocks? |files|::WindowsFilesystemHost::move_file(temp, path, 9);
+                        moved == 0
                     },
-                    false -> {}
-                };
+                    false -> false
+                }
             },
-            false -> {}
+            false -> false
         };
+        saved
     }
 
     machine open_options(
@@ -2843,7 +2923,25 @@ machine launch(
             event && game.options.settings.open && (kind == 256 || kind == 257 || (kind >= 512 && kind <= 522)) -> blocks? options_input(game, kind, key),
             !event -> blocks? wait_frame(game),
             _ -> {
+                let editing: bool8 = game.hacker.editing;
+                let spell: u64 = |hacker_hud|::active_script(@game.hacker);
                 let result: InputResult = blocks? dispatch_overlay(game, kind, key);
+                match {
+                    !game.playing || game.developer_run -> {},
+                    !editing && game.hacker.editing ->
+                        |hacker_hud|::load_scripts(
+                            @mutable game.hacker,
+                            @mutable game.script_profile,
+                            @mutable game.resources.canvas,
+                            @mutable game.sprites,
+                            @mutable game.pool[..]
+                        ),
+                    editing && !game.hacker.editing -> {
+                        _ = |hacker_hud|::save_scripts(@mutable game.hacker, @mutable game.script_profile, spell);
+                        blocks? flush_scripts(@mutable game.script_profile, game.zones[zone_index(game.zone)].profile);
+                    },
+                    _ -> {}
+                };
                 match result {
                     InputResult::Handled -> WindowStep::Continue,
                     InputResult::Redraw -> blocks? redraw(game),
@@ -3792,6 +3890,9 @@ machine launch(
                 match result == 0 || result == -2 {
                     true -> {
                         mutable empty: |profiles|::Slot;
+                        blocks? read_scripts(@mutable game.script_profile, profile);
+                        _ = |script_list|::clear(@mutable game.script_profile);
+                        blocks? flush_scripts(@mutable game.script_profile, profile);
                         game.slots[profile] = empty;
                         |menus|::deleted(@mutable game.selector.menu, @mutable game.selector.scene, profile);
                         blocks? redraw(game)
@@ -3867,6 +3968,8 @@ machine launch(
         terminates?
         requires profile <= DEVELOPER_SLOT
     {
+        |hacker_hud|::change_profile(@mutable game.hacker);
+        blocks? read_scripts(@mutable game.script_profile, profile);
         game.zones[1].life.checkpoint = game.slots[profile].checkpoint;
         game.zones[3].life.checkpoint = match game.slots[profile].guild {
             true -> 1,
