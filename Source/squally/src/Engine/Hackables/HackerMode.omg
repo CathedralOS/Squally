@@ -1,3 +1,6 @@
+use src/Engine/Hackables/FireballSpeedCode.omg as fireball_code;
+use src/Objects/Platformer/Combat/Projectiles/Fireball/Fireball.omg as fireball;
+use src/Objects/Platformer/Combat/Projectiles/Fireball/FireballSpeedPreview.omg as fire_preview;
 use src/Engine/Hackables/HackableObject.omg as hackable;
 use src/Entities/Platformer/EntityPreview.omg as entity_preview;
 use src/Scenes/Platformer/Level/Combat/Attacks/Abilities/TrainingHeal/TrainingHeal.omg as training_heal;
@@ -146,8 +149,9 @@ public data Hud {
     swing_selected: bool8;
     swing_hint: |clippy|::Hint;
     clippy: |clippy|::ScrappyClippy;
-    effects: |hackable|::Effects<|flask_ticks|::RECIPIENTS>;
-    bars: [|hackable|::TimeRemainingBars; |flask_ticks|::RECIPIENTS];
+    fire_preview: |fire_preview|::Preview;
+    effects: |hackable|::Effects<OWNER_COUNT>;
+    bars: [|hackable|::TimeRemainingBars; OWNER_COUNT];
     bar_art: |hackable|::BarArt;
     gust: |wind_preview|::Preview;
     wind_selected: bool8;
@@ -230,6 +234,7 @@ public machine update(
 {
     |rain|::update(@mutable hud.rain, seconds);
     match {
+        projectile_selected(hud) -> |fire_preview|::tick(@mutable hud.fire_preview, seconds),
         hud.swing_selected -> |angle_preview|::tick(@mutable hud.angle, seconds, hud.editing),
         hud.wind_selected -> |wind_preview|::tick(@mutable hud.gust, seconds),
         _ -> {}
@@ -851,13 +856,20 @@ machine prepare_spell(
                 },
                 false -> {}
             };
-            let loaded: bool8 = hud.bar_art.frame.index > 0 && hud.bar_art.green.index > 0 && hud.bar_art.purple.index > 0 && |radial|::load_spell(
+            match spell == |code_hud|::FIREBALL_SPEED && hud.fire_preview.labels.index == 0 {
+                true -> {
+                    hud.fire_preview.labels = |fire_preview|::load(canvas, arena, pool);
+                },
+                false -> {}
+            };
+            let loaded: bool8 = (spell != |code_hud|::FIREBALL_SPEED || hud.fire_preview.labels.index > 0) && hud.bar_art.frame.index > 0 && hud.bar_art.green.index > 0
+                && hud.bar_art.purple.index > 0 && |radial|::load_spell(canvas, @mutable hud.radial, arena, pool, spell) && |code_hud|::load_spell(
                 canvas,
-                @mutable hud.radial,
+                @mutable hud.window,
                 arena,
                 pool,
                 spell
-            ) && |code_hud|::load_spell(canvas, @mutable hud.window, arena, pool, spell);
+            );
             hud.combat_loaded[spell] = loaded;
             loaded
         }
@@ -866,12 +878,41 @@ machine prepare_spell(
 }
 
 const FIRST_ENEMY: u64 = 2;
+// A projectile has its own hack button and timer outside the combatants.
+const PROJECTILE: u64 = |flask_ticks|::RECIPIENTS;
+const OWNER_COUNT: u64 = PROJECTILE + 1;
+
+public machine projectile_selected(
+    hud: @Hud
+) -> bool8 {
+    hud.combat_open && hud.selected && hud.target == PROJECTILE
+}
+
+machine projectile_active(
+    party: @|combat|::Formation
+) -> bool8 {
+    party.fireball_tutorial && |fireball|::active(@party.timeline.fire)
+}
+
+public machine fireball_button(
+    party: @|combat|::Formation,
+    view: |camera|::View
+) -> |camera|::Projection {
+    let target: u64 = party.timeline.entries[FIRST_ENEMY].action.target;
+    let flight: @|fireball|::Flight = @party.timeline.fire;
+    let point: |nodes|::Vec3 = match target < party.points.length {
+        true -> |combat|::projectile_position(party.points[FIRST_ENEMY], party.points[target], flight.travel, flight.duration),
+        false -> |nodes|::Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    };
+    |camera|::project(view, point, false)
+}
 
 machine affected(
     party: @|combat|::Formation,
     target: u64
 ) -> bool8 {
     transition {
+        target == PROJECTILE -> projectile_active(party),
         target >= party.fighters.length || party.fighters[target].health == 0 -> false,
         party.timeline.restoration.active[target] > 0 -> true,
         target >= FIRST_ENEMY -> target == FIRST_ENEMY && party.timeline.training_dummy && party.timeline.training_heal.remaining > 0,
@@ -887,8 +928,8 @@ machine affected(
 public machine can_edit_combat(
     party: @|combat|::Formation
 ) -> bool8 {
-    |combat|::visible(party) && !party.timeline.won && !party.timeline.lost && (affected(party, 0) || affected(party, 1) || affected(party, FIRST_ENEMY)
-        || affected(party, 3) || affected(party, 4))
+    |combat|::visible(party) && !party.timeline.won && !party.timeline.lost && (projectile_active(party) || affected(party, 0) || affected(party, 1)
+        || affected(party, FIRST_ENEMY) || affected(party, 3) || affected(party, 4))
 }
 
 // HackableCode starts the clock on Apply. Debuffs unregister when the
@@ -917,6 +958,7 @@ machine update_bars(
         !affected(party, target) -> {
             bars.count = 0;
         },
+        target == PROJECTILE -> track(bars, radial, |code_hud|::FIREBALL_SPEED, party.timeline.fire.remaining / |fireball|::HACK_DURATION, art.purple),
         target == FIRST_ENEMY && party.timeline.training_dummy ->
             track(bars, radial, |code_hud|::TRAINING_HEAL, party.timeline.training_heal.edited / |training_heal|::HACK_DURATION, art.green),
         target < 2 -> {
@@ -1034,7 +1076,17 @@ public machine draw_effects(
     terminates?
 {
     match hud.effects.loaded && !hud.selected && !hud.editing && !party.timeline.won && !party.timeline.lost {
-        true -> draw_target(hud, party, view, pixels, arena, pool, 0),
+        true -> {
+            draw_target(hud, party, view, pixels, arena, pool, 0);
+            match projectile_active(party) {
+                true -> {
+                    let center: |camera|::Projection = fireball_button(party, view);
+                    |hackable|::draw(@hud.effects, PROJECTILE, center, pixels, arena, pool);
+                    |hackable|::draw_bars(@hud.bars[PROJECTILE], @hud.bar_art, center, pixels, arena, pool);
+                },
+                false -> {}
+            };
+        },
         false -> {}
     };
 
@@ -1112,6 +1164,8 @@ machine validate_spell(
     editor.byte_count = match length <= editor.source.length {
         true ->
             match spell {
+                |code_hud|::FIREBALL_SPEED ->
+                    |fireball_code|::assemble(@editor.source[0..length], @mutable editor.fireball_bytes, @mutable editor.fireball_multiplier),
                 |code_hud|::TRAINING_HEAL -> |training_heal|::instruction(@editor.source[0..length], @mutable editor.heal_bytes),
                 |code_hud|::INCREMENT_MANA -> |flask_code|::assemble(@editor.source[0..length], @mutable editor.flask_bytes),
                 |code_hud|::INCREMENT_HEALTH -> |flask_code|::assemble(@editor.source[0..length], @mutable editor.flask_bytes),
@@ -1224,7 +1278,12 @@ machine edit_spell(
         true -> {
             hud.spell = spell;
             hud.editing = true;
+            match spell == |code_hud|::FIREBALL_SPEED {
+                true -> |fire_preview|::reset(@mutable hud.fire_preview),
+                false -> {}
+            };
             let hint: |clippy|::Hint = match {
+                party.timeline.fire.offer_hint && spell == |code_hud|::FIREBALL_SPEED -> |clippy|::Hint::Fireball,
                 party.training_heal_tutorial && spell == |code_hud|::TRAINING_HEAL -> |clippy|::Hint::TrainingHeal,
                 party.increment_health_tutorial && spell == |code_hud|::INCREMENT_HEALTH -> |clippy|::Hint::IncrementHealth,
                 _ -> |clippy|::Hint::None
@@ -1265,8 +1324,15 @@ public machine combat_event(
             hud.channeling = party.timeline.channeling.count > 0;
             hud.restoration = party.timeline.restoration.count > 0;
             hud.both_spells = dazed && (party.timeline.binding[0].remaining > 0.0 || party.timeline.binding[1].remaining > 0.0);
+            match projectile_active(party) {
+                true -> {
+                    party.timeline.fire.introduced = true;
+                },
+                false -> {}
+            };
             // Hacker mode is available even when no entity has a registered ability.
             hud.spell = match {
+                projectile_active(party) -> |code_hud|::FIREBALL_SPEED,
                 !can_edit_combat(party) -> |code_hud|::SPELL_COUNT,
                 party.timeline.training_dummy && affected(party, FIRST_ENEMY) -> |code_hud|::TRAINING_HEAL,
                 dazed && !hud.both_spells -> |code_hud|::DAZE,
@@ -1301,6 +1367,15 @@ public machine combat_event(
             let target: u64 = hud.target;
             match {
                 hud.combat_editors[spell].cancel -> dismiss(hud),
+                spell == |code_hud|::FIREBALL_SPEED -> {
+                    match hud.combat_editors[spell].apply && hud.combat_editors[spell].valid && projectile_selected(hud) && projectile_active(party) {
+                        true -> {
+                            |fireball|::apply_speed(@mutable party.timeline.fire, hud.combat_editors[spell].fireball_multiplier);
+                            dismiss(hud);
+                        },
+                        false -> {}
+                    };
+                },
                 spell == |code_hud|::INCREMENT_HEALTH -> {
                     match hud.combat_editors[spell].apply && hud.combat_editors[spell].valid && target < party.timeline.restoration.active.length
                             && party.timeline.restoration.active[target] > 0 && affected(party, target) {
@@ -1336,6 +1411,12 @@ public machine combat_event(
                 click && hud.item == |radial|::FOURTH_ABILITY -> edit_spell(hud, party, hud.radial.fourth_spell),
                 _ -> {}
             }
+        },
+        click && projectile_active(party) && hit(hud, fireball_button(party, view)) -> {
+            hud.selected = true;
+            hud.target = PROJECTILE;
+            |fire_preview|::reset(@mutable hud.fire_preview);
+            |radial|::open_spell(@mutable hud.radial, |code_hud|::FIREBALL_SPEED);
         },
         click && affected(party, 0) && hit(hud, entity_button(party, view, 0)) -> select_target(hud, party, 0),
         click && affected(party, 1) && hit(hud, entity_button(party, view, 1)) -> select_target(hud, party, 1),
@@ -1393,6 +1474,7 @@ public machine commit_combat(
 
 public machine draw_combat(
     hud: @Hud,
+    flames: @[|sprites|::SpriteHandle; 8],
     preview: @|entity_preview|::Preview,
     party: @|combat|::Formation,
     view: |camera|::View,
@@ -1408,6 +1490,7 @@ public machine draw_combat(
         hud.editing && spell < |code_hud|::SPELL_COUNT -> {
             |code_hud|::draw(@hud.window, @hud.combat_editors[spell], pixels, arena, pool);
             match {
+                spell == |code_hud|::FIREBALL_SPEED -> |fire_preview|::draw(@hud.fire_preview, flames, true, pixels, arena, pool),
                 spell == |code_hud|::TRAINING_HEAL || spell == |code_hud|::INCREMENT_MANA || spell == |code_hud|::INCREMENT_HEALTH ->
                     |code_hud|::draw_heal_preview(@hud.combat_editors[spell], @party.flask_frames, pixels, arena, pool),
                 _ -> {}
@@ -1417,10 +1500,19 @@ public machine draw_combat(
         },
         hud.selected -> {
             |radial|::background(@hud.radial, pixels, arena, pool);
-            |entity_preview|::draw(preview, pixels, arena, pool);
+            match projectile_selected(hud) {
+                true -> |fire_preview|::draw(@hud.fire_preview, flames, false, pixels, arena, pool),
+                false -> |entity_preview|::draw(preview, pixels, arena, pool)
+            };
             |radial|::draw_items(@hud.radial, hud.item, pixels, arena, pool);
         },
-        _ -> draw_buttons(hud, party, view, pixels, arena, pool, 0)
+        _ -> {
+            draw_buttons(hud, party, view, pixels, arena, pool, 0);
+            match projectile_active(party) {
+                true -> draw_button(hud, fireball_button(party, view), pixels, arena, pool),
+                false -> {}
+            }
+        }
     };
 }
 
