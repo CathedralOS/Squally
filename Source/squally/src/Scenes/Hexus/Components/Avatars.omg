@@ -1,3 +1,9 @@
+use {squally_engine}/src/animation.omg;
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {squally_engine}/src/rendering/renderer.omg;
+use {squally_engine}/src/rendering/camera.omg;
+use {squally_engine}/src/rendering/sprites.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
 use {omega}/language/core/authority/presentation_authority.omg as presentation;
 use src/Resources/drawing.omg;
 use {squally_engine}/src/rendering/Resample.omg as resample;
@@ -32,6 +38,16 @@ machine layer(
     )
 }
 
+public machine inside(
+    index: u64
+) -> bool8
+    requires index < DIAMETER * DIAMETER
+{
+    let x: i32 = ((index % DIAMETER) as i32) * 2 + 1 - (DIAMETER as i32);
+    let y: i32 = ((index / DIAMETER) as i32) * 2 + 1 - (DIAMETER as i32);
+    x * x + y * y <= ((DIAMETER * DIAMETER) as i32)
+}
+
 machine clip(
     pixels: @mutable [u8; BYTES],
     index: u64
@@ -40,10 +56,7 @@ machine clip(
 {
     match index < DIAMETER * DIAMETER {
         true -> {
-            // Test pixel centers at twice their coordinates to avoid rounding.
-            let x: i32 = ((index % DIAMETER) as i32) * 2 + 1 - (DIAMETER as i32);
-            let y: i32 = ((index / DIAMETER) as i32) * 2 + 1 - (DIAMETER as i32);
-            match x * x + y * y >((DIAMETER * DIAMETER) as i32) {
+            match !inside(index) {
                 true -> {
                     pixels[index * 4 + 3] = 0;
                 },
@@ -57,7 +70,6 @@ machine clip(
 
 public machine draw(
     canvas: @mutable |drawing|::Canvas,
-    emblem: @[u8],
     top: i32,
     background: @[u8]
 ) -> bool8
@@ -66,8 +78,7 @@ public machine draw(
     requires top >= 0 && top <= 390
 {
     mutable pixels: [u8; BYTES];
-    let result: bool8 = match canvas.width == 960 && canvas.height == 540 && (background.length == 0 || layer(canvas, @mutable pixels, background))
-            && layer(canvas, @mutable pixels, emblem) {
+    let result: bool8 = match canvas.width == 960 && canvas.height == 540 && layer(canvas, @mutable pixels, background) {
         true -> {
             clip(@mutable pixels, 0);
             |resample|::over_bgra(
@@ -86,4 +97,159 @@ public machine draw(
         false -> false
     };
     result
+}
+
+const LEFT: u64 = 41;
+const ENEMY_TOP: u64 = 46;
+const PLAYER_TOP: u64 = 400;
+const SCREEN_WIDTH: u64 = 960;
+const SCREEN_HEIGHT: u64 = 540;
+
+public data Stage {
+    active: bool8;
+    regular: bool8;
+    opponent_id: u64;
+    last_ms: u64;
+    scene: |nodes|::NodeArena;
+    player: |animation|::Playback;
+    opponent: |animation|::Playback;
+    // The UI clone owns only the current opponent's idle clip.
+    rig: |animation|::Rig;
+    sprites: |sprites|::SpriteArena;
+    pool: [u32; 524288];
+    surface: [u32; DIAMETER * DIAMETER];
+}
+
+machine bind(
+    rig: @|animation|::Rig,
+    scene: @mutable |nodes|::NodeArena,
+    playback: @mutable |animation|::Playback,
+    x: f32,
+    y: f32,
+    scale: f32,
+    player: bool8
+) -> bool8
+    terminates?
+{
+    mutable root: |nodes|::Node;
+    root.opacity = 255;
+    root.position.x = x * 0.5;
+    root.position.y = y * 0.5;
+    let handle: |nodes|::NodeHandle = |nodes|::insert(scene, root);
+    playback.appearance = |animation|::Appearance { scale: scale * 0.5, offset_y: 0.0, equipped: player };
+    playback.elapsed = 0.0;
+    playback.clip = 0;
+    handle.index > 0 && |animation|::bind_parts(rig, scene, playback, handle, false)
+}
+
+public machine start(
+    stage: @mutable Stage,
+    player: @|animation|::Rig,
+    height: f32,
+    scale: f32,
+    dialogue_x: f32,
+    dialogue_y: f32,
+    now: u64
+) -> bool8
+    terminates?
+{
+    // HexusEvents::BuildPreviewNode lowers a fresh unflipped clone by
+    // half its scaled entity height. HexusBehaviorBase adds (-16,-32).
+    stage.last_ms = now;
+    let ready: bool8 = |nodes|::reset(@mutable stage.scene) && bind(player, @mutable stage.scene, @mutable stage.player, -24.0, -112.0, 1.0, true)
+        && bind(@stage.rig, @mutable stage.scene, @mutable stage.opponent, dialogue_x - 16.0, dialogue_y - 32.0 - height * scale * 0.5, scale, false);
+    stage.active = ready;
+    ready
+}
+
+// Start with the board pixels underneath this preview so translucent
+// edges blend against the regional background. Only the circle is copied back.
+machine transfer(
+    pixels: @mutable [u32],
+    surface: @mutable [u32],
+    top: u64,
+    write_back: bool8,
+    index: u64
+)
+    terminates?
+{
+    match pixels.length >= SCREEN_WIDTH * SCREEN_HEIGHT && surface.length >= DIAMETER * DIAMETER && top <= SCREEN_HEIGHT - DIAMETER && index < DIAMETER * DIAMETER {
+        true -> {
+            let column: u64 = index % DIAMETER;
+            let row: u64 = index / DIAMETER;
+            let destination: u64 = (top + row) * SCREEN_WIDTH + LEFT + column;
+            match {
+                !write_back -> {
+                    surface[index] = pixels[destination];
+                },
+                inside(index) -> {
+                    pixels[destination] = surface[index];
+                },
+                _ -> {}
+            };
+        },
+        false -> {}
+    };
+    transition index < DIAMETER * DIAMETER - 1 {
+        true -> transfer(pixels, surface, top, write_back, index + 1),
+        false -> {}
+    }
+}
+
+machine preview(
+    pixels: @mutable [u32],
+    surface: @mutable [u32],
+    scene: @|nodes|::NodeArena,
+    span: |nodes|::HandleSpan,
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32],
+    top: u64
+)
+    terminates?
+{
+    match span.first.index > 0 && span.first.index < 4096 && span.length <= |animation|::PART_CAPACITY {
+        true -> {
+            let first: u64 = span.first.index - 1;
+            transfer(pixels, surface, top, false, 0);
+            |renderer|::render_range(
+                surface,
+                |renderer|::Size { width: DIAMETER as u16, height: DIAMETER as u16 },
+                scene,
+                arena,
+                pool,
+                |camera|::orthographic(|nodes|::none(), 1.0),
+                first,
+                first + span.length
+            );
+            transfer(pixels, surface, top, true, 0);
+        },
+        false -> {}
+    };
+}
+
+public machine render(
+    stage: @mutable Stage,
+    player: @|animation|::Rig,
+    pixels: @mutable [u32],
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32],
+    now: u64
+)
+    terminates?
+{
+    match stage.active {
+        true -> {
+            let elapsed: u64 = match now > stage.last_ms {
+                true -> now - stage.last_ms,
+                false -> 0
+            };
+            stage.last_ms = now;
+            let delta: f32 = |floats|::F32::from_u64(elapsed);
+            |animation|::play(player, @mutable stage.scene, @mutable stage.player, 0, delta, false);
+            |animation|::play(@stage.rig, @mutable stage.scene, @mutable stage.opponent, 0, delta, false);
+            preview(pixels, @mutable stage.surface[..], @stage.scene, stage.player.span, arena, pool, PLAYER_TOP);
+            preview(pixels, @mutable stage.surface[..], @stage.scene, stage.opponent.span, @stage.sprites, @stage.pool[..], ENEMY_TOP);
+        },
+        false -> {}
+    };
 }
