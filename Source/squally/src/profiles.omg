@@ -2066,11 +2066,13 @@ const INN_CHEST_PREFIX: u64 = CHEST_PREFIX + 6;
 const SHOP_PREFIX: u64 = 32;
 // SQ6S adds six checked quantity pairs only when the later stock was bought.
 const FISSURE_SHOP_PREFIX: u64 = SHOP_PREFIX + 24;
+// SQ8S appends four quantity pairs for Ballmer Peaks and Void Star.
+const VOID_SHOP_PREFIX: u64 = FISSURE_SHOP_PREFIX + 16;
 const VALGRIND_ALCH_SHOP: u16 = 1;
 const VALGRIND_SMITH_SHOP: u16 = 2;
 const MINES_ALCH_SHOP: u16 = 3;
 const MINES_SMITH_SHOP: u16 = 4;
-public const SAVE_CAPACITY: u64 = FISSURE_SHOP_PREFIX + INN_CHEST_PREFIX + WARP_PREFIX + DECK_CAPACITY;
+public const SAVE_CAPACITY: u64 = VOID_SHOP_PREFIX + INN_CHEST_PREFIX + WARP_PREFIX + DECK_CAPACITY;
 public const READ_CAPACITY: u64 = SAVE_CAPACITY + 1;
 
 public machine legacy_xp(
@@ -2412,6 +2414,7 @@ machine shop_prefix(
     bytes: @[u8]
 ) -> u64 {
     transition {
+        bytes.length >= VOID_SHOP_PREFIX && @bytes[0..4] == "SQ8S" -> VOID_SHOP_PREFIX,
         bytes.length >= FISSURE_SHOP_PREFIX && @bytes[0..4] == "SQ6S" -> FISSURE_SHOP_PREFIX,
         bytes.length >= SHOP_PREFIX && @bytes[0..4] == "SQ4S" -> SHOP_PREFIX,
         _ -> 0
@@ -2423,9 +2426,9 @@ public machine save_size(
 ) -> u64 {
     let prefix: u64 = shop_prefix(bytes);
     let size: u64 = match {
-        prefix > 0 && prefix <= FISSURE_SHOP_PREFIX && bytes.length >= prefix -> {
+        prefix > 0 && prefix <= VOID_SHOP_PREFIX && bytes.length >= prefix -> {
             let nested: u64 = campaign_size(@bytes[prefix..bytes.length]);
-            match nested >= 8 && nested <= SAVE_CAPACITY - FISSURE_SHOP_PREFIX {
+            match nested >= 8 && nested <= SAVE_CAPACITY - VOID_SHOP_PREFIX {
                 true -> prefix + nested,
                 false -> 0
             }
@@ -2520,12 +2523,19 @@ machine write_deck(
     }
 }
 
+machine has_peaks_or_void_stock(
+    purchases: |shop|::Purchases
+) -> bool8 {
+    purchases.frost_berries != 0 || purchases.snowball != 0 || purchases.meteorite != 0 || purchases.gunpowder_t7 != 0 || purchases.crystal != 0
+        || purchases.void_flower != 0 || purchases.void_crystal != 0 || purchases.obsidian != 0
+}
+
 machine has_later_stock(
     purchases: |shop|::Purchases
 ) -> bool8 {
     purchases.black_mushroom != 0 || purchases.mandrake != 0 || purchases.stinger != 0 || purchases.gunpowder_t5 != 0 || purchases.bone != 0 || purchases.diamond != 0
         || purchases.black_blood != 0 || purchases.demon_root != 0 || purchases.phoenix_feather != 0 || purchases.gunpowder_t6 != 0 || purchases.ruby != 0
-        || purchases.sulfur != 0
+        || purchases.sulfur != 0 || has_peaks_or_void_stock(purchases)
 }
 
 machine has_extended_stock(
@@ -2553,9 +2563,10 @@ public machine encode(
         _ -> 0
     };
     let capacity: u64 = bytes.length;
-    let prefix: u64 = match has_later_stock(progress.purchases) {
-        true -> FISSURE_SHOP_PREFIX,
-        false -> SHOP_PREFIX
+    let prefix: u64 = match {
+        has_peaks_or_void_stock(progress.purchases) -> VOID_SHOP_PREFIX,
+        has_later_stock(progress.purchases) -> FISSURE_SHOP_PREFIX,
+        _ -> SHOP_PREFIX
     };
     let saved: u16 = match {
         room == 0 && !has_extended_stock(progress.purchases) -> encode_campaign(position, progress, bytes),
@@ -2570,9 +2581,27 @@ public machine encode(
                 },
                 false -> {}
             };
-            match prefix == FISSURE_SHOP_PREFIX && capacity >= FISSURE_SHOP_PREFIX {
+            match {
+                prefix == VOID_SHOP_PREFIX && capacity >= VOID_SHOP_PREFIX -> {
+                    write_tag(bytes, "SQ8S");
+                    save_quantity(bytes, 56, shopping_pair(progress.purchases.frost_berries, progress.purchases.snowball));
+                    save_quantity(bytes, 60, shopping_pair(progress.purchases.meteorite, progress.purchases.gunpowder_t7));
+                    save_quantity(bytes, 64, shopping_pair(progress.purchases.crystal, progress.purchases.void_flower));
+                    save_quantity(bytes, 68, shopping_pair(progress.purchases.void_crystal, progress.purchases.obsidian));
+                    base.purchases.frost_berries = 0;
+                    base.purchases.snowball = 0;
+                    base.purchases.meteorite = 0;
+                    base.purchases.gunpowder_t7 = 0;
+                    base.purchases.crystal = 0;
+                    base.purchases.void_flower = 0;
+                    base.purchases.void_crystal = 0;
+                    base.purchases.obsidian = 0;
+                },
+                prefix == FISSURE_SHOP_PREFIX -> write_tag(bytes, "SQ6S"),
+                _ -> write_tag(bytes, "SQ4S")
+            };
+            match prefix >= FISSURE_SHOP_PREFIX && capacity >= FISSURE_SHOP_PREFIX {
                 true -> {
-                    write_tag(bytes, "SQ6S");
                     save_quantity(bytes, 32, shopping_pair(progress.purchases.black_mushroom, progress.purchases.mandrake));
                     save_quantity(bytes, 36, shopping_pair(progress.purchases.stinger, progress.purchases.gunpowder_t5));
                     save_quantity(bytes, 40, shopping_pair(progress.purchases.bone, progress.purchases.diamond));
@@ -2592,7 +2621,7 @@ public machine encode(
                     base.purchases.ruby = 0;
                     base.purchases.sulfur = 0;
                 },
-                false -> write_tag(bytes, "SQ4S")
+                false -> {}
             };
             save_quantity(bytes, 4, shopping_pair(room, progress.purchases.silver));
             save_quantity(bytes, 8, shopping_pair(progress.purchases.gold_weed, progress.purchases.rat_tail));
@@ -2807,13 +2836,29 @@ public machine decode_unchecked_position(
     bytes: @[u8]
 ) -> Slot {
     let prefix: u64 = shop_prefix(bytes);
-    let checked: bool8 = prefix == SHOP_PREFIX || (prefix == FISSURE_SHOP_PREFIX && bytes.length >= FISSURE_SHOP_PREFIX && valid_quantity(bytes, 32)
-        && valid_quantity(bytes, 36) && valid_quantity(bytes, 40) && valid_quantity(bytes, 44) && valid_quantity(bytes, 48) && valid_quantity(bytes, 52));
+    let checked_peaks_void: bool8 = prefix != VOID_SHOP_PREFIX || (bytes.length >= VOID_SHOP_PREFIX && valid_quantity(bytes, 56) && valid_quantity(bytes, 60)
+        && valid_quantity(bytes, 64) && valid_quantity(bytes, 68));
+    let checked: bool8 = prefix == SHOP_PREFIX || (checked_peaks_void && prefix >= FISSURE_SHOP_PREFIX && bytes.length >= FISSURE_SHOP_PREFIX
+        && valid_quantity(bytes, 32) && valid_quantity(bytes, 36) && valid_quantity(bytes, 40) && valid_quantity(bytes, 44) && valid_quantity(bytes, 48)
+        && valid_quantity(bytes, 52));
     let decoded: Slot = match {
         prefix == 0 -> decode_campaign(bytes),
         checked && prefix <= bytes.length && bytes.length >= SHOP_PREFIX && save_size(bytes) == bytes.length && valid_quantity(bytes, 4) && valid_quantity(bytes, 8) && valid_quantity(bytes, 12) && valid_quantity(bytes, 16) && valid_quantity(bytes, 20) && valid_quantity(bytes, 24) && valid_quantity(bytes, 28) -> {
             mutable slot: Slot = decode_campaign(@bytes[prefix..bytes.length]);
-            match prefix == FISSURE_SHOP_PREFIX && bytes.length >= FISSURE_SHOP_PREFIX {
+            match prefix == VOID_SHOP_PREFIX && bytes.length >= VOID_SHOP_PREFIX {
+                true -> {
+                    slot.purchases.frost_berries = bytes[56] as u16;
+                    slot.purchases.snowball = bytes[57] as u16;
+                    slot.purchases.meteorite = bytes[60] as u16;
+                    slot.purchases.gunpowder_t7 = bytes[61] as u16;
+                    slot.purchases.crystal = bytes[64] as u16;
+                    slot.purchases.void_flower = bytes[65] as u16;
+                    slot.purchases.void_crystal = bytes[68] as u16;
+                    slot.purchases.obsidian = bytes[69] as u16;
+                },
+                false -> {}
+            };
+            match prefix >= FISSURE_SHOP_PREFIX && bytes.length >= FISSURE_SHOP_PREFIX {
                 true -> {
                     slot.purchases.black_mushroom = bytes[32] as u16;
                     slot.purchases.mandrake = bytes[33] as u16;
@@ -9118,6 +9163,14 @@ machine decode_inventory(
                 gunpowder_t6: 0,
                 ruby: 0,
                 sulfur: 0,
+                frost_berries: 0,
+                snowball: 0,
+                meteorite: 0,
+                gunpowder_t7: 0,
+                crystal: 0,
+                void_flower: 0,
+                void_crystal: 0,
+                obsidian: 0,
                 cards: cards
             };
             match {
