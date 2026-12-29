@@ -1,0 +1,245 @@
+use src/Engine/Particles/RadiusEmitter.omg as particles;
+use src/Scenes/Platformer/Components/Entities/Collision/EntityHoverCollisionBehavior.omg as hover;
+use src/Scenes/Platformer/Components/Entities/Combat/CombatEntitySize.omg as entity_size;
+use src/Scenes/Platformer/Level/Combat/CombatMap.omg as combat;
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {squally_engine}/src/rendering/sprites.omg;
+use {omega}/language/core/math/math.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/numeric/numeric_policy.omg as numeric;
+
+// Curse.plist has one independent stream per affected party member.
+public const CAPACITY: u64 = 32;
+public const TEXTURE_SIZE: u64 = 64;
+public data Effects {
+    emitters: [|particles|::Emitter<CAPACITY>; 2];
+    aura: |sprites|::SpriteHandle;
+    particle: |sprites|::SpriteHandle;
+}
+
+public data Visual {
+    glow: |nodes|::NodeHandle;
+    icon: |nodes|::NodeHandle;
+    aura: |nodes|::NodeHandle;
+    stream: [|nodes|::NodeHandle; CAPACITY];
+    origin: |nodes|::Vec3;
+    remaining: f32;
+    elapsed: f32;
+    flicker: f32;
+    guard_first: bool8;
+}
+
+public machine bind(
+    arena: @mutable |nodes|::NodeArena,
+    visual: @mutable Visual,
+    formation: @|combat|::Formation,
+    actor: u64
+) -> bool8
+    terminates?
+    requires actor < 2
+{
+    let point: |combat|::Spawn = formation.points[actor];
+    let height: f32 = |entity_size|::height(formation, actor);
+    let lift: f32 = match actor == 0 {
+        true -> |hover|::HOVER_HEIGHT,
+        false -> 0.0
+    };
+    visual.remaining = 0.0;
+    visual.origin = |nodes|::Vec3 {
+        x: point.x * 0.5,
+        y: (point.floor - lift) * 0.5,
+        z: point.depth * 0.5
+    };
+    mutable node: |nodes|::Node;
+    node.position = visual.origin;
+    node.position.y = (point.floor + height + 32.0) * 0.5;
+    visual.glow = |nodes|::insert(arena, node);
+    visual.icon = |nodes|::insert(arena, node);
+    let bound: bool8 = bind_stream(arena, visual, 0);
+    node.sprite_scale = 0.5;
+    node.position.y = (point.floor + height * 0.5) * 0.5;
+    visual.aura = |nodes|::insert(arena, node);
+    transition {
+        _ -> bound && visual.glow.index > 0 && visual.icon.index > 0 && visual.aura.index > 0
+    }
+}
+
+machine bind_stream(
+    arena: @mutable |nodes|::NodeArena,
+    visual: @mutable Visual,
+    index: u64
+) -> bool8
+    terminates?
+{
+    let bound: bool8 = match index < visual.stream.length {
+        true -> {
+            mutable node: |nodes|::Node;
+            node.position = visual.origin;
+            node.additive = true;
+            visual.stream[index] = |nodes|::insert(arena, node);
+            match visual.stream[index].index > 0 {
+                true -> bind_stream(arena, visual, index + 1),
+                false -> false
+            }
+        },
+        false -> true
+    };
+    bound
+}
+
+machine opacity(
+    amount: f32
+) -> u8 {
+    let alpha: u8 in |numeric|::Saturating = |floats|::U8::from_f32(amount * 255.0);
+    alpha as - |numeric|::Saturating
+}
+
+machine draw_stream(
+    arena: @mutable |nodes|::NodeArena,
+    visual: @Visual,
+    emitter: @|particles|::Emitter<CAPACITY>,
+    texture: |sprites|::SpriteHandle,
+    index: u64
+)
+    terminates?
+{
+    match index < visual.stream.length && index < emitter.particles.length {
+        true -> {
+            let handle: |nodes|::NodeHandle = visual.stream[index];
+            match |nodes|::valid(arena, handle) && handle.index < arena.nodes.length {
+                true -> {
+                    let particle: |particles|::Particle = emitter.particles[index];
+                    arena.nodes[handle.index].sprite = texture;
+                    arena.nodes[handle.index].position.x = visual.origin.x + particle.x * 0.5;
+                    arena.nodes[handle.index].position.y = visual.origin.y + particle.y * 0.5;
+                    arena.nodes[handle.index].sprite_scale = particle.size * 0.5 / |floats|::F32::from_u64(TEXTURE_SIZE);
+                    arena.nodes[handle.index].opacity = match index < emitter.count {
+                        true -> opacity(particle.alpha),
+                        false -> 0
+                    };
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition {
+        index < visual.stream.length -> draw_stream(arena, visual, emitter, texture, index + 1),
+        _ -> {}
+    }
+}
+
+machine position(
+    arena: @mutable |nodes|::NodeArena,
+    handle: |nodes|::NodeHandle,
+    x: f32
+) {
+    match |nodes|::valid(arena, handle) && handle.index < arena.nodes.length {
+        true -> {
+            arena.nodes[handle.index].position.x = x;
+        },
+        false -> {}
+    };
+}
+
+machine show(
+    arena: @mutable |nodes|::NodeArena,
+    handle: |nodes|::NodeHandle,
+    sprite: |sprites|::SpriteHandle,
+    alpha: u8
+) {
+    match |nodes|::valid(arena, handle) && handle.index < arena.nodes.length {
+        true -> {
+            arena.nodes[handle.index].sprite = sprite;
+            arena.nodes[handle.index].opacity = alpha;
+        },
+        false -> {}
+    };
+}
+
+// The timeline stops during attack selection. Cocos actions, particles and
+// Buff::update keep their own clocks until the buff is removed.
+public machine update(
+    arena: @mutable |nodes|::NodeArena,
+    visual: @mutable Visual,
+    effects: @mutable Effects,
+    formation: @|combat|::Formation,
+    actor: u64,
+    icon: |sprites|::SpriteHandle,
+    guard_glow: |nodes|::NodeHandle,
+    shield: |nodes|::NodeHandle,
+    guarded: bool8,
+    dt: f32
+)
+    terminates?
+    requires actor < 2
+{
+    let remaining: f32 = match {
+        formation.timeline.won || formation.timeline.lost || formation.fighters[actor].health == 0 -> 0.0,
+        _ -> formation.timeline.entries[actor].curse
+    };
+    match remaining > 0.0 || visual.remaining > 0.0 {
+        true -> {
+            match remaining > visual.remaining || remaining <= 0.0 {
+                true -> {
+                    effects.emitters[actor].count = 0;
+                    effects.emitters[actor].emit_counter = 0.0;
+                    effects.emitters[actor].elapsed = 0.0;
+                    visual.guard_first = guarded;
+                    visual.elapsed = 0.0;
+                    visual.flicker = 0.0;
+                },
+                false -> {}
+            };
+            visual.remaining = remaining;
+            // Buff::setBuffIndex spaces adjacent icons 64 world units apart.
+            visual.guard_first = visual.guard_first && guarded;
+            let offset: f32 = match {
+                !guarded || remaining <= 0.0 -> 0.0,
+                visual.guard_first -> 16.0,
+                _ -> -16.0
+            };
+            position(arena, guard_glow, visual.origin.x - offset);
+            position(arena, shield, visual.origin.x - offset);
+            position(arena, visual.glow, visual.origin.x + offset);
+            position(arena, visual.icon, visual.origin.x + offset);
+            let alpha: u8 = match {
+                remaining <= 0.0 -> 0,
+                remaining <= 1.0 -> {
+                    let phase: f64 = |floats|::F64::from_f32(1.0 - visual.flicker);
+                    let pulse: f32 = |floats|::F32::from_f64(|math|::cos(phase * 6.283185307179586f64));
+                    visual.flicker = visual.flicker + dt;
+                    match pulse < 0.0 {
+                        true -> opacity(-pulse),
+                        false -> opacity(pulse)
+                    }
+                },
+                _ -> 255
+            };
+            show(arena, visual.icon, icon, alpha);
+            show(
+                arena,
+                visual.glow,
+                formation.guard_glow,
+                match remaining > 0.0 {
+                    true -> 255,
+                    false -> 0
+                }
+            );
+            visual.elapsed = visual.elapsed + dt;
+            let aura: u8 = match {
+                remaining <= 0.0 || visual.elapsed >= 1.0 -> 0,
+                visual.elapsed < 0.25 -> opacity(visual.elapsed * 4.0),
+                visual.elapsed > 0.75 -> opacity((1.0 - visual.elapsed) * 4.0),
+                _ -> 255
+            };
+            show(arena, visual.aura, effects.aura, aura);
+            match remaining > 0.0 {
+                true -> |particles|::tick(@mutable effects.emitters[actor], dt),
+                false -> {}
+            };
+            draw_stream(arena, visual, @effects.emitters[actor], effects.particle, 0);
+        },
+        false -> {}
+    };
+}
