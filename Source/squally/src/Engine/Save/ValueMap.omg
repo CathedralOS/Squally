@@ -1,0 +1,203 @@
+// SaveManager writes cereal binary archives. Map keys are plain strings,
+// while CCValue string payloads use the game's per-string byte encoding.
+public const CAPACITY: u64 = 262144;
+public const INTEGER: u32 = 2;
+public const UNSIGNED: u32 = 3;
+public const STRING: u32 = 8;
+public const VECTOR: u32 = 9;
+public const MAP: u32 = 10;
+const INT_KEY_MAP: u32 = 11;
+
+public machine word(
+    bytes: @[u8],
+    at: u64
+) -> u32 {
+    transition {
+        at <= CAPACITY && at + 4 <= bytes.length ->
+            (bytes[at] as u32) | ((bytes[at + 1] as u32) << 8) | ((bytes[at + 2] as u32) << 16) | ((bytes[at + 3] as u32) << 24),
+        _ -> 0
+    }
+}
+
+public machine size(
+    bytes: @[u8],
+    at: u64
+) -> u64 {
+    let count: u64 = match {
+        at <= CAPACITY && at + 8 <= bytes.length && word(bytes, at + 4) == 0 -> word(bytes, at) as u64,
+        _ -> CAPACITY + 1
+    };
+    count
+}
+
+public machine string_end(
+    bytes: @[u8],
+    at: u64
+) -> u64 {
+    let length: u64 = size(bytes, at);
+    transition {
+        at <= CAPACITY && length <= CAPACITY && at + 8 + length <= bytes.length -> at + 8 + length,
+        _ -> 0
+    }
+}
+
+data Container [copy] {
+    kind: u32;
+    remaining: u64;
+}
+
+// Walk nested vectors and maps without materializing their values. A failed
+// walk returns zero, so callers can never publish a partial profile.
+public machine end_value(
+    bytes: @[u8],
+    at: u64
+) -> u64
+    terminates?
+{
+    mutable stack: [Container; 32];
+    stack[0] = Container { kind: VECTOR, remaining: 1 };
+    transition {
+        _ -> visit(bytes, at, @mutable stack, 0)
+    }
+
+    machine visit(
+        bytes: @[u8],
+        cursor: u64,
+        stack: @mutable [Container; 32],
+        depth: u64
+    ) -> u64
+        terminates?
+    {
+        let end: u64 = match {
+            depth >= stack.length || cursor == 0 || cursor > CAPACITY || cursor > bytes.length -> 0,
+            stack[depth].remaining == 0 && depth == 0 -> cursor,
+            stack[depth].remaining == 0 && depth > 0 -> visit(bytes, cursor, stack, depth - 1),
+            stack[depth].remaining > 0 -> {
+                stack[depth].remaining = stack[depth].remaining - 1;
+                let tag: u64 = match {
+                    stack[depth].kind == MAP -> string_end(bytes, cursor),
+                    stack[depth].kind == INT_KEY_MAP -> cursor + 4,
+                    _ -> cursor
+                };
+                let kind: u32 = word(bytes, tag);
+                match {
+                    tag == 0 || tag > CAPACITY || tag + 4 > bytes.length -> 0,
+                    kind == 1 || kind == 6 -> visit(bytes, tag + 5, stack, depth),
+                    kind == INTEGER || kind == UNSIGNED || kind == 4 -> visit(bytes, tag + 8, stack, depth),
+                    kind == 5 -> visit(bytes, tag + 12, stack, depth),
+                    kind == STRING -> visit(bytes, string_end(bytes, tag + 4), stack, depth),
+                    (kind == VECTOR || kind == MAP || kind == INT_KEY_MAP) && depth + 1 < stack.length -> {
+                        let count: u64 = size(bytes, tag + 4);
+                        stack[depth + 1] = Container { kind: kind, remaining: count };
+                        visit(bytes, tag + 12, stack, depth + 1)
+                    },
+                    _ -> 0
+                }
+            },
+            _ -> 0
+        };
+        end
+    }
+}
+
+public machine copy(
+    destination: @mutable [u8],
+    source: @[u8],
+    encoded: bool8,
+    index: u64
+)
+    terminates?
+{
+    let key: @[u8] = "Squally";
+    match index < source.length && index < destination.length && key.length == 7 {
+        true -> {
+            destination[index] = match encoded {
+                true -> source[index] ^ key[index % 7],
+                false -> source[index]
+            };
+            copy(destination, source, encoded, index + 1)
+        },
+        false -> {}
+    };
+}
+
+public data Writer {
+    bytes: [u8; CAPACITY];
+    length: u64;
+}
+
+public machine put(
+    writer: @mutable Writer,
+    at: u64,
+    value: u32
+) {
+    match at <= CAPACITY - 4 {
+        true -> {
+            writer.bytes[at] = (value & 255) as u8;
+            writer.bytes[at + 1] = ((value >> 8) & 255) as u8;
+            writer.bytes[at + 2] = ((value >> 16) & 255) as u8;
+            writer.bytes[at + 3] = (value >> 24) as u8;
+        },
+        false -> {}
+    };
+}
+
+public machine append_word(
+    writer: @mutable Writer,
+    value: u32
+) -> bool8 {
+    let at: u64 = writer.length;
+    let ok: bool8 = match at <= CAPACITY - 4 {
+        true -> {
+            put(writer, at, value);
+            writer.length = at + 4;
+            true
+        },
+        false -> false
+    };
+    ok
+}
+
+public machine append_size(
+    writer: @mutable Writer,
+    length: u64
+) -> bool8 {
+    length <= CAPACITY && append_word(writer, length as u32) && append_word(writer, 0)
+}
+
+public machine append(
+    writer: @mutable Writer,
+    source: @[u8],
+    encoded: bool8
+) -> bool8
+    terminates?
+{
+    let at: u64 = writer.length;
+    let ok: bool8 = match at <= CAPACITY && source.length <= CAPACITY && at + source.length <= writer.bytes.length {
+        true -> {
+            copy(@mutable writer.bytes[at..at + source.length], source, encoded, 0);
+            writer.length = at + source.length;
+            true
+        },
+        false -> false
+    };
+    ok
+}
+
+public machine key(
+    writer: @mutable Writer,
+    name: @[u8]
+) -> bool8
+    terminates?
+{
+    append_size(writer, name.length) && append(writer, name, false)
+}
+
+public machine string(
+    writer: @mutable Writer,
+    text: @[u8]
+) -> bool8
+    terminates?
+{
+    append_word(writer, STRING) && append_size(writer, text.length) && append(writer, text, true)
+}

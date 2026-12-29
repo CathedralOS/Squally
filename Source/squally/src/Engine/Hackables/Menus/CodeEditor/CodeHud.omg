@@ -38,13 +38,22 @@ public machine target_angle(
 
 const HEAL_FRAME_TIME: f32 = 0.05;
 const HEAL_PREVIEW_PERIOD: f32 = 23.0 * HEAL_FRAME_TIME + 1.5;
-const MAX_SCRIPTS: u64 = 9;
-data Script [copy] {
+public const MAX_SCRIPTS: u64 = 9;
+public data Title [copy] {
+    text: [u8; 128];
+    length: u64;
+}
+public data Script [copy] {
+    title: Title;
+    label: |sprites|::SpriteHandle;
+    confirmation: |sprites|::SpriteHandle;
     source: [u8; |window|::CAPACITY];
     length: u64;
     number: u64;
 }
 public data Editor {
+    restored: bool8;
+    preserve_saved: bool8;
     source: [u8; |window|::CAPACITY];
     length: u64;
     selection: |window|::Selection;
@@ -165,7 +174,7 @@ machine editable_script(
     index > 0 && index < editor.count && index < editor.scripts.length && !wind_example(editor, index)
 }
 
-machine save(
+public machine save(
     editor: @mutable Editor
 )
     terminates?
@@ -180,7 +189,7 @@ machine save(
     };
 }
 
-machine select_script(
+public machine select_script(
     editor: @mutable Editor,
     index: u64
 )
@@ -215,6 +224,9 @@ machine add_script(
             select_script(editor, base);
             editor.count = index + 1;
             editor.selected = index;
+            editor.scripts[index].title.length = 0;
+            editor.scripts[index].label.index = 0;
+            editor.scripts[index].confirmation.index = 0;
             editor.scripts[index].number = match wind_example(editor, 1) {
                 true -> index - 1,
                 false -> index
@@ -408,6 +420,7 @@ public data Art {
     script: [|sprites|::SpriteHandle; 2];
     new_script: |sprites|::SpriteHandle;
     names: [|sprites|::SpriteHandle; MAX_SCRIPTS];
+    titles: [Title; MAX_SCRIPTS];
     readonly_title: |sprites|::SpriteHandle;
     readonly_body: |sprites|::SpriteHandle;
     canon: |sprites|::SpriteHandle;
@@ -771,8 +784,23 @@ machine delete_label(
     terminates?
 {
     mutable name: [u8; 128];
-    mutable message: [u8; 512];
     let size: u64 = script_name(canvas, index, @mutable name[..]);
+    let result: bool8 = match size > 0 && size <= name.length {
+        true -> confirmation_label(canvas, @name[0..size]),
+        false -> false
+    };
+    result
+}
+
+machine confirmation_label(
+    canvas: @mutable |drawing|::Canvas,
+    name: @[u8]
+) -> bool8
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    mutable message: [u8; 512];
+    let size: u64 = name.length;
     let length: u64 = match size > 0 && size <= name.length {
         true -> |strings|::formatted(canvas, "../Menus/Hacking/CodeEditor/DeleteConfirmation.json", @name[0..size], @mutable message[..]),
         false -> 0
@@ -789,6 +817,48 @@ machine delete_label(
         _ -> false
     };
     painted
+}
+
+// Saved names are literal strings, including names from another locale.
+public machine prepare_names(
+    editor: @mutable Editor,
+    canvas: @mutable |drawing|::Canvas,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32],
+    index: u64
+)
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    match index < editor.count && index < editor.scripts.length {
+        true -> {
+            let length: u64 = editor.scripts[index].title.length;
+            match editor.scripts[index].number == 0 && length > 0 && length <= editor.scripts[index].title.text.length && editor.scripts[index].label.index == 0 {
+                true -> {
+                    let title: @[u8] = @editor.scripts[index].title.text[0..length];
+                    let named: bool8 = |drawing|::begin(canvas, 156, 24, 0) && |typography|::label(
+                        canvas,
+                        title,
+                        12.0,
+                        0.0,
+                        0.0,
+                        156.0,
+                        24.0,
+                        |typography|::LEFT,
+                        true,
+                        WHITE
+                    );
+                    let label_art: |sprites|::SpriteHandle = finish(canvas, arena, pool, named);
+                    let painted: bool8 = confirmation_label(canvas, title);
+                    editor.scripts[index].confirmation = finish(canvas, arena, pool, painted);
+                    editor.scripts[index].label = label_art;
+                },
+                false -> {}
+            };
+            prepare_names(editor, canvas, arena, pool, index + 1)
+        },
+        false -> {}
+    };
 }
 
 machine tooltip(
@@ -1174,6 +1244,8 @@ machine variants(
                 },
                 false -> {}
             };
+            let length: u64 = script_name(canvas, index, @mutable art.titles[index].text[..]);
+            art.titles[index].length = length;
             let named: bool8 = name_label(canvas, index);
             art.names[index] = finish(canvas, arena, pool, named);
             match index < 2 {
@@ -1295,9 +1367,10 @@ public machine draw_confirmation(
         true -> {
             let number: u64 = editor.scripts[index].number;
             blit(art.delete_dialog, 0, 0, pixels, arena, pool);
-            match number < art.delete_labels.length {
-                true -> blit(art.delete_labels[number], 339, 197, pixels, arena, pool),
-                false -> {}
+            match {
+                editor.scripts[index].confirmation.index > 0 -> blit(editor.scripts[index].confirmation, 339, 197, pixels, arena, pool),
+                number < art.delete_labels.length -> blit(art.delete_labels[number], 339, 197, pixels, arena, pool),
+                _ -> {}
             };
             let control: u64 = |confirmation|::control(editor.mouse_x, editor.mouse_y);
             match {
@@ -1337,6 +1410,7 @@ machine script_rows(
             blit(art.script[row % 2], 0, y, pixels, arena, pool);
             match {
                 wind_example(editor, index) -> blit(art.wind_label, left, y, pixels, arena, pool),
+                editor.scripts[index].label.index > 0 -> blit(editor.scripts[index].label, left, y, pixels, arena, pool),
                 name < art.names.length -> blit(art.names[name], left, y, pixels, arena, pool),
                 _ -> {}
             };
@@ -1530,9 +1604,10 @@ public machine draw(
         },
         selected < editor.scripts.length -> {
             let name: u64 = editor.scripts[selected].number;
-            match name < art.names.length {
-                true -> blit(art.names[name], 256, 42, pixels, arena, pool),
-                false -> {}
+            match {
+                editor.scripts[selected].label.index > 0 -> blit(editor.scripts[selected].label, 256, 42, pixels, arena, pool),
+                name < art.names.length -> blit(art.names[name], 256, 42, pixels, arena, pool),
+                _ -> {}
             };
         },
         _ -> {}

@@ -1,0 +1,447 @@
+use src/Engine/Save/ValueMap.omg as archive;
+use src/Engine/Hackables/Menus/CodeEditor/CodeHud.omg as code;
+
+// SaveKeyScriptPrefix is intentionally empty in Squally. Existing saves
+// identify the list by the hackable's identifier alone.
+public const LAUNCH_TIMER: u64 = |code|::SPELL_COUNT;
+const ALL: u64 = LAUNCH_TIMER + 1;
+
+machine selection_prefix(
+) -> @[u8] {
+    "SAVE_KEY_SCRIPT_INDEX_"
+}
+
+machine increment_key(
+) -> @[u8] {
+    "SAVE_KEY_INCREMENT"
+}
+
+public data Profile {
+    bytes: [u8; |archive|::CAPACITY + 1];
+    length: u64;
+    pending: |archive|::Writer;
+    dirty: bool8;
+}
+
+data Fields [copy] {
+    scripts: u64;
+    selection: u64;
+    increment: u64;
+    kept: u64;
+    removed: bool8;
+}
+
+public machine identifier(
+    spell: u64
+) -> @[u8] {
+    transition {
+        spell == |code|::BINDING -> "spell-of-binding",
+        spell == |code|::UNHOLY_BLADE -> "unholy-blade",
+        spell == |code|::CURSED_BLADE -> "cursed-blade",
+        spell == |code|::DAZE -> "daze",
+        spell == |code|::WIND -> "wind",
+        spell == |code|::INCREMENT_MANA -> "increment-mana",
+        spell == |code|::INCREMENT_HEALTH -> "increment-health",
+        spell == |code|::TRAINING_HEAL -> "training-heal",
+        spell == |code|::PENDULUM_BLADE -> "pendulum-blade-target-angle",
+        spell == |code|::MECHANICAL_FLAIL -> "mechanical-flail-target-angle",
+        spell == LAUNCH_TIMER -> "pivot-launch-timer",
+        _ -> ""
+    }
+}
+
+machine first_user(
+    spell: u64
+) -> u64 {
+    transition spell == |code|::WIND {
+        true -> 2,
+        false -> 1
+    }
+}
+
+machine owned(
+    name: @[u8],
+    spell: u64
+) -> bool8
+    terminates?
+{
+    let result: bool8 = match {
+        spell >= ALL -> false,
+        name == identifier(spell) -> true,
+        _ -> owned(name, spell + 1)
+    };
+    result
+}
+
+// Only replace this editor's two keys and the save counter. Retain all
+// other entries verbatim, even nested maps belonging to later quests.
+machine scan(
+    bytes: @[u8],
+    spell: u64,
+    fields: @mutable Fields,
+    output: @mutable |archive|::Writer,
+    writing: bool8
+) -> bool8
+    terminates?
+{
+    let count: u64 = |archive|::size(bytes, 0);
+    output.length = 0;
+    let valid: bool8 = match count <= |archive|::CAPACITY && (!writing || |archive|::append_size(output, 0)) {
+        true -> visit(bytes, spell, fields, output, writing, 8, count),
+        false -> false
+    };
+    valid
+
+    machine visit(
+        bytes: @[u8],
+        spell: u64,
+        fields: @mutable Fields,
+        output: @mutable |archive|::Writer,
+        writing: bool8,
+        at: u64,
+        left: u64
+    ) -> bool8
+        terminates?
+    {
+        let tag: u64 = |archive|::string_end(bytes, at);
+        let result: bool8 = match {
+            left == 0 -> at == bytes.length,
+            at <= |archive|::CAPACITY && at + 8 <= tag && tag <= bytes.length && tag <= |archive|::CAPACITY && fields.kept < |archive|::CAPACITY && left > 0 -> {
+                let name: @[u8] = @bytes[at + 8..tag];
+                let prefix: u64 = selection_prefix().length;
+                let selection: bool8 = name.length >= prefix && @name[0..prefix] == selection_prefix();
+                let key: @[u8] = match selection && prefix <= name.length {
+                    true -> @name[prefix..name.length],
+                    false -> name
+                };
+                let ours: bool8 = match spell == ALL {
+                    true -> owned(key, 0),
+                    false -> key == identifier(spell)
+                };
+                let end: u64 = |archive|::end_value(bytes, tag);
+                let kind: u32 = |archive|::word(bytes, tag);
+                let ok: bool8 = match {
+                    end <= tag || end > bytes.length -> false,
+                    name == increment_key() && fields.increment == 0 && (kind == |archive|::UNSIGNED || kind == |archive|::INTEGER) -> {
+                        fields.increment = tag + 4;
+                        true
+                    },
+                    name == increment_key() -> false,
+                    ours && spell == ALL -> {
+                        fields.removed = true;
+                        true
+                    },
+                    ours && selection && fields.selection == 0 && kind == |archive|::INTEGER -> {
+                        fields.selection = tag + 4;
+                        true
+                    },
+                    ours && !selection && fields.scripts == 0 && kind == |archive|::VECTOR -> {
+                        fields.scripts = tag + 4;
+                        true
+                    },
+                    ours -> false,
+                    _ -> {
+                        fields.kept = fields.kept + 1;
+                        !writing || |archive|::append(output, @bytes[at..end], false)
+                    }
+                };
+                match ok {
+                    true -> visit(bytes, spell, fields, output, writing, end, left - 1),
+                    false -> false
+                }
+            },
+            _ -> false
+        };
+        result
+    }
+}
+
+machine title_number(
+    art: @|code|::Art,
+    name: @[u8],
+    index: u64
+) -> u64
+    terminates?
+{
+    let number: u64 = match {
+        index >= art.titles.length -> 0,
+        art.titles[index].length == name.length && name.length <= art.titles[index].text.length && name == @art.titles[index].text[0..name.length] -> index,
+        _ -> title_number(art, name, index + 1)
+    };
+    number
+}
+
+machine read_entry(
+    bytes: @[u8],
+    at: u64,
+    script: @mutable |code|::Script,
+    art: @|code|::Art
+) -> u64
+    terminates?
+{
+    let result: u64 = match {
+        at <= |archive|::CAPACITY && |archive|::word(bytes, at) == |archive|::MAP && |archive|::size(bytes, at + 4) == 2 ->
+            field(bytes, at + 12, script, art, false, false),
+        _ -> 0
+    };
+    result
+
+    machine field(
+        bytes: @[u8],
+        at: u64,
+        script: @mutable |code|::Script,
+        art: @|code|::Art,
+        named: bool8,
+        filled: bool8
+    ) -> u64
+        terminates?
+    {
+        let tag: u64 = |archive|::string_end(bytes, at);
+        let result: u64 = match {
+            named && filled -> at,
+            at <= |archive|::CAPACITY && at + 8 <= tag && tag <= bytes.length && tag <= |archive|::CAPACITY && |archive|::word(bytes, tag) == |archive|::STRING -> {
+                let name: @[u8] = @bytes[at + 8..tag];
+                let end: u64 = |archive|::string_end(bytes, tag + 4);
+                let start: u64 = tag + 12;
+                match {
+                    start <= end && end <= bytes.length && name == "SCRIPT_NAME" && !named && end - start <= script.title.text.length -> {
+                        let length: u64 = end - start;
+                        |archive|::copy(@mutable script.title.text[..], @bytes[start..end], true, 0);
+                        script.title.length = length;
+                        script.number = title_number(art, @script.title.text[0..length], 1);
+                        script.label.index = 0;
+                        script.confirmation.index = 0;
+                        field(bytes, end, script, art, true, filled)
+                    },
+                    start <= end && end <= bytes.length && name == "SCRIPT" && !filled && end - start <= script.source.length -> {
+                        |archive|::copy(@mutable script.source[..], @bytes[start..end], true, 0);
+                        script.length = end - start;
+                        field(bytes, end, script, art, named, true)
+                    },
+                    _ -> 0
+                }
+            },
+            _ -> 0
+        };
+        result
+    }
+}
+
+machine rows(
+    bytes: @[u8],
+    at: u64,
+    art: @|code|::Art,
+    scripts: @mutable [|code|::Script; |code|::MAX_SCRIPTS],
+    index: u64,
+    left: u64
+) -> bool8
+    terminates?
+{
+    let ok: bool8 = match {
+        left == 0 -> true,
+        left > 0 && index < scripts.length -> {
+            let end: u64 = read_entry(bytes, at, @mutable scripts[index], art);
+            match end > at {
+                true -> rows(bytes, end, art, scripts, index + 1, left - 1),
+                false -> false
+            }
+        },
+        _ -> false
+    };
+    ok
+}
+
+public machine restore(
+    profile: @mutable Profile,
+    spell: u64,
+    editor: @mutable |code|::Editor,
+    art: @|code|::Art
+) -> bool8
+    terminates?
+{
+    mutable fields: Fields;
+    let first: u64 = first_user(spell);
+    let length: u64 = profile.length;
+    let ok: bool8 = match length >= 8 && length <= |archive|::CAPACITY && spell <= LAUNCH_TIMER && editor.count >= first {
+        true -> {
+            let bytes: @[u8] = @profile.bytes[0..length];
+            let parsed: bool8 = scan(bytes, spell, @mutable fields, @mutable profile.pending, false);
+            let count: u64 = match fields.scripts > 0 {
+                true -> |archive|::size(bytes, fields.scripts),
+                false -> 0
+            };
+            mutable saved: [|code|::Script; |code|::MAX_SCRIPTS];
+            match parsed && count <= |code|::MAX_SCRIPTS && first <= |code|::MAX_SCRIPTS && first + count <= |code|::MAX_SCRIPTS && fields.scripts <= |archive|::CAPACITY
+                    && rows(bytes, fields.scripts + 8, art, @mutable saved, first, count) {
+                true -> {
+                    match count > 0 {
+                        true -> {
+                            saved[0] = editor.scripts[0];
+                            match spell == |code|::WIND {
+                                true -> {
+                                    saved[1] = editor.scripts[1];
+                                },
+                                false -> {}
+                            };
+                            editor.scripts = saved;
+                            editor.count = first + count;
+                        },
+                        false -> {}
+                    };
+                    let selected: u64 = match fields.selection > 0 {
+                        true -> |archive|::word(bytes, fields.selection) as u64,
+                        false -> editor.count
+                    };
+                    let active: u64 = match {
+                        selected < editor.count -> selected,
+                        first < editor.count -> first,
+                        editor.count > 0 -> editor.count - 1,
+                        _ -> 0
+                    };
+                    |code|::select_script(editor, active);
+                    true
+                },
+                false -> false
+            }
+        },
+        false -> false
+    };
+    editor.restored = true;
+    editor.preserve_saved = !ok;
+    ok
+}
+
+machine write_rows(
+    output: @mutable |archive|::Writer,
+    editor: @|code|::Editor,
+    art: @|code|::Art,
+    index: u64
+) -> bool8
+    terminates?
+{
+    let ok: bool8 = match {
+        index == editor.count -> true,
+        index < editor.count && index < editor.scripts.length -> {
+            let number: u64 = editor.scripts[index].number;
+            let title: |code|::Title = match editor.scripts[index].title.length == 0 && number > 0 && number < art.titles.length {
+                true -> art.titles[number],
+                false -> editor.scripts[index].title
+            };
+            let length: u64 = editor.scripts[index].length;
+            let written: bool8 = title.length <= title.text.length && length <= editor.scripts[index].source.length && |archive|::append_word(
+                output,
+                |archive|::MAP
+            ) && |archive|::append_size(output, 2) && |archive|::key(output, "SCRIPT_NAME") && |archive|::string(output, @title.text[0..title.length])
+                && |archive|::key(output, "SCRIPT") && |archive|::string(output, @editor.scripts[index].source[0..length]);
+            match written {
+                true -> write_rows(output, editor, art, index + 1),
+                false -> false
+            }
+        },
+        _ -> false
+    };
+    ok
+}
+
+machine append_list(
+    output: @mutable |archive|::Writer,
+    spell: u64,
+    editor: @|code|::Editor,
+    art: @|code|::Art
+) -> bool8
+    terminates?
+{
+    let name: @[u8] = identifier(spell);
+    let prefix: @[u8] = selection_prefix();
+    let first: u64 = first_user(spell);
+    name.length > 0 && name.length < 128 && prefix.length < 128 && editor.count >= first && editor.count <= |code|::MAX_SCRIPTS && editor.selected < editor.count
+        && |archive|::key(output, name) && |archive|::append_word(output, |archive|::VECTOR) && |archive|::append_size(output, editor.count - first)
+        && write_rows(output, editor, art, first) && |archive|::append_size(output, prefix.length + name.length) && |archive|::append(output, prefix, false)
+        && |archive|::append(output, name, false) && |archive|::append_word(output, |archive|::INTEGER) && |archive|::append_word(
+        output,
+        editor.selected as u32
+    )
+}
+
+machine finish(
+    profile: @mutable Profile,
+    fields: Fields,
+    added: u64
+) -> bool8
+    terminates?
+{
+    let value: u32 = match fields.increment > 0 {
+        true -> |archive|::word(@profile.bytes[..], fields.increment),
+        false -> 0
+    };
+    let next: u32 = match value < 4294967295 {
+        true -> value + 1,
+        false -> 0
+    };
+    let ok: bool8 = match fields.kept <= |archive|::CAPACITY && added <= 2 && |archive|::key(@mutable profile.pending, increment_key()) && |archive|::append_word(
+            @mutable profile.pending,
+            |archive|::UNSIGNED
+        ) && |archive|::append_word(@mutable profile.pending, next) {
+        true -> {
+            |archive|::put(@mutable profile.pending, 0, (fields.kept + added + 1) as u32);
+            let length: u64 = profile.pending.length;
+            match length <= profile.pending.bytes.length && length <= profile.bytes.length {
+                true -> {
+                    |archive|::copy(@mutable profile.bytes[0..length], @profile.pending.bytes[0..length], false, 0);
+                    profile.length = length;
+                    profile.dirty = true;
+                    true
+                },
+                false -> false
+            }
+        },
+        false -> false
+    };
+    ok
+}
+
+public machine save(
+    profile: @mutable Profile,
+    spell: u64,
+    editor: @mutable |code|::Editor,
+    art: @|code|::Art
+) -> bool8
+    terminates?
+{
+    |code|::save(editor);
+    mutable fields: Fields;
+    let length: u64 = profile.length;
+    editor.restored && !editor.preserve_saved && spell <= LAUNCH_TIMER && length >= 8 && length <= |archive|::CAPACITY && scan(
+        @profile.bytes[0..length],
+        spell,
+        @mutable fields,
+        @mutable profile.pending,
+        true
+    ) && append_list(@mutable profile.pending, spell, editor, art) && finish(profile, fields, 2)
+}
+
+public machine clear(
+    profile: @mutable Profile
+) -> bool8
+    terminates?
+{
+    mutable fields: Fields;
+    let length: u64 = profile.length;
+    length >= 8 && length <= |archive|::CAPACITY && scan(@profile.bytes[0..length], ALL, @mutable fields, @mutable profile.pending, true) && (!fields.removed
+        || finish(profile, fields, 0))
+}
+
+public machine fresh(
+    profile: @mutable Profile
+) {
+    profile.length = 8;
+    profile.dirty = false;
+    profile.bytes[0] = 0;
+    profile.bytes[1] = 0;
+    profile.bytes[2] = 0;
+    profile.bytes[3] = 0;
+    profile.bytes[4] = 0;
+    profile.bytes[5] = 0;
+    profile.bytes[6] = 0;
+    profile.bytes[7] = 0;
+}
