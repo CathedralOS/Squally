@@ -1,3 +1,4 @@
+use src/Objects/Platformer/ItemPools/Tiered/CardPool.omg as card_pool;
 use src/Scenes/Platformer/Components/Entities/Stats/EntityEqBehavior.omg as entity_eq;
 use src/Scenes/Platformer/Quests/LambdaCrypts/ElricsDemise/ElricsDemiseLine.omg as quests;
 use src/Scenes/Platformer/Inventory/Items/Equipment/Gear/Rings/GarnetBand.omg as garnet;
@@ -2068,11 +2069,13 @@ const SHOP_PREFIX: u64 = 32;
 const FISSURE_SHOP_PREFIX: u64 = SHOP_PREFIX + 24;
 // SQ8S appends four quantity pairs for Ballmer Peaks and Void Star.
 const VOID_SHOP_PREFIX: u64 = FISSURE_SHOP_PREFIX + 16;
+// SQHC adds two checked words for the cards introduced after Endian Forest.
+const INN_CARDS_PREFIX: u64 = VOID_SHOP_PREFIX + 32;
 const VALGRIND_ALCH_SHOP: u16 = 1;
 const VALGRIND_SMITH_SHOP: u16 = 2;
 const MINES_ALCH_SHOP: u16 = 3;
 const MINES_SMITH_SHOP: u16 = 4;
-public const SAVE_CAPACITY: u64 = VOID_SHOP_PREFIX + INN_CHEST_PREFIX + WARP_PREFIX + DECK_CAPACITY;
+public const SAVE_CAPACITY: u64 = INN_CARDS_PREFIX + INN_CHEST_PREFIX + WARP_PREFIX + DECK_CAPACITY;
 public const READ_CAPACITY: u64 = SAVE_CAPACITY + 1;
 
 public machine legacy_xp(
@@ -2414,6 +2417,7 @@ machine shop_prefix(
     bytes: @[u8]
 ) -> u64 {
     transition {
+        bytes.length >= INN_CARDS_PREFIX && @bytes[0..4] == "SQHC" -> INN_CARDS_PREFIX,
         bytes.length >= VOID_SHOP_PREFIX && @bytes[0..4] == "SQ8S" -> VOID_SHOP_PREFIX,
         bytes.length >= FISSURE_SHOP_PREFIX && @bytes[0..4] == "SQ6S" -> FISSURE_SHOP_PREFIX,
         bytes.length >= SHOP_PREFIX && @bytes[0..4] == "SQ4S" -> SHOP_PREFIX,
@@ -2426,9 +2430,9 @@ public machine save_size(
 ) -> u64 {
     let prefix: u64 = shop_prefix(bytes);
     let size: u64 = match {
-        prefix > 0 && prefix <= VOID_SHOP_PREFIX && bytes.length >= prefix -> {
+        prefix > 0 && prefix <= INN_CARDS_PREFIX && bytes.length >= prefix -> {
             let nested: u64 = campaign_size(@bytes[prefix..bytes.length]);
-            match nested >= 8 && nested <= SAVE_CAPACITY - VOID_SHOP_PREFIX {
+            match nested >= 8 && nested <= SAVE_CAPACITY - INN_CARDS_PREFIX {
                 true -> prefix + nested,
                 false -> 0
             }
@@ -2523,6 +2527,40 @@ machine write_deck(
     }
 }
 
+machine has_regional_cards(
+    purchases: |shop|::Purchases
+) -> bool8 {
+    purchases.regional_cards.ruins_to_castle != 0 || purchases.regional_cards.crypts_to_void != 0
+}
+
+machine write_card_counts(
+    bytes: @mutable [u8],
+    counts: u64
+)
+    requires bytes.length == 16
+{
+    save_quantity(bytes, 0, (counts % 65536) as u16);
+    save_quantity(bytes, 4, ((counts >> 16) % 65536) as u16);
+    save_quantity(bytes, 8, ((counts >> 32) % 65536) as u16);
+    save_quantity(bytes, 12, (counts >> 48) as u16);
+}
+
+machine valid_card_counts(
+    bytes: @[u8]
+) -> bool8
+    requires bytes.length == 16
+{
+    valid_quantity(bytes, 0) && valid_quantity(bytes, 4) && valid_quantity(bytes, 8) && valid_quantity(bytes, 12)
+}
+
+machine read_card_counts(
+    bytes: @[u8]
+) -> u64
+    requires bytes.length == 16
+{
+    (quantity(bytes, 0) as u64) | ((quantity(bytes, 4) as u64) << 16) | ((quantity(bytes, 8) as u64) << 32) | ((quantity(bytes, 12) as u64) << 48)
+}
+
 machine has_peaks_or_void_stock(
     purchases: |shop|::Purchases
 ) -> bool8 {
@@ -2543,7 +2581,7 @@ machine has_extended_stock(
 ) -> bool8 {
     purchases.gold_weed != 0 || purchases.rat_tail != 0 || purchases.pepper != 0 || purchases.gunpowder_t4 != 0 || purchases.dark_seed != 0 || purchases.sand_root != 0
         || purchases.strong_chitin != 0 || purchases.gunpowder_t3 != 0 || purchases.mithril != 0 || purchases.sapphire != 0 || purchases.gold != 0
-        || purchases.dark_wood != 0 || purchases.silver != 0 || has_later_stock(purchases)
+        || purchases.dark_wood != 0 || purchases.silver != 0 || has_later_stock(purchases) || has_regional_cards(purchases)
 }
 
 // Shop interiors use their town as the nested campaign location. SQ4S
@@ -2564,6 +2602,7 @@ public machine encode(
     };
     let capacity: u64 = bytes.length;
     let prefix: u64 = match {
+        has_regional_cards(progress.purchases) -> INN_CARDS_PREFIX,
         has_peaks_or_void_stock(progress.purchases) -> VOID_SHOP_PREFIX,
         has_later_stock(progress.purchases) -> FISSURE_SHOP_PREFIX,
         _ -> SHOP_PREFIX
@@ -2582,8 +2621,19 @@ public machine encode(
                 false -> {}
             };
             match {
-                prefix == VOID_SHOP_PREFIX && capacity >= VOID_SHOP_PREFIX -> {
-                    write_tag(bytes, "SQ8S");
+                prefix == INN_CARDS_PREFIX && capacity >= INN_CARDS_PREFIX -> {
+                    write_tag(bytes, "SQHC");
+                    write_card_counts(@mutable bytes[72..88], progress.purchases.regional_cards.ruins_to_castle);
+                    write_card_counts(@mutable bytes[88..104], progress.purchases.regional_cards.crypts_to_void);
+                    base.purchases.regional_cards.ruins_to_castle = 0;
+                    base.purchases.regional_cards.crypts_to_void = 0;
+                },
+                prefix == VOID_SHOP_PREFIX -> write_tag(bytes, "SQ8S"),
+                prefix == FISSURE_SHOP_PREFIX -> write_tag(bytes, "SQ6S"),
+                _ -> write_tag(bytes, "SQ4S")
+            };
+            match prefix >= VOID_SHOP_PREFIX && capacity >= VOID_SHOP_PREFIX {
+                true -> {
                     save_quantity(bytes, 56, shopping_pair(progress.purchases.frost_berries, progress.purchases.snowball));
                     save_quantity(bytes, 60, shopping_pair(progress.purchases.meteorite, progress.purchases.gunpowder_t7));
                     save_quantity(bytes, 64, shopping_pair(progress.purchases.crystal, progress.purchases.void_flower));
@@ -2597,8 +2647,7 @@ public machine encode(
                     base.purchases.void_crystal = 0;
                     base.purchases.obsidian = 0;
                 },
-                prefix == FISSURE_SHOP_PREFIX -> write_tag(bytes, "SQ6S"),
-                _ -> write_tag(bytes, "SQ4S")
+                false -> {}
             };
             match prefix >= FISSURE_SHOP_PREFIX && capacity >= FISSURE_SHOP_PREFIX {
                 true -> {
@@ -2836,16 +2885,24 @@ public machine decode_unchecked_position(
     bytes: @[u8]
 ) -> Slot {
     let prefix: u64 = shop_prefix(bytes);
-    let checked_peaks_void: bool8 = prefix != VOID_SHOP_PREFIX || (bytes.length >= VOID_SHOP_PREFIX && valid_quantity(bytes, 56) && valid_quantity(bytes, 60)
+    let checked_cards: bool8 = prefix != INN_CARDS_PREFIX || (bytes.length >= INN_CARDS_PREFIX && valid_card_counts(@bytes[72..88]) && valid_card_counts(@bytes[88..104]));
+    let checked_peaks_void: bool8 = prefix < VOID_SHOP_PREFIX || (bytes.length >= VOID_SHOP_PREFIX && valid_quantity(bytes, 56) && valid_quantity(bytes, 60)
         && valid_quantity(bytes, 64) && valid_quantity(bytes, 68));
-    let checked: bool8 = prefix == SHOP_PREFIX || (checked_peaks_void && prefix >= FISSURE_SHOP_PREFIX && bytes.length >= FISSURE_SHOP_PREFIX
+    let checked: bool8 = prefix == SHOP_PREFIX || (checked_cards && checked_peaks_void && prefix >= FISSURE_SHOP_PREFIX && bytes.length >= FISSURE_SHOP_PREFIX
         && valid_quantity(bytes, 32) && valid_quantity(bytes, 36) && valid_quantity(bytes, 40) && valid_quantity(bytes, 44) && valid_quantity(bytes, 48)
         && valid_quantity(bytes, 52));
     let decoded: Slot = match {
         prefix == 0 -> decode_campaign(bytes),
         checked && prefix <= bytes.length && bytes.length >= SHOP_PREFIX && save_size(bytes) == bytes.length && valid_quantity(bytes, 4) && valid_quantity(bytes, 8) && valid_quantity(bytes, 12) && valid_quantity(bytes, 16) && valid_quantity(bytes, 20) && valid_quantity(bytes, 24) && valid_quantity(bytes, 28) -> {
             mutable slot: Slot = decode_campaign(@bytes[prefix..bytes.length]);
-            match prefix == VOID_SHOP_PREFIX && bytes.length >= VOID_SHOP_PREFIX {
+            match prefix == INN_CARDS_PREFIX && bytes.length >= INN_CARDS_PREFIX {
+                true -> {
+                    slot.purchases.regional_cards.ruins_to_castle = read_card_counts(@bytes[72..88]);
+                    slot.purchases.regional_cards.crypts_to_void = read_card_counts(@bytes[88..104]);
+                },
+                false -> {}
+            };
+            match prefix >= VOID_SHOP_PREFIX && bytes.length >= VOID_SHOP_PREFIX {
                 true -> {
                     slot.purchases.frost_berries = bytes[56] as u16;
                     slot.purchases.snowball = bytes[57] as u16;
@@ -9171,6 +9228,7 @@ machine decode_inventory(
                 void_flower: 0,
                 void_crystal: 0,
                 obsidian: 0,
+                regional_cards: |card_pool|::RegionalCards { ruins_to_castle: 0, crypts_to_void: 0 },
                 cards: cards
             };
             match {
