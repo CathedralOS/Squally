@@ -1,24 +1,21 @@
 use {squally_engine}/src/nodes/node_arena.omg as nodes;
 use {squally_engine}/src/rendering/sprites.omg;
 
+public const FRAME_COUNT: u64 = 10;
 public data Log {
+    button: |nodes|::Vec3;
     sprite: |nodes|::NodeHandle;
     x: f32;
     y: f32;
     frame: u64;
     contact: u64;
-    instruction: u64;
-    remaining: f32;
 }
 
 public data Field {
     items: [Log; 6];
     count: u64;
-    images: [|sprites|::SpriteHandle; 45];
+    images: [|sprites|::SpriteHandle; FRAME_COUNT];
     loaded: u64;
-    nearby: bool8;
-    selected: u64;
-    draft: u64;
     elapsed: f32;
 }
 
@@ -27,7 +24,7 @@ public machine texture(
     sprite: |sprites|::SpriteHandle
 ) -> bool8 {
     let i: u64 = field.loaded;
-    let result: bool8 = match i < 45 {
+    let result: bool8 = match i < field.images.length {
         true -> {
             field.images[i] = sprite;
             field.loaded = i + 1;
@@ -44,7 +41,7 @@ public machine add(
     beam: |nodes|::Node
 ) -> bool8 {
     let i: u64 = field.count;
-    let result: bool8 = match i < 6 && field.loaded == 45 && scene.count <= 4093 {
+    let result: bool8 = match i < field.items.length && field.loaded == field.images.length && scene.count < scene.nodes.length - 2 {
         true -> {
             let support: |nodes|::NodeHandle = |nodes|::insert(scene, beam);
             mutable part: |nodes|::Node = beam;
@@ -53,7 +50,9 @@ public machine add(
             field.items[i].x = beam.position.x * 2.0;
             field.items[i].y = beam.position.y * 2.0;
             field.items[i].frame = 1;
-            field.items[i].instruction = 12;
+            field.items[i].button = beam.position;
+            // SpikedLog::getButtonOffset is 128 world units above the log.
+            field.items[i].button.y = beam.position.y + 64.0;
             field.count = i + 1;
             (support.index > 0 && field.items[i].sprite.index > 0)
         },
@@ -70,14 +69,12 @@ public machine reset(
     terminates?
 {
     match {
-        i < 6 && i < field.count -> {
+        i < field.items.length && i < field.count -> {
             field.items[i].frame = 1;
             field.items[i].contact = 0;
-            field.items[i].instruction = 12;
-            field.items[i].remaining = 0.0;
             let id: u64 = field.items[i].sprite.index;
             match {
-                id > 0 && id < 4096 -> {
+                id > 0 && id < scene.nodes.length && |nodes|::valid(scene, field.items[i].sprite) -> {
                     scene.nodes[id].sprite = field.images[1];
                     reset(field, scene, i + 1)
                 },
@@ -86,70 +83,25 @@ public machine reset(
         },
         _ -> {
             field.elapsed = 0.0;
-            field.selected = 0;
-            field.nearby = false;
         }
     };
 }
 
-// Instructions 0..9 write a constant, followed by nop, dec and the original inc.
-public machine edit(
-    field: @mutable Field,
-    key: u64,
-    open: bool8
-) -> bool8 {
-    let i: u64 = field.selected % 6;
-    let result: bool8 = match {
-        key == 27 || (open && key == 9) -> false,
-        !open && key == 9 && field.nearby -> {
-            field.draft = field.items[i].instruction;
-            true
-        },
-        !open -> false,
-        key == 37 || key == 39 -> {
-            let next: u64 = match key == 37 {
-                true -> (i + 5) % 6,
-                false -> (i + 1) % 6
-            };
-            field.selected = next;
-            field.draft = field.items[next % 6].instruction;
-            true
-        },
-        key == 13 -> {
-            field.items[i].instruction = field.draft;
-            field.items[i].remaining = match field.draft == 12 {
-                true -> 0.0,
-                false -> 16.0
-            };
-            false
-        },
-        _ -> {
-            field.draft = match {
-                key >= 48 && key <= 57 -> key - 48,
-                key >= 96 && key <= 105 -> key - 96,
-                key == 78 -> 10,
-                key == 68 -> 11,
-                key == 73 -> 12,
-                _ -> field.draft
-            };
-            true
-        }
-    };
-    result
+public machine next_frame(
+    frame: u64
+) -> u64 {
+    transition frame < FRAME_COUNT - 1 {
+        true -> frame + 1,
+        false -> 0
+    }
 }
 
+// SpikedLog::onFrameComplete samples collision before advancing the sprite.
 public machine step(
     item: @mutable Log
 ) {
-    // The animation callback samples the spikes before running inc zcx.
-    let frame: u64 = item.frame % 10;
-    item.contact = frame;
-    item.frame = match {
-        item.instruction < 10 -> item.instruction,
-        item.instruction == 10 -> frame,
-        item.instruction == 11 -> (frame + 9) % 10,
-        _ -> (frame + 1) % 10
-    };
+    item.contact = item.frame;
+    item.frame = next_frame(item.frame);
 }
 
 public machine hit(
@@ -185,7 +137,6 @@ public machine tick(
         true -> elapsed - 0.05,
         false -> elapsed
     };
-    field.nearby = false;
     transition {
         _ -> visit(field, scene, x, y, dt, elapsed >= 0.05, 0, false)
     }
@@ -202,17 +153,17 @@ public machine tick(
     ) -> bool8
         terminates?
     {
-        let result: bool8 = match i < 6 && i < field.count {
+        let result: bool8 = match i < field.items.length && i < field.count {
             true -> {
-                let dx: f32 = x - field.items[i].x;
-                let dy: f32 = y - field.items[i].y;
-                field.nearby = field.nearby || (dx > - 640.0 && dx < 640.0 && dy > - 800.0 && dy < 800.0);
                 let id: u64 = field.items[i].sprite.index;
-                update(@mutable field.items[i], dt, advance);
-                let frame: u64 = field.items[i].frame % 10;
+                match advance {
+                    true -> step(@mutable field.items[i]),
+                    false -> {}
+                };
+                let frame: u64 = field.items[i].frame % FRAME_COUNT;
                 let contact: bool8 = dt > 0.0 && hit(@field.items[i], x, y);
                 match {
-                    id > 0 && id < 4096 -> {
+                    id > 0 && id < scene.nodes.length && |nodes|::valid(scene, field.items[i].sprite) -> {
                         scene.nodes[id].sprite = field.images[frame];
                         visit(field, scene, x, y, dt, advance, i + 1, touched || contact)
                     },
@@ -225,25 +176,6 @@ public machine tick(
     }
 }
 
-machine update(
-    item: @mutable Log,
-    dt: f32,
-    advance: bool8
-) {
-    item.remaining = match item.remaining > dt {
-        true -> item.remaining - dt,
-        false -> 0.0
-    };
-    item.instruction = match item.remaining == 0.0 {
-        true -> 12,
-        false -> item.instruction
-    };
-    transition advance {
-        true -> step(item),
-        false -> {}
-    }
-}
-
 public machine side(
     field: @Field,
     before: f32,
@@ -253,7 +185,7 @@ public machine side(
 ) -> f32
     terminates?
 {
-    let result: f32 = match i < field.count && i < 6 {
+    let result: f32 = match i < field.count && i < field.items.length {
         true -> {
             let x: f32 = field.items[i].x;
             let dy: f32 = y - field.items[i].y;
@@ -278,7 +210,7 @@ public machine vertical(
 ) -> f32
     terminates?
 {
-    let result: f32 = match i < field.count && i < 6 {
+    let result: f32 = match i < field.count && i < field.items.length {
         true -> {
             let dx: f32 = x - field.items[i].x;
             let center: f32 = field.items[i].y;
