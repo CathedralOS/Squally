@@ -1,3 +1,4 @@
+use src/Objects/Platformer/Interactables/LifeStone.omg as life_stone;
 use src/Scenes/Platformer/Level/Combat/Attacks/Debuffs/CurseOfTongues/CurseOfTonguesVisual.omg as curse_visual;
 use src/Resources/CombatEffectResources.omg as combat_effects;
 use src/Scenes/Platformer/Components/Entities/Helpers/Scrappy/Combat/ScrappyHackableCueBehavior.omg as scrappy_cue;
@@ -436,6 +437,9 @@ data Game {
     developer_run: bool8;
     developer_sprite_count: u64;
     developer_pixels: u64;
+    developer_map: |developer_nav|::Checkpoint;
+    developer_checkpoint: |developer_nav|::Checkpoint;
+    developer_respawn: bool8;
     experience: |rewards_menu|::Progress;
     battle_camera: BattleCamera;
     guard_aura: |sprites|::SpriteHandle;
@@ -2413,6 +2417,7 @@ machine launch(
                 game.developer_pixels = game.sprites.used;
                 match ready && bind_zone(game, |zones|::DEVELOPER) {
                     true -> {
+                        |developer_nav|::remember_map(@mutable game.developer_map, path);
                         game.map_ready[|zones|::DEVELOPER] = true;
                         true
                     },
@@ -2487,33 +2492,61 @@ machine launch(
         game.map_ready[|zones|::DEVELOPER] = false;
     }
 
+    machine respawn_developer(
+        game: @mutable Game
+    )
+        terminates?
+    {
+        game.developer_respawn = false;
+        let checkpoint: |developer_nav|::Checkpoint = game.developer_checkpoint;
+        let path: @[u8] = |developer_nav|::checkpoint_path(@checkpoint);
+        let arrival: @[u8] = match checkpoint.listener {
+            true -> |life_stone|::transition_key(checkpoint.stone),
+            false -> ""
+        };
+        enter_developer_map(game, path, arrival, checkpoint.stone);
+    }
+
     machine follow_developer_portal(
         game: @mutable Game
     )
         terminates?
     {
-        let zone: u64 = |zones|::DEVELOPER;
         let source: u64 = zone_index(game.zone);
         let handle: |portal|::Handle = game.zones[source].passage.navigation.departure;
         let door: |portal|::Portal = |portal|::get(@game.zones[source].passage.navigation.portals, handle);
         let path: @[u8] = |developer_nav|::path(@door);
-        let health: u16 = game.zones[source].life.health;
-        let mana: u16 = game.zones[source].life.mana;
-        let helper_health: u16 = game.zones[source].life.helper_health;
-        let helper_mana: u16 = game.zones[source].life.helper_mana;
         match |portal|::send_event(@game.zones[source].passage.navigation.portals, handle) == "pressure-released" {
             true -> {
                 game.resources.pressure_released = true;
             },
             false -> {}
         };
-        |effects|::stop(@mutable game.sounds);
-        release_map(game);
         let length: u64 = door.transition_length;
         let arrival: @[u8] = match length > 0 && length <= door.transition_name.length {
             true -> @door.transition_name[0..length],
             false -> ""
         };
+        enter_developer_map(game, path, arrival, 0);
+    }
+
+    machine enter_developer_map(
+        game: @mutable Game,
+        path: @[u8],
+        arrival: @[u8],
+        checkpoint: u64
+    )
+        terminates?
+    {
+        let zone: u64 = |zones|::DEVELOPER;
+        let source: u64 = zone_index(game.zone);
+        let health: u16 = game.zones[source].life.health;
+        let mana: u16 = game.zones[source].life.mana;
+        let joined: bool8 = game.zones[source].encounter.joined;
+        let helper_health: u16 = game.zones[source].life.helper_health;
+        let helper_mana: u16 = game.zones[source].life.helper_mana;
+        |effects|::stop(@mutable game.sounds);
+        release_map(game);
         match path.length > 0 && load_developer_map(game, path, arrival) {
             true -> {
                 game.zone = zone;
@@ -2533,13 +2566,23 @@ machine launch(
                 };
                 game.zones[zone].life.rank = |entity_eq|::rank(game.experience.squally_xp);
                 game.zones[zone].life.helper_rank = |entity_eq|::rank(game.experience.guano_xp);
-                |forest|::load_profile(@mutable game.zones[zone], |developer_profile|::PROFILE, 0, true, 0, false, false, false);
+                match checkpoint > 0 {
+                    true -> {
+                        game.zones[zone].life.checkpoint = checkpoint;
+                        apply_equipment(game, zone);
+                        |forest|::load_respawn(@mutable game.zones[zone], zone, |developer_profile|::PROFILE, joined, false, mana);
+                        collect_rewards(game);
+                    },
+                    false -> {
+                        |forest|::load_profile(@mutable game.zones[zone], |developer_profile|::PROFILE, 0, true, 0, false, false, false);
+                        game.zones[zone].life.health = health;
+                        game.zones[zone].life.mana = mana;
+                        game.zones[zone].life.helper_health = helper_health;
+                        game.zones[zone].life.helper_mana = helper_mana;
+                        apply_equipment(game, zone);
+                    }
+                };
                 |forest|::on_player_spawn(@mutable game.zones[zone], spawn);
-                game.zones[zone].life.health = health;
-                game.zones[zone].life.mana = mana;
-                game.zones[zone].life.helper_health = helper_health;
-                game.zones[zone].life.helper_mana = helper_mana;
-                apply_equipment(game, zone);
                 update_actor(game, 0.0);
                 game.last_ms = Clock::milliseconds();
             },
@@ -5470,6 +5513,8 @@ machine launch(
         enter_demon_quest(game);
         enter_inn(game);
         game.last_stone = slot.last_stone as u64;
+        game.developer_checkpoint.length = 0;
+        game.developer_respawn = false;
         match game.zone == |sea|::ZONE_2_1 {
             true -> |sea|::enter_lane(@mutable game.zones[|sea|::ZONE_2_1].passage, slot.ruins_layer),
             false -> {}
@@ -6372,7 +6417,16 @@ machine launch(
                     true -> |options_scene|::tick(@mutable game.options, milliseconds),
                     false -> {}
                 };
-                animate(game, elapsed);
+                match current == |zones|::DEVELOPER && game.zones[current].recall && game.last_stone == current && game.developer_checkpoint.length > 0 {
+                    true -> {
+                        game.developer_respawn = true;
+                    },
+                    false -> animate(game, elapsed)
+                };
+                match game.developer_respawn {
+                    true -> respawn_developer(game),
+                    false -> {}
+                };
                 update_combat_focus(game, elapsed);
                 update_scrappy_cue(game, current, milliseconds * 0.001);
                 match game.playing && game.zones[current].station.icon.index != 0 {
@@ -13026,13 +13080,27 @@ machine animate(
         match game.zones[active].life.pending && game.zones[active].life.contact != 0 {
             true -> {
                 game.last_stone = active;
+                let stone: u64 = game.zones[active].life.contact;
+                match active == |zones|::DEVELOPER && stone < game.zones[active].life.listeners.length {
+                    true -> {
+                        game.developer_checkpoint = game.developer_map;
+                        game.developer_checkpoint.stone = stone;
+                        game.developer_checkpoint.listener = game.zones[active].life.listeners[stone];
+                    },
+                    false -> {}
+                };
             },
             false -> {}
         };
         match game.zones[active].enter_crypts.death_pending || |forest|::respawn_due(@game.zones[active]) {
             true -> {
                 |runes|::on_revive(@mutable game.runes);
-                return_to_stone(game);
+                match game.developer_run && game.last_stone == |zones|::DEVELOPER && game.developer_checkpoint.length > 0 {
+                    true -> {
+                        game.developer_respawn = true;
+                    },
+                    false -> return_to_stone(game)
+                };
             },
             false -> {
                 match active != |zones|::DEVELOPER || |platformer_map|::destination(
@@ -13047,7 +13115,8 @@ machine animate(
         pursue(game, ms * 0.001);
         update_actor(game, ms);
         // Publish a crossing at the authored spawn before applying any more held movement.
-        match game.pursuit.page == 0 && remaining > 16 && before == game.zone && !game.zones[zone_index(before)].battle.active && !game.zones[zone_index(before)].formation.engaged {
+        match !game.developer_respawn && game.pursuit.page == 0 && remaining > 16 && before == game.zone && !game.zones[zone_index(before)].battle.active
+                && !game.zones[zone_index(before)].formation.engaged {
             true -> step(game, remaining - 16),
             false -> {}
         };
