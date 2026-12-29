@@ -1,0 +1,97 @@
+use src/Engine/Utils/HackUtils.omg as hack_utils;
+use {omega}/language/core/float/float.omg;
+
+// Fireball::setFireballSpeed exposes mulps xmm0, xmm1 and ASM_NOP16.
+public const CAPACITY: u64 = 19;
+
+public machine original(
+) -> @[u8] {
+    "mulps xmm0, xmm1\n"
+}
+
+public machine stop(
+) -> @[u8] {
+    "mov dword ptr [rax], 0.0f\nmovss xmm1, dword ptr [rax]\nmulps xmm0, xmm1\n\n"
+}
+
+// Assemble the original or its supplied constant-multiplier script.
+// The flight still takes a data value. No executable memory is written.
+public machine assemble(
+    source: @[u8],
+    bytes: @mutable [u8; CAPACITY],
+    multiplier: @mutable f32
+) -> u64
+    terminates?
+{
+    mutable normalized: [u8; 96];
+    let length: u64 = normalize(source, @mutable normalized, 0, 0, false);
+    let multiply: @[u8] = "mulpsxmm0,xmm1";
+    let tail: @[u8] = "\nmovssxmm1,dwordptr[rax]\nmulpsxmm0,xmm1";
+    let count: u64 = match {
+        length > normalized.length -> 0,
+        @normalized[0..length] == multiply -> {
+            $multiplier = 1.0;
+            bytes[0] = 0x0f;
+            bytes[1] = 0x59;
+            bytes[2] = 0xc1;
+            3
+        },
+        length > tail.length && length - tail.length > 17 && @normalized[0..17] == "movdwordptr[rax]," && @normalized[length - tail.length..length] == tail -> {
+            mutable bits: u32;
+            match |hack_utils|::immediate(@normalized[17..length - tail.length], @mutable bits) {
+                true -> {
+                    $multiplier = |float|::from_bits(bits);
+                    bytes[0] = 0xc7;
+                    bytes[1] = 0;
+                    bytes[2] = (bits % 256) as u8;
+                    bytes[3] = ((bits / 256) % 256) as u8;
+                    bytes[4] = ((bits / 65536) % 256) as u8;
+                    bytes[5] = (bits / 16777216) as u8;
+                    bytes[6] = 0xf3;
+                    bytes[7] = 0x0f;
+                    bytes[8] = 0x10;
+                    bytes[9] = 0x08;
+                    bytes[10] = 0x0f;
+                    bytes[11] = 0x59;
+                    bytes[12] = 0xc1;
+                    13
+                },
+                false -> 0
+            }
+        },
+        _ -> 0
+    };
+    count
+}
+
+machine normalize(
+    source: @[u8],
+    output: @mutable [u8; 96],
+    at: u64,
+    used: u64,
+    comment: bool8
+) -> u64
+    terminates?
+{
+    let result: u64 = match {
+        at >= source.length && used > 0 && used <= output.length && output[used - 1] == 10 -> used - 1,
+        at >= source.length -> used,
+        source[at] == 10 && used > 0 && used < output.length && output[used - 1] != 10 -> {
+            output[used] = 10;
+            normalize(source, output, at + 1, used + 1, false)
+        },
+        source[at] == 10 -> normalize(source, output, at + 1, used, false),
+        comment || source[at] == 59 || (source[at] == 47 && at + 1 < source.length && source[at + 1] == 47) -> normalize(source, output, at + 1, used, true),
+        source[at] == 32 || source[at] == 9 || source[at] == 13 -> normalize(source, output, at + 1, used, false),
+        used >= output.length -> output.length + 1,
+        _ -> {
+            let ch: u8 = source[at];
+            output[used] = match ch >= 65 && ch <= 90 {
+                true -> ch + 32,
+                false -> ch
+            };
+            normalize(source, output, at + 1, used + 1, false)
+        }
+    };
+    result
+}
