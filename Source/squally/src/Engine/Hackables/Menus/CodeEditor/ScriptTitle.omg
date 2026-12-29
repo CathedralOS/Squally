@@ -1,0 +1,133 @@
+use src/Engine/UI/FX/TypeWriterEffect.omg as writer;
+use src/Engine/Hackables/Menus/CodeEditor/CodeWindow.omg as window;
+use {squally_engine}/src/rendering/renderer.omg;
+use {squally_engine}/src/rendering/sprites.omg;
+
+const LEFT: u64 = 256;
+const RIGHT: u64 = 660;
+
+// The selection uses UTF-8 byte offsets. The text renderer measures UTF-16 ranges.
+machine units(
+    text: @[u8],
+    end: u64,
+    index: u64,
+    count: u64
+) -> u64
+    terminates?
+{
+    transition {
+        index >= end || index >= text.length || count >= |window|::CAPACITY -> count,
+        (text[index] & 192) == 128 -> units(text, end, index + 1, count),
+        text[index] >= 240 -> units(text, end, index + 1, count + 2),
+        _ -> units(text, end, index + 1, count + 1)
+    }
+}
+
+machine position(
+    layout: @|writer|::Layout,
+    text: @[u8],
+    offset: u64
+) -> u64
+    terminates?
+{
+    let index: u64 = units(text, offset, 0, 0);
+    let x: u64 = match {
+        index > 0 && index <= layout.count && index <= layout.letters.length -> layout.letters[index - 1].right as u64,
+        _ -> 2
+    };
+    x
+}
+
+machine screen_x(
+    x: u64,
+    scroll: u64
+) -> u64 {
+    let result: u64 = match {
+        x < scroll -> LEFT,
+        x > 65535 || x - scroll >= RIGHT - LEFT -> RIGHT,
+        _ -> LEFT + (x - scroll)
+    };
+    result
+}
+
+machine highlight(
+    pixels: @mutable [u32],
+    left: u64,
+    width: u64,
+    color: u32,
+    index: u64
+)
+    terminates?
+{
+    match left >= LEFT && left < RIGHT && width > 0 && width <= RIGHT - LEFT && width <= RIGHT - left && index < (RIGHT - LEFT) * 16 && index < width * 16 {
+        true -> {
+            let at: u64 = (46 + index / width) * 960 + left + index % width;
+            match at < pixels.length {
+                true -> {
+                    pixels[at] = color;
+                },
+                false -> {}
+            };
+            highlight(pixels, left, width, color, index + 1)
+        },
+        false -> {}
+    };
+}
+
+public machine row(
+    sprite: |sprites|::SpriteHandle,
+    x: i32,
+    y: i32,
+    pixels: @mutable [u32],
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32]
+)
+    terminates?
+{
+    mutable item: |renderer|::Draw;
+    item.sprite = sprite;
+    item.x = x;
+    item.y = y;
+    item.opacity = 255;
+    |renderer|::blit_clipped(pixels, |renderer|::Size { width: 960, height: 540 }, arena, pool, item, 0, 166);
+}
+
+public machine draw(
+    layout: @|writer|::Layout,
+    text: @[u8],
+    selection: @|window|::Selection,
+    focused: bool8,
+    pixels: @mutable [u32],
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32]
+)
+    terminates?
+{
+    let end: u64 = position(layout, text, selection.caret);
+    let scroll: u64 = match focused && end > RIGHT - LEFT - 4 {
+        true -> end - (RIGHT - LEFT - 4),
+        false -> 0
+    };
+    let caret: u64 = screen_x(end, scroll);
+    let anchor: u64 = screen_x(position(layout, text, selection.anchor), scroll);
+    match {
+        focused && anchor < caret -> highlight(pixels, anchor, caret - anchor, 0xff264f78, 0),
+        focused && caret < anchor -> highlight(pixels, caret, anchor - caret, 0xff264f78, 0),
+        _ -> {}
+    };
+    match text.length > 0 && layout.count > 0 && scroll <= 65535 {
+        true -> {
+            mutable item: |renderer|::Draw;
+            item.sprite = layout.image;
+            item.x = (LEFT as i32) - (scroll as i32);
+            item.y = 42;
+            item.opacity = 255;
+            |renderer|::blit_clipped(pixels, |renderer|::Size { width: 960, height: 540 }, arena, pool, item, LEFT as u16, RIGHT as u16);
+        },
+        false -> {}
+    };
+    match focused && selection.blink < 0.5 {
+        true -> highlight(pixels, caret, 1, 0xffffffff, 0),
+        false -> {}
+    };
+}

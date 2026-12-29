@@ -1,3 +1,5 @@
+use src/Engine/UI/FX/TypeWriterEffect.omg as writer;
+use src/Engine/Hackables/Menus/CodeEditor/ScriptTitle.omg as script_title;
 use src/Menus/Confirmation/ConfirmationMenu.omg as confirmation;
 use src/Resources/ConfirmationResources.omg as confirmation_art;
 use src/Engine/Localization/LocalizedLabel.omg as localized;
@@ -45,13 +47,13 @@ public data Title [copy] {
 }
 public data Script [copy] {
     title: Title;
-    label: |sprites|::SpriteHandle;
-    confirmation: |sprites|::SpriteHandle;
     source: [u8; |window|::CAPACITY];
     length: u64;
     number: u64;
 }
 public data Editor {
+    naming: bool8;
+    title_selection: |window|::Selection;
     restored: bool8;
     preserve_saved: bool8;
     source: [u8; |window|::CAPACITY];
@@ -90,6 +92,7 @@ public machine open(
 )
     terminates?
 {
+    editor.naming = false;
     editor.delete_index = 0;
     editor.cancel = false;
     editor.apply = false;
@@ -115,6 +118,11 @@ public machine tick(
     editor: @mutable Editor,
     dt: f32
 ) {
+    let blink: f32 = editor.title_selection.blink + dt;
+    editor.title_selection.blink = match blink >= 1.0 {
+        true -> 0.0,
+        false -> blink
+    };
     let time: f32 = editor.selection.blink + dt;
     editor.selection.blink = match time >= 1.0 {
         true -> 0.0,
@@ -202,6 +210,7 @@ public machine select_script(
                 true -> {
                     read_script(@editor.scripts[index], @mutable editor.source[..]);
                     editor.length = length;
+                    editor.naming = false;
                     editor.selected = index;
                     |window|::move (@mutable editor.selection, @editor.source[0..length], length, false);
                 },
@@ -225,8 +234,6 @@ machine add_script(
             editor.count = index + 1;
             editor.selected = index;
             editor.scripts[index].title.length = 0;
-            editor.scripts[index].label.index = 0;
-            editor.scripts[index].confirmation.index = 0;
             editor.scripts[index].number = match wind_example(editor, 1) {
                 true -> index - 1,
                 false -> index
@@ -301,6 +308,7 @@ public machine key(
 )
     terminates?
 {
+    let selected: u64 = editor.selected;
     match {
         editor.delete_index != 0 ->
             delete_input(
@@ -313,6 +321,12 @@ public machine key(
             ),
         code == 27 -> {
             editor.cancel = true;
+        },
+        editor.naming && selected < editor.scripts.length && editable_script(editor, selected) -> {
+            let length: u64 = editor.scripts[selected].title.length;
+            let size: u64 = |window|::edit_name(@mutable editor.title_selection, @mutable editor.scripts[selected].title.text[..], length, code, shift, control);
+            editor.scripts[selected].title.length = size;
+            editor.scripts[selected].number = 0;
         },
         (editor.selected > 0 && !wind_example(editor, editor.selected)) || (editor.combat && code >= 35 && code <= 40) -> {
             let length: u64 = editor.length;
@@ -364,10 +378,29 @@ public machine pointer(
     let count: u64 = editor.count;
     let selected: u64 = editor.selected;
     let size: u64 = editor.length;
+    // CodeWindow::windowTitle starts four pixels inside the half-size
+    // title bar and ends before the delete and copy buttons.
+    let title: bool8 = inside(x, y, 256, 42, 660, 66);
+    match clicked && !title && editor.delete_index == 0 {
+        true -> {
+            editor.naming = false;
+        },
+        false -> {}
+    };
     match {
         !clicked -> {},
         editor.delete_index != 0 -> delete_input(editor, |confirmation|::control(x, y)),
         lexicon_hit(x, y) || stuck_hit(x, y) -> {},
+        title && selected < editor.scripts.length && editable_script(editor, selected) -> {
+            let length: u64 = editor.scripts[selected].title.length;
+            match length <= editor.scripts[selected].title.text.length {
+                true -> {
+                    editor.naming = true;
+                    |window|::move (@mutable editor.title_selection, @editor.scripts[selected].title.text[0..length], length, false);
+                },
+                false -> {}
+            }
+        },
         inside(x, y, 347, 490, 453, 514) -> {
             editor.cancel = true;
         },
@@ -405,7 +438,14 @@ const REGISTER: u32 = 0xff569cd6;
 const SUBTEXT: u32 = 0xff42a6a6;
 const ERROR: u32 = 0xffc45252;
 const WHITE: u32 = 0xffffffff;
+public data NameImage {
+    title: Title;
+    layout: |writer|::Layout;
+}
 public data Art {
+    user_names: [NameImage; MAX_SCRIPTS];
+    delete_title: Title;
+    delete_image: |sprites|::SpriteHandle;
     font: |code_font|::Font;
     panel: |sprites|::SpriteHandle;
     wind_example: Script;
@@ -445,14 +485,29 @@ machine finish(
     reaches |drawing|::Native + |presentation|::SurfacePresentation
     terminates?
 {
+    repaint(canvas, arena, pool, painted, |sprites|::SpriteHandle { index: 0 })
+}
+
+machine repaint(
+    canvas: @mutable |drawing|::Canvas,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32],
+    painted: bool8,
+    previous: |sprites|::SpriteHandle
+) -> |sprites|::SpriteHandle
+    reaches |drawing|::Native + |presentation|::SurfacePresentation
+    terminates?
+{
     let closed: bool8 = |drawing|::finish(canvas);
     let width: u64 = canvas.width as u64;
     let height: u64 = canvas.height as u64;
     let result: |sprites|::SpriteHandle = match {
-        painted && closed && width <= 960 && height <= 540 -> {
+        painted && closed && width <= 1664 && height <= 540 -> {
             let size: u64 = ((width as u16) as u64) * ((height as u16) as u64) * 4;
             match {
-                size <= canvas.pixels.length -> |sprites|::upload_bgra(arena, pool, width as u16, height as u16, @canvas.pixels[0..size]),
+                previous.index > 0 && size <= canvas.pixels.length && |sprites|::replace_bgra(arena, pool, previous, width as u16, height as u16, @canvas.pixels[0..size]) ->
+                    previous,
+                previous.index == 0 && size <= canvas.pixels.length -> |sprites|::upload_bgra(arena, pool, width as u16, height as u16, @canvas.pixels[0..size]),
                 _ -> |sprites|::SpriteHandle { index: 0 }
             }
         },
@@ -800,11 +855,7 @@ machine confirmation_label(
     terminates?
 {
     mutable message: [u8; 512];
-    let size: u64 = name.length;
-    let length: u64 = match size > 0 && size <= name.length {
-        true -> |strings|::formatted(canvas, "../Menus/Hacking/CodeEditor/DeleteConfirmation.json", @name[0..size], @mutable message[..]),
-        false -> 0
-    };
+    let length: u64 = |strings|::formatted(canvas, "../Menus/Hacking/CodeEditor/DeleteConfirmation.json", name, @mutable message[..]);
     let painted: bool8 = match {
         length > 0 && length <= message.length ->
             |drawing|::begin(canvas, 280, 112, 0) && |localized|::outlined(
@@ -819,9 +870,19 @@ machine confirmation_label(
     painted
 }
 
-// Saved names are literal strings, including names from another locale.
+// The script array shifts on deletion. Cache glyphs by visible row and
+// compare the literal title, so moving a row or switching spells repaints it.
+machine same_title(
+    first: @Title,
+    second: @Title
+) -> bool8 {
+    let length: u64 = first.length;
+    length == second.length && length <= first.text.length && length <= second.text.length && @first.text[0..length] == @second.text[0..length]
+}
+
 public machine prepare_names(
     editor: @mutable Editor,
+    art: @mutable Art,
     canvas: @mutable |drawing|::Canvas,
     arena: @mutable |sprites|::SpriteArena,
     pool: @mutable [u32],
@@ -830,32 +891,58 @@ public machine prepare_names(
     reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
     terminates?
 {
-    match index < editor.count && index < editor.scripts.length {
+    match index < editor.count && index < editor.scripts.length && index < art.user_names.length {
         true -> {
-            let length: u64 = editor.scripts[index].title.length;
-            match editor.scripts[index].number == 0 && length > 0 && length <= editor.scripts[index].title.text.length && editor.scripts[index].label.index == 0 {
+            let number: u64 = editor.scripts[index].number;
+            match number > 0 && number < art.titles.length && editor.scripts[index].title.length == 0 {
                 true -> {
-                    let title: @[u8] = @editor.scripts[index].title.text[0..length];
-                    let named: bool8 = |drawing|::begin(canvas, 156, 24, 0) && |typography|::label(
-                        canvas,
-                        title,
-                        12.0,
-                        0.0,
-                        0.0,
-                        156.0,
-                        24.0,
-                        |typography|::LEFT,
-                        true,
-                        WHITE
-                    );
-                    let label_art: |sprites|::SpriteHandle = finish(canvas, arena, pool, named);
-                    let painted: bool8 = confirmation_label(canvas, title);
-                    editor.scripts[index].confirmation = finish(canvas, arena, pool, painted);
-                    editor.scripts[index].label = label_art;
+                    editor.scripts[index].title = art.titles[number];
                 },
                 false -> {}
             };
-            prepare_names(editor, canvas, arena, pool, index + 1)
+            let title: Title = editor.scripts[index].title;
+            let size: u64 = title.length;
+            match editable_script(editor, index) && size <= title.text.length {
+                true -> {
+                    match (number == 0 || (editor.naming && editor.selected == index)) && !same_title(@title, @art.user_names[index].title) {
+                        true -> {
+                            let previous: |sprites|::SpriteHandle = art.user_names[index].layout.image;
+                            art.user_names[index].layout.count = 0;
+                            match size > 0 && size <= title.text.length {
+                                true -> {
+                                    let rect: [f32; 4] = [0.0, 0.0, 1664.0, 24.0];
+                                    art.user_names[index].layout.collect = true;
+                                    let painted: bool8 = |drawing|::begin(canvas, 1664, 24, 0) && |typography|::text_layout(
+                                        canvas,
+                                        @title.text[0..size],
+                                        12.0,
+                                        @rect,
+                                        |typography|::LEFT,
+                                        true,
+                                        WHITE,
+                                        @mutable art.user_names[index].layout
+                                    );
+                                    art.user_names[index].layout.image = repaint(canvas, arena, pool, painted, previous);
+                                },
+                                false -> {}
+                            };
+                            art.user_names[index].title = title;
+                        },
+                        false -> {}
+                    };
+                    match number == 0 && editor.delete_index == index && (art.delete_image.index == 0 || !same_title(@title, @art.delete_title)) {
+                        true -> {
+                            let painted: bool8 = confirmation_label(canvas, @title.text[0..size]);
+                            let previous: |sprites|::SpriteHandle = art.delete_image;
+                            art.delete_image = repaint(canvas, arena, pool, painted, previous);
+                            art.delete_title = title;
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+            prepare_names(editor, art, canvas, arena, pool, index + 1)
         },
         false -> {}
     };
@@ -1199,6 +1286,7 @@ machine open_original(
 )
     terminates?
 {
+    editor.naming = false;
     editor.delete_index = 0;
     editor.cancel = false;
     editor.apply = false;
@@ -1368,7 +1456,7 @@ public machine draw_confirmation(
             let number: u64 = editor.scripts[index].number;
             blit(art.delete_dialog, 0, 0, pixels, arena, pool);
             match {
-                editor.scripts[index].confirmation.index > 0 -> blit(editor.scripts[index].confirmation, 339, 197, pixels, arena, pool),
+                number == 0 -> blit(art.delete_image, 339, 197, pixels, arena, pool),
                 number < art.delete_labels.length -> blit(art.delete_labels[number], 339, 197, pixels, arena, pool),
                 _ -> {}
             };
@@ -1410,7 +1498,12 @@ machine script_rows(
             blit(art.script[row % 2], 0, y, pixels, arena, pool);
             match {
                 wind_example(editor, index) -> blit(art.wind_label, left, y, pixels, arena, pool),
-                editor.scripts[index].label.index > 0 -> blit(editor.scripts[index].label, left, y, pixels, arena, pool),
+                index > 0 && name == 0 && index < art.user_names.length -> {
+                    match editor.scripts[index].title.length > 0 {
+                        true -> |script_title|::row(art.user_names[index].layout.image, left, y, pixels, arena, pool),
+                        false -> {}
+                    };
+                },
                 name < art.names.length -> blit(art.names[name], left, y, pixels, arena, pool),
                 _ -> {}
             };
@@ -1605,7 +1698,22 @@ public machine draw(
         selected < editor.scripts.length -> {
             let name: u64 = editor.scripts[selected].number;
             match {
-                editor.scripts[selected].label.index > 0 -> blit(editor.scripts[selected].label, 256, 42, pixels, arena, pool),
+                (editor.naming || name == 0) && selected < art.user_names.length -> {
+                    let length: u64 = editor.scripts[selected].title.length;
+                    match length <= editor.scripts[selected].title.text.length {
+                        true ->
+                            |script_title|::draw(
+                                @art.user_names[selected].layout,
+                                @editor.scripts[selected].title.text[0..length],
+                                @editor.title_selection,
+                                editor.naming,
+                                pixels,
+                                arena,
+                                pool
+                            ),
+                        false -> {}
+                    };
+                },
                 name < art.names.length -> blit(art.names[name], 256, 42, pixels, arena, pool),
                 _ -> {}
             };
@@ -1626,7 +1734,7 @@ public machine draw(
     blit(art.cancel[cancel % 2], 347, 490, pixels, arena, pool);
     blit(art.apply[apply % 3], 507, 490, pixels, arena, pool);
     let length: u64 = editor.length;
-    let editable: bool8 = selected > 0 && !wind_example(editor, selected);
+    let editable: bool8 = !editor.naming && selected > 0 && !wind_example(editor, selected);
     transition {
         length <= editor.source.length -> |window|::draw(@art.font, pixels, @editor.source[0..length], @editor.selection, editable),
         _ -> {}
