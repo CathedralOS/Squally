@@ -1,3 +1,5 @@
+use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/HexusMatch.omg as hexus_match;
+use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/FirewallFissure/FFHexusMatches.omg as ff_matches;
 use src/Objects/Platformer/ItemPools/Tiered/CardPool.omg as card_pool;
 use src/Scenes/Platformer/Components/Entities/Stats/EntityEqBehavior.omg as entity_eq;
 use src/Scenes/Platformer/Quests/LambdaCrypts/ElricsDemise/ElricsDemiseLine.omg as quests;
@@ -1373,11 +1375,12 @@ public data Slot [copy] {
     crypt_chicken: bool8;
     crypt_chest: u32;
     crypt_worm: bool8;
-    ursula_match: |lc_duel|::Record;
-    thion_match: |lc_duel|::Record;
-    johann_match: |lc_duel|::Record;
-    zelina_match: |lc_duel|::Record;
-    roger_match: |lc_duel|::Record;
+    ursula_match: |hexus_match|::Record;
+    thion_match: |hexus_match|::Record;
+    johann_match: |hexus_match|::Record;
+    zelina_match: |hexus_match|::Record;
+    roger_match: |hexus_match|::Record;
+    fissure_matches: |ff_matches|::History;
     crypt_puzzle_c: u16;
     crypt_puzzle_d: u16;
     crypt_puzzle_e: u16;
@@ -2051,9 +2054,10 @@ const ROGER_RECORD: u64 = ROGER_MATCH_START + 16;
 const PRIESTESS_START: u64 = ROGER_RECORD + 6;
 const KNIGHT_START: u64 = PRIESTESS_START + 6;
 const GREATER_PATROL_RECORD: u64 = KNIGHT_START + 6;
+const FISSURE_HEXUS_PREFIX: u64 = 4 + |ff_matches|::SIZE;
 const ADVENTURE_CAPACITY: u64 = GREATER_PATROL_RECORD + INN_HEXUS + LIONESS_HEADER;
 const EQUIPPED_CAPACITY: u64 = ADVENTURE_CAPACITY + BOMB_HEADER + EQUIPMENT_HEADER;
-const PARTY_CAPACITY: u64 = EQUIPPED_CAPACITY + EXTENDED_EXPERIENCE_HEADER;
+const PARTY_CAPACITY: u64 = FISSURE_HEXUS_PREFIX + EQUIPPED_CAPACITY + EXTENDED_EXPERIENCE_HEADER;
 const DECK_PREFIX: u64 = 6;
 // Older profiles share the return-map byte with the lake checkpoint. Keep
 // their representation intact and prefix later maps with a checked zone ID.
@@ -2069,7 +2073,7 @@ const SHOP_PREFIX: u64 = 32;
 const FISSURE_SHOP_PREFIX: u64 = SHOP_PREFIX + 24;
 // SQ8S appends four quantity pairs for Ballmer Peaks and Void Star.
 const VOID_SHOP_PREFIX: u64 = FISSURE_SHOP_PREFIX + 16;
-// SQHC adds two checked words for the cards introduced after Endian Forest.
+// SQ8C adds two checked words for the cards introduced after Endian Forest.
 const INN_CARDS_PREFIX: u64 = VOID_SHOP_PREFIX + 32;
 const VALGRIND_ALCH_SHOP: u16 = 1;
 const VALGRIND_SMITH_SHOP: u16 = 2;
@@ -2270,6 +2274,7 @@ machine deck_owned(
             johann: progress.johann_match.reward,
             zelina: progress.zelina_match.reward,
             roger: progress.roger_match.reward,
+            fissure: progress.fissure_matches,
             crypt_c: progress.crypt_puzzle_c,
             crypt_d: progress.crypt_puzzle_d,
             crypt_e: progress.crypt_puzzle_e,
@@ -2416,8 +2421,12 @@ machine reward_prefix(
 machine shop_prefix(
     bytes: @[u8]
 ) -> u64 {
+    // Early regional shops reused the 128-byte summit tag. A shop has two
+    // checked card-count words followed by a nested campaign record.
+    let legacy_cards: bool8 = bytes.length >= INN_CARDS_PREFIX + 8 && @bytes[0..4] == "SQHC" && @bytes[INN_CARDS_PREFIX..INN_CARDS_PREFIX + 2] == "SQ"
+        && valid_card_counts(@bytes[72..88]) && valid_card_counts(@bytes[88..104]);
     transition {
-        bytes.length >= INN_CARDS_PREFIX && @bytes[0..4] == "SQHC" -> INN_CARDS_PREFIX,
+        legacy_cards || (bytes.length >= INN_CARDS_PREFIX && @bytes[0..4] == "SQ8C") -> INN_CARDS_PREFIX,
         bytes.length >= VOID_SHOP_PREFIX && @bytes[0..4] == "SQ8S" -> VOID_SHOP_PREFIX,
         bytes.length >= FISSURE_SHOP_PREFIX && @bytes[0..4] == "SQ6S" -> FISSURE_SHOP_PREFIX,
         bytes.length >= SHOP_PREFIX && @bytes[0..4] == "SQ4S" -> SHOP_PREFIX,
@@ -2622,7 +2631,7 @@ public machine encode(
             };
             match {
                 prefix == INN_CARDS_PREFIX && capacity >= INN_CARDS_PREFIX -> {
-                    write_tag(bytes, "SQHC");
+                    write_tag(bytes, "SQ8C");
                     write_card_counts(@mutable bytes[72..88], progress.purchases.regional_cards.ruins_to_castle);
                     write_card_counts(@mutable bytes[88..104], progress.purchases.regional_cards.crypts_to_void);
                     base.purchases.regional_cards.ruins_to_castle = 0;
@@ -3084,7 +3093,26 @@ machine decode_deck(
     decoded
 }
 
+// Fissure can be entered through the Mines without the later Crypts
+// quest flags. Store its history separately from that progression chain,
+// inside the deck header so ownership checks see the first-win cards.
 machine party_size(
+    bytes: @[u8]
+) -> u64 {
+    let size: u64 = match bytes.length >= FISSURE_HEXUS_PREFIX + 8 && @bytes[0..4] == "SQKM" {
+        true -> {
+            let nested: u64 = party_record_size(@bytes[FISSURE_HEXUS_PREFIX..bytes.length]);
+            match nested >= 8 && nested <= PARTY_CAPACITY - FISSURE_HEXUS_PREFIX {
+                true -> FISSURE_HEXUS_PREFIX + nested,
+                false -> 0
+            }
+        },
+        false -> party_record_size(bytes)
+    };
+    size
+}
+
+machine party_record_size(
     bytes: @[u8]
 ) -> u64 {
     let header: u64 = experience_header(bytes);
@@ -3202,6 +3230,25 @@ machine encode_party(
     requires bytes.length >= 18
 {
     let capacity: u64 = bytes.length;
+    let result: u16 = match {
+        !|ff_matches|::played(@progress.fissure_matches) -> encode_party_record(position, progress, bytes),
+        capacity >= FISSURE_HEXUS_PREFIX + 18 && |ff_matches|::encode(@progress.fissure_matches, @mutable bytes[4..FISSURE_HEXUS_PREFIX]) -> {
+            write_tag(bytes, "SQKM");
+            encode_party_record(position, progress, @mutable bytes[FISSURE_HEXUS_PREFIX..capacity])
+        },
+        _ -> 0
+    };
+    result
+}
+
+machine encode_party_record(
+    position: f32,
+    progress: Slot,
+    bytes: @mutable [u8]
+) -> u16
+    requires bytes.length >= 18
+{
+    let capacity: u64 = bytes.length;
     let saved_position: u16 = match {
         progress.experience_saved -> encode_experience(position, progress, bytes),
         !party_changed(progress) -> encode_equipment(position, progress, bytes),
@@ -3253,6 +3300,20 @@ machine decode_experience(
 }
 
 machine decode_party(
+    bytes: @[u8]
+) -> Slot {
+    let decoded: Slot = match {
+        bytes.length >= FISSURE_HEXUS_PREFIX + 8 && @bytes[0..4] == "SQKM" && |ff_matches|::intact(@bytes[4..FISSURE_HEXUS_PREFIX]) -> {
+            mutable progress: Slot = decode_party_record(@bytes[FISSURE_HEXUS_PREFIX..bytes.length]);
+            progress.fissure_matches = |ff_matches|::decode(@bytes[4..FISSURE_HEXUS_PREFIX]);
+            progress
+        },
+        _ -> decode_party_record(bytes)
+    };
+    decoded
+}
+
+machine decode_party_record(
     bytes: @[u8]
 ) -> Slot {
     let decoded: Slot = match {
@@ -9666,6 +9727,7 @@ machine decode_profile(
                             false -> 0
                         },
                         roger_pocket: saved_byte(bytes, SECRET_RECORD, ROGER_RECORD),
+                        fissure_matches: |ff_matches|::empty(),
                         roger_match: match bytes.length >= ROGER_RECORD {
                             true -> |lc_duel|::decode(@bytes[ROGER_MATCH_START..ROGER_RECORD]),
                             false -> |lc_duel|::empty()
@@ -10271,6 +10333,7 @@ machine decode_profile(
                         johann_match: |lc_duel|::empty(),
                         zelina_match: |lc_duel|::empty(),
                         roger_match: |lc_duel|::empty(),
+                        fissure_matches: |ff_matches|::empty(),
                         crypt_puzzle_c: 0,
                         crypt_puzzle_d: 0,
                         crypt_puzzle_e: 0,
@@ -10688,6 +10751,7 @@ machine decode_profile(
                 johann_match: |lc_duel|::empty(),
                 zelina_match: |lc_duel|::empty(),
                 roger_match: |lc_duel|::empty(),
+                fissure_matches: |ff_matches|::empty(),
                 crypt_puzzle_c: 0,
                 crypt_puzzle_d: 0,
                 crypt_puzzle_e: 0,
