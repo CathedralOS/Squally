@@ -1,3 +1,4 @@
+use src/Resources/FirewallFissureResidents.omg as ff_residents;
 use src/Scenes/Platformer/Components/Entities/Helpers/Scrappy/ScrappyDialogue.omg as scrappy_dialogue;
 use src/Scenes/Platformer/Quests/EndianForest/FindElriel/TalkToQueen.omg as talk_to_queen;
 use src/Scenes/Platformer/Components/Entities/Squally/Camera/SquallyCameraFollowBehavior.omg as follow_camera;
@@ -526,6 +527,7 @@ public data Level {
     locked_menu: |interact_menu|::Menu;
     warp_menu: |interact_menu|::Menu;
     fraya_menu: |interact_menu|::Menu;
+    fissure_menu: |interact_menu|::Menu;
     portal_menu: |interact_menu|::Menu;
     portal_locked: |interact_menu|::Menu;
     portal_unlock: |interact_menu|::Menu;
@@ -3911,6 +3913,66 @@ machine update_chest_menu(
     };
 }
 
+// The dialogue box follows the resident's live root, including pacing and
+// changes of map layer. The array length is the no-contact sentinel.
+machine nearby_opponent(
+    level: @Level,
+    remaining: u64
+) -> u64
+    terminates by remaining
+{
+    let index: u64 = match remaining > 0 {
+        true -> remaining - 1,
+        false -> 0
+    };
+    let nearby: bool8 = match remaining > 0 && index < level.table.opponents.length && level.grounded && !level.fallen && !level.table.active
+            && !level.table.offering && level.greeting.page == 0 {
+        true -> {
+            let root: |nodes|::NodeHandle = level.table.opponents[index].root;
+            let tier: u8 = level.table.opponents[index].tier;
+            match |nodes|::valid(@level.scene, root) && root.index < level.scene.nodes.length {
+                true -> {
+                    let origin: |nodes|::Vec3 = level.scene.nodes[root.index].position;
+                    let height: f32 = |ff_residents|::height(tier);
+                    origin.z * 2.0 == |sea|::depth(@level.passage) && |entity_dialogue|::near(
+                        origin.x * 2.0,
+                        origin.y * 2.0 + height * 0.5,
+                        |ff_residents|::width(tier),
+                        height,
+                        level.position.x,
+                        level.position.y
+                    )
+                },
+                false -> false
+            }
+        },
+        false -> false
+    };
+    transition {
+        nearby -> index,
+        remaining > 0 && remaining <= level.table.opponents.length -> nearby_opponent(level, remaining - 1),
+        _ -> level.table.opponents.length
+    }
+}
+
+machine update_opponent_menu(
+    level: @mutable Level,
+    dt: f32
+)
+    terminates?
+{
+    let index: u64 = nearby_opponent(level, level.table.opponent_count);
+    match index < level.table.opponents.length {
+        true -> {
+            let root: |nodes|::NodeHandle = level.table.opponents[index].root;
+            let origin: |nodes|::Vec3 = |nodes|::world_position(@level.scene, root);
+            let height: f32 = |ff_residents|::height(level.table.opponents[index].tier);
+            |interact_menu|::update(@mutable level.fissure_menu, true, origin.x * 2.0, origin.y * 2.0 + height * 0.5, dt);
+        },
+        false -> |interact_menu|::update(@mutable level.fissure_menu, false, 0.0, 0.0, dt)
+    };
+}
+
 machine update_interact_menus(
     level: @mutable Level,
     dt: f32
@@ -3918,6 +3980,10 @@ machine update_interact_menus(
     terminates?
 {
     update_switch_menus(level, dt);
+    match level.table.opponent_count > 0 {
+        true -> update_opponent_menu(level, dt),
+        false -> {}
+    };
     match level.shrine.base.index > 0 {
         true -> {
             let visible: bool8 = !level.fallen && !level.challenge.active && near_challenger(level);
@@ -4691,6 +4757,7 @@ public machine use_action(
     update_portal(level, 0.0);
     let depth: f32 = |sea|::depth(@level.passage);
     let crouch: f32 = level.passage.navigation.portals.crouch_progress;
+    let opponent: u64 = nearby_opponent(level, level.table.opponent_count);
     match {
         |discovery|::hijacked(@level.discovery) || level.table.offering || |keeper|::busy(@level.shopkeeper) || cinematic(level) || level.passage.navigation.business.speaking || |curse|::busy(@level.curse) || cistern_dialogue(level) || level.horus.page != 0 || level.cure.page != 0 || level.raise_bridge.page != 0 || level.medusa.page != 0 || level.poseidon.page != 0 || level.rupert.page != 0 || level.hera.page != 0 || level.aphrodite.page != 0 || level.garin.speaking || level.bancroft.page.index > 0 || level.ship_wheel.open || level.sail.page != 0 || level.after_fight.speaking || level.return_to_queen_again.page != 0 || level.greeting.page != 0 || level.puzzle.page != 0 -> {},
         level.train.moving || level.passage.rez_lazarus.speaking || level.drak.page.index > 0 -> {},
@@ -4812,6 +4879,18 @@ public machine use_action(
         level.grounded && level.pocket.remaining <= 0.0 && |dawn|::begin(@mutable level.dawn, level.position.x, level.position.y) -> pause_for_dialogue(level),
         near_raka(level) && |raka|::talk(@mutable level.raka, level.mayan.unlocked) -> pause_for_dialogue(level),
         near_burch(level) && |burch|::talk(@mutable level.burch, level.ruins_chests.water.loot != 0) -> pause_for_dialogue(level),
+        opponent < level.table.opponents.length && level.table.opponents[opponent].board.index > 0 -> {
+            // Dialogue pauses world updates, including the prompt's fade.
+            level.fissure_menu.elapsed = 0.0;
+            level.table.speaker = level.table.opponents[opponent].root;
+            level.table.game.forest_tier = level.table.opponents[opponent].tier;
+            level.table.images[0] = level.table.opponents[opponent].board;
+            level.table.invitation = level.table.opponents[opponent].invitation;
+            level.table.rematch = level.table.opponents[opponent].rematch;
+            level.table.offering = true;
+            level.table.speech_ms = 0;
+            pause_for_dialogue(level);
+        },
         (level.table.game.forest_tier == |robin_duel|::ROBIN || level.table.game.forest_tier == |roger_duel|::ROGER) && near_table(level) -> {
             level.table.offering = true;
             level.table.speech_ms = 0;
@@ -5824,6 +5903,7 @@ public machine render(
             |interact_menu|::draw(@level.portal_unlock, eye.x, eye.y, lens.zoom, pixels, arena, pool);
             |interact_menu|::draw(@level.keepers.prompt, eye.x, eye.y, lens.zoom, pixels, arena, pool);
             |interact_menu|::draw(@level.fraya_menu, eye.x, eye.y, lens.zoom, pixels, arena, pool);
+            |interact_menu|::draw(@level.fissure_menu, eye.x, eye.y, lens.zoom, pixels, arena, pool);
             |interact_menu|::draw(@level.portal_menu, eye.x, eye.y, lens.zoom, pixels, arena, pool);
             |interactions|::hints(@level.objects, @level.scene, eye, lens.zoom, pixels, arena, pool, 0);
             let actor: |nodes|::NodeHandle = level.encounter.actor;
