@@ -1,38 +1,50 @@
 use {squally_engine}/src/nodes/node_arena.omg as nodes;
 use {squally_engine}/src/rendering/sprites.omg;
 
+use src/Resources/tmx.omg;
+use src/Scenes/Platformer/Components/Entities/Squally/Collision/SquallyCollisionBehavior.omg as collision;
+use {omega}/language/core/float/float_operations.omg as floats;
+
+use src/Engine/Physics/CollisionResolver.omg as resolver;
+
+const LOG_HALF_WIDTH: f32 = 64.0;
+const LOG_HALF_HEIGHT: f32 = 256.0;
+
 public const FRAME_COUNT: u64 = 10;
 public data Log {
     button: |nodes|::Vec3;
     sprite: |nodes|::NodeHandle;
     x: f32;
     y: f32;
+    depth: f32;
     frame: u64;
     contact: u64;
 }
 
 public data Field {
-    items: [Log; 6];
+    // Dev/PositionBug places 48 logs on one map.
+    items: [Log; 64];
+    beam: |sprites|::SpriteHandle;
     count: u64;
     images: [|sprites|::SpriteHandle; FRAME_COUNT];
-    loaded: u64;
     elapsed: f32;
 }
 
-public machine texture(
+public machine deserialize(
     field: @mutable Field,
-    sprite: |sprites|::SpriteHandle
-) -> bool8 {
-    let i: u64 = field.loaded;
-    let result: bool8 = match i < field.images.length {
-        true -> {
-            field.images[i] = sprite;
-            field.loaded = i + 1;
-            true
-        },
-        false -> false
-    };
-    result
+    scene: @mutable |nodes|::NodeArena,
+    map: @|tmx|::Map,
+    object: |tmx|::Object
+) -> bool8
+    terminates?
+{
+    mutable beam: |nodes|::Node;
+    beam.position.x = |floats|::F32::from_f64(|tmx|::center(object)) * 0.5;
+    beam.position.y = |floats|::F32::from_f64(|tmx|::anchor(map, object)) * 0.5;
+    beam.position.z = |floats|::F32::from_f64(object.z) * 0.5;
+    beam.opacity = 255;
+    beam.sprite = field.beam;
+    |tmx|::named(map, object, "spiked-log") && beam.sprite.index > 0 && add(field, scene, beam)
 }
 
 public machine add(
@@ -41,7 +53,7 @@ public machine add(
     beam: |nodes|::Node
 ) -> bool8 {
     let i: u64 = field.count;
-    let result: bool8 = match i < field.items.length && field.loaded == field.images.length && scene.count < scene.nodes.length - 2 {
+    let result: bool8 = match i < field.items.length && field.images[1].index > 0 && scene.count < scene.nodes.length - 2 {
         true -> {
             let support: |nodes|::NodeHandle = |nodes|::insert(scene, beam);
             mutable part: |nodes|::Node = beam;
@@ -49,6 +61,7 @@ public machine add(
             field.items[i].sprite = |nodes|::insert(scene, part);
             field.items[i].x = beam.position.x * 2.0;
             field.items[i].y = beam.position.y * 2.0;
+            field.items[i].depth = beam.position.z * 2.0;
             field.items[i].frame = 1;
             field.items[i].button = beam.position;
             // SpikedLog::getButtonOffset is 128 world units above the log.
@@ -107,7 +120,8 @@ public machine step(
 public machine hit(
     item: @Log,
     x: f32,
-    y: f32
+    y: f32,
+    depth: f32
 ) -> bool8 {
     let offset: f32 = match item.contact {
         1 -> 32.0,
@@ -118,9 +132,7 @@ public machine hit(
         9 -> -32.0,
         _ -> 0.0
     };
-    let dx: f32 = x - item.x - offset;
-    let dy: f32 = y - item.y;
-    offset != 0.0 && dx > - 48.0 && dx < 48.0 && dy > - 352.0 && dy < 352.0
+    offset != 0.0 && |collision|::touches_box(item.x + offset, item.y, 32.0, 480.0, item.depth, x, y, depth)
 }
 
 public machine tick(
@@ -128,6 +140,7 @@ public machine tick(
     scene: @mutable |nodes|::NodeArena,
     x: f32,
     y: f32,
+    depth: f32,
     dt: f32
 ) -> bool8
     terminates?
@@ -138,7 +151,7 @@ public machine tick(
         false -> elapsed
     };
     transition {
-        _ -> visit(field, scene, x, y, dt, elapsed >= 0.05, 0, false)
+        _ -> visit(field, scene, x, y, depth, dt, elapsed >= 0.05, 0, false)
     }
 
     machine visit(
@@ -146,6 +159,7 @@ public machine tick(
         scene: @mutable |nodes|::NodeArena,
         x: f32,
         y: f32,
+        depth: f32,
         dt: f32,
         advance: bool8,
         i: u64,
@@ -161,11 +175,11 @@ public machine tick(
                     false -> {}
                 };
                 let frame: u64 = field.items[i].frame % FRAME_COUNT;
-                let contact: bool8 = dt > 0.0 && hit(@field.items[i], x, y);
+                let contact: bool8 = dt > 0.0 && hit(@field.items[i], x, y, depth);
                 match {
                     id > 0 && id < scene.nodes.length && |nodes|::valid(scene, field.items[i].sprite) -> {
                         scene.nodes[id].sprite = field.images[frame];
-                        visit(field, scene, x, y, dt, advance, i + 1, touched || contact)
+                        visit(field, scene, x, y, depth, dt, advance, i + 1, touched || contact)
                     },
                     _ -> false
                 }
@@ -176,24 +190,61 @@ public machine tick(
     }
 }
 
+// SpikedLog and SpikedLogRailed both have a 128 x 512 solid core.
+public machine block_side(
+    center_x: f32,
+    center_y: f32,
+    current: f32,
+    wanted: f32,
+    y: f32
+) -> f32 {
+    let reach: f32 = LOG_HALF_WIDTH + |collision|::MOVEMENT_HALF_SIZE;
+    let height: f32 = LOG_HALF_HEIGHT + |collision|::MOVEMENT_HALF_SIZE;
+    transition {
+        y <= center_y - height || y >= center_y + height -> wanted,
+        current <= center_x - reach && wanted > center_x - reach -> center_x - reach,
+        current >= center_x + reach && wanted < center_x + reach -> center_x + reach,
+        _ -> wanted
+    }
+}
+
+public machine block_vertical(
+    center_x: f32,
+    center_y: f32,
+    x: f32,
+    y: f32,
+    limit: f32,
+    ceiling: bool8
+) -> f32 {
+    let reach: f32 = LOG_HALF_WIDTH + |collision|::MOVEMENT_HALF_SIZE;
+    let bottom: f32 = center_y - LOG_HALF_HEIGHT - |collision|::MOVEMENT_HALF_SIZE;
+    let top: f32 = center_y + LOG_HALF_HEIGHT + 176.0;
+    transition {
+        x <= center_x - reach || x >= center_x + reach -> limit,
+        ceiling && y < center_y - LOG_HALF_HEIGHT && limit > bottom -> bottom,
+        !ceiling && y >= top - 48.0 && limit < top -> top,
+        _ -> limit
+    }
+}
+
 public machine side(
     field: @Field,
     before: f32,
     next: f32,
     y: f32,
-    i: u64
+    depth: f32,
+    index: u64
 ) -> f32
     terminates?
 {
-    let result: f32 = match i < field.count && i < field.items.length {
+    let result: f32 = match index < field.count && index < field.items.length {
         true -> {
-            let x: f32 = field.items[i].x;
-            let dy: f32 = y - field.items[i].y;
-            match {
-                dy > - 256.0 && dy < 256.0 && before <= x - 96.0 && next > x - 96.0 -> (x - 96.0),
-                dy > - 256.0 && dy < 256.0 && before >= x + 96.0 && next < x + 96.0 -> (x + 96.0),
-                _ -> side(field, before, next, y, i + 1)
-            }
+            let item: @Log = @field.items[index];
+            let limit: f32 = match |resolver|::is_within_z_threshold(depth, item.depth) {
+                true -> block_side(item.x, item.y, before, next, y),
+                false -> next
+            };
+            side(field, before, limit, y, depth, index + 1)
         },
         false -> next
     };
@@ -206,21 +257,19 @@ public machine vertical(
     y: f32,
     limit: f32,
     roof: bool8,
-    i: u64
+    depth: f32,
+    index: u64
 ) -> f32
     terminates?
 {
-    let result: f32 = match i < field.count && i < field.items.length {
+    let result: f32 = match index < field.count && index < field.items.length {
         true -> {
-            let dx: f32 = x - field.items[i].x;
-            let center: f32 = field.items[i].y;
-            let next: f32 = match {
-                dx <= -96.0 || dx >= 96.0 -> limit,
-                roof && y < center - 256.0 && limit > center - 368.0 -> center - 368.0,
-                !roof && y >= center + 384.0 && limit < center + 432.0 -> center + 432.0,
-                _ -> limit
+            let item: @Log = @field.items[index];
+            let next: f32 = match |resolver|::is_within_z_threshold(depth, item.depth) {
+                true -> block_vertical(item.x, item.y, x, y, limit, roof),
+                false -> limit
             };
-            vertical(field, x, y, next, roof, i + 1)
+            vertical(field, x, y, next, roof, depth, index + 1)
         },
         false -> limit
     };

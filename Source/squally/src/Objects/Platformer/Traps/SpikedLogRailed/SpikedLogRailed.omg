@@ -1,8 +1,14 @@
 use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use src/Resources/tmx.omg;
+use src/Scenes/Platformer/Components/Entities/Squally/Collision/SquallyCollisionBehavior.omg as collision;
+use src/Objects/Platformer/Traps/SpikedLog/SpikedLog.omg as logs;
 use {squally_engine}/src/rendering/sprites.omg;
 use {omega}/language/core/float/float_operations.omg as floats;
 use {omega}/language/core/numeric/numeric_policy.omg as numeric;
 
+use src/Engine/Physics/CollisionResolver.omg as resolver;
+
+const BUTTON_DEPTH_TOLERANCE: f32 = 12.0;
 public const ORIGINAL: u64 = 0;
 public const STOP: u64 = 1;
 public const LEFT: u64 = 2;
@@ -10,14 +16,6 @@ public const RIGHT: u64 = 3;
 public const DURATION: f32 = 16.0;
 const MOVE_SPEED: f32 = 512.0;
 const FRAME_TIME: f32 = 0.05;
-const DEPTH_TOLERANCE: f32 = 12.0;
-const LOG_HALF_WIDTH: f32 = 64.0;
-const LOG_HALF_HEIGHT: f32 = 256.0;
-const SPIKE_HALF_WIDTH: f32 = 96.0;
-const SPIKE_HALF_HEIGHT: f32 = 240.0;
-const PLAYER_HALF_WIDTH: f32 = 58.88;
-const PLAYER_HIT_RADIUS: f32 = 52.992;
-
 public data Log {
     beam: |nodes|::NodeHandle;
     sprite: |nodes|::NodeHandle;
@@ -45,6 +43,25 @@ public data Field {
     panels: [|sprites|::SpriteHandle; 4];
 }
 
+public machine deserialize(
+    field: @mutable Field,
+    scene: @mutable |nodes|::NodeArena,
+    map: @|tmx|::Map,
+    object: |tmx|::Object
+) -> bool8
+    terminates?
+{
+    object.height > 0.0 && |tmx|::named(map, object, "spiked-log-railed") && bind(
+        field,
+        scene,
+        |floats|::F32::from_f64(|tmx|::center(object)),
+        |floats|::F32::from_f64(|tmx|::anchor(map, object)),
+        |floats|::F32::from_f64(object.z),
+        |floats|::F32::from_f64(object.width),
+        |tmx|::has(map, object, "inverse", "true") || |tmx|::has(map, object, "inverse", "1")
+    )
+}
+
 public machine bind(
     field: @mutable Field,
     scene: @mutable |nodes|::NodeArena,
@@ -55,7 +72,7 @@ public machine bind(
     inverse: bool8
 ) -> bool8 {
     let slot: u64 = field.count;
-    let result: bool8 = match slot < field.items.length && scene.count <= 4093 && width > 0.0 && field.beam.index != 0 && field.frames[0].index != 0 {
+    let result: bool8 = match slot < field.items.length && scene.count < scene.nodes.length - 2 && width > 0.0 && field.beam.index != 0 && field.frames[0].index != 0 {
         true -> {
             mutable node: |nodes|::Node;
             node.position = |nodes|::Vec3 { x: x * 0.5, y: y * 0.5, z: depth * 0.5 };
@@ -86,7 +103,7 @@ machine sync(
 ) {
     let beam: u64 = log.beam.index;
     let sprite: u64 = log.sprite.index;
-    match beam > 0 && beam < scene.nodes.length && sprite > 0 && sprite < scene.nodes.length && sprite <= scene.count {
+    match beam < scene.nodes.length && sprite < scene.nodes.length && |nodes|::valid(scene, log.beam) && |nodes|::valid(scene, log.sprite) {
         true -> {
             scene.nodes[beam].position.x = log.x * 0.5;
             scene.nodes[sprite].position.x = log.x * 0.5;
@@ -121,7 +138,7 @@ machine in_view(
     depth: f32
 ) -> bool8 {
     let button_y: f32 = log.y + 128.0;
-    log.sprite.index != 0 && log.depth <= depth + DEPTH_TOLERANCE && x >= log.origin - 960.0 && x <= log.origin + 960.0 && y >= button_y - 540.0
+    log.sprite.index != 0 && log.depth <= depth + BUTTON_DEPTH_TOLERANCE && x >= log.origin - 960.0 && x <= log.origin + 960.0 && y >= button_y - 540.0
         && y <= button_y + 540.0
 }
 
@@ -237,7 +254,7 @@ machine same_plane(
     log: @Log,
     depth: f32
 ) -> bool8 {
-    log.sprite.index != 0 && depth >= log.depth - DEPTH_TOLERANCE && depth <= log.depth + DEPTH_TOLERANCE
+    log.sprite.index != 0 && |resolver|::is_within_z_threshold(depth, log.depth)
 }
 
 machine touching(
@@ -246,9 +263,7 @@ machine touching(
     y: f32,
     depth: f32
 ) -> bool8 {
-    let width: f32 = SPIKE_HALF_WIDTH + PLAYER_HIT_RADIUS;
-    let height: f32 = SPIKE_HALF_HEIGHT + PLAYER_HIT_RADIUS;
-    same_plane(log, depth) && x >= log.x - width && x <= log.x + width && y >= log.y - height && y <= log.y + height
+    log.sprite.index != 0 && |collision|::touches_box(log.x, log.y, 192.0, 480.0, log.depth, x, y, depth)
 }
 
 public machine touches_damage(
@@ -267,15 +282,11 @@ machine block_side(
     y: f32,
     depth: f32
 ) -> f32 {
-    let reach: f32 = LOG_HALF_WIDTH + PLAYER_HALF_WIDTH;
-    let height: f32 = LOG_HALF_HEIGHT + PLAYER_HALF_WIDTH;
-    let result: f32 = match {
-        !same_plane(log, depth) || y <= log.y - height || y >= log.y + height -> wanted,
-        current <= log.x - reach && wanted > log.x - reach -> log.x - reach,
-        current >= log.x + reach && wanted < log.x + reach -> log.x + reach,
-        _ -> wanted
-    };
-    result
+    let active: bool8 = same_plane(log, depth);
+    transition active {
+        true -> |logs|::block_side(log.x, log.y, current, wanted, y),
+        false -> wanted
+    }
 }
 
 public machine side(
@@ -297,16 +308,11 @@ machine block_vertical(
     ceiling: bool8,
     depth: f32
 ) -> f32 {
-    let reach: f32 = LOG_HALF_WIDTH + PLAYER_HALF_WIDTH;
-    let bottom: f32 = log.y - LOG_HALF_HEIGHT - PLAYER_HALF_WIDTH;
-    let top: f32 = log.y + LOG_HALF_HEIGHT + 176.0;
-    let result: f32 = match {
-        !same_plane(log, depth) || x <= log.x - reach || x >= log.x + reach -> limit,
-        ceiling && y < log.y - LOG_HALF_HEIGHT && limit > bottom -> bottom,
-        !ceiling && y >= top - 48.0 && limit < top -> top,
-        _ -> limit
-    };
-    result
+    let active: bool8 = same_plane(log, depth);
+    transition active {
+        true -> |logs|::block_vertical(log.x, log.y, x, y, limit, ceiling),
+        false -> limit
+    }
 }
 
 public machine vertical(
