@@ -1,3 +1,5 @@
+use src/Scenes/Platformer/Components/Entities/Enemies/Combat/EndianForest/GoblinShamanCombatBehavior.omg as goblin_shaman;
+
 use src/Scenes/Platformer/Inventory/Items/Consumables/Combat/ThrowBomb.omg as bombs;
 use src/Objects/Platformer/ItemPools/RecipePools/EndianForest/AlchemyPoolEF.omg as ef_alchemy;
 use src/Scenes/Platformer/Inventory/Items/Consumables/IncrementFlask.omg as flask_ticks;
@@ -138,6 +140,8 @@ const FIRST_BOMBER: u64 = 3;
 const SECOND_BOMBER: u64 = 4;
 const CAST_STONE_SKIN_HASTE: u64 = 12;
 public const SLASH: u64 = 13;
+public const CAST_CURSE_OF_TONGUES: u64 = 14;
+public const CAST_SHADOW_BOLT: u64 = 15;
 public const DEFEND: u64 = 20;
 public const CAST_FORTITUDE: u64 = 21;
 public const CAST_STRENGTH: u64 = 22;
@@ -247,7 +251,8 @@ public data Entry [copy] {
     speed: f32;
     bonus: f32;
     curse: f32;
-    bypassed: bool8;
+    curse_at_edit: f32;
+    curse_bonus: f32;
     staged: bool8;
     item: u8;
     action: Cast;
@@ -264,6 +269,7 @@ public data Timeline {
     orc_grunt: bool8;
     troll: bool8;
     ogre_party: bool8;
+    goblin_shamans: bool8;
     warrior_party: bool8;
     has_guano: bool8;
     has_helper: bool8;
@@ -443,6 +449,21 @@ public machine set_helper_rank(
     };
 }
 
+public machine start_goblin_shamans(
+    t: @mutable Timeline,
+    rank: u16,
+    first_strike: bool8,
+    has_guano: bool8
+) {
+    initialize(t, rank, first_strike);
+    t.goblin_shamans = true;
+    t.has_guano = has_guano;
+    t.has_helper = has_guano;
+    t.limits[2] = |stats|::goblin_shaman();
+    t.limits[3] = |stats|::goblin_shaman();
+    forest_entries(t, first_strike, |goblin_shaman|::SPEED, |goblin_shaman|::SPEED);
+}
+
 public machine start_ogre_party(
     t: @mutable Timeline,
     rank: u16,
@@ -476,7 +497,7 @@ public machine start_warrior_party(
 public machine forest_party(
     t: @Timeline
 ) -> bool8 {
-    t.ogre_party || t.warrior_party
+    t.ogre_party || t.warrior_party || t.goblin_shamans
 }
 
 machine forest_entries(
@@ -1090,6 +1111,7 @@ machine initialize(
     t.orc_grunt = false;
     t.troll = false;
     t.ogre_party = false;
+    t.goblin_shamans = false;
     t.warrior_party = false;
     t.has_guano = false;
     t.has_helper = false;
@@ -1991,8 +2013,8 @@ machine enemy(
         _ -> pick % 2
     };
     let mp: u16 = v[i].mana;
-    let choice: |tongues|::Choice = |tongues|::choose(mp, t.entries[target].curse);
-    let n: u16 = (roll(t) % 2) as u16;
+    let damage_roll: u64 = roll(t);
+    let n: u16 = (damage_roll % 2) as u16;
     transition {
         t.warrior_party && i == 2 -> warrior_action(t, v, i, target, mp, pick, n),
         t.ogre_party && i == 2 -> ogre_action(t, i, target, mp, pick),
@@ -2013,6 +2035,7 @@ machine enemy(
             },
         t.desert -> desert_action(t, v, i, target, mp, n),
         t.gorgon && target < 2 -> gorgon_action(t, v, i, target, pick),
+        t.goblin_shamans || i > FIRST_ENEMY -> goblin_shaman_action(t, v, target, mp, pick, damage_roll),
         i == 2 && mp >= 12 && pick % 83 < 75 ->
             Cast {
                 target: target,
@@ -2025,49 +2048,98 @@ machine enemy(
                 impact: 0.5,
                 recover: 2.0
             },
-        i == 2 -> Cast {
-                target: target,
-                clip: 2,
-                label: 13,
-                cost: 0,
-                damage: 4 + n,
-                curse: false,
-                launch: 0.0,
-                impact: 0.7,
-                recover: 1.7
-            },
-        choice.curse -> Cast {
-                target: target,
-                clip: 1,
-                label: 14,
-                cost: 6,
-                damage: 0,
-                curse: true,
-                launch: 0.0,
-                impact: 0.7,
-                recover: 1.7
-            },
-        choice.bolt -> Cast {
-                target: target,
-                clip: 1,
-                label: 15,
-                cost: 9,
-                damage: 4 + n,
-                curse: false,
-                launch: 0.7,
-                impact: 0.7,
-                recover: 2.7
-            },
         _ -> Cast {
                 target: target,
                 clip: 2,
-                label: 13,
+                label: SLASH,
                 cost: 0,
-                damage: 3 + n,
+                damage: 4 + n,
                 curse: false,
                 launch: 0.0,
                 impact: 0.7,
                 recover: 1.7
+            }
+    }
+}
+
+machine curse_reserved(
+    timeline: @Timeline,
+    fighters: @[|stats|::Vitals; 5],
+    target: u64
+) -> bool8
+    requires target < 2
+{
+    let reserved: bool8 = timeline.entries[target].curse > 0.0 || queued(timeline.entries[2], fighters[2], target) || queued(
+        timeline.entries[3],
+        fighters[3],
+        target
+    ) || queued(timeline.entries[4], fighters[4], target);
+    transition {
+        _ -> reserved
+    }
+
+    machine queued(
+        entry: Entry,
+        fighter: |stats|::Vitals,
+        target: u64
+    ) -> bool8 {
+        fighter.health > 0 && entry.staged && entry.action.curse && entry.action.target == target
+    }
+}
+
+machine goblin_shaman_action(
+    timeline: @Timeline,
+    fighters: @[|stats|::Vitals; 5],
+    target: u64,
+    mana: u16,
+    pick: u64,
+    damage_roll: u64
+) -> Cast {
+    let recipient: u64 = |goblin_shaman|::curse_target(
+        fighters,
+        mana,
+        curse_reserved(timeline, fighters, 0),
+        curse_reserved(timeline, fighters, 1),
+        timeline.distract || pick % 2 == 1
+    );
+    let bolt: bool8 = mana >= |goblin_shaman|::BOLT_COST;
+    let damage: u16 = |goblin_shaman|::damage(bolt, damage_roll);
+    transition {
+        recipient < 2 ->
+            Cast {
+                target: recipient,
+                clip: |goblin_shaman|::CAST_CLIP,
+                label: CAST_CURSE_OF_TONGUES,
+                cost: |goblin_shaman|::CURSE_COST,
+                damage: 0,
+                curse: true,
+                launch: 0.0,
+                impact: |goblin_shaman|::CAST_TIME,
+                recover: |goblin_shaman|::CAST_TIME + |goblin_shaman|::RECOVER
+            },
+        bolt ->
+            Cast {
+                target: target,
+                clip: |goblin_shaman|::CAST_CLIP,
+                label: CAST_SHADOW_BOLT,
+                cost: |goblin_shaman|::BOLT_COST,
+                damage: damage,
+                curse: false,
+                launch: |goblin_shaman|::CAST_TIME,
+                impact: |goblin_shaman|::CAST_TIME,
+                recover: |goblin_shaman|::CAST_TIME + |goblin_shaman|::BOLT_RECOVER
+            },
+        _ ->
+            Cast {
+                target: target,
+                clip: |goblin_shaman|::SLASH_CLIP,
+                label: SLASH,
+                cost: 0,
+                damage: damage,
+                curse: false,
+                launch: 0.0,
+                impact: |goblin_shaman|::CAST_TIME,
+                recover: |goblin_shaman|::CAST_TIME + |goblin_shaman|::RECOVER
             }
     }
 }
@@ -2249,16 +2321,20 @@ machine solo_grunt_action(
     }
 }
 
-public machine cursed(
-    t: @Timeline,
-    v: @[|stats|::Vitals; 5]
-) -> u64 {
-    transition {
-        t.won || t.lost -> 2,
-        v[0].health > 0 && t.entries[0].curse > 0.0 && !t.entries[0].bypassed -> 0,
-        v[1].health > 0 && t.entries[1].curse > 0.0 && !t.entries[1].bypassed -> 1,
-        _ -> 2
-    }
+public machine edit_curse(
+    timeline: @mutable Timeline,
+    target: u64,
+    bonus: f32
+) -> bool8 {
+    let applied: bool8 = match target < 2 && timeline.entries[target].curse > 0.0 {
+        true -> {
+            timeline.entries[target].curse_at_edit = timeline.entries[target].curse;
+            timeline.entries[target].curse_bonus = |tongues|::bonus(bonus);
+            true
+        },
+        false -> false
+    };
+    applied
 }
 
 public machine gorgon_hack(
@@ -2865,7 +2941,6 @@ public machine input(
     let wielding_wand: bool8 = has_energy_bolt(t);
     let wielding_sword: bool8 = has_execute(t);
     let pound: bool8 = key == 81 && i == 0;
-    let index: u64 = cursed(t, v);
     let effect: u64 = match t.desert {
         true -> desert_hack(t, v),
         false -> gorgon_hack(t, v)
@@ -2891,22 +2966,6 @@ public machine input(
                 true -> t.pact_damage as u64,
                 false -> 0
             };
-            t.camera_target = MAP_FOCUS;
-            t.editing = true;
-        },
-        t.editing && (key == 27 || key == 9) -> {
-            t.editing = false;
-        },
-        t.editing && key == 13 && t.typed == 3 && t.affected < 2 -> {
-            t.entries[t.affected].bypassed = true;
-            t.editing = false;
-        },
-        t.editing -> {
-            t.typed = |hacking|::edit(t.typed, key, 78, 79, 80);
-        },
-        key == 9 && index < 2 -> {
-            t.affected = index;
-            t.typed = 0;
             t.camera_target = MAP_FOCUS;
             t.editing = true;
         },
@@ -3017,7 +3076,11 @@ machine move_entry(
 {
     let e: Entry = t.entries[i];
     // TimelineEntry applies the interrupt bonus after all speed effects.
-    let base_speed: f32 = |tongues|::speed(e.speed, e.curse, e.bypassed);
+    let base_speed: f32 = match {
+        e.curse <= 0.0 -> e.speed,
+        e.curse_at_edit > 0.0 -> e.speed + e.curse_bonus,
+        _ -> e.speed + |tongues|::DEFAULT_SPEED
+    };
     let speed: f32 = match {
         t.mystics && i < 2 -> |hex|::speed(t.hexes[i], base_speed),
         (t.king_zul || t.skeletal_priestesses) && i < 2 -> |binding|::speed(t.binding[i], base_speed),
@@ -3313,7 +3376,7 @@ machine apply(
     v: @mutable [|stats|::Vitals; 5],
     a: Cast
 ) {
-    let j: u64 = match t.actor == 2 && a.launch > 0.0 && a.label != THROW_WEAPON && t.fire.returned {
+    let j: u64 = match t.actor == 2 && a.launch > 0.0 && a.label != THROW_WEAPON && !t.goblin_shamans && t.fire.returned {
         true -> 2,
         false -> a.target
     };
@@ -3582,7 +3645,8 @@ machine apply(
         j < 5 && a.curse -> {
             t.entries[j].curse = |tongues|::duration();
             t.hackable_cue = true;
-            t.entries[j].bypassed = false;
+            t.entries[j].curse_at_edit = 0.0;
+            t.entries[j].curse_bonus = |tongues|::DEFAULT_SPEED;
         },
         _ -> {
             match {
@@ -3865,7 +3929,7 @@ machine resolve(
     terminates?
 {
     let a: Cast = t.entries[i].action;
-    let dragon: bool8 = i == 2 && a.launch > 0.0 && a.label != THROW_WEAPON;
+    let dragon: bool8 = i == 2 && a.launch > 0.0 && a.label != THROW_WEAPON && !t.goblin_shamans;
     let previous: f32 = t.elapsed;
     let next: f32 = t.elapsed + dt;
     // PlatformerAttack::execute spends mana when the telegraph starts, after camera focus.
@@ -4600,9 +4664,10 @@ public machine tick(
             };
             match {
                 forest_party(t) -> {
-                    match t.warrior_party {
-                        true -> |fortitude|::advance(@mutable t.fortitude, dt),
-                        false -> |strength|::advance(@mutable t.strength, dt)
+                    match {
+                        t.warrior_party -> |fortitude|::advance(@mutable t.fortitude, dt),
+                        t.ogre_party -> |strength|::advance(@mutable t.strength, dt),
+                        _ -> {}
                     };
                     t.won = v[2].health == 0 && v[3].health == 0;
                 },
