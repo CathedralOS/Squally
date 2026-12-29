@@ -3,9 +3,20 @@ use src/Objects/Platformer/Interactables/Doors/Warp.omg as warp;
 use {squally_engine}/src/nodes/node_arena.omg as nodes;
 use {omega}/language/core/float/float_operations.omg as floats;
 
+// Object groups allocate consecutive slots even if the party later moves
+// within draw_order. Each populated group contains at least one TMX object.
+data Group [copy] {
+    first: u16;
+    last: u16;
+    hackable: bool8;
+}
+
 // Endpoints in the same TMX object group share one draw marker. Reordering
 // the party changes the draw list, never object indices or parent handles.
 public data Layers {
+    groups: [Group; 1024];
+    group_count: u64;
+    generation: u64;
     count: u64;
     last_group: u64;
     markers: [|nodes|::NodeHandle; |warp|::CAPACITY];
@@ -14,6 +25,114 @@ public data Layers {
     positions: [f32; |warp|::CAPACITY];
     active: |nodes|::NodeHandle;
     depth: f32;
+}
+
+public machine capture(
+    layers: @mutable Layers,
+    scene: @|nodes|::NodeArena,
+    before: u64,
+    hackable: bool8
+) -> bool8 {
+    let slot: u64 = layers.group_count;
+    let result: bool8 = match {
+        before == scene.count -> true,
+        slot < layers.groups.length && before < scene.count && scene.count < scene.nodes.length -> {
+            layers.generation = scene.generation;
+            layers.groups[slot] = Group {
+                first: (before + 1) as u16,
+                last: scene.count as u16,
+                hackable: hackable
+            };
+            layers.group_count = slot + 1;
+            true
+        },
+        _ -> false
+    };
+    result
+}
+
+// PortalSpawn and Warp mark the receiving layer as hackable. The flag
+// persists for the life of the map, even after the player leaves it.
+public machine set_hackable(
+    layers: @mutable Layers,
+    member: |nodes|::NodeHandle
+)
+    terminates?
+{
+    match member.generation == layers.generation && member.index > 0 {
+        true -> enable(layers, member.index, 0),
+        false -> {}
+    };
+
+    machine enable(
+        layers: @mutable Layers,
+        member: u64,
+        index: u64
+    )
+        terminates?
+    {
+        match index < layers.group_count && index < layers.groups.length {
+            true -> {
+                let group: Group = layers.groups[index];
+                match member >= group.first as u64 && member <= group.last as u64 {
+                    true -> {
+                        layers.groups[index].hackable = true;
+                    },
+                    false -> enable(layers, member, index + 1)
+                }
+            },
+            false -> {}
+        };
+    }
+}
+
+public machine include_hackables(
+    layers: @Layers,
+    scene: @|nodes|::NodeArena,
+    visible: @mutable [bool8]
+)
+    terminates?
+{
+    match layers.generation == scene.generation {
+        true -> visit(layers, visible, 0),
+        false -> {}
+    };
+
+    machine visit(
+        layers: @Layers,
+        visible: @mutable [bool8],
+        index: u64
+    )
+        terminates?
+    {
+        match index < layers.group_count && index < layers.groups.length {
+            true -> {
+                let group: Group = layers.groups[index];
+                match group.hackable {
+                    true -> mark(visible, group.first as u64, group.last as u64),
+                    false -> {}
+                };
+                visit(layers, visible, index + 1)
+            },
+            false -> {}
+        };
+    }
+
+    machine mark(
+        visible: @mutable [bool8],
+        index: u64,
+        last: u64
+    )
+        terminates?
+    {
+        match index <= last && index < visible.length {
+            true -> {
+                visible[index] = true;
+                mark(visible, index + 1, last)
+            },
+            false -> {}
+        };
+    }
 }
 
 public machine move_party(
