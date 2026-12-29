@@ -835,10 +835,23 @@ public machine upload_part(
     terminates?
 {
     let decoded: bool8 = |d|::decode_file(canvas, flipped);
+    transition {
+        decoded -> upload_decoded(canvas, arena, pool),
+        _ -> |sprites|::SpriteHandle { index: 0 }
+    }
+}
+
+machine upload_decoded(
+    canvas: @|d|::Canvas,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32]
+) -> |sprites|::SpriteHandle
+    terminates?
+{
     let width: u64 = canvas.decoder.image.width;
     let height: u64 = canvas.decoder.image.height;
     transition {
-        decoded && width <= 4096 && height <= 4096 && width * height * 4 <= canvas.decoded.length ->
+        width <= 4096 && height <= 4096 && width * height * 4 <= canvas.decoded.length ->
             |sprites|::upload_bgra(arena, pool, width as u16, height as u16, @canvas.decoded[0..width * height * 4]),
         _ -> |sprites|::SpriteHandle { index: 0 }
     }
@@ -890,11 +903,27 @@ machine load_parts(
             let file: u64 = scratch.parts[index].file;
             let shared: u64 = locate(scratch, file, 0, 0);
             let replaceable: bool8 = scratch.hero && (part.mainhand || part.hat);
-            let sprite: |sprites|::SpriteHandle = match {
-                replaceable -> |sprites|::SpriteHandle { index: 0 },
-                shared < |animation|::PART_CAPACITY && !rig.equipment[shared] -> rig.sprites[shared],
-                image_path(scratch, canvas, directory, file) -> upload_part(canvas, arena, pool, scratch.flipped),
-                _ -> |sprites|::SpriteHandle { index: 0 }
+            mutable sprite: |sprites|::SpriteHandle;
+            let loaded: bool8 = match {
+                replaceable -> true,
+                shared < |animation|::PART_CAPACITY && !rig.equipment[shared] -> {
+                    sprite = rig.sprites[shared];
+                    true
+                },
+                image_path(scratch, canvas, directory, file) -> {
+                    // A missing attachment (Mittens' crown) still occupies its
+                    // timeline slot. Keep the empty handle and the authored order.
+                    let image: |d|::ImageRead = |d|::decode_image_file(canvas, scratch.flipped);
+                    match image {
+                        |d|::ImageRead::Missing -> true,
+                        |d|::ImageRead::Decoded -> {
+                            sprite = upload_decoded(canvas, arena, pool);
+                            sprite.index > 0
+                        },
+                        |d|::ImageRead::Invalid -> false
+                    }
+                },
+                _ -> false
             };
             rig.sprites[index] = sprite;
             rig.mainhand = match part.mainhand {
@@ -923,7 +952,7 @@ machine load_parts(
             scratch.base[index] = file;
             scratch.total = index + 1;
             match {
-                replaceable || sprite.index > 0 -> load_parts(scratch, rig, arena, pool, canvas, directory),
+                loaded -> load_parts(scratch, rig, arena, pool, canvas, directory),
                 _ -> false
             }
         },
@@ -1279,6 +1308,7 @@ public machine load_entity(
     terminates?
 {
     let base: u64 = canvas.prefix;
+    let initial_sprite_count: u64 = arena.count;
     configure(scratch, path, profile, flipped);
     rig.count = 0;
     rig.frame_images = profile in AnimationProfile::Computer;
@@ -1329,5 +1359,5 @@ public machine load_entity(
         },
         false -> false
     };
-    result
+    result && arena.count > initial_sprite_count
 }
