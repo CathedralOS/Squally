@@ -1,0 +1,214 @@
+use src/forest.omg;
+use src/hacker_mode.omg as corridor;
+use src/Engine/Hackables/HackableObject.omg as hackable;
+use src/Engine/Hackables/WindCode.omg as wind_code;
+use src/Objects/Platformer/Physics/Wind/Wind.omg as wind;
+use src/Objects/Platformer/Traps/Launchers/PivotLauncher.omg as pivot;
+use src/Objects/Platformer/Traps/Launchers/DartLauncher/DartLauncher.omg as dart;
+use src/Objects/Platformer/Traps/Swing.omg as swing;
+use src/Objects/Platformer/Traps/SpikedLog/SpikedLog.omg as logs;
+use src/Objects/Platformer/Traps/SpikedLogRailed/SpikedLogRailed.omg as rails;
+use src/Objects/Platformer/Traps/Crusher/Crusher.omg as crusher;
+use src/Objects/Platformer/Traps/HeavenHug/HeavenHug.omg as hug;
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {squally_engine}/src/rendering/camera.omg;
+use {squally_engine}/src/rendering/sprites.omg;
+
+// One crusher and one Heaven Hug per level. Wind comes last so unlocking
+// its spellbook leaves all existing particle clocks in the same slots.
+public const CAPACITY: u64 = |corridor|::DART_CAPACITY + |swing|::CAPACITY + |logs|::CAPACITY + |rails|::CAPACITY + 2 + |wind|::CAPACITY;
+
+public data Icons {
+    crosshair: |sprites|::SpriteHandle;
+    banner: |sprites|::SpriteHandle;
+    bleeding_limb: |sprites|::SpriteHandle;
+    wind: |sprites|::SpriteHandle;
+}
+
+data Owner {
+    button: |nodes|::Vec3;
+    progress: f32;
+    icon: |sprites|::SpriteHandle;
+}
+
+public data World {
+    owners: [Owner; CAPACITY];
+    count: u64;
+    zone: u64;
+    generation: u64;
+    icons: Icons;
+}
+
+public machine available(
+    level: @|forest|::Level,
+    wind_unlocked: bool8
+) -> bool8 {
+    level.corridor.count > 0 || level.corridor.swings.count > 0 || level.corridor.logs.count > 0 || level.rails.count > 0 || level.passage.crusher.head > 0
+        || level.heaven_hug.head.index > 0 || (wind_unlocked && level.wind.count > 0)
+}
+
+machine add(
+    world: @mutable World,
+    button: |nodes|::Vec3,
+    progress: f32,
+    icon: |sprites|::SpriteHandle
+) {
+    let index: u64 = world.count;
+    match index < world.owners.length {
+        true -> {
+            world.owners[index].button = button;
+            world.owners[index].progress = progress;
+            world.owners[index].icon = icon;
+            world.count = index + 1;
+        },
+        false -> {}
+    };
+}
+
+public machine refresh(
+    world: @mutable World,
+    rain: @mutable [|hackable|::Rain],
+    level: @|forest|::Level,
+    wind_unlocked: bool8,
+    seconds: f32
+)
+    terminates?
+{
+    let previous: u64 = match world.zone == level.passage.zone && world.generation == level.scene.generation {
+        true -> world.count,
+        false -> 0
+    };
+    world.zone = level.passage.zone;
+    world.generation = level.scene.generation;
+    world.count = 0;
+    collect(world, level, 0);
+    let detector: @|crusher|::State = @level.passage.crusher;
+    match detector.head > 0 {
+        true -> add(world, |crusher|::button(detector), detector.disabled / |crusher|::DETECTOR_DURATION, world.icons.bleeding_limb),
+        false -> {}
+    };
+    let spikes: @|hug|::State = @level.heaven_hug;
+    match spikes.head.index > 0 {
+        true ->
+            add(
+                world,
+                |nodes|::Vec3 {
+                    x: spikes.x * 0.5,
+                    y: |hug|::button_y(spikes) * 0.5,
+                    z: spikes.depth * 0.5
+                },
+                spikes.remaining / |hug|::DURATION,
+                world.icons.bleeding_limb
+            ),
+        false -> {}
+    };
+    match wind_unlocked {
+        true -> columns(world, @level.wind, 0),
+        false -> {}
+    };
+    advance(world, rain, previous, seconds, 0);
+
+    machine collect(
+        world: @mutable World,
+        level: @|forest|::Level,
+        index: u64
+    )
+        terminates?
+    {
+        let field: @|corridor|::Corridor = @level.corridor;
+        let before: u64 = world.count;
+        match index < field.count && index < field.traps.length {
+            true -> add(world, |dart|::button(@field.traps[index]), field.timer_code.remaining / |pivot|::HACK_SECONDS, world.icons.crosshair),
+            false -> {}
+        };
+        match index < field.swings.count && index < field.swings.items.length {
+            true -> add(world, field.swings.items[index].button, 0.0, world.icons.crosshair),
+            false -> {}
+        };
+        match index < field.logs.count && index < field.logs.items.length {
+            true -> add(world, field.logs.items[index].button, 0.0, world.icons.banner),
+            false -> {}
+        };
+        match index < level.rails.count && index < level.rails.items.length {
+            true -> add(world, |rails|::button(@level.rails.items[index]), level.rails.remaining / |rails|::DURATION, world.icons.banner),
+            false -> {}
+        };
+        match world.count > before && index < world.owners.length {
+            true -> collect(world, level, index + 1),
+            false -> {}
+        };
+    }
+
+    machine columns(
+        world: @mutable World,
+        air: @|wind|::Field,
+        index: u64
+    )
+        terminates?
+    {
+        match index < air.count && index < air.columns.length {
+            true -> {
+                add(world, |wind|::button(air.columns[index]), air.control.remaining / |wind_code|::HACK_SECONDS, world.icons.wind);
+                columns(world, air, index + 1)
+            },
+            false -> {}
+        };
+    }
+
+    machine advance(
+        world: @World,
+        rain: @mutable [|hackable|::Rain],
+        previous: u64,
+        seconds: f32,
+        index: u64
+    )
+        terminates?
+    {
+        match index < world.count && index < world.owners.length && index < rain.length {
+            true -> {
+                match index >= previous {
+                    true -> |hackable|::clear(@mutable rain[index]),
+                    false -> {}
+                };
+                |hackable|::refresh(@mutable rain[index], world.owners[index].progress <= 0.0, seconds);
+                advance(world, rain, previous, seconds, index + 1)
+            },
+            false -> {}
+        };
+    }
+}
+
+public machine draw<const Owners: u64>(
+    world: @World,
+    effects: @|hackable|::Effects<Owners>,
+    start: u64,
+    art: @|hackable|::BarArt,
+    view: |camera|::View,
+    pixels: @mutable [u32],
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32],
+    index: u64
+)
+    terminates?
+{
+    match index < world.count && index < world.owners.length && start < effects.rain.length && index < effects.rain.length - start {
+        true -> {
+            let owner: @Owner = @world.owners[index];
+            let point: |camera|::Projection = |camera|::project(view, owner.button, false);
+            |hackable|::draw(effects, start + index, point, pixels, arena, pool);
+            match owner.progress > 0.0 {
+                true -> {
+                    mutable bars: |hackable|::TimeRemainingBars;
+                    bars.count = 1;
+                    bars.entries[0].progress = owner.progress;
+                    bars.entries[0].icon = owner.icon;
+                    bars.entries[0].fill = art.purple;
+                    |hackable|::draw_bars(@bars, art, point, pixels, arena, pool);
+                },
+                false -> {}
+            };
+            draw(world, effects, start, art, view, pixels, arena, pool, index + 1)
+        },
+        false -> {}
+    };
+}
