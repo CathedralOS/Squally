@@ -1,0 +1,444 @@
+use src/Resources/tmx.omg;
+use src/Objects/Platformer/Traps/PendulumBlade/PendulumBlade.omg as blade;
+use src/Objects/Platformer/Traps/MechanicalFlail/MechanicalFlail.omg as flail;
+use {omega}/language/core/math/math.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {squally_engine}/src/rendering/sprites.omg;
+
+data Motion {
+    hacker_layer: |nodes|::HandleSpan;
+    links: |nodes|::HandleSpan;
+    tip: |nodes|::NodeHandle;
+    x: f32;
+    y: f32;
+    reach: f32;
+    is_flail: bool8;
+    stride: f32;
+    clippy_angle: bool8;
+    button: |nodes|::Vec3;
+    start: f32;
+    target: f32;
+    duration: f32;
+    elapsed: f32;
+}
+
+public data Field {
+    ball: |flail|::Ball;
+    items: [Motion; 16];
+    count: u64;
+}
+
+public machine tip(
+    field: @Field,
+    index: u64
+) -> |nodes|::NodeHandle {
+    mutable empty: |nodes|::NodeHandle;
+    transition {
+        index < field.count && index < field.items.length -> field.items[index].tip,
+        _ -> empty
+    }
+}
+
+public data Art [copy] {
+    pivot: |sprites|::SpriteHandle;
+    link: |sprites|::SpriteHandle;
+    tip: |sprites|::SpriteHandle;
+    link_height: f32;
+}
+
+const LINK_OVERLAP: f32 = 10.0;
+const NECK_OFFSET: f32 = 8.0;
+
+public machine bind(
+    field: @mutable Field,
+    scene: @mutable |nodes|::NodeArena,
+    map: @|tmx|::Map,
+    object: |tmx|::Object,
+    art: Art
+) -> bool8
+    terminates?
+{
+    let is_flail: bool8 = |tmx|::named(map, object, "mechanical-flail");
+    let clippy: bool8 = match is_flail {
+        true -> |tmx|::has(map, object, "components", "mechanical-flail-clippy-angle"),
+        false -> |tmx|::has(map, object, "components", "pendulum-blade-clippy-angle")
+    };
+    let top: f64 = map.height - object.y;
+    let pivot_y: f64 = match is_flail {
+        true -> top - object.height,
+        false -> top
+    };
+    let pivot: |nodes|::Vec3 = |nodes|::Vec3 {
+        x: |floats|::F32::from_f64(|tmx|::center(object)),
+        y: |floats|::F32::from_f64(pivot_y),
+        z: |floats|::F32::from_f64(object.z)
+    };
+    let index: u64 = field.count;
+    let start: u64 = scene.count;
+    let added: bool8 = (is_flail || |tmx|::named(map, object, "pendulum-blade")) && add(
+        field,
+        scene,
+        pivot,
+        |floats|::F32::from_f64(object.height),
+        is_flail,
+        clippy,
+        art
+    );
+    match added && index < field.items.length && start < scene.count && |tmx|::layer_hackable(map, object) {
+        true -> {
+            field.items[index].hacker_layer = |nodes|::HandleSpan {
+                first: |nodes|::at(scene, start + 1),
+                length: scene.count - start
+            };
+        },
+        false -> {}
+    };
+    transition {
+        _ -> added
+    }
+}
+
+// Both buildChain implementations place full links until the last one
+// covers the authored height. The tip stays at that height, even mid-link.
+machine link_count(
+    remaining: f32,
+    stride: f32,
+    count: u64
+) -> u64
+    terminates?
+{
+    transition {
+        remaining <= 0.0 -> count,
+        stride <= 0.0 || count >= 32 -> 0,
+        _ -> link_count(remaining - stride, stride, count + 1)
+    }
+}
+
+public machine add(
+    field: @mutable Field,
+    scene: @mutable |nodes|::NodeArena,
+    pivot: |nodes|::Vec3,
+    reach: f32,
+    is_flail: bool8,
+    clippy: bool8,
+    art: Art
+) -> bool8
+    terminates?
+{
+    let index: u64 = field.count;
+    let stride: f32 = art.link_height - LINK_OVERLAP;
+    let count: u64 = link_count(reach, stride, 0);
+    let result: bool8 = match index < field.items.length && art.pivot.index > 0 && art.link.index > 0 && art.tip.index > 0 && count > 0 && count <= 32
+            && scene.count <= 4093 - count {
+        true -> {
+            match index == 0 {
+                true -> |flail|::build(@mutable field.ball),
+                false -> {}
+            };
+            let direction: f32 = match is_flail {
+                true -> 1.0,
+                false -> -1.0
+            };
+            mutable mount: |nodes|::Node;
+            mount.sprite = art.pivot;
+            mount.opacity = 255;
+            mount.position = |nodes|::Vec3 { x: pivot.x * 0.5, y: pivot.y * 0.5, z: pivot.z * 0.5 };
+            mutable part: |nodes|::Node = mount;
+            // PendulumBlade puts the neck behind the chain. MechanicalFlail
+            // puts the joint above the shaft and steel ball.
+            match !is_flail {
+                true -> {
+                    mount.position.y = mount.position.y + NECK_OFFSET * 0.5;
+                    _ = |nodes|::insert(scene, mount);
+                },
+                false -> {}
+            };
+            part.sprite = art.link;
+            mutable hidden: |nodes|::HandleSpan;
+            field.items[index].hacker_layer = hidden;
+            field.items[index].links.first = |nodes|::insert(scene, part);
+            links(scene, part, count - 1);
+            field.items[index].links.length = count;
+            field.items[index].x = pivot.x;
+            field.items[index].y = pivot.y;
+            field.items[index].reach = reach;
+            field.items[index].stride = stride;
+            field.items[index].is_flail = is_flail;
+            field.items[index].clippy_angle = clippy;
+            pose(@field.items[index], scene, 0.0, direction, 0.0, 0);
+            part.sprite = art.tip;
+            part.position.y = (pivot.y + direction * reach) * 0.5;
+            field.items[index].tip = |nodes|::insert(scene, part);
+            field.items[index].button = part.position;
+            match is_flail {
+                true -> {
+                    _ = |nodes|::insert(scene, mount);
+                },
+                false -> {}
+            };
+            field.count = index + 1;
+            field.items[index].tip.index > 0
+        },
+        false -> false
+    };
+    result
+
+    machine links(
+        scene: @mutable |nodes|::NodeArena,
+        part: |nodes|::Node,
+        remaining: u64
+    )
+        terminates?
+    {
+        match remaining > 0 {
+            true -> {
+                _ = |nodes|::insert(scene, part);
+                links(scene, part, remaining - 1)
+            },
+            false -> {}
+        };
+    }
+}
+
+// Mark the complete trap in the existing layer mask. Painting still
+// follows draw_order, including when an editor fades the world layer.
+public machine include_hackables(
+    field: @Field,
+    scene: @|nodes|::NodeArena,
+    visible: @mutable [bool8]
+)
+    terminates?
+{
+    visit(field, scene, visible, 0);
+
+    machine visit(
+        field: @Field,
+        scene: @|nodes|::NodeArena,
+        visible: @mutable [bool8],
+        index: u64
+    )
+        terminates?
+    {
+        match index < field.count && index < field.items.length {
+            true -> {
+                let span: |nodes|::HandleSpan = field.items[index].hacker_layer;
+                match |nodes|::valid_span(scene, span) {
+                    true -> mark(visible, span.first.index, span.length),
+                    false -> {}
+                };
+                visit(field, scene, visible, index + 1)
+            },
+            false -> {}
+        };
+    }
+
+    machine mark(
+        visible: @mutable [bool8],
+        index: u64,
+        remaining: u64
+    )
+        terminates?
+    {
+        match index < visible.length && remaining > 0 {
+            true -> {
+                visible[index] = true;
+                mark(visible, index + 1, remaining - 1)
+            },
+            false -> {}
+        };
+    }
+}
+
+public machine reset(
+    field: @mutable Field
+)
+    terminates?
+{
+    transition {
+        _ -> restart(field, 0)
+    }
+
+    machine restart(
+        field: @mutable Field,
+        i: u64
+    )
+        terminates?
+    {
+        match i < field.count && i < 16 {
+            true -> {
+                let rest: f32 = match field.items[i].is_flail {
+                    true -> 90.0,
+                    false -> 270.0
+                };
+                field.items[i].start = rest;
+                field.items[i].target = rest - 45.0;
+                field.items[i].elapsed = 0.0;
+                field.items[i].duration = duration(field.items[i].reach, 45.0);
+                restart(field, i + 1)
+            },
+            false -> {}
+        };
+    }
+}
+
+machine abs(
+    v: f32
+) -> f32 {
+    transition v < 0.0 {
+        true -> 0.0 - v,
+        false -> v
+    }
+}
+
+machine duration(
+    reach: f32,
+    arc: f32
+) -> f32 {
+    let seconds: f32 = reach / 480.0 * abs(arc) / 90.0;
+    transition {
+        seconds < 0.5 -> 0.5,
+        seconds > 5.0 -> 5.0,
+        _ -> seconds
+    }
+}
+
+public machine tick(
+    field: @mutable Field,
+    scene: @mutable |nodes|::NodeArena,
+    x: f32,
+    y: f32,
+    dt: f32
+) -> bool8
+    terminates?
+{
+    transition {
+        _ -> visit(field, scene, x, y, dt, 0, false)
+    }
+
+    machine visit(
+        field: @mutable Field,
+        scene: @mutable |nodes|::NodeArena,
+        x: f32,
+        y: f32,
+        dt: f32,
+        i: u64,
+        hit: bool8
+    ) -> bool8
+        terminates?
+    {
+        let result: bool8 = match i < field.count && i < 16 {
+            true -> {
+                let contact: bool8 = step(@mutable field.items[i], @field.ball, scene, x, y, dt);
+                visit(field, scene, x, y, dt, i + 1, hit || contact)
+            },
+            false -> hit
+        };
+        result
+    }
+}
+
+machine step(
+    item: @mutable Motion,
+    ball: @|flail|::Ball,
+    scene: @mutable |nodes|::NodeArena,
+    x: f32,
+    y: f32,
+    dt: f32
+) -> bool8
+    terminates?
+{
+    let rest: f32 = match item.is_flail {
+        true -> 90.0,
+        false -> 270.0
+    };
+    let elapsed: f32 = item.elapsed + dt;
+    let done: bool8 = elapsed >= item.duration;
+    let previous: f32 = item.target;
+    let next: f32 = match {
+        previous > rest -> rest - 45.0,
+        _ -> rest + 45.0
+    };
+    item.elapsed = match done {
+        true -> elapsed - item.duration,
+        false -> elapsed
+    };
+    item.start = match done {
+        true -> previous,
+        false -> item.start
+    };
+    item.target = match done {
+        true -> next,
+        false -> previous
+    };
+    item.duration = match done {
+        true -> duration(item.reach, next - previous),
+        false -> item.duration
+    };
+    let t: f32 = match item.elapsed < item.duration {
+        true -> item.elapsed / item.duration,
+        false -> 1.0
+    };
+    let ease: f32 = 0.5 - 0.5 * |floats|::F32::from_f64(|math|::cos(|floats|::F64::from_f32(t) * 3.141592653589793f64));
+    let diff: f32 = item.target -item.start;
+    let arc: f32 = match {
+        diff > 180.0 -> diff - 360.0,
+        diff < -180.0 -> diff + 360.0,
+        _ -> diff
+    };
+    let rotation: f32 = item.start + arc * ease - rest;
+    let radians: f64 = |floats|::F64::from_f32(rotation) * 0.017453292519943295f64;
+    let co: f32 = |floats|::F32::from_f64(|math|::cos(radians));
+    let sn: f32 = |floats|::F32::from_f64(|math|::sin(radians));
+    let dx: f32 = match item.is_flail {
+        true -> 0.0 - sn,
+        false -> sn
+    };
+    let dy: f32 = match item.is_flail {
+        true -> co,
+        false -> 0.0 - co
+    };
+    let px: f32 = item.x + dx * item.reach;
+    let py: f32 = item.y + dy * item.reach;
+    let tip: u64 = item.tip.index;
+    let result: bool8 = match |nodes|::valid(scene, item.tip) && tip < scene.nodes.length {
+        true -> {
+            // getButtonOffset follows the rotating chain's free end.
+            item.button.x = px * 0.5;
+            item.button.y = py * 0.5;
+            scene.nodes[tip].position.x = item.button.x;
+            scene.nodes[tip].position.y = item.button.y;
+            scene.nodes[tip].rotation_deg = rotation;
+            pose(item, scene, dx, dy, rotation, 0);
+            match item.is_flail {
+                true -> |flail|::contact(ball, x - px, y - py, co, sn),
+                false -> |blade|::contact(x - px, y - py, co, sn)
+            }
+        },
+        false -> false
+    };
+    result
+}
+
+machine pose(
+    item: @Motion,
+    scene: @mutable |nodes|::NodeArena,
+    dx: f32,
+    dy: f32,
+    rotation: f32,
+    i: u64
+)
+    terminates?
+{
+    let first: u64 = item.links.first.index;
+    match i < item.links.length && i < 32 && first > 0 && first < 4096 && first + i < 4096 {
+        true -> {
+            let distance: f32 = LINK_OVERLAP * 0.5 + (|floats|::F32::from_u64(i) + 0.5) * item.stride;
+            scene.nodes[first + i].position.x = (item.x + dx * distance) * 0.5;
+            scene.nodes[first + i].position.y = (item.y + dy * distance) * 0.5;
+            scene.nodes[first + i].rotation_deg = rotation;
+            pose(item, scene, dx, dy, rotation, i + 1)
+        },
+        false -> {}
+    };
+}
