@@ -273,6 +273,9 @@ use src/Scenes/Platformer/Level/Huds/GameHud.omg as game_hud;
 use src/Scenes/Platformer/Level/Huds/Components/RuneBar.omg as rune_bar;
 use src/Scenes/Platformer/Components/Entities/Stats/EntityRuneBehavior.omg as runes;
 use src/Scenes/Platformer/Components/Entities/Squally/Abilities/SquallyHackingBehavior.omg as squally_hacking;
+use src/Scenes/Platformer/Components/Entities/Squally/Movement/SquallyMovementBehavior.omg as squally_movement;
+use src/Engine/DeveloperMode/DeveloperModeController.omg as developer_mode;
+use src/Scenes/MapBase.omg as map_base;
 use src/Scenes/Platformer/Level/Combat/TimelineBar.omg as timeline_bar;
 use src/Scenes/Platformer/Level/Combat/EndianForestCombat.omg as forest_combat;
 use src/Scenes/Platformer/Components/Combat/Tutorials/TrainingHealTutorialBehavior.omg as heal_tutorial;
@@ -493,6 +496,8 @@ data Game {
     hud: |game_hud|::Art;
     hud_state: |game_hud|::Presentation;
     hacker: |hacker_hud|::Hud;
+    movement_keys: |squally_movement|::PressedKeys;
+    debug_level: u8;
     script_profile: |script_list|::Profile;
     hack_preview: |entity_preview|::Preview;
     runes: |runes|::State;
@@ -3005,7 +3010,25 @@ machine launch(
             false -> {}
         };
         match event && |gui|::windows_message_window(@game.message) == game.window {
-            true -> track_mouse(game, kind, key),
+            true -> {
+                track_mouse(game, kind, key);
+                match kind == 256 && !game.hacker.editing {
+                    true -> {
+                        game.debug_level = |developer_mode|::key_pressed(game.debug_level, key, (game.message.words[3] & 1073741824) != 0);
+                    },
+                    false -> {}
+                };
+                // These are the IgnorePause listeners in SquallyMovementBehavior.
+                // Capture releases even when the editor consumes the event.
+                match {
+                    kind == 8 -> {
+                        mutable released: |squally_movement|::PressedKeys;
+                        game.movement_keys = released;
+                    },
+                    game.playing && (kind == 256 || kind == 257) -> |squally_movement|::input(@mutable game.movement_keys, key, kind == 256),
+                    _ -> {}
+                };
+            },
             false -> {}
         };
         let sidebar_action: u8 = match event && |gui|::windows_message_window(@game.message) == game.window && game.playing && !game.lexicon.menu.open
@@ -3215,6 +3238,10 @@ machine launch(
                     key,
                     game.message.words[3]
                 );
+                match !game.zones[current].corridor.open {
+                    true -> resume_movement(@mutable game.zones[current], @game.movement_keys),
+                    false -> {}
+                };
                 InputResult::Handled
             },
             game.playing && game.experience.victory.active && (kind == 256 || kind == 257 || (kind >= 512 && kind <= 522)) -> {
@@ -3608,6 +3635,7 @@ machine launch(
             game.playing && (game.zones[zone_index(game.zone)].mine_cart.editing || game.zones[zone_index(game.zone)].upper_cart.editing) && (kind == 256 || kind == 257) -> {
                 keyboard(
                     @mutable game.zones[zone_index(game.zone)],
+                    @game.movement_keys,
                     @mutable game.runes,
                     @mutable game.sounds,
                     key,
@@ -3790,6 +3818,7 @@ machine launch(
                     false -> {
                         keyboard(
                             @mutable game.zones[zone_index(game.zone)],
+                            @game.movement_keys,
                             @mutable game.runes,
                             @mutable game.sounds,
                             key,
@@ -3936,6 +3965,8 @@ machine launch(
                 game.zones[zone].left = false;
                 game.zones[zone].right = false;
                 game.zones[zone].jump = false;
+                game.zones[zone].rise = false;
+                game.zones[zone].dive = false;
                 game.zones[zone].punch = false;
                 game.zones[zone].requested = 0;
                 game.title.menu.pressed = 0;
@@ -5736,6 +5767,7 @@ machine launch(
             },
             game.playing && game.zones[zone_index(game.zone)].corridor.open -> {
                 |hacking|::input(@mutable game.zones[zone_index(game.zone)].corridor, 27);
+                resume_movement(@mutable game.zones[zone_index(game.zone)], @game.movement_keys);
                 blocks? redraw(game)
             },
             game.playing -> {
@@ -8273,6 +8305,10 @@ machine overworld(
                 true -> |forest|::render(@game.zones[zone], @mutable game.pixels[..], @game.sprites, @game.pool[..], @game.resources.acid.waves),
                 false -> |forest|::render(@game.zones[zone], @mutable game.pixels[..], @game.sprites, @game.pool[..], @game.resources.lava.waves)
             };
+            match game.debug_level > 0 {
+                true -> |map_base|::collisions(@game.zones[zone], world_view(@game.zones[zone]), @mutable game.pixels[..]),
+                false -> {}
+            };
             draw_world_hacks(game, zone);
             let eye: u64 = game.zones[zone].eye.index;
             match eye > 0 && eye < game.zones[zone].scene.nodes.length && !game.zones[zone].corridor.open {
@@ -8912,8 +8948,20 @@ machine can_edit_rails(
     free(level) && |rails|::available(@level.rails, level.position.x, level.position.y, |sea|::depth(@level.passage))
 }
 
+// Restore directions only. A key held through Tab isn't another jump or attack.
+machine resume_movement(
+    level: @mutable |forest|::Level,
+    keys: @|squally_movement|::PressedKeys
+) {
+    level.left = |squally_movement|::left(keys);
+    level.right = |squally_movement|::right(keys);
+    level.rise = |squally_movement|::up(keys);
+    level.dive = |squally_movement|::down(keys);
+}
+
 machine keyboard(
     level: @mutable |forest|::Level,
+    keys: @|squally_movement|::PressedKeys,
     eyes: @mutable |runes|::State,
     sounds: @mutable |effects|::AttackSounds,
     key: u64,
@@ -9160,10 +9208,10 @@ machine keyboard(
         },
         level.corridor.open -> {},
         key == 65 || key == 37 -> {
-            level.left = down;
+            level.left = |squally_movement|::left(keys);
         },
         key == 68 || key == 39 -> {
-            level.right = down;
+            level.right = |squally_movement|::right(keys);
         },
         level.encounter.active -> |scrappy|::input(@mutable level.encounter, key, down, repeated),
         down && !repeated && key == 72 && free(level) -> |forest|::challenge_opponent(level),
@@ -9196,11 +9244,11 @@ machine keyboard(
             level.punch = true;
         },
         key == 87 || key == 38 -> {
-            level.rise = down;
+            level.rise = |squally_movement|::up(keys);
             level.jump = level.jump || (down && !repeated);
         },
         key == 83 || key == 40 -> {
-            level.dive = down;
+            level.dive = |squally_movement|::down(keys);
         },
         _ -> {}
     };

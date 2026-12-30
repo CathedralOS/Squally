@@ -94,8 +94,7 @@ public machine sine_degrees(
 }
 
 machine compose(
-    src: @[u8],
-    node: |xml|::Span,
+    local: Transform,
     parent: Transform
 ) -> Transform
     reaches |d|::Native + |presentation|::SurfacePresentation
@@ -107,17 +106,17 @@ machine compose(
         true -> -1.0,
         false -> 1.0
     };
-    let x: f64 = |xml|::number(src, node, " x=\"", 0.0) * parent.sx;
-    let y: f64 = |xml|::number(src, node, " y=\"", 0.0) * parent.sy;
+    let x: f64 = local.x * parent.sx;
+    let y: f64 = local.y * parent.sy;
     let cosine: f64 = sine_degrees(angle + 90.0);
     let sine: f64 = sine_degrees(angle);
     Transform {
         x: parent.x + x * cosine - y * sine,
         y: parent.y + x * sine + y * cosine,
-        angle: parent.angle + turn * |xml|::number(src, node, " angle=\"", 0.0),
-        sx: parent.sx * |xml|::number(src, node, " scale_x=\"", 1.0),
-        alpha: parent.alpha * |xml|::number(src, node, " a=\"", 1.0),
-        sy: parent.sy * |xml|::number(src, node, " scale_y=\"", 1.0)
+        angle: parent.angle + turn * local.angle,
+        sx: parent.sx * local.sx,
+        alpha: parent.alpha * local.alpha,
+        sy: parent.sy * local.sy
     }
 }
 
@@ -311,30 +310,144 @@ machine get_key(
     src: @[u8],
     start: u64,
     end: u64,
-    i: u64,
-    bone: bool8
+    index: u64
 ) -> |xml|::Span
     terminates?
 {
     let key: |xml|::Span = |xml|::tag(src, start, end, "<key ");
-    let result: |xml|::Span = match {
-        key.start == end -> key,
-        i > 0 -> get_key(src, key.end, end, i - 1, bone),
+    transition {
+        key.start == end || index == 0 -> key,
+        _ -> get_key(src, key.end, end, index - 1)
+    }
+}
+
+machine payload(
+    src: @[u8],
+    key: |xml|::Span,
+    end: u64,
+    bone: bool8
+) -> |xml|::Span
+    terminates?
+{
+    let last: u64 = |xml|::find(src, key.end, end, "</key>");
+    transition bone {
+        true -> |xml|::tag(src, key.end, last, "<bone"),
+        false -> |xml|::tag(src, key.end, last, "<object ")
+    }
+}
+
+machine local_transform(
+    src: @[u8],
+    node: |xml|::Span
+) -> Transform
+    terminates?
+{
+    Transform {
+        x: |xml|::number(src, node, " x=\"", 0.0),
+        y: |xml|::number(src, node, " y=\"", 0.0),
+        angle: |xml|::number(src, node, " angle=\"", 0.0),
+        sx: |xml|::number(src, node, " scale_x=\"", 1.0),
+        sy: |xml|::number(src, node, " scale_y=\"", 1.0),
+        alpha: |xml|::number(src, node, " a=\"", 1.0)
+    }
+}
+
+public data Sample [copy] {
+    node: |xml|::Span;
+    pose: Transform;
+}
+
+// Mainline keys often reference the same timeline key several times.
+// Sample its own interval before applying the parent's transform. File
+// and attachment selection stay on the referenced key until it changes.
+public machine sample_track(
+    src: @[u8],
+    start: u64,
+    end: u64,
+    index: u64,
+    bone: bool8,
+    time: u64,
+    loop_length: u64
+) -> Sample
+    terminates?
+{
+    let key: |xml|::Span = get_key(src, start, end, index);
+    let node: |xml|::Span = payload(src, key, end, bone);
+    let current: Transform = local_transform(src, node);
+    let first: f64 = |xml|::number(src, key, " time=\"", 0.0);
+    let clock: f64 = |floats|::F64::from_u64(time);
+    let pose: Transform = match {
+        clock <= first || node.start >= node.end -> current,
         _ -> {
-            let last: u64 = |xml|::find(src, key.end, end, "</key>");
+            let following: |xml|::Span = get_key(src, node.end, end, 0);
             match {
-                bone -> |xml|::tag(src, key.end, last, "<bone"),
-                _ -> |xml|::tag(src, key.end, last, "<object ")
+                following.start < following.end -> sample_interval(src, key, following, end, bone, current, first, clock, 0.0),
+                index > 0 && loop_length > 0 ->
+                    sample_interval(src, key, get_key(src, start, end, 0), end, bone, current, first, clock, |floats|::F64::from_u64(loop_length)),
+                _ -> current
             }
         }
     };
+    Sample { node: node, pose: pose }
+}
+
+machine sample_interval(
+    src: @[u8],
+    key: |xml|::Span,
+    next: |xml|::Span,
+    end: u64,
+    bone: bool8,
+    current: Transform,
+    first: f64,
+    clock: f64,
+    offset: f64
+) -> Transform
+    terminates?
+{
+    let last: f64 = offset + |xml|::number(src, next, " time=\"", 0.0);
+    let target: |xml|::Span = payload(src, next, end, bone);
+    let result: Transform = match {
+        last <= first || target.start >= target.end || |xml|::equals(src, |xml|::attr(src, key, " curve_type=\""), "instant") -> current,
+        _ -> {
+            let fraction: f64 = match clock >= last {
+                true -> 1.0,
+                false -> (clock - first) / (last - first)
+            };
+            interpolate(current, local_transform(src, target), |xml|::number(src, key, " spin=\"", 1.0), fraction)
+        }
+    };
     result
+}
+
+machine interpolate(
+    current: Transform,
+    next: Transform,
+    spin: f64,
+    fraction: f64
+) -> Transform {
+    let delta: f64 = next.angle - current.angle;
+    let turn: f64 = match {
+        spin == 0.0 -> 0.0,
+        spin > 0.0 && delta < 0.0 -> delta + 360.0,
+        spin < 0.0 && delta > 0.0 -> delta - 360.0,
+        _ -> delta
+    };
+    Transform {
+        x: current.x + (next.x - current.x) * fraction,
+        y: current.y + (next.y - current.y) * fraction,
+        angle: current.angle + turn * fraction,
+        sx: current.sx + (next.sx - current.sx) * fraction,
+        sy: current.sy + (next.sy - current.sy) * fraction,
+        alpha: current.alpha + (next.alpha - current.alpha) * fraction
+    }
 }
 
 machine collect(
     s: @mutable Scratch,
     start: u64,
     end: u64,
+    time: u64,
+    loop_length: u64,
     bones: u64,
     z: u64
 ) -> bool8
@@ -350,20 +463,21 @@ machine collect(
         node.start == end -> (s.count > 0),
         index < 128 && index < s.track_count && (parent == 128 || (parent < bones && parent < 64)) && frame < 65536 -> {
             let track: Track = s.tracks[index];
-            let key: |xml|::Span = get_key(@s.source[..], track.node.end, track.end, frame, bone);
+            let sample: Sample = sample_track(@s.source[..], track.node.end, track.end, frame, bone, time, loop_length);
+            let key: |xml|::Span = sample.node;
             let base: Transform = match parent < 64 {
                 true -> s.bones[parent],
                 false -> identity()
             };
-            let t: Transform = compose(@s.source[..], key, base);
+            let t: Transform = compose(sample.pose, base);
             match {
                 key.start >= key.end -> false,
                 bone && bones < 64 && |xml|::integer(@s.source[..], node, " id=\"", 128) == bones -> {
                     s.bones[bones] = t;
-                    collect(s, node.end, end, bones + 1, z)
+                    collect(s, node.end, end, time, loop_length, bones + 1, z)
                 },
                 !bone && z < 128 && |xml|::integer(@s.source[..], node, " z_index=\"", 128) == z && add_part(s, track.node, key, t) ->
-                    collect(s, node.end, end, bones, z + 1),
+                    collect(s, node.end, end, time, loop_length, bones, z + 1),
                 _ -> false
             }
         },
@@ -1119,6 +1233,7 @@ machine load_frames(
     start: u64,
     end: u64,
     duration: u64,
+    loop_length: u64,
     previous: u64
 ) -> bool8
     reaches |d|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
@@ -1149,7 +1264,8 @@ machine load_frames(
             };
             let stop: u64 = |xml|::find(@scratch.source[..], key.end, end, "</key>");
             scratch.count = 0;
-            match stop < end && ((first && time == 0) || (!first && time > previous)) && collect(scratch, key.end, stop, 0, 0) && (
+            match stop < end && ((first && time == 0) || (!first && time > previous)) && collect(scratch, key.end, stop, time, loop_length, 0, 0)
+                    && (
                     match rig.frame_images {
                         true -> store_image_key(scratch, rig, arena, pool, canvas, directory, frame, 0),
                         false ->
@@ -1160,7 +1276,7 @@ machine load_frames(
                 true -> {
                     rig.keys[frame].time = |floats|::F32::from_u64(time);
                     rig.used = frame + 1;
-                    load_frames(scratch, rig, arena, pool, canvas, directory, clip_index, stop, end, duration, time)
+                    load_frames(scratch, rig, arena, pool, canvas, directory, clip_index, stop, end, duration, loop_length, time)
                 },
                 false -> false
             }
@@ -1234,6 +1350,8 @@ machine reference_parts(
         key.start,
         key.end,
         0,
+        0,
+        0,
         0
     ) && load_parts(scratch, rig, arena, pool, canvas, directory))
 }
@@ -1266,9 +1384,13 @@ machine load_clips(
         ) {
         true -> {
             rig.clips[clip_index].first = rig.used;
+            let loop_length: u64 = match |xml|::equals(@scratch.source[..], |xml|::attr(@scratch.source[..], node, " looping=\""), "false") {
+                true -> 0,
+                false -> duration
+            };
             let next: u64 = clip_index + 1;
             match {
-                !load_frames(scratch, rig, arena, pool, canvas, directory, clip_index, node.end, mainline_end, duration, 0) -> false,
+                !load_frames(scratch, rig, arena, pool, canvas, directory, clip_index, node.end, mainline_end, duration, loop_length, 0) -> false,
                 next == clip_count(profile) -> true,
                 _ -> load_clips(scratch, rig, arena, pool, canvas, directory, start, length, profile, clip_name(profile, next))
             }

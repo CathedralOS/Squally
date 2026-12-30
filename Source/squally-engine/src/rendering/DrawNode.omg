@@ -1,0 +1,193 @@
+use src/rendering/renderer.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/numeric/numeric_policy.omg as numeric;
+
+machine pixel(
+    value: f32
+) -> u64 {
+    let rounded: u16 in |numeric|::Saturating = |floats|::U16::from_f32(value + 0.5);
+    let result: u16 = rounded as - |numeric|::Saturating;
+    result as u64
+}
+
+// Step along the longer axis. Clip iteration to the viewport even for
+// long terrain edges that extend thousands of units beyond the camera.
+public machine segment(
+    pixels: @mutable [u32],
+    size: |renderer|::Size,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    color: u32
+)
+    terminates?
+{
+    let dx: f32 = x1 - x0;
+    let dy: f32 = y1 - y0;
+    let steep: bool8 = dy * dy > dx * dx;
+    let from: f32 = match steep {
+        true -> y0,
+        false -> x0
+    };
+    let to: f32 = match steep {
+        true -> y1,
+        false -> x1
+    };
+    let base: f32 = match steep {
+        true -> x0,
+        false -> y0
+    };
+    let delta: f32 = match steep {
+        true -> dx,
+        false -> dy
+    };
+    let slope: f32 = match from == to {
+        true -> 0.0,
+        false -> delta / (to - from)
+    };
+    let first: f32 = match from < to {
+        true -> from,
+        false -> to
+    };
+    let last: f32 = match from < to {
+        true -> to,
+        false -> from
+    };
+    match last >= 0.0 {
+        true -> trace(pixels, size, steep, pixel(first), pixel(last), base - slope * from, slope, color),
+        false -> {}
+    };
+
+    machine trace(
+        pixels: @mutable [u32],
+        size: |renderer|::Size,
+        steep: bool8,
+        step: u64,
+        last: u64,
+        origin: f32,
+        slope: f32,
+        color: u32
+    )
+        terminates?
+    {
+        let limit: u16 = match steep {
+            true -> size.height,
+            false -> size.width
+        };
+        match step <= last && step < (limit as u64) {
+            true -> {
+                let value: f32 = origin + slope * |floats|::F32::from_u64(step);
+                let x: u64 = match steep {
+                    true -> pixel(value),
+                    false -> step
+                };
+                let y: u64 = match steep {
+                    true -> step,
+                    false -> pixel(value)
+                };
+                match value >= 0.0 && x < (size.width as u64) && y < (size.height as u64) {
+                    true -> {
+                        let offset: u64 = y * (size.width as u64) + x;
+                        match offset < pixels.length {
+                            true -> {
+                                pixels[offset] = color & 0xFFFFFF;
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+                trace(pixels, size, steep, step + 1, last, origin, slope, color)
+            },
+            false -> {}
+        };
+    }
+}
+
+// CollisionObject uses a six-point capsule with a tapered top and bottom.
+// A zero taper draws an ordinary box. The fill is 40% of the outline.
+public machine collision(
+    pixels: @mutable [u32],
+    size: |renderer|::Size,
+    x: f32,
+    y: f32,
+    half_width: f32,
+    half_height: f32,
+    taper: f32,
+    color: u32
+)
+    terminates?
+{
+    match half_width > 0.0 && half_height > 0.0 && y + half_height >= 0.0 && x + half_width >= 0.0 {
+        true -> row(pixels, size, x, y, half_width, half_height, taper, color, pixel(y - half_height), pixel(y + half_height)),
+        false -> {}
+    };
+
+    machine row(
+        pixels: @mutable [u32],
+        size: |renderer|::Size,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        taper: f32,
+        color: u32,
+        top: u64,
+        bottom: u64
+    )
+        terminates?
+    {
+        match top <= bottom && top < (size.height as u64) {
+            true -> {
+                let dy: f32 = |floats|::F32::from_u64(top) - y;
+                let edge: f32 = match dy < 0.0 {
+                    true -> height + dy,
+                    false -> height - dy
+                };
+                let extent: f32 = match {
+                    edge < 0.0 -> 0.0,
+                    taper > 0.0 && edge < taper -> width * edge / taper,
+                    _ -> width
+                };
+                match x + extent >= 0.0 {
+                    true -> fill(pixels, size, top, pixel(x - extent), pixel(x + extent), x - extent >= 0.0, edge < 1.0, color),
+                    false -> {}
+                };
+                row(pixels, size, x, y, width, height, taper, color, top + 1, bottom)
+            },
+            false -> {}
+        };
+    }
+
+    machine fill(
+        pixels: @mutable [u32],
+        size: |renderer|::Size,
+        y: u64,
+        x: u64,
+        last: u64,
+        first: bool8,
+        border: bool8,
+        color: u32
+    )
+        terminates?
+    {
+        match x <= last && x < (size.width as u64) && y < (size.height as u64) {
+            true -> {
+                let index: u64 = y * (size.width as u64) + x;
+                match index < pixels.length {
+                    true -> {
+                        let alpha: u8 = match border || first || x == last {
+                            true -> 255,
+                            false -> 102
+                        };
+                        pixels[index] = |renderer|::blend(color, pixels[index], alpha);
+                    },
+                    false -> {}
+                };
+                fill(pixels, size, y, x + 1, last, false, border, color)
+            },
+            false -> {}
+        };
+    }
+}
