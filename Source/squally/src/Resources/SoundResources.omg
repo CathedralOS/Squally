@@ -5,7 +5,8 @@ use src/Scenes/Platformer/Components/Squalr/ValueBarBehavior.omg as bars;
 use src/Scenes/Platformer/Level/Combat/Attacks/PhysicalImpact.omg as physical;
 use src/Scenes/Platformer/Level/Combat/CombatMap.omg as combat_map;
 use {squally_engine}/src/audio/Mixer.omg as mixer;
-use {squally_engine}/src/audio/Music.omg as music;
+use src/Engine/Sound/MusicPlayer.omg as music_player;
+use src/Music/TrackDeserializer.omg as tracks;
 use {squally_engine}/src/audio/Pcm.omg as pcm;
 use src/Engine/Sound/Sound.omg as sound;
 use src/Engine/Sound/WorldSound.omg as world_sound;
@@ -98,7 +99,7 @@ public data AttackSounds {
     voices: |voices|::Bank;
     save_town: |save_town|::Dialogue;
     gorgon: GorgonSounds;
-    title_active: bool8;
+    player: |music_player|::Player;
     medium: [|mixer|::Clip; 4];
     next_medium: u64;
     long_voices: [|mixer|::Clip; 4];
@@ -199,52 +200,22 @@ machine ensure_open(
     };
 }
 
-// TitleScreen::onEnter pushes WeWillGetThereTogether once, with Music::pushTrack's half-second delay.
-public machine title(
+public machine push_track(
     canvas: @mutable |drawing|::Canvas,
-    sounds: @mutable AttackSounds
-)
+    sounds: @mutable AttackSounds,
+    request: |tracks|::Request
+) -> bool8
     reaches |sound|::Native + |drawing|::Native + |fs|::FilesystemContentRead
     terminates?
 {
-    match !sounds.title_active {
+    let started: bool8 = match |music_player|::changed(@mutable sounds.player, request.track) {
         true -> {
-            sounds.title_active = true;
             ensure_open(@mutable sounds.device);
-            match sounds.device.handle != 0 && sounds.mixer.music.length == 0 && |drawing|::append(
-                    @mutable canvas.root,
-                    canvas.prefix,
-                    "../Music/WeWillGetThereTogether.ogg",
-                    0
-                ) {
-                true -> {
-                    let file: u64 = |drawing|::Native::CreateFileW(@canvas.root, 2147483648, 1, 0, 3, 128, 0);
-                    mutable count: u32;
-                    // Use the existing 2 MiB ReadFile binding. The compressed track exceeds Canvas.json.
-                    let read: bool8 = file != 18446744073709551615 && |drawing|::Native::ReadAnimations(
-                        file,
-                        @mutable sounds.mixer.music.bytes,
-                        2097152,
-                        @mutable count,
-                        0
-                    ) == 1;
-                    let closed: bool8 = file != 18446744073709551615 && |drawing|::Native::CloseHandle(file) == 1;
-                    match read && closed && (count as u64) < sounds.mixer.music.bytes.length {
-                        true -> {
-                            sounds.mixer.music.length = count as u64;
-                        },
-                        false -> {}
-                    };
-                },
-                false -> {}
-            };
-            match sounds.mixer.music.length > 0 {
-                true -> |music|::play(@mutable sounds.mixer.music, |mixer|::OUTPUT_RATE / 2),
-                false -> {}
-            };
+            sounds.device.handle != 0 && |music_player|::push_track(@mutable sounds.player, @mutable sounds.mixer, canvas, request)
         },
-        false -> {}
+        false -> false
     };
+    started
 }
 
 public machine load_sound(
@@ -1249,8 +1220,12 @@ public machine stop(
     reaches |sound|::Native
     terminates?
 {
-    |sound|::stop(@sounds.device);
-    |mixer|::stop(@mutable sounds.mixer);
+    // Local voices belong to the old scene. MusicPlayer survives navigation.
+    match sounds.mixer.paused {
+        true -> |sound|::freeze(@sounds.device, false),
+        false -> {}
+    };
+    |mixer|::stop_effects(@mutable sounds.mixer);
     mutable dry: WaterContact;
     sounds.water.contact = dry;
     sounds.display_playing = false;
@@ -1259,7 +1234,6 @@ public machine stop(
     sounds.cart_rolling = false;
     sounds.ram_struck = false;
     sounds.gorgon.speaking = false;
-    sounds.title_active = false;
     mutable silent: |save_town|::Dialogue;
     sounds.save_town = silent;
     sounds.escape.page = 0;

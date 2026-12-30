@@ -2,16 +2,18 @@ use src/audio/Pcm.omg as pcm;
 use {omega}/language/core/float/float_operations.omg as floats;
 
 public const OUTPUT_RATE: u64 = 48000;
+public const FILE_CAPACITY: u64 = 10485760;
 
 // Keep the compressed track and one decoder block, independent of the effects bank.
 public data Track {
-    bytes: [u8; 2097152];
+    bytes: [u8; FILE_CAPACITY];
     length: u64;
     packet: [u8; 65536];
     decoder: |pcm|::Decoder;
     playing: bool8;
     decoded: bool8;
     delay: u64;
+    fade_remaining: u64;
     frame: u64;
     phase: u64;
     last_left: f32;
@@ -35,11 +37,28 @@ public machine play(
     terminates?
 {
     track.delay = delay;
+    track.fade_remaining = 0;
     track.phase = 0;
     // The frame points at the right endpoint of the interpolation interval.
     track.frame = 1;
     let opened: bool8 = rewind(track);
     track.playing = opened;
+}
+
+// SoundBase::stopAndFadeOut fades over one second. A pending start
+// must not fire after its owner has already requested a different track.
+public machine fade_out(
+    track: @mutable Track
+) {
+    match {
+        track.delay > 0 -> {
+            track.playing = false;
+        },
+        track.playing && track.fade_remaining == 0 -> {
+            track.fade_remaining = OUTPUT_RATE;
+        },
+        _ -> {}
+    };
 }
 
 machine next_block(
@@ -109,7 +128,7 @@ machine fill(
     let phase: u64 = track.phase;
     let rate: u64 = track.decoder.stream.sample_rate;
     let result: u64 = match {
-        output.length < 2 || offset > output.length - 2 -> offset / 2,
+        !track.playing || output.length < 2 || offset > output.length - 2 -> offset / 2,
         frame >= track.decoder.frames && next_block(track) -> fill(track, output, volume, offset),
         frame < track.decoder.frames && frame < 4096 && phase < OUTPUT_RATE && rate > 0 && rate <= 4294967295 -> {
             let mono: bool8 = track.decoder.stream.channels == 1;
@@ -128,8 +147,17 @@ machine fill(
                 _ -> track.last_right
             };
             let fraction: f32 = |floats|::F32::from_u64(phase) / |floats|::F32::from_u64(OUTPUT_RATE);
-            output[offset] = volume * (previous_left + (left - previous_left) * fraction);
-            output[offset + 1] = volume * (previous_right + (right - previous_right) * fraction);
+            let remaining: u64 = track.fade_remaining;
+            let gain: f32 = match remaining > 0 {
+                true -> {
+                    track.fade_remaining = remaining - 1;
+                    track.playing = remaining > 1;
+                    volume * (|floats|::F32::from_u64(remaining) / |floats|::F32::from_u64(OUTPUT_RATE))
+                },
+                false -> volume
+            };
+            output[offset] = output[offset] + gain * (previous_left + (left - previous_left) * fraction);
+            output[offset + 1] = output[offset + 1] + gain * (previous_right + (right - previous_right) * fraction);
             track.frame = frame + (phase + rate) / OUTPUT_RATE;
             track.phase = (phase + rate) % OUTPUT_RATE;
             fill(track, output, volume, offset + 2)
