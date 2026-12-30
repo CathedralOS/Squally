@@ -1,4 +1,5 @@
 use src/Resources/drawing.omg;
+use src/Music/TrackDeserializer.omg as tracks;
 use src/Menus/Dialogue/PlatformerDialogueBox.omg as typography;
 use src/Resources/HelperNotificationResources.omg as strings;
 use {squally_engine}/src/rendering/sprites.omg;
@@ -8,9 +9,7 @@ use {omega}/language/core/authority/presentation_authority.omg as presentation;
 use {omega}/language/core/float/float_operations.omg as floats;
 use {omega}/language/core/numeric/numeric_policy.omg as numeric;
 
-// Music::play defers EventMusicPlayed by the track start delay. The two MoveTo
-// actions use a 128-design-unit displacement in the 1920 x 1080 title scene.
-const START_DELAY_MS: f32 = 500.0;
+// Music::play defers the credit until the track's authored start delay.
 const MOVE_MS: f32 = 500.0;
 const HOLD_MS: f32 = 2000.0;
 const SCROLL_PIXELS: i32 = 64;
@@ -18,7 +17,9 @@ const H2: f32 = 14.0;
 
 public data State {
     elapsed_ms: f32;
-    title_announced: bool8;
+    request: |tracks|::Request;
+    announced: |tracks|::Track;
+    painted: |tracks|::Track;
     visible: bool8;
     offset_y: i32;
     language: u8;
@@ -33,6 +34,14 @@ public machine leave(
     state.offset_y = SCROLL_PIXELS;
 }
 
+public machine schedule(
+    state: @mutable State,
+    request: |tracks|::Request
+) {
+    leave(state);
+    state.request = request;
+}
+
 public machine tick(
     state: @mutable State,
     playing: bool8,
@@ -40,18 +49,18 @@ public machine tick(
 ) {
     match {
         !playing -> leave(state),
-        // CachedLastPlayedMusic suppresses another notification for the same track.
-        state.title_announced && !state.visible -> {},
+        // CachedLastPlayedMusic suppresses another notification for the same resource.
+        !state.visible && |tracks|::resource(state.request.track) == |tracks|::resource(state.announced) -> {},
         elapsed_ms <= 0.0 -> {},
         _ -> {
             state.elapsed_ms = state.elapsed_ms + elapsed_ms;
-            let elapsed: f32 = state.elapsed_ms - START_DELAY_MS;
+            let elapsed: f32 = state.elapsed_ms - state.request.delay_ms;
             match {
                 elapsed < 0.0 -> {
                     state.offset_y = SCROLL_PIXELS;
                 },
                 _ -> {
-                    state.title_announced = true;
+                    state.announced = state.request.track;
                     state.visible = elapsed < MOVE_MS + HOLD_MS + MOVE_MS;
                     let scroll: f32 = match {
                         elapsed < MOVE_MS -> 1.0 - elapsed / MOVE_MS,
@@ -130,23 +139,36 @@ public machine prepare(
     terminates?
 {
     let result: bool8 = match {
-        !state.visible || (state.credit.index > 0 && state.language == canvas.language) -> true,
+        !state.visible || (state.credit.index > 0 && state.language == canvas.language && |tracks|::resource(state.painted) == |tracks|::resource(state.announced)) ->
+            true,
         _ -> {
             // MusicOverlay::initializePositions anchors the labels to (924,492) and (924,508).
             let painted: bool8 = |drawing|::begin(canvas, 384, 56, 0) && |drawing|::picture(canvas, "../UI/Menus/MusicOverlay/Note.png", 354, 14, 20, 29)
-                && label(canvas, "../Menus/Music/Track.json", "../Menus/Music/Lemmonias/WWGTT.json", H2, 4.0) && label(
+                && label(canvas, "../Menus/Music/Track.json", |tracks|::name(state.announced), H2, 4.0) && label(
                 canvas,
                 "../Menus/Music/Artist.json",
-                "../Menus/Music/Lemmonias/Lemmonias.json",
+                |tracks|::artist(state.announced),
                 |typography|::H3,
                 20.0
             );
             let closed: bool8 = |drawing|::finish(canvas);
             match painted && closed {
                 true -> {
-                    state.credit = |sprites|::upload_bgra(arena, pool, 384, 56, @canvas.pixels[0..384 * 56 * 4]);
-                    state.language = canvas.language;
-                    state.credit.index > 0
+                    let ready: bool8 = match state.credit.index == 0 {
+                        true -> {
+                            state.credit = |sprites|::upload_bgra(arena, pool, 384, 56, @canvas.pixels[0..384 * 56 * 4]);
+                            state.credit.index > 0
+                        },
+                        false -> |sprites|::replace_bgra(arena, pool, state.credit, 384, 56, @canvas.pixels[0..384 * 56 * 4])
+                    };
+                    match ready {
+                        true -> {
+                            state.language = canvas.language;
+                            state.painted = state.announced;
+                        },
+                        false -> {}
+                    };
+                    ready
                 },
                 false -> false
             }

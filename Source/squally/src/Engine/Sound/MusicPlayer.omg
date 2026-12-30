@@ -1,0 +1,122 @@
+use src/Music/TrackDeserializer.omg as tracks;
+use src/Engine/Sound/Sound.omg as sound;
+use src/Resources/drawing.omg;
+use {squally_engine}/src/audio/Mixer.omg as mixer;
+use {squally_engine}/src/audio/Music.omg as music;
+use {omega}/language/core/authority/filesystem_authority.omg as fs;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/numeric/numeric_policy.omg as numeric;
+
+public data Player {
+    current: |tracks|::Track;
+    previous: |tracks|::Track;
+    requested: |tracks|::Track;
+    alternate: bool8;
+}
+
+// A missing map key leaves the global MusicPlayer alone. Cache failed
+// requests too, so a missing local file isn't reopened on every frame.
+public machine changed(
+    player: @mutable Player,
+    track: |tracks|::Track
+) -> bool8 {
+    let path: @[u8] = |tracks|::resource(track);
+    let changed: bool8 = match {
+        path.length == 0 || path == |tracks|::resource(player.requested) -> false,
+        _ -> {
+            player.requested = track;
+            path != |tracks|::resource(player.current)
+        }
+    };
+    changed
+}
+
+public machine playing(
+    player: @Player,
+    mixer: @|mixer|::Mixer
+) -> bool8 {
+    transition player.alternate {
+        true -> mixer.alternate.playing,
+        false -> mixer.music.playing
+    }
+}
+
+public machine push_track(
+    player: @mutable Player,
+    mixer: @mutable |mixer|::Mixer,
+    canvas: @mutable |drawing|::Canvas,
+    request: |tracks|::Request
+) -> bool8
+    reaches |drawing|::Native + |fs|::FilesystemContentRead
+    terminates?
+{
+    let path: @[u8] = |tracks|::resource(request.track);
+    let cached: bool8 = path == |tracks|::resource(player.previous);
+    let delay: u32 in |numeric|::Saturating = |floats|::U32::from_f32(request.delay_ms * (|floats|::F32::from_u64(|mixer|::OUTPUT_RATE) / 1000.0));
+    let frames: u32 = delay as - |numeric|::Saturating;
+    let alternate: bool8 = !player.alternate && !(player.current in |tracks|::Track::None);
+    let started: bool8 = match alternate {
+        true -> start(canvas, @mutable mixer.alternate, path, cached, frames as u64),
+        false -> start(canvas, @mutable mixer.music, path, cached, frames as u64)
+    };
+    match started {
+        true -> {
+            match alternate {
+                true -> |music|::fade_out(@mutable mixer.music),
+                false -> |music|::fade_out(@mutable mixer.alternate)
+            };
+            player.previous = player.current;
+            player.current = request.track;
+            player.alternate = alternate;
+        },
+        false -> {
+            player.previous = |tracks|::Track::None;
+        }
+    };
+    started
+}
+
+machine start(
+    canvas: @mutable |drawing|::Canvas,
+    track: @mutable |music|::Track,
+    path: @[u8],
+    cached: bool8,
+    delay: u64
+) -> bool8
+    reaches |drawing|::Native + |fs|::FilesystemContentRead
+    terminates?
+{
+    track.playing = false;
+    match !cached {
+        true -> {
+            track.length = 0;
+            match path.length > 0 && |drawing|::append(@mutable canvas.root, canvas.prefix, path, 0) {
+                true -> {
+                    let file: u64 = |drawing|::Native::CreateFileW(@canvas.root, 2147483648, 1, 0, 3, 128, 0);
+                    mutable count: u32;
+                    let read: bool8 = file != 18446744073709551615 && |sound|::Native::ReadMusic(
+                        file,
+                        @mutable track.bytes,
+                        |music|::FILE_CAPACITY as u32,
+                        @mutable count,
+                        0
+                    ) == 1;
+                    let closed: bool8 = file != 18446744073709551615 && |drawing|::Native::CloseHandle(file) == 1;
+                    match read && closed && (count as u64) < track.bytes.length {
+                        true -> {
+                            track.length = count as u64;
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    match track.length > 0 {
+        true -> |music|::play(track, delay),
+        false -> {}
+    };
+    track.playing
+}
