@@ -1,3 +1,5 @@
+use {squally_engine}/src/rendering/renderer.omg;
+use src/Objects/Platformer/ItemPools/RecipePools/FirewallFissure/AlchemyPoolFF.omg as fissure_alchemy;
 use src/Objects/Platformer/ItemPools/RecipePools/LambdaCrypts/AlchemyPoolLC.omg as crypt_alchemy;
 use src/Objects/Platformer/ItemPools/RecipePools/CastleValgrind/AlchemyPoolCV.omg as castle_alchemy;
 use src/Objects/Platformer/Interactables/AlchemyLab/AlchemyLab.omg as lab;
@@ -40,6 +42,7 @@ public data StationArt {
     ruins_loaded: bool8;
     castle_loaded: bool8;
     crypts_loaded: bool8;
+    fissure_loaded: bool8;
 }
 
 public data Art {
@@ -223,7 +226,7 @@ machine recipe_row(
             true -> 32,
             false -> 22
         }
-    ) && match !smithing && |crypt_alchemy|::stored_category(index) == |alchemy|::TRANSMUTES {
+    ) && match !smithing && |fissure_alchemy|::stored_category(index) == |alchemy|::TRANSMUTES {
         true -> transmute(canvas, recipe.reagents[0].item, recipe.output),
         false -> label(canvas, |item_art|::item_name(recipe.output), 26.0, 0.0, 105.0, 38.0, 12.0, INK)
     }
@@ -433,7 +436,7 @@ public machine load_lab(
     let loaded: bool8 = match {
         region in |lab|::Pool::None || region in |lab|::Pool::EndianForest -> true,
         !load_mines(resources, art, arena, pool, false) -> false,
-        region in |lab|::Pool::LambdaCrypts && !art.alchemy.crypts_loaded -> {
+        region in |lab|::Pool::FirewallFissure || region in |lab|::Pool::LambdaCrypts || region in |lab|::Pool::CastleValgrind -> {
             let castle: bool8 = art.alchemy.castle_loaded || recipes(
                 resources,
                 art,
@@ -444,14 +447,37 @@ public machine load_lab(
                 |castle_alchemy|::TOTAL_COUNT
             );
             art.alchemy.castle_loaded = castle;
-            let ready: bool8 = castle && recipes(resources, art, arena, pool, false, |castle_alchemy|::TOTAL_COUNT, |crypt_alchemy|::TOTAL_COUNT);
-            art.alchemy.crypts_loaded = ready;
-            ready
-        },
-        region in |lab|::Pool::CastleValgrind && !art.alchemy.castle_loaded -> {
-            let ready: bool8 = recipes(resources, art, arena, pool, false, |ruins_alchemy|::TOTAL_COUNT, |castle_alchemy|::TOTAL_COUNT);
-            art.alchemy.castle_loaded = ready;
-            ready
+            let crypts: bool8 = castle && (region in |lab|::Pool::CastleValgrind || art.alchemy.crypts_loaded || recipes(
+                resources,
+                art,
+                arena,
+                pool,
+                false,
+                |castle_alchemy|::TOTAL_COUNT,
+                |crypt_alchemy|::TOTAL_COUNT
+            ));
+            match !(region in |lab|::Pool::CastleValgrind) {
+                true -> {
+                    art.alchemy.crypts_loaded = crypts;
+                },
+                false -> {}
+            };
+            match region in |lab|::Pool::FirewallFissure {
+                true -> {
+                    let ready: bool8 = crypts && (art.alchemy.fissure_loaded || recipes(
+                        resources,
+                        art,
+                        arena,
+                        pool,
+                        false,
+                        |crypt_alchemy|::TOTAL_COUNT,
+                        |fissure_alchemy|::TOTAL_COUNT
+                    ));
+                    art.alchemy.fissure_loaded = ready;
+                    ready
+                },
+                false -> crypts
+            }
         },
         region in |lab|::Pool::UnderflowRuins && !art.alchemy.ruins_loaded -> {
             let ready: bool8 = recipes(resources, art, arena, pool, false, |mines_alchemy|::TOTAL_COUNT, |ruins_alchemy|::TOTAL_COUNT);
@@ -668,7 +694,7 @@ machine recipes(
         true -> {
             let recipe: |recipe_data|::Recipe = match smithing {
                 true -> |castle_smith|::stored_recipe(index),
-                false -> |crypt_alchemy|::stored_recipe(index)
+                false -> |fissure_alchemy|::stored_recipe(index)
             };
             let painted: bool8 = match smithing {
                 true -> recipe_art(resources, @mutable art.smithing.recipes[index], arena, pool, true, index, @recipe),
@@ -912,6 +938,52 @@ machine centered(
     };
 }
 
+// Keep the original icon size where it fits. Oversized reagent art (such
+// as Demon Root) otherwise covers the next row or its quantity label.
+const REAGENT_ROW_HEIGHT: u16 = 32;
+
+machine draw_reagent(
+    pixels: @mutable [u32],
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32],
+    icon: |sprites|::SpriteHandle,
+    y: i32
+)
+    terminates?
+    requires y >= 0
+{
+    let index: u64 = icon.index;
+    match index > 0 && index < arena.sprites.length {
+        true -> {
+            let width: u16 = arena.sprites[index].width;
+            let height: u16 = arena.sprites[index].height;
+            let extent: u16 = match width > height {
+                true -> width,
+                false -> height
+            };
+            match extent > REAGENT_ROW_HEIGHT {
+                true -> {
+                    mutable draw: |renderer|::Draw;
+                    draw.sprite = icon;
+                    draw.opacity = 255;
+                    draw.x = 688 - ((width as i32) * (REAGENT_ROW_HEIGHT as i32) / (extent as i32)) / 2;
+                    draw.y = y - ((height as i32) * (REAGENT_ROW_HEIGHT as i32) / (extent as i32)) / 2;
+                    |renderer|::blit_scaled(
+                        pixels,
+                        |renderer|::Size { width: 960, height: 540 },
+                        arena,
+                        pool,
+                        draw,
+                        |floats|::F32::from_u16(REAGENT_ROW_HEIGHT) / |floats|::F32::from_u16(extent)
+                    );
+                },
+                false -> centered(pixels, arena, pool, icon, 688, y)
+            }
+        },
+        false -> {}
+    };
+}
+
 // CraftingPreview begins 128 units right and 64 above the bench in C++.
 // The half-resolution canvas has downward Y and a 32-pixel row pitch.
 machine preview(
@@ -930,9 +1002,9 @@ machine preview(
         true -> {
             let reagent: |recipe_data|::Reagent = recipe.reagents[index];
             let item: u64 = reagent.item as u64;
-            let y: i32 = 211 + ((index * 32) as i32);
+            let y: i32 = 211 + ((index * (REAGENT_ROW_HEIGHT as u64)) as i32);
             match item < art.ingredients.length {
-                true -> centered(pixels, arena, pool, art.ingredients[item], 688, y),
+                true -> draw_reagent(pixels, arena, pool, art.ingredients[item], y),
                 false -> {}
             };
             match {
