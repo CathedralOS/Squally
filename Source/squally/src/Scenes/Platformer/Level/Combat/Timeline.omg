@@ -1,3 +1,5 @@
+use src/Scenes/Platformer/Inventory/Items/Consumables/Health/SuperiorHealthFlask/AddHealth.omg as add_health;
+use src/Objects/Platformer/ItemPools/RecipePools/LambdaCrypts/AlchemyPoolLC.omg as crypt_alchemy;
 use src/Objects/Platformer/ItemPools/RecipePools/CastleValgrind/AlchemyPoolCV.omg as castle_alchemy;
 use src/Scenes/Platformer/Components/Entities/Enemies/Combat/EndianForest/GoblinShamanCombatBehavior.omg as goblin_shaman;
 
@@ -131,6 +133,8 @@ public const THROW_LARGE_BOMB: u64 = 36;
 public const THROW_INCREMENT_HEALTH: u64 = 37;
 public const THROW_GREATER_MANA: u64 = 38;
 public const THROW_PEPPER_BOMB: u64 = 39;
+public const THROW_SUPERIOR_HEALTH: u64 = 40;
+public const THROW_SPIKED_BOMB: u64 = 41;
 const NO_TARGET: u64 = 5;
 const SHARPENED_BLADE: u64 = 14;
 const FIRST_LION: u64 = 2;
@@ -292,6 +296,7 @@ public data Timeline {
     bomb_target: u64;
     channeling: |flask_ticks|::Effects;
     restoration: |flask_ticks|::Effects;
+    superior_health: |flask_ticks|::Effects;
     desert: bool8;
     tigress: bool8;
     tiger_man: bool8;
@@ -1134,6 +1139,8 @@ machine initialize(
     t.channeling = clear_channeling;
     mutable clear_restoration: |flask_ticks|::Effects;
     t.restoration = clear_restoration;
+    mutable clear_superior: |flask_ticks|::Effects;
+    t.superior_health = clear_superior;
     t.desert = false;
     t.tigress = false;
     t.tiger_man = false;
@@ -2731,13 +2738,14 @@ public machine bomb(
     action: Cast
 ) -> bool8 {
     action.label == THROW_SMALL_BOMB || action.label == THROW_STEEL_BOMB || action.label == THROW_LARGE_BOMB || action.label == THROW_PEPPER_BOMB
+        || action.label == THROW_SPIKED_BOMB
 }
 
 public machine throwing(
     action: Cast
 ) -> bool8 {
     action.label == THROW_HEALTH || action.label == THROW_MANA || action.label == THROW_GREATER_MANA || action.label == THROW_INCREMENT_HEALTH
-        || action.label == THROW_INCREMENT_MANA || bomb(action)
+        || action.label == THROW_SUPERIOR_HEALTH || action.label == THROW_INCREMENT_MANA || bomb(action)
 }
 
 // The item stays in inventory until Consumable's attack-complete callback.
@@ -2763,6 +2771,7 @@ public machine can_throw(
     let flask: bool8 = match {
         item == |dm_alchemy|::INCREMENT_MANA_FLASK -> t.channeling.count < |flask_ticks|::CAPACITY - reserved,
         item == |ef_alchemy|::INCREMENT_HEALTH_FLASK -> t.restoration.count < |flask_ticks|::CAPACITY - reserved,
+        item == |crypt_alchemy|::SUPERIOR_HEALTH_FLASK -> t.superior_health.count < |flask_ticks|::CAPACITY - reserved,
         _ -> false
     };
     let valid_target: bool8 = match |bombs|::is_bomb(item) {
@@ -2787,6 +2796,8 @@ public machine throw_item(
                 item == |items|::MANA_POTION -> THROW_MANA,
                 item == |castle_alchemy|::GREATER_MANA_POTION -> THROW_GREATER_MANA,
                 item == |castle_alchemy|::PEPPER_BOMB -> THROW_PEPPER_BOMB,
+                item == |crypt_alchemy|::SUPERIOR_HEALTH_FLASK -> THROW_SUPERIOR_HEALTH,
+                item == |crypt_alchemy|::SPIKED_BOMB -> THROW_SPIKED_BOMB,
                 item == |ef_alchemy|::INCREMENT_HEALTH_FLASK -> THROW_INCREMENT_HEALTH,
                 item == |dm_alchemy|::INCREMENT_MANA_FLASK -> THROW_INCREMENT_MANA,
                 item == |ef_alchemy|::SMALL_BOMB -> THROW_SMALL_BOMB,
@@ -3584,6 +3595,11 @@ machine apply(
                 false -> {}
             };
             v[j].health = |potion|::combat_restore(v[j].health, t.limits[j].health, false);
+        },
+        j < 2 && a.label == THROW_SUPERIOR_HEALTH && v[j].health > 0 -> {
+            let progress: f32 = t.entries[j].progress;
+            |add_health|::cast(@mutable t.superior_health, j, progress);
+            t.hackable_cue = true;
         },
         j < 2 && a.label == THROW_INCREMENT_HEALTH -> {
             let progress: f32 = t.entries[j].progress;
@@ -4533,6 +4549,23 @@ machine advance_desert(
     t.lost = fighters[0].health == 0 && fighters[1].health == 0;
 }
 
+data FlaskEffect [copy] {
+    case IncrementHealth;
+    case IncrementMana;
+    case AddHealth;
+}
+
+machine increment_amount(
+    effects: @|flask_ticks|::Effects
+) -> i8 {
+    let delta: i64 = |flask_ticks|::amount(effects);
+    transition {
+        delta < -2 -> -2,
+        delta > 2 -> 2,
+        _ -> delta as i8
+    }
+}
+
 // IncrementHealth and IncrementMana run the same instruction for each
 // marker, with a separate patch slot per effect. Negative healing does
 // not go through TimelineEntry::applyDamage or interrupt the target.
@@ -4541,21 +4574,18 @@ machine restore_ticks(
     fighters: @mutable [|stats|::Vitals; 5],
     target: u64,
     pulses: u8,
-    mana: bool8
+    effect: FlaskEffect
 )
     requires target < 5
     terminates?
 {
     match pulses > 0 && fighters[target].health > 0 {
         true -> {
-            let delta: i64 = match mana {
-                true -> |flask_ticks|::amount(@battle.channeling),
-                false -> |flask_ticks|::amount(@battle.restoration)
-            };
+            let mana: bool8 = effect in FlaskEffect::IncrementMana;
             let change: i64 = match {
-                delta < -2 -> -2,
-                delta > 2 -> 2,
-                _ -> delta
+                effect in FlaskEffect::AddHealth -> |add_health|::HEAL_PER_TICK,
+                mana -> increment_amount(@battle.channeling) as i64,
+                _ -> increment_amount(@battle.restoration) as i64
             };
             let maximum: u16 = match mana {
                 true -> battle.limits[target].mana,
@@ -4581,7 +4611,7 @@ machine restore_ticks(
                     |overlay|::health(@mutable battle.overlays, target, change, true, false);
                 }
             };
-            restore_ticks(battle, fighters, target, pulses - 1, mana)
+            restore_ticks(battle, fighters, target, pulses - 1, effect)
         },
         false -> {}
     };
@@ -4599,10 +4629,13 @@ machine advance_flasks(
     let current: f32 = battle.entries[target].progress;
     |flask_ticks|::advance(@mutable battle.restoration, target, previous, current, fighters[target].health > 0);
     let healing: u8 = battle.restoration.pulses[target];
-    restore_ticks(battle, fighters, target, healing, false);
+    restore_ticks(battle, fighters, target, healing, FlaskEffect::IncrementHealth);
+    |flask_ticks|::advance(@mutable battle.superior_health, target, previous, current, fighters[target].health > 0);
+    let superior: u8 = battle.superior_health.pulses[target];
+    restore_ticks(battle, fighters, target, superior, FlaskEffect::AddHealth);
     |flask_ticks|::advance(@mutable battle.channeling, target, previous, current, fighters[target].health > 0);
     let mana: u8 = battle.channeling.pulses[target];
-    restore_ticks(battle, fighters, target, mana, true)
+    restore_ticks(battle, fighters, target, mana, FlaskEffect::IncrementMana)
 }
 
 machine advance_training_heal(
@@ -4639,6 +4672,7 @@ public machine tick(
 {
     mutable no_pulses: [u8; |flask_ticks|::RECIPIENTS];
     t.restoration.pulses = no_pulses;
+    t.superior_health.pulses = no_pulses;
     t.channeling.pulses = no_pulses;
     let i: u64 = t.actor;
     match t.lazarus && (t.ghosts.bolts[0].launched || t.ghosts.bolts[1].launched) && !t.editing && !t.choosing && !t.won && !t.lost && dt > 0.0 {
@@ -4650,6 +4684,7 @@ public machine tick(
         t.casting && i < 5 -> resolve(t, v, i, dt),
         _ -> {
             |flask_ticks|::elapse(@mutable t.restoration, dt);
+            |flask_ticks|::elapse(@mutable t.superior_health, dt);
             |flask_ticks|::elapse(@mutable t.channeling, dt);
             let player_progress: f32 = t.entries[0].progress;
             let helper_progress: f32 = t.entries[1].progress;
@@ -4657,7 +4692,7 @@ public machine tick(
             let ally_progress: f32 = t.entries[3].progress;
             let second_ally_progress: f32 = t.entries[4].progress;
             move (t, v, dt, 0);
-            match t.restoration.count > 0 || t.channeling.count > 0 {
+            match t.restoration.count > 0 || t.channeling.count > 0 || t.superior_health.count > 0 {
                 true -> {
                     advance_flasks(t, v, 0, player_progress);
                     advance_flasks(t, v, 1, helper_progress);
