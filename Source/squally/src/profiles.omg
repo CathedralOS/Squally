@@ -1,3 +1,4 @@
+use src/Objects/Platformer/ItemPools/RecipePools/CastleValgrind/SmithingPoolCV.omg as castle_smith;
 use src/Scenes/Platformer/Inventory/Items/Recipes/Dismantle/DismantleRecipe.omg as dismantle_recipe;
 use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/HexusMatch.omg as hexus_match;
 use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/FirewallFissure/FFHexusMatches.omg as ff_matches;
@@ -1986,6 +1987,8 @@ const SMALL_BOMBS_USED: u64 = MINES_POTION_HEADER;
 const LARGE_BOMBS_USED: u64 = SMALL_BOMBS_USED + 4;
 const STEEL_BOMBS_USED: u64 = LARGE_BOMBS_USED + 4;
 const BOMB_HEADER: u64 = STEEL_BOMBS_USED + 4;
+// SQ2V retains the full SQ2B history and appends the castle plans.
+const CASTLE_SMITH_HEADER: u64 = BOMB_HEADER + 4 * |castle_smith|::NEW_PLANS;
 // Equipped slots wrap the unmodified shop, crafting and adventure formats.
 // The last two fields keep the portion of current HP/MP supplied by gear.
 // The enclosed adventure still validates against the original rank limits.
@@ -2057,7 +2060,7 @@ const KNIGHT_START: u64 = PRIESTESS_START + 6;
 const GREATER_PATROL_RECORD: u64 = KNIGHT_START + 6;
 const FISSURE_HEXUS_PREFIX: u64 = 4 + |ff_matches|::SIZE;
 const ADVENTURE_CAPACITY: u64 = GREATER_PATROL_RECORD + INN_HEXUS + LIONESS_HEADER;
-const EQUIPPED_CAPACITY: u64 = ADVENTURE_CAPACITY + BOMB_HEADER + EQUIPMENT_HEADER;
+const EQUIPPED_CAPACITY: u64 = ADVENTURE_CAPACITY + CASTLE_SMITH_HEADER + EQUIPMENT_HEADER;
 const PARTY_CAPACITY: u64 = FISSURE_HEXUS_PREFIX + EQUIPPED_CAPACITY + EXTENDED_EXPERIENCE_HEADER;
 const DECK_PREFIX: u64 = 6;
 // Older profiles share the return-map byte with the lake checkpoint. Keep
@@ -2081,6 +2084,7 @@ const VALGRIND_SMITH_SHOP: u16 = 2;
 const MINES_ALCH_SHOP: u16 = 3;
 const MINES_SMITH_SHOP: u16 = 4;
 const SHOP_CAPACITY: u64 = INN_CARDS_PREFIX + INN_CHEST_PREFIX + WARP_PREFIX + DECK_CAPACITY;
+const LEGACY_DISMANTLE_PREFIX: u64 = 4 + 4 * |dismantle_recipe|::LEGACY_COUNT;
 const DISMANTLE_PREFIX: u64 = 4 + 4 * |dismantle_recipe|::COUNT;
 public const SAVE_CAPACITY: u64 = DISMANTLE_PREFIX + SHOP_CAPACITY;
 public const READ_CAPACITY: u64 = SAVE_CAPACITY + 1;
@@ -2437,15 +2441,26 @@ machine shop_prefix(
     }
 }
 
+machine dismantle_prefix(
+    bytes: @[u8]
+) -> u64 {
+    transition {
+        bytes.length >= DISMANTLE_PREFIX && @bytes[0..4] == "SQD2" -> DISMANTLE_PREFIX,
+        bytes.length >= LEGACY_DISMANTLE_PREFIX && @bytes[0..4] == "SQDS" -> LEGACY_DISMANTLE_PREFIX,
+        _ -> 0
+    }
+}
+
 // Saves without any dismantled equipment keep the original format.
 public machine save_size(
     bytes: @[u8]
 ) -> u64 {
+    let prefix: u64 = dismantle_prefix(bytes);
     let size: u64 = match {
-        bytes.length >= DISMANTLE_PREFIX && @bytes[0..4] == "SQDS" -> {
-            let nested: u64 = shop_size(@bytes[DISMANTLE_PREFIX..bytes.length]);
+        prefix > 0 && prefix <= DISMANTLE_PREFIX && prefix <= bytes.length -> {
+            let nested: u64 = shop_size(@bytes[prefix..bytes.length]);
             match nested >= 8 && nested <= SHOP_CAPACITY {
-                true -> DISMANTLE_PREFIX + nested,
+                true -> prefix + nested,
                 false -> 0
             }
         },
@@ -2637,8 +2652,9 @@ machine valid_removal(
     removed: u16
 ) -> bool8 {
     let item: u8 = |dismantle_recipe|::recipe(slot).output;
-    let forged: u64 = match slot < progress.crafts.forged.length {
-        true -> progress.crafts.forged[slot] as u64,
+    let plan: u64 = |dismantle_recipe|::smithing_slot(slot);
+    let forged: u64 = match plan < progress.crafts.forged.length {
+        true -> progress.crafts.forged[plan] as u64,
         false -> 0
     };
     let gift: u64 = match gift_owned(progress, item) {
@@ -2652,7 +2668,7 @@ machine valid_removal(
     removed == 0 || (removed as u64) + worn <= forged + gift
 }
 
-machine has_removals(
+machine any_counts(
     counts: @[u16],
     remaining: u64
 ) -> bool8
@@ -2661,7 +2677,7 @@ machine has_removals(
     transition {
         remaining == 0 || remaining > counts.length -> false,
         counts[remaining - 1] != 0 -> true,
-        _ -> has_removals(counts, remaining - 1)
+        _ -> any_counts(counts, remaining - 1)
     }
 }
 
@@ -2676,7 +2692,7 @@ machine write_removals(
         true -> {
             let removed: u16 = progress.crafts.dismantled[remaining - 1];
             let offset: u64 = 4 * remaining;
-            match offset <= DISMANTLE_PREFIX - 4 && bytes.length >= DISMANTLE_PREFIX && valid_removal(progress, remaining - 1, removed) {
+            match bytes.length >= 4 && offset <= DISMANTLE_PREFIX - 4 && offset + 3 < bytes.length && valid_removal(progress, remaining - 1, removed) {
                 true -> {
                     save_quantity(bytes, offset, removed);
                     true
@@ -2702,9 +2718,18 @@ public machine encode(
 {
     let capacity: u64 = bytes.length;
     let saved: u16 = match {
-        !has_removals(@progress.crafts.dismantled[..], |dismantle_recipe|::COUNT) -> encode_shop(position, progress, bytes),
+        !any_counts(@progress.crafts.dismantled[..], |dismantle_recipe|::COUNT) -> encode_shop(position, progress, bytes),
+        !any_counts(@progress.crafts.dismantled[|dismantle_recipe|::LEGACY_COUNT..|dismantle_recipe|::COUNT], |castle_smith|::NEW_PLANS) -> {
+            match capacity >= LEGACY_DISMANTLE_PREFIX + 18 && write_removals(bytes, @progress, |dismantle_recipe|::LEGACY_COUNT) {
+                true -> {
+                    write_tag(bytes, "SQDS");
+                    encode_shop(position, progress, @mutable bytes[LEGACY_DISMANTLE_PREFIX..capacity])
+                },
+                false -> 0
+            }
+        },
         capacity >= DISMANTLE_PREFIX + 18 && write_removals(bytes, @progress, |dismantle_recipe|::COUNT) -> {
-            write_tag(bytes, "SQDS");
+            write_tag(bytes, "SQD2");
             encode_shop(position, progress, @mutable bytes[DISMANTLE_PREFIX..capacity])
         },
         _ -> 0
@@ -3018,7 +3043,7 @@ machine read_removals(
     let read: bool8 = match remaining > 0 && remaining <= progress.crafts.dismantled.length && remaining <= |dismantle_recipe|::COUNT {
         true -> {
             let offset: u64 = 4 * remaining;
-            match offset <= DISMANTLE_PREFIX - 4 && bytes.length >= DISMANTLE_PREFIX && valid_quantity(bytes, offset) {
+            match bytes.length >= 4 && offset <= DISMANTLE_PREFIX - 4 && offset + 3 < bytes.length && valid_quantity(bytes, offset) {
                 true -> {
                     let removed: u16 = quantity(bytes, offset);
                     progress.crafts.dismantled[remaining - 1] = removed;
@@ -3040,10 +3065,15 @@ machine read_removals(
 public machine decode_unchecked_position(
     bytes: @[u8]
 ) -> Slot {
+    let prefix: u64 = dismantle_prefix(bytes);
     let decoded: Slot = match {
-        bytes.length >= DISMANTLE_PREFIX && @bytes[0..4] == "SQDS" && save_size(bytes) == bytes.length -> {
-            mutable progress: Slot = decode_shop(@bytes[DISMANTLE_PREFIX..bytes.length]);
-            match !progress.unavailable && read_removals(bytes, @mutable progress, |dismantle_recipe|::COUNT) && has_removals(
+        prefix > 0 && prefix <= bytes.length && save_size(bytes) == bytes.length -> {
+            let count: u64 = match prefix == DISMANTLE_PREFIX {
+                true -> |dismantle_recipe|::COUNT,
+                false -> |dismantle_recipe|::LEGACY_COUNT
+            };
+            mutable progress: Slot = decode_shop(@bytes[prefix..bytes.length]);
+            match !progress.unavailable && read_removals(bytes, @mutable progress, count) && any_counts(
                     @progress.crafts.dismantled[..],
                     |dismantle_recipe|::COUNT
                 ) {
@@ -3510,14 +3540,19 @@ machine owned(
         false -> 0
     };
     let crafted: bool8 = match {
+        hand >= |castle_smith|::MITHRIL_SWORD && hand <= |castle_smith|::SAPPHIRE_WAND ->
+            progress.crafts.forged[|mines_smith|::TOTAL_COUNT + ((hand - |castle_smith|::JOUSTING_HELMET) as u64)] > 0,
         hand >= |smith|::COPPER_SWORD && hand <= |smith|::WOODEN_WAND -> progress.crafts.forged[(hand - |smith|::COPPER_SWORD) as u64] > 0,
         hand >= |mines_smith|::GOLDEN_SWORD && hand <= |mines_smith|::SILVER_WAND ->
             progress.crafts.forged[|smith|::COUNT + ((hand - |mines_smith|::CONCH_HELM) as u64)] > 0,
         _ -> false
     };
-    let crafted_hat: bool8 = match gear.hat >= |mines_smith|::CONCH_HELM && gear.hat <= |mines_smith|::WIZARDS_HAT_EARTH {
-        true -> progress.crafts.forged[|smith|::COUNT + ((gear.hat - |mines_smith|::CONCH_HELM) as u64)] > 0,
-        false -> false
+    let crafted_hat: bool8 = match {
+        gear.hat >= |castle_smith|::JOUSTING_HELMET && gear.hat <= |castle_smith|::WIZARDS_HAT_WATER ->
+            progress.crafts.forged[|mines_smith|::TOTAL_COUNT + ((gear.hat - |castle_smith|::JOUSTING_HELMET) as u64)] > 0,
+        gear.hat >= |mines_smith|::CONCH_HELM && gear.hat <= |mines_smith|::WIZARDS_HAT_EARTH ->
+            progress.crafts.forged[|smith|::COUNT + ((gear.hat - |mines_smith|::CONCH_HELM) as u64)] > 0,
+        _ -> false
     };
     (gear.ring == 0 || (gear.ring == |garnet|::ITEM && progress.garnet_band) || (gear.ring == |shell|::ITEM && progress.shell_band)) && (hand == 0
         || hand == gift || crafted) && (gear.hat == 0 || crafted_hat || (gear.hat == |equipment|::WARLOCKS_HEADDRESS && progress.dark_study.clock.given)
@@ -3664,6 +3699,7 @@ machine purchase_header(
     bytes: @[u8]
 ) -> u64 {
     transition {
+        bytes.length >= CASTLE_SMITH_HEADER && @bytes[0..4] == "SQ2V" -> CASTLE_SMITH_HEADER,
         bytes.length >= BOMB_HEADER && @bytes[0..4] == "SQ2B" -> BOMB_HEADER,
         bytes.length >= MINES_POTION_HEADER && @bytes[0..4] == "SQ2P" -> MINES_POTION_HEADER,
         bytes.length >= MINES_CRAFT_HEADER && @bytes[0..4] == "SQ2D" -> MINES_CRAFT_HEADER,
@@ -3680,7 +3716,7 @@ machine inventory_size(
 ) -> u64 {
     let header: u64 = purchase_header(bytes);
     let record_length: u64 = match {
-        header > 0 && header <= BOMB_HEADER && header <= bytes.length -> {
+        header > 0 && header <= CASTLE_SMITH_HEADER && header <= bytes.length -> {
             let size: u64 = adventure_size(@bytes[header..bytes.length]);
             match {
                 size >= 134 && size <= ADVENTURE_CAPACITY -> size + header,
@@ -3722,6 +3758,64 @@ machine used_bombs(
     crafts.used_small_bombs != 0 || crafts.used_large_bombs != 0 || crafts.used_steel_bombs != 0
 }
 
+machine castle_forged(
+    crafts: @|inventory|::Crafts
+) -> bool8 {
+    any_counts(@crafts.forged[|mines_smith|::TOTAL_COUNT..|castle_smith|::TOTAL_COUNT], |castle_smith|::NEW_PLANS)
+}
+
+machine save_castle_plans(
+    bytes: @mutable [u8],
+    crafts: @|inventory|::Crafts,
+    remaining: u64
+)
+    terminates by remaining
+{
+    match remaining > 0 && remaining <= |castle_smith|::NEW_PLANS && bytes.length >= CASTLE_SMITH_HEADER {
+        true -> {
+            let offset: u64 = BOMB_HEADER + 4 * (remaining - 1);
+            let slot: u64 = |mines_smith|::TOTAL_COUNT + (remaining - 1);
+            match offset <= CASTLE_SMITH_HEADER - 4 && slot < crafts.forged.length {
+                true -> save_quantity(bytes, offset, crafts.forged[slot]),
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition {
+        remaining > 0 -> save_castle_plans(bytes, crafts, remaining - 1),
+        _ -> {}
+    }
+}
+
+machine load_castle_plans(
+    bytes: @[u8],
+    crafts: @mutable |inventory|::Crafts,
+    remaining: u64
+) -> bool8
+    terminates by remaining
+{
+    let read: bool8 = match remaining > 0 && remaining <= |castle_smith|::NEW_PLANS && bytes.length >= CASTLE_SMITH_HEADER {
+        true -> {
+            let offset: u64 = BOMB_HEADER + 4 * (remaining - 1);
+            let slot: u64 = |mines_smith|::TOTAL_COUNT + (remaining - 1);
+            match offset <= CASTLE_SMITH_HEADER - 4 && slot < crafts.forged.length && valid_quantity(bytes, offset) {
+                true -> {
+                    crafts.forged[slot] = quantity(bytes, offset);
+                    true
+                },
+                false -> false
+            }
+        },
+        false -> false
+    };
+    transition {
+        remaining == 0 -> castle_forged(crafts),
+        remaining > 0 && read -> load_castle_plans(bytes, crafts, remaining - 1),
+        _ -> false
+    }
+}
+
 machine save_mines_crafts(
     bytes: @mutable [u8],
     header: u64,
@@ -3731,9 +3825,15 @@ machine save_mines_crafts(
 {
     match header >= MINES_POTION_HEADER && bytes.length >= MINES_POTION_HEADER {
         true -> {
-            match header == BOMB_HEADER && bytes.length >= BOMB_HEADER {
+            match header >= BOMB_HEADER && bytes.length >= BOMB_HEADER {
                 true -> {
-                    write_tag(bytes, "SQ2B");
+                    match header == CASTLE_SMITH_HEADER && bytes.length >= CASTLE_SMITH_HEADER {
+                        true -> {
+                            write_tag(bytes, "SQ2V");
+                            save_castle_plans(bytes, @crafts, |castle_smith|::NEW_PLANS);
+                        },
+                        false -> write_tag(bytes, "SQ2B")
+                    };
                     save_quantity(bytes, SMALL_BOMBS_USED, crafts.used_small_bombs);
                     save_quantity(bytes, LARGE_BOMBS_USED, crafts.used_large_bombs);
                     save_quantity(bytes, STEEL_BOMBS_USED, crafts.used_steel_bombs);
@@ -3801,11 +3901,14 @@ machine load_mines_crafts(
         false -> true
     };
     let valid_history: bool8 = match {
-        header == BOMB_HEADER && bytes.length >= BOMB_HEADER -> {
+        header >= BOMB_HEADER && bytes.length >= BOMB_HEADER -> {
             crafts.used_small_bombs = quantity(bytes, SMALL_BOMBS_USED);
             crafts.used_large_bombs = quantity(bytes, LARGE_BOMBS_USED);
             crafts.used_steel_bombs = quantity(bytes, STEEL_BOMBS_USED);
-            valid_quantity(bytes, SMALL_BOMBS_USED) && valid_quantity(bytes, LARGE_BOMBS_USED) && valid_quantity(bytes, STEEL_BOMBS_USED) && used_bombs(crafts)
+            valid_quantity(bytes, SMALL_BOMBS_USED) && valid_quantity(bytes, LARGE_BOMBS_USED) && valid_quantity(bytes, STEEL_BOMBS_USED) && match header == CASTLE_SMITH_HEADER {
+                true -> load_castle_plans(bytes, crafts, |castle_smith|::NEW_PLANS),
+                false -> used_bombs(crafts)
+            }
         },
         header == MINES_POTION_HEADER -> used_mines_potions(crafts) && mines_crafted(crafts),
         _ -> header == MINES_CRAFT_HEADER && mines_crafted(crafts)
@@ -3829,6 +3932,7 @@ machine encode_inventory(
         || progress.purchases.bamboo != 0 || progress.purchases.iron != 0 || progress.purchases.emerald != 0;
     let crafted: bool8 = |inventory|::has_crafts(progress.crafts);
     let header: u64 = match {
+        castle_forged(@progress.crafts) -> CASTLE_SMITH_HEADER,
         used_bombs(@progress.crafts) -> BOMB_HEADER,
         used_mines_potions(@progress.crafts) -> MINES_POTION_HEADER,
         mines_crafted(@progress.crafts) -> MINES_CRAFT_HEADER,
@@ -3840,7 +3944,7 @@ machine encode_inventory(
     let saved_position: u16 = match {
         !crafted && header >= MINES_POTION_HEADER -> 0,
         !crafted && cards == 0 && |shop|::spent(progress.purchases) == 0 -> encode_adventure(position, progress, bytes),
-        capacity >= 166 && header <= BOMB_HEADER && capacity >= header + 134 && progress.elriel_rescued && |inventory|::valid_crafts(progress.crafts) && |shop|::valid(progress.purchases) -> {
+        capacity >= 166 && header <= CASTLE_SMITH_HEADER && capacity >= header + 134 && progress.elriel_rescued && |inventory|::valid_crafts(progress.crafts) && |shop|::valid(progress.purchases) -> {
             let x: u16 = encode_adventure(position, progress, @mutable bytes[header..capacity]);
             match header == PURCHASE_HEADER {
                 true ->
@@ -3923,7 +4027,7 @@ machine save_quantity(
     start: u64,
     quantity: u16
 )
-    requires bytes.length >= 4 && start <= BOMB_HEADER - 4 && start + 3 < bytes.length
+    requires bytes.length >= 4 && start <= CASTLE_SMITH_HEADER - 4 && start + 3 < bytes.length
 {
     bytes[start] = (quantity % 256) as u8;
     bytes[start + 1] = (quantity / 256) as u8;
@@ -3935,7 +4039,7 @@ machine quantity(
     bytes: @[u8],
     start: u64
 ) -> u16
-    requires bytes.length >= 4 && start <= BOMB_HEADER - 4 && start + 3 < bytes.length
+    requires bytes.length >= 4 && start <= CASTLE_SMITH_HEADER - 4 && start + 3 < bytes.length
 {
     (bytes[start] as u16) | ((bytes[start + 1] as u16) * 256)
 }
@@ -3944,7 +4048,7 @@ machine valid_quantity(
     bytes: @[u8],
     start: u64
 ) -> bool8
-    requires bytes.length >= 4 && start <= BOMB_HEADER - 4 && start + 3 < bytes.length
+    requires bytes.length >= 4 && start <= CASTLE_SMITH_HEADER - 4 && start + 3 < bytes.length
 {
     bytes[start + 2] == 255 - bytes[start] && bytes[start + 3] == 255 - bytes[start + 1]
 }
