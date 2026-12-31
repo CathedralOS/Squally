@@ -1,3 +1,4 @@
+use src/Scenes/Platformer/Inventory/Items/Recipes/Dismantle/DismantleRecipe.omg as dismantle_recipe;
 use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/FirewallFissure/FFHexusMatches.omg as ff_matches;
 use src/Objects/Platformer/ItemPools/Tiered/CardPool.omg as card_pool;
 use src/Scenes/Platformer/Inventory/Items/Crafting/PotionReagents/FrostBerries.omg as berries;
@@ -212,6 +213,7 @@ public data ForestLoot [copy] {
 public data Crafts [copy] {
     made: [u16; |dm_alchemy|::TOTAL_COUNT];
     forged: [u16; |dm_smith|::TOTAL_COUNT];
+    dismantled: [u16; |dismantle_recipe|::COUNT];
     used_health: u16;
     used_mana: u16;
     used_flasks: u16;
@@ -256,9 +258,10 @@ public machine has_crafts(
     smithing_total(history) > 0 || craft_count(@history.made[..], history.made.length, 0) > 0
 }
 
-// Each of the 429 original slots can be spent once, plus once more
-// when wood becomes coal and is subsequently used in a recipe.
-const MAX_CRAFTS: u64 = 429 * 2;
+// A forged item costs at least one net reagent even after dismantling.
+// Allow for wood converted into coal and materials from the eight gifts.
+const MAX_CRAFTS: u64 = (429 + 8 * |dm_smith|::MAX_REAGENTS) * 2;
+const MAX_DISMANTLED: u64 = MAX_CRAFTS + 429;
 const MAX_REAGENTS: u64 = |dm_smith|::MAX_REAGENTS;
 
 public machine valid_crafts(
@@ -1579,6 +1582,42 @@ machine original_count(
     result
 }
 
+// Apply returns before subtracting spent ingredients. Later crafts can
+// spend materials from the pot even when the original loot is exhausted.
+machine recovered_balance(
+    history: @Crafts,
+    item: u8,
+    index: u64,
+    owned: u64,
+    spent: u64
+) -> u64
+    terminates?
+{
+    let result: u64 = match {
+        index >= history.dismantled.length ->
+            match owned >= spent {
+                true -> owned - spent,
+                false -> 0
+            },
+        history.dismantled[index] == 0 -> recovered_balance(history, item, index + 1, owned, spent),
+        _ -> {
+            let plan: |recipe_data|::Recipe = |dismantle_recipe|::recipe(index);
+            let copies: u64 = history.dismantled[index] as u64;
+            let recovered: u64 = |recipe_data|::cost(plan, item);
+            let removed: u64 = match plan.output == item {
+                true -> copies,
+                false -> 0
+            };
+            match {
+                copies <= MAX_DISMANTLED && recovered <= MAX_REAGENTS && owned <= MAX_DISMANTLED * (MAX_REAGENTS + 1) && spent <= MAX_DISMANTLED * (MAX_REAGENTS + 1) ->
+                    recovered_balance(history, item, index + 1, owned + copies * recovered, spent + removed),
+                _ -> 0
+            }
+        }
+    };
+    result
+}
+
 machine balance(
     history: @Crafts,
     item: u8,
@@ -1596,11 +1635,7 @@ machine balance(
     };
     let result: u64 = match {
         !smithing && index >= history.made.length -> balance(history, item, true, 0, owned, spent),
-        index >= history.forged.length ->
-            match owned >= spent {
-                true -> owned - spent,
-                false -> 0
-            },
+        index >= history.forged.length -> recovered_balance(history, item, 0, owned, spent),
         made == 0 -> balance(history, item, smithing, index + 1, owned, spent),
         _ -> {
             let recipe: |recipe_data|::Recipe = match smithing {
@@ -1613,7 +1648,7 @@ machine balance(
             };
             let cost: u64 = |recipe_data|::cost(recipe, item);
             match {
-                owned <= MAX_CRAFTS && made <= MAX_CRAFTS && cost <= MAX_REAGENTS && spent <= MAX_CRAFTS * MAX_REAGENTS ->
+                owned <= MAX_DISMANTLED && made <= MAX_CRAFTS && cost <= MAX_REAGENTS && spent <= MAX_CRAFTS * MAX_REAGENTS ->
                     balance(history, item, smithing, index + 1, owned + added, spent + cost * made),
                 _ -> 0
             }
@@ -1758,6 +1793,40 @@ public machine craft(
         },
         !smithing && index < bag.crafts.made.length && bag.crafts.made[index] < 65535 -> {
             bag.crafts.made[index] = bag.crafts.made[index] + 1;
+            true
+        },
+        _ -> false
+    };
+    result
+}
+
+public machine dismantleable(
+    bag: @Bag,
+    slot: u64
+) -> u64
+    terminates?
+{
+    let item: u8 = |dismantle_recipe|::recipe(slot).output;
+    let owned: u64 = match slot < bag.crafts.dismantled.length && |equipment|::equippable(item) {
+        true -> quantity(bag, item),
+        false -> 0
+    };
+    let worn: bool8 = equipped(bag, item);
+    transition owned > 0 && worn {
+        true -> owned - 1,
+        false -> owned
+    }
+}
+
+public machine dismantle(
+    bag: @mutable Bag,
+    slot: u64
+) -> bool8
+    terminates?
+{
+    let result: bool8 = match {
+        slot < bag.crafts.dismantled.length && bag.crafts.dismantled[slot] < 65535 && dismantleable(bag, slot) > 0 -> {
+            bag.crafts.dismantled[slot] = bag.crafts.dismantled[slot] + 1;
             true
         },
         _ -> false

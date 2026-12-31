@@ -1,3 +1,4 @@
+use src/Scenes/Platformer/Inventory/Items/Recipes/Dismantle/DismantleRecipe.omg as dismantle_recipe;
 use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/HexusMatch.omg as hexus_match;
 use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/FirewallFissure/FFHexusMatches.omg as ff_matches;
 use src/Objects/Platformer/ItemPools/Tiered/CardPool.omg as card_pool;
@@ -2079,7 +2080,9 @@ const VALGRIND_ALCH_SHOP: u16 = 1;
 const VALGRIND_SMITH_SHOP: u16 = 2;
 const MINES_ALCH_SHOP: u16 = 3;
 const MINES_SMITH_SHOP: u16 = 4;
-public const SAVE_CAPACITY: u64 = INN_CARDS_PREFIX + INN_CHEST_PREFIX + WARP_PREFIX + DECK_CAPACITY;
+const SHOP_CAPACITY: u64 = INN_CARDS_PREFIX + INN_CHEST_PREFIX + WARP_PREFIX + DECK_CAPACITY;
+const DISMANTLE_PREFIX: u64 = 4 + 4 * |dismantle_recipe|::COUNT;
+public const SAVE_CAPACITY: u64 = DISMANTLE_PREFIX + SHOP_CAPACITY;
 public const READ_CAPACITY: u64 = SAVE_CAPACITY + 1;
 
 public machine legacy_xp(
@@ -2434,14 +2437,31 @@ machine shop_prefix(
     }
 }
 
+// Saves without any dismantled equipment keep the original format.
 public machine save_size(
+    bytes: @[u8]
+) -> u64 {
+    let size: u64 = match {
+        bytes.length >= DISMANTLE_PREFIX && @bytes[0..4] == "SQDS" -> {
+            let nested: u64 = shop_size(@bytes[DISMANTLE_PREFIX..bytes.length]);
+            match nested >= 8 && nested <= SHOP_CAPACITY {
+                true -> DISMANTLE_PREFIX + nested,
+                false -> 0
+            }
+        },
+        _ -> shop_size(bytes)
+    };
+    size
+}
+
+machine shop_size(
     bytes: @[u8]
 ) -> u64 {
     let prefix: u64 = shop_prefix(bytes);
     let size: u64 = match {
         prefix > 0 && prefix <= INN_CARDS_PREFIX && bytes.length >= prefix -> {
             let nested: u64 = campaign_size(@bytes[prefix..bytes.length]);
-            match nested >= 8 && nested <= SAVE_CAPACITY - INN_CARDS_PREFIX {
+            match nested >= 8 && nested <= SHOP_CAPACITY - INN_CARDS_PREFIX {
                 true -> prefix + nested,
                 false -> 0
             }
@@ -2593,9 +2613,108 @@ machine has_extended_stock(
         || purchases.dark_wood != 0 || purchases.silver != 0 || has_later_stock(purchases) || has_regional_cards(purchases)
 }
 
+machine gift_owned(
+    progress: @Slot,
+    item: u8
+) -> bool8 {
+    let granted: bool8 = match item {
+        |equipment|::BUCKET_HELM -> |liana_pool|::item(progress.liana_hat) == item,
+        |equipment|::OLD_SHOE -> |liana_pool|::item(progress.liana_hat) == item,
+        |equipment|::WARLOCKS_HEADDRESS -> progress.dark_study.clock.given,
+        |equipment|::PIRATE_HAT -> progress.pirate_hat,
+        |garnet|::ITEM -> progress.garnet_band,
+        |shell|::ITEM -> progress.shell_band,
+        |pendant|::ITEM -> progress.returned_to_queen,
+        |holy|::ITEM -> progress.elric_stage >= |quests|::TALK_TO_NEBEA,
+        _ -> progress.lycan_gift > 0 && progress.lycan_gift <= 4 && |equipment|::canonical(15 + progress.lycan_gift) == item
+    };
+    granted
+}
+
+machine valid_removal(
+    progress: @Slot,
+    slot: u64,
+    removed: u16
+) -> bool8 {
+    let item: u8 = |dismantle_recipe|::recipe(slot).output;
+    let forged: u64 = match slot < progress.crafts.forged.length {
+        true -> progress.crafts.forged[slot] as u64,
+        false -> 0
+    };
+    let gift: u64 = match gift_owned(progress, item) {
+        true -> 1,
+        false -> 0
+    };
+    let worn: u64 = match |equipment|::equipped(progress.equipment, item) {
+        true -> 1,
+        false -> 0
+    };
+    removed == 0 || (removed as u64) + worn <= forged + gift
+}
+
+machine has_removals(
+    counts: @[u16],
+    remaining: u64
+) -> bool8
+    terminates by remaining
+{
+    transition {
+        remaining == 0 || remaining > counts.length -> false,
+        counts[remaining - 1] != 0 -> true,
+        _ -> has_removals(counts, remaining - 1)
+    }
+}
+
+machine write_removals(
+    bytes: @mutable [u8],
+    progress: @Slot,
+    remaining: u64
+) -> bool8
+    terminates by remaining
+{
+    let written: bool8 = match remaining > 0 && remaining <= progress.crafts.dismantled.length && remaining <= |dismantle_recipe|::COUNT {
+        true -> {
+            let removed: u16 = progress.crafts.dismantled[remaining - 1];
+            let offset: u64 = 4 * remaining;
+            match offset <= DISMANTLE_PREFIX - 4 && bytes.length >= DISMANTLE_PREFIX && valid_removal(progress, remaining - 1, removed) {
+                true -> {
+                    save_quantity(bytes, offset, removed);
+                    true
+                },
+                false -> false
+            }
+        },
+        false -> false
+    };
+    transition {
+        remaining == 0 -> true,
+        remaining > 0 && written -> write_removals(bytes, progress, remaining - 1),
+        _ -> false
+    }
+}
+
+public machine encode(
+    position: f32,
+    progress: Slot,
+    bytes: @mutable [u8]
+) -> u16
+    requires bytes.length >= 18
+{
+    let capacity: u64 = bytes.length;
+    let saved: u16 = match {
+        !has_removals(@progress.crafts.dismantled[..], |dismantle_recipe|::COUNT) -> encode_shop(position, progress, bytes),
+        capacity >= DISMANTLE_PREFIX + 18 && write_removals(bytes, @progress, |dismantle_recipe|::COUNT) -> {
+            write_tag(bytes, "SQDS");
+            encode_shop(position, progress, @mutable bytes[DISMANTLE_PREFIX..capacity])
+        },
+        _ -> 0
+    };
+    saved
+}
+
 // Shop interiors use their town as the nested campaign location. SQ4S
 // originally stored only a room number. Its unused high byte is zero in old saves.
-public machine encode(
+machine encode_shop(
     position: f32,
     progress: Slot,
     bytes: @mutable [u8]
@@ -2889,8 +3008,55 @@ public machine validate_position(
     validated
 }
 
+machine read_removals(
+    bytes: @[u8],
+    progress: @mutable Slot,
+    remaining: u64
+) -> bool8
+    terminates by remaining
+{
+    let read: bool8 = match remaining > 0 && remaining <= progress.crafts.dismantled.length && remaining <= |dismantle_recipe|::COUNT {
+        true -> {
+            let offset: u64 = 4 * remaining;
+            match offset <= DISMANTLE_PREFIX - 4 && bytes.length >= DISMANTLE_PREFIX && valid_quantity(bytes, offset) {
+                true -> {
+                    let removed: u16 = quantity(bytes, offset);
+                    progress.crafts.dismantled[remaining - 1] = removed;
+                    valid_removal(progress, remaining - 1, removed)
+                },
+                false -> false
+            }
+        },
+        false -> false
+    };
+    transition {
+        remaining == 0 -> true,
+        remaining > 0 && read -> read_removals(bytes, progress, remaining - 1),
+        _ -> false
+    }
+}
+
 // Save selection needs the zone before it can read the playable bounds.
 public machine decode_unchecked_position(
+    bytes: @[u8]
+) -> Slot {
+    let decoded: Slot = match {
+        bytes.length >= DISMANTLE_PREFIX && @bytes[0..4] == "SQDS" && save_size(bytes) == bytes.length -> {
+            mutable progress: Slot = decode_shop(@bytes[DISMANTLE_PREFIX..bytes.length]);
+            match !progress.unavailable && read_removals(bytes, @mutable progress, |dismantle_recipe|::COUNT) && has_removals(
+                    @progress.crafts.dismantled[..],
+                    |dismantle_recipe|::COUNT
+                ) {
+                true -> progress,
+                false -> decode_profile("")
+            }
+        },
+        _ -> decode_shop(bytes)
+    };
+    decoded
+}
+
+machine decode_shop(
     bytes: @[u8]
 ) -> Slot {
     let prefix: u64 = shop_prefix(bytes);
