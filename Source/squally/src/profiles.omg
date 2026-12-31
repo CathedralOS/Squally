@@ -1,3 +1,4 @@
+use src/Objects/Platformer/ItemPools/HexusPools/FirewallFissure/HexusPoolFFGeneric.omg as fissure_pool;
 use src/Objects/Platformer/ItemPools/RecipePools/FirewallFissure/AlchemyPoolFF.omg as fissure_alchemy;
 use src/Objects/Platformer/ItemPools/RecipePools/LambdaCrypts/AlchemyPoolLC.omg as crypt_alchemy;
 use src/Objects/Platformer/ItemPools/RecipePools/CastleValgrind/AlchemyPoolCV.omg as castle_alchemy;
@@ -1387,6 +1388,7 @@ public data Slot [copy] {
     zelina_match: |hexus_match|::Record;
     roger_match: |hexus_match|::Record;
     fissure_matches: |ff_matches|::History;
+    fissure_puzzle_d: u16;
     crypt_puzzle_c: u16;
     crypt_puzzle_d: u16;
     crypt_puzzle_e: u16;
@@ -2086,9 +2088,11 @@ const PRIESTESS_START: u64 = ROGER_RECORD + 6;
 const KNIGHT_START: u64 = PRIESTESS_START + 6;
 const GREATER_PATROL_RECORD: u64 = KNIGHT_START + 6;
 const FISSURE_HEXUS_PREFIX: u64 = 4 + |ff_matches|::SIZE;
+// SQKP retains the SQKM match records and appends the checked shrine reward.
+const FISSURE_PUZZLE_PREFIX: u64 = FISSURE_HEXUS_PREFIX + 4;
 const ADVENTURE_CAPACITY: u64 = GREATER_PATROL_RECORD + INN_HEXUS + LIONESS_HEADER;
 const EQUIPPED_CAPACITY: u64 = ADVENTURE_CAPACITY + FISSURE_ALCHEMY_HEADER + EQUIPMENT_HEADER;
-const PARTY_CAPACITY: u64 = FISSURE_HEXUS_PREFIX + EQUIPPED_CAPACITY + EXTENDED_EXPERIENCE_HEADER;
+const PARTY_CAPACITY: u64 = FISSURE_PUZZLE_PREFIX + EQUIPPED_CAPACITY + EXTENDED_EXPERIENCE_HEADER;
 const DECK_PREFIX: u64 = 6;
 // Older profiles share the return-map byte with the lake checkpoint. Keep
 // their representation intact and prefix later maps with a checked zone ID.
@@ -2110,6 +2114,12 @@ const VALGRIND_ALCH_SHOP: u16 = 1;
 const VALGRIND_SMITH_SHOP: u16 = 2;
 const MINES_ALCH_SHOP: u16 = 3;
 const MINES_SMITH_SHOP: u16 = 4;
+// Preserve the six-bit campaign room field. The town and its shops
+// share the existing Fissure entrance record under the checked room prefix.
+const FISSURE_FRONT: u16 = 5;
+const FISSURE_REAR: u16 = 6;
+const FISSURE_ALCH_SHOP: u16 = 7;
+const FISSURE_SMITH_SHOP: u16 = 8;
 const SHOP_CAPACITY: u64 = INN_CARDS_PREFIX + INN_CHEST_PREFIX + WARP_PREFIX + DECK_CAPACITY;
 const LEGACY_DISMANTLE_PREFIX: u64 = 4 + 4 * |dismantle_recipe|::LEGACY_COUNT;
 const DISMANTLE_PREFIX: u64 = 4 + 4 * |dismantle_recipe|::COUNT;
@@ -2309,6 +2319,7 @@ machine deck_owned(
             zelina: progress.zelina_match.reward,
             roger: progress.roger_match.reward,
             fissure: progress.fissure_matches,
+            fissure_d: progress.fissure_puzzle_d,
             crypt_c: progress.crypt_puzzle_c,
             crypt_d: progress.crypt_puzzle_d,
             crypt_e: progress.crypt_puzzle_e,
@@ -2778,6 +2789,13 @@ machine encode_shop(
         |sea_zones|::CASTLE_SMITH -> VALGRIND_SMITH_SHOP,
         |sea_zones|::MINES_ALCH -> MINES_ALCH_SHOP,
         |sea_zones|::MINES_SMITH -> MINES_SMITH_SHOP,
+        |sea_zones|::FISSURE_TOWN ->
+            match progress.ruins_layer == 1 {
+                true -> FISSURE_REAR,
+                false -> FISSURE_FRONT
+            },
+        |sea_zones|::FISSURE_ALCH -> FISSURE_ALCH_SHOP,
+        |sea_zones|::FISSURE_SMITH -> FISSURE_SMITH_SHOP,
         _ -> 0
     };
     let capacity: u64 = bytes.length;
@@ -2788,14 +2806,23 @@ machine encode_shop(
         _ -> SHOP_PREFIX
     };
     let saved: u16 = match {
+        progress.zone == |sea_zones|::FISSURE_TOWN && progress.ruins_layer > 1 -> 0,
         room == 0 && !has_extended_stock(progress.purchases) -> encode_campaign(position, progress, bytes),
         capacity >= SHOP_PREFIX + 18 && prefix <= capacity - 18 && |shop|::valid(progress.purchases) -> {
             mutable base: Slot = progress;
             match room != 0 {
                 true -> {
-                    base.zone = match |sea_zones|::mines_shop(progress.zone) {
-                        true -> |sea|::MINES_TOWN,
-                        false -> |sea|::CASTLE_TOWN
+                    match |sea_zones|::fissure_town(progress.zone) {
+                        true -> {
+                            base.zone = |sea|::FIREWALL_1_0;
+                            base.ruins_layer = 0;
+                        },
+                        false -> {
+                            base.zone = match |sea_zones|::mines_shop(progress.zone) {
+                                true -> |sea|::MINES_TOWN,
+                                false -> |sea|::CASTLE_TOWN
+                            };
+                        }
                     };
                 },
                 false -> {}
@@ -3181,6 +3208,21 @@ machine decode_shop(
             match {
                 slot.unavailable || !|shop|::valid(slot.purchases) -> decode_profile(@bytes[0..0]),
                 room == 0 && has_extended_stock(slot.purchases) -> slot,
+                slot.zone == |sea|::FIREWALL_1_0 && (room == FISSURE_FRONT || room == FISSURE_REAR) -> {
+                    slot.zone = |sea_zones|::FISSURE_TOWN;
+                    slot.ruins_layer = match room == FISSURE_REAR {
+                        true -> 1,
+                        false -> 0
+                    };
+                    slot
+                },
+                slot.zone == |sea|::FIREWALL_1_0 && (room == FISSURE_ALCH_SHOP || room == FISSURE_SMITH_SHOP) -> {
+                    slot.zone = match room == FISSURE_ALCH_SHOP {
+                        true -> |sea_zones|::FISSURE_ALCH,
+                        false -> |sea_zones|::FISSURE_SMITH
+                    };
+                    slot
+                },
                 slot.zone == |sea|::MINES_TOWN && room == MINES_ALCH_SHOP -> {
                     slot.zone = |sea_zones|::MINES_ALCH;
                     slot
@@ -3319,14 +3361,26 @@ machine decode_deck(
 // Fissure can be entered through the Mines without the later Crypts
 // quest flags. Store its history separately from that progression chain,
 // inside the deck header so ownership checks see the first-win cards.
+machine fissure_header(
+    bytes: @[u8]
+) -> u64 {
+    let header: u64 = match {
+        bytes.length >= FISSURE_PUZZLE_PREFIX + 8 && @bytes[0..4] == "SQKP" -> FISSURE_PUZZLE_PREFIX,
+        bytes.length >= FISSURE_HEXUS_PREFIX + 8 && @bytes[0..4] == "SQKM" -> FISSURE_HEXUS_PREFIX,
+        _ -> 0
+    };
+    header
+}
+
 machine party_size(
     bytes: @[u8]
 ) -> u64 {
-    let size: u64 = match bytes.length >= FISSURE_HEXUS_PREFIX + 8 && @bytes[0..4] == "SQKM" {
+    let prefix: u64 = fissure_header(bytes);
+    let size: u64 = match prefix > 0 && prefix <= bytes.length && prefix <= PARTY_CAPACITY {
         true -> {
-            let nested: u64 = party_record_size(@bytes[FISSURE_HEXUS_PREFIX..bytes.length]);
-            match nested >= 8 && nested <= PARTY_CAPACITY - FISSURE_HEXUS_PREFIX {
-                true -> FISSURE_HEXUS_PREFIX + nested,
+            let nested: u64 = party_record_size(@bytes[prefix..bytes.length]);
+            match nested >= 8 && nested <= PARTY_CAPACITY - prefix {
+                true -> prefix + nested,
                 false -> 0
             }
         },
@@ -3454,6 +3508,19 @@ machine encode_party(
 {
     let capacity: u64 = bytes.length;
     let result: u16 = match {
+        progress.fissure_puzzle_d != 0 -> {
+            match capacity >= FISSURE_PUZZLE_PREFIX + 18 && |fissure_pool|::valid(progress.fissure_puzzle_d) && |ff_matches|::encode(
+                    @progress.fissure_matches,
+                    @mutable bytes[4..FISSURE_HEXUS_PREFIX]
+                ) {
+                true -> {
+                    write_tag(bytes, "SQKP");
+                    save_quantity(@mutable bytes[FISSURE_HEXUS_PREFIX..FISSURE_PUZZLE_PREFIX], 0, progress.fissure_puzzle_d);
+                    encode_party_record(position, progress, @mutable bytes[FISSURE_PUZZLE_PREFIX..capacity])
+                },
+                false -> 0
+            }
+        },
         !|ff_matches|::played(@progress.fissure_matches) -> encode_party_record(position, progress, bytes),
         capacity >= FISSURE_HEXUS_PREFIX + 18 && |ff_matches|::encode(@progress.fissure_matches, @mutable bytes[4..FISSURE_HEXUS_PREFIX]) -> {
             write_tag(bytes, "SQKM");
@@ -3526,6 +3593,12 @@ machine decode_party(
     bytes: @[u8]
 ) -> Slot {
     let decoded: Slot = match {
+        bytes.length >= FISSURE_PUZZLE_PREFIX + 8 && @bytes[0..4] == "SQKP" && |ff_matches|::intact(@bytes[4..FISSURE_HEXUS_PREFIX]) && valid_quantity(@bytes[FISSURE_HEXUS_PREFIX..FISSURE_PUZZLE_PREFIX], 0) && |fissure_pool|::valid(quantity(@bytes[FISSURE_HEXUS_PREFIX..FISSURE_PUZZLE_PREFIX], 0)) -> {
+            mutable progress: Slot = decode_party_record(@bytes[FISSURE_PUZZLE_PREFIX..bytes.length]);
+            progress.fissure_matches = |ff_matches|::decode(@bytes[4..FISSURE_HEXUS_PREFIX]);
+            progress.fissure_puzzle_d = quantity(@bytes[FISSURE_HEXUS_PREFIX..FISSURE_PUZZLE_PREFIX], 0);
+            progress
+        },
         bytes.length >= FISSURE_HEXUS_PREFIX + 8 && @bytes[0..4] == "SQKM" && |ff_matches|::intact(@bytes[4..FISSURE_HEXUS_PREFIX]) -> {
             mutable progress: Slot = decode_party_record(@bytes[FISSURE_HEXUS_PREFIX..bytes.length]);
             progress.fissure_matches = |ff_matches|::decode(@bytes[4..FISSURE_HEXUS_PREFIX]);
@@ -10167,6 +10240,7 @@ machine decode_profile(
                         },
                         roger_pocket: saved_byte(bytes, SECRET_RECORD, ROGER_RECORD),
                         fissure_matches: |ff_matches|::empty(),
+                        fissure_puzzle_d: 0,
                         roger_match: match bytes.length >= ROGER_RECORD {
                             true -> |lc_duel|::decode(@bytes[ROGER_MATCH_START..ROGER_RECORD]),
                             false -> |lc_duel|::empty()
@@ -10773,6 +10847,7 @@ machine decode_profile(
                         zelina_match: |lc_duel|::empty(),
                         roger_match: |lc_duel|::empty(),
                         fissure_matches: |ff_matches|::empty(),
+                        fissure_puzzle_d: 0,
                         crypt_puzzle_c: 0,
                         crypt_puzzle_d: 0,
                         crypt_puzzle_e: 0,
@@ -11191,6 +11266,7 @@ machine decode_profile(
                 zelina_match: |lc_duel|::empty(),
                 roger_match: |lc_duel|::empty(),
                 fissure_matches: |ff_matches|::empty(),
+                fissure_puzzle_d: 0,
                 crypt_puzzle_c: 0,
                 crypt_puzzle_d: 0,
                 crypt_puzzle_e: 0,
