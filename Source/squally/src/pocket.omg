@@ -1,3 +1,6 @@
+use src/Objects/Platformer/ItemPools/PocketPools/ResidentLoot.omg as resident_loot;
+use src/Objects/Platformer/ItemPools/PocketPools/FirewallFissure/PocketPoolFFGeneric.omg as ff_pocket;
+use src/Objects/Platformer/ItemPools/PocketPools/BallmerPeaks/PocketPoolBPGeneric.omg as bp_pocket;
 use src/Objects/Platformer/ItemPools/PocketPools/LambdaCrypts/PocketPoolLCGeneric.omg as lc_pocket;
 use {squally_engine}/src/nodes/node_arena.omg as nodes;
 use {squally_engine}/src/rendering/sprites.omg;
@@ -27,9 +30,12 @@ public const GENERIC_IMAGES: u64 = GENERIC_ICON + 1;
 public const LYCAN_IMAGES: u64 = LYCAN_ICON + 1;
 
 public data Task {
+    // One-based resident slot. Zero selects the earlier per-map pocket logic.
+    resident: u64;
     width: f32;
     height: f32;
     root: |nodes|::NodeHandle;
+    parts: |nodes|::HandleSpan;
     x: f32;
     images: [|sprites|::SpriteHandle; LYCAN_IMAGES];
     loaded: u64;
@@ -114,6 +120,33 @@ public machine visible(
     task.enabled && task.loot == 0 && task.root.index > 0 && ((task.generic && task.loaded == GENERIC_IMAGES) || (!task.generic && task.loaded == LYCAN_IMAGES))
 }
 
+// A resident can disappear after a quest changes the visible animation.
+// The icon and pointer target must retire together even before the next tick.
+public machine available(
+    task: @Task,
+    scene: @|nodes|::NodeArena
+) -> bool8
+    terminates?
+{
+    let index: u64 = task.root.index;
+    |nodes|::valid(scene, task.root) && index < scene.nodes.length && (task.resident == 0 || (task.resident <= |resident_loot|::COUNT && scene.nodes[index].opacity > 0
+        && |nodes|::valid_span(scene, task.parts) && visible_part(scene, task.parts.first.index, task.parts.length)))
+}
+
+machine visible_part(
+    scene: @|nodes|::NodeArena,
+    index: u64,
+    remaining: u64
+) -> bool8
+    terminates by remaining
+{
+    transition {
+        remaining == 0 || index >= scene.nodes.length -> false,
+        scene.nodes[index].opacity > 0 && scene.nodes[index].sprite.index > 0 -> true,
+        _ -> visible_part(scene, index + 1, remaining - 1)
+    }
+}
+
 public machine hit(
     task: @Task,
     scene: @|nodes|::NodeArena,
@@ -133,7 +166,16 @@ public machine hit(
         true -> task.height,
         false -> 160.0
     };
-    visible(task) && task.page == 0 && task.remaining <= 0.0 && |selection|::hit(scene, view, task.root, width * scale, height * scale, x, y, depth)
+    visible(task) && available(task, scene) && task.page == 0 && task.remaining <= 0.0 && |selection|::hit(
+        scene,
+        view,
+        task.root,
+        width * scale,
+        height * scale,
+        x,
+        y,
+        depth
+    )
 }
 
 public machine request(
@@ -145,6 +187,9 @@ public machine request(
     match visible(t) && t.page == 0 && t.remaining <= 0.0 {
         true -> {
             t.roll = match {
+                t.resident > |resident_loot|::COUNT -> 0,
+                t.resident > |resident_loot|::BODOM -> |bp_pocket|::sample(seed),
+                t.resident > 0 -> |ff_pocket|::sample(seed),
                 t.crypts -> |lc_pocket|::sample(seed),
                 t.castle -> |cv_pocket|::sample(seed),
                 t.mines -> |dm_pocket|::sample(seed),
@@ -289,12 +334,17 @@ public machine collect(
 {
     let empty: bool8 = task.loot == 0;
     move_to_guard(task, helper, ms);
-    match empty && task.loot != 0 {
-        true -> {
+    match {
+        !empty || task.loot == 0 -> {},
+        task.resident > 0 -> {
+            let slot: u64 = task.resident - 1;
+            let order: [u8; 21] = |inventory_items|::resident_order();
+            post_rewards(notices, @order[..], |resident_loot|::item(slot, task.loot, false), |resident_loot|::item(slot, task.loot, true), false, 0);
+        },
+        _ -> {
             let order: [u8; 37] = |inventory_items|::chest_order();
             post_rewards(notices, @order[..], material(task, false), material(task, true), !task.generic, 0);
-        },
-        false -> {}
+        }
     };
 }
 
@@ -317,7 +367,7 @@ public machine icon(
 )
     terminates?
 {
-    match visible(task) && |nodes|::valid(scene, task.root) {
+    match visible(task) && available(task, scene) {
         true -> {
             mutable anchor: |nodes|::Vec3 = |nodes|::world_position(scene, task.root);
             anchor.y = anchor.y - 16.0;
