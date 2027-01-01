@@ -18,6 +18,7 @@ use src/Objects/Platformer/ItemPools/DropPools/LambdaCrypts/GreaterCryptRewards.
 use src/Objects/Platformer/ItemPools/DropPools/LambdaCrypts/DropPoolLCElric.omg as elric_drops;
 use src/Objects/Platformer/ItemPools/DropPools/LambdaCrypts/DropPoolLCLazarus.omg as lazarus_drops;
 use src/Objects/Platformer/ItemPools/DropPools/LambdaCrypts/DropPoolLCKingZul.omg as king_zul_drops;
+use src/Objects/Platformer/ItemPools/DropPools/FirewallFissure/DropPoolFFGeneric.omg as ff_drops;
 use src/Objects/Platformer/ItemPools/DropPools/LambdaCrypts/DropPoolLCGeneric.omg as crypt_drops;
 use src/Objects/Platformer/ItemPools/HexusPools/LambdaCrypts/HexusPoolLCGeneric.omg as crypt_prize;
 use src/Objects/Platformer/ItemPools/ChestPools/LambdaCrypts/ChestPoolLCRare.omg as crypt_chests;
@@ -1350,6 +1351,9 @@ public data Slot [copy] {
     lazarus_defeated: bool8;
     lazarus_loot: u32;
     king_zul_loot: u32;
+    fire_tiger_loot: u32;
+    asmodeus_loot: u32;
+    crocodile: bool8;
     ancient_key: bool8;
     lesser_crypt_presented: bool8;
     greater_crypt_presented: bool8;
@@ -2100,7 +2104,11 @@ const FISSURE_ARCHER_PREFIX: u64 = FISSURE_PUZZLE_PREFIX + 4;
 const FISSURE_TIGER_PREFIX: u64 = FISSURE_ARCHER_PREFIX + 4;
 const ADVENTURE_CAPACITY: u64 = GREATER_PATROL_RECORD + INN_HEXUS + LIONESS_HEADER;
 const EQUIPPED_CAPACITY: u64 = ADVENTURE_CAPACITY + FISSURE_ALCHEMY_HEADER + EQUIPMENT_HEADER;
-const PARTY_CAPACITY: u64 = FISSURE_TIGER_PREFIX + EQUIPPED_CAPACITY + EXTENDED_EXPERIENCE_HEADER;
+// SQFC stores a checked 24-bit roll per battle group, independent of Hexus progress.
+const FISSURE_BATTLES_HEADER: u64 = 4 + 2 * 6;
+// The IOU pool caps at 24, leaving the high bit of the first roll for the cage.
+const RESCUED_CROCODILE: u32 = 8388608;
+const PARTY_CAPACITY: u64 = FISSURE_TIGER_PREFIX + FISSURE_BATTLES_HEADER + EQUIPPED_CAPACITY + EXTENDED_EXPERIENCE_HEADER;
 const DECK_PREFIX: u64 = 6;
 // Older profiles share the return-map byte with the lake checkpoint. Keep
 // their representation intact and prefix later maps with a checked zone ID.
@@ -2132,6 +2140,8 @@ const PASS_LAYERS: u16 = 4;
 const FISSURE_PASS: u16 = FISSURE_SMITH_SHOP + 1;
 const FISSURE_BOMB: u16 = FISSURE_PASS + PASS_LAYERS;
 const FISSURE_FIRE_TIGER: u16 = FISSURE_BOMB + PASS_LAYERS;
+const FISSURE_ASMODEUS: u16 = FISSURE_FIRE_TIGER + 1;
+const FISSURE_VOLCANO: u16 = FISSURE_ASMODEUS + 1;
 const SHOP_CAPACITY: u64 = INN_CARDS_PREFIX + INN_CHEST_PREFIX + WARP_PREFIX + DECK_CAPACITY;
 const LEGACY_DISMANTLE_PREFIX: u64 = 4 + 4 * |dismantle_recipe|::LEGACY_COUNT;
 const DISMANTLE_PREFIX: u64 = 4 + 4 * |dismantle_recipe|::COUNT;
@@ -2232,7 +2242,8 @@ public machine legacy_xp(
         ),
         progress.elric_loot != 0
     );
-    crypt_xp(elric, progress.greater_crypt_loot, progress.lazarus_defeated, progress.king_zul_loot != 0, progress.king_zul_first)
+    let crypts: u16 = crypt_xp(elric, progress.greater_crypt_loot, progress.lazarus_defeated, progress.king_zul_loot != 0, progress.king_zul_first);
+    |stats|::with_fissure(crypts, progress.fire_tiger_loot != 0, progress.asmodeus_loot != 0)
 }
 
 public machine party_rank(
@@ -2813,6 +2824,8 @@ machine encode_shop(
         |sea_zones|::FIREWALL_3_0 -> FISSURE_PASS + (progress.ruins_layer as u16),
         |sea_zones|::FIREWALL_3_1 -> FISSURE_BOMB + (progress.ruins_layer as u16),
         |sea_zones|::FIREWALL_3_2 -> FISSURE_FIRE_TIGER,
+        |sea_zones|::FIREWALL_3_3 -> FISSURE_ASMODEUS,
+        |sea_zones|::FIREWALL_3_4 -> FISSURE_VOLCANO,
         _ -> 0
     };
     let capacity: u64 = bytes.length;
@@ -2824,7 +2837,7 @@ machine encode_shop(
     };
     let saved: u16 = match {
         progress.zone == |sea_zones|::FISSURE_TOWN && progress.ruins_layer > 1 -> 0,
-        progress.zone == |sea_zones|::FIREWALL_3_2 && progress.ruins_layer != 0 -> 0,
+        (room == FISSURE_FIRE_TIGER || room == FISSURE_ASMODEUS || room == FISSURE_VOLCANO) && progress.ruins_layer != 0 -> 0,
         |sea_zones|::brimstone_pass(progress.zone) && (progress.ruins_layer as u16) >= PASS_LAYERS -> 0,
         room == 0 && !has_extended_stock(progress.purchases) -> encode_campaign(position, progress, bytes),
         capacity >= SHOP_PREFIX + 18 && prefix <= capacity - 18 && |shop|::valid(progress.purchases) -> {
@@ -3227,8 +3240,12 @@ machine decode_shop(
             match {
                 slot.unavailable || !|shop|::valid(slot.purchases) -> decode_profile(@bytes[0..0]),
                 room == 0 && has_extended_stock(slot.purchases) -> slot,
-                slot.zone == |sea|::FIREWALL_1_0 && room == FISSURE_FIRE_TIGER -> {
-                    slot.zone = |sea_zones|::FIREWALL_3_2;
+                slot.zone == |sea|::FIREWALL_1_0 && room >= FISSURE_FIRE_TIGER && room <= FISSURE_VOLCANO -> {
+                    slot.zone = match {
+                        room == FISSURE_ASMODEUS -> |sea_zones|::FIREWALL_3_3,
+                        room == FISSURE_VOLCANO -> |sea_zones|::FIREWALL_3_4,
+                        _ -> |sea_zones|::FIREWALL_3_2
+                    };
                     slot
                 },
                 slot.zone == |sea|::FIREWALL_1_0 && room >= FISSURE_PASS && room < FISSURE_FIRE_TIGER -> {
@@ -3424,6 +3441,22 @@ machine party_size(
 machine party_record_size(
     bytes: @[u8]
 ) -> u64 {
+    let size: u64 = match bytes.length >= FISSURE_BATTLES_HEADER + 8 && @bytes[0..4] == "SQFC" {
+        true -> {
+            let nested: u64 = party_vitals_size(@bytes[FISSURE_BATTLES_HEADER..bytes.length]);
+            match nested >= 8 && nested <= PARTY_CAPACITY - FISSURE_BATTLES_HEADER {
+                true -> FISSURE_BATTLES_HEADER + nested,
+                false -> 0
+            }
+        },
+        false -> party_vitals_size(bytes)
+    };
+    size
+}
+
+machine party_vitals_size(
+    bytes: @[u8]
+) -> u64 {
     let header: u64 = experience_header(bytes);
     let record_length: u64 = match {
         header > 0 && header <= EXTENDED_EXPERIENCE_HEADER && header <= bytes.length -> {
@@ -3579,7 +3612,43 @@ machine encode_party(
     result
 }
 
+machine valid_fissure_battles(
+    tigers: u32,
+    asmodeus: u32
+) -> bool8 {
+    (tigers == 0 || |ff_drops|::valid(tigers)) && (asmodeus == 0 || |ff_drops|::valid(asmodeus))
+}
+
 machine encode_party_record(
+    position: f32,
+    progress: Slot,
+    bytes: @mutable [u8]
+) -> u16
+    requires bytes.length >= 18
+{
+    let capacity: u64 = bytes.length;
+    let result: u16 = match {
+        progress.fire_tiger_loot == 0 && progress.asmodeus_loot == 0 && !progress.crocodile -> encode_party_vitals(position, progress, bytes),
+        capacity >= FISSURE_BATTLES_HEADER + 18 && valid_fissure_battles(progress.fire_tiger_loot, progress.asmodeus_loot) -> {
+            write_tag(bytes, "SQFC");
+            let first: u32 = match progress.crocodile {
+                true -> progress.fire_tiger_loot | RESCUED_CROCODILE,
+                false -> progress.fire_tiger_loot
+            };
+            write_ruins_roll(@mutable bytes[4..10], first);
+            write_ruins_roll(@mutable bytes[10..FISSURE_BATTLES_HEADER], progress.asmodeus_loot);
+            // The enclosed legacy record reconstructs rank without these two encounters.
+            mutable base: Slot = progress;
+            base.fire_tiger_loot = 0;
+            base.asmodeus_loot = 0;
+            encode_party_vitals(position, base, @mutable bytes[FISSURE_BATTLES_HEADER..capacity])
+        },
+        _ -> 0
+    };
+    result
+}
+
+machine encode_party_vitals(
     position: f32,
     progress: Slot,
     bytes: @mutable [u8]
@@ -3674,6 +3743,33 @@ machine decode_party(
 }
 
 machine decode_party_record(
+    bytes: @[u8]
+) -> Slot {
+    let decoded: Slot = match bytes.length >= FISSURE_BATTLES_HEADER + 8 && @bytes[0..4] == "SQFC" {
+        true -> {
+            let first: u32 = ruins_mask(@bytes[4..10]);
+            let tigers: u32 = first & (RESCUED_CROCODILE - 1);
+            let asmodeus: u32 = ruins_mask(@bytes[10..FISSURE_BATTLES_HEADER]);
+            match (first != 0 || asmodeus != 0) && complete_roll(@bytes[4..10]) && complete_roll(@bytes[10..FISSURE_BATTLES_HEADER]) && valid_fissure_battles(
+                    tigers,
+                    asmodeus
+                ) {
+                true -> {
+                    mutable progress: Slot = decode_party_vitals(@bytes[FISSURE_BATTLES_HEADER..bytes.length]);
+                    progress.fire_tiger_loot = tigers;
+                    progress.asmodeus_loot = asmodeus;
+                    progress.crocodile = (first & RESCUED_CROCODILE) != 0;
+                    progress
+                },
+                false -> decode_profile(@bytes[0..0])
+            }
+        },
+        false -> decode_party_vitals(bytes)
+    };
+    decoded
+}
+
+machine decode_party_vitals(
     bytes: @[u8]
 ) -> Slot {
     let decoded: Slot = match {
@@ -10279,6 +10375,9 @@ machine decode_profile(
                         lazarus_defeated: saved_lazarus(bytes),
                         lazarus_loot: lazarus_flags(bytes) & (ANCIENT_KEY_FLAG - 1),
                         king_zul_loot: king_zul_reward(bytes),
+                        fire_tiger_loot: 0,
+                        asmodeus_loot: 0,
+                        crocodile: false,
                         ancient_key: (lazarus_flags(bytes) & ANCIENT_KEY_FLAG) != 0,
                         lesser_crypt_presented: (saved_byte(bytes, ELRIC_RECORD, LESSER_CRYPT_RECORD) & LESSER_PRESENTED) != 0,
                         greater_crypt_presented: (saved_byte(bytes, ELRIC_RECORD, LAZARUS_RECORD) & GREATER_CRYPT_PRESENTED) != 0,
@@ -10883,6 +10982,9 @@ machine decode_profile(
                         lazarus_defeated: false,
                         lazarus_loot: 0,
                         king_zul_loot: 0,
+                        fire_tiger_loot: 0,
+                        asmodeus_loot: 0,
+                        crocodile: false,
                         ancient_key: false,
                         lesser_crypt_presented: false,
                         greater_crypt_presented: false,
@@ -11304,6 +11406,9 @@ machine decode_profile(
                 lazarus_defeated: false,
                 lazarus_loot: 0,
                 king_zul_loot: 0,
+                fire_tiger_loot: 0,
+                asmodeus_loot: 0,
+                crocodile: false,
                 ancient_key: false,
                 lesser_crypt_presented: false,
                 greater_crypt_presented: false,
