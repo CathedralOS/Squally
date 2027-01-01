@@ -1366,6 +1366,12 @@ public data Slot [copy] {
     penguin_warrior_loot: u32;
     penguin_grunt_loot: u32;
     ballmer_puzzle_a: u16;
+    ballmer_puzzle_b: u16;
+    icefall_stone: bool8;
+    icefall_traps: u8;
+    icefall_warrior_dead: bool8;
+    icefall_warrior_loot: u32;
+    icefall_grunt_loot: u32;
     ancient_key: bool8;
     lesser_crypt_presented: bool8;
     greater_crypt_presented: bool8;
@@ -2133,7 +2139,19 @@ const BALLMER_HEIGHT: u16 = 36 * 128;
 const BALLMER_LAST_STONE: u8 = 4;
 const BALLMER_DISPELLED: u8 = 8;
 const BALLMER_WARP: u8 = 16;
-const PARTY_CAPACITY: u64 = BALLMER_HEADER + FISSURE_TIGER_PREFIX + FISSURE_BATTLES_HEADER + EQUIPPED_CAPACITY + EXTENDED_EXPERIENCE_HEADER;
+// SQBI preserves SQBP's offsets and adds Zone_1_1's one-shot icicles in
+// TMX order (listen-event 69, 70, 71), checkpoint, two fights and puzzle B.
+const ICEFALL_FLAGS: u64 = BALLMER_HEADER;
+const ICEFALL_WARRIOR: u64 = ICEFALL_FLAGS + 2;
+const ICEFALL_GRUNTS: u64 = ICEFALL_WARRIOR + 8;
+const ICEFALL_PUZZLE: u64 = ICEFALL_GRUNTS + 8;
+const ICEFALL_HEADER: u64 = ICEFALL_PUZZLE + 4;
+const ICEFALL_HEIGHT: u16 = 34 * 128;
+const ICEFALL_TRAPS: u8 = 7;
+const ICEFALL_STONE: u8 = 8;
+const ICEFALL_LAST_STONE: u8 = 16;
+const ICEFALL_WARRIOR_DEAD: u8 = 32;
+const PARTY_CAPACITY: u64 = ICEFALL_HEADER + FISSURE_TIGER_PREFIX + FISSURE_BATTLES_HEADER + EQUIPPED_CAPACITY + EXTENDED_EXPERIENCE_HEADER;
 const DECK_PREFIX: u64 = 6;
 // Older profiles share the return-map byte with the lake checkpoint. Keep
 // their representation intact and prefix later maps with a checked zone ID.
@@ -2169,6 +2187,8 @@ const FISSURE_ASMODEUS: u16 = FISSURE_FIRE_TIGER + 1;
 const FISSURE_VOLCANO: u16 = FISSURE_ASMODEUS + 1;
 const BALLMER_FRONT: u16 = FISSURE_VOLCANO + 1;
 const BALLMER_REAR: u16 = BALLMER_FRONT + 1;
+const ICEFALL_FRONT: u16 = BALLMER_REAR + 1;
+const ICEFALL_REAR: u16 = ICEFALL_FRONT + 1;
 const SHOP_CAPACITY: u64 = INN_CARDS_PREFIX + INN_CHEST_PREFIX + WARP_PREFIX + DECK_CAPACITY;
 const LEGACY_DISMANTLE_PREFIX: u64 = 4 + 4 * |dismantle_recipe|::LEGACY_COUNT;
 const DISMANTLE_PREFIX: u64 = 4 + 4 * |dismantle_recipe|::COUNT;
@@ -2271,7 +2291,20 @@ public machine legacy_xp(
     );
     let crypts: u16 = crypt_xp(elric, progress.greater_crypt_loot, progress.lazarus_defeated, progress.king_zul_loot != 0, progress.king_zul_first);
     let fissure: u16 = |stats|::with_fissure(crypts, progress.fire_tiger_loot != 0, progress.asmodeus_loot != 0);
-    |stats|::with_ballmer_pass(fissure, progress.penguin_warrior_loot != 0, progress.penguin_grunt_loot != 0)
+    let peaks: u16 = |stats|::with_ballmer_pass(fissure, progress.penguin_warrior_loot != 0, progress.penguin_grunt_loot != 0);
+    |stats|::with_icefall(peaks, progress.icefall_warrior_loot != 0, progress.icefall_grunt_loot != 0)
+}
+
+// Battle rolls in the outer records contribute to rank. The legacy
+// record nested inside them cannot reconstruct that rank by itself.
+// Keep XP and current vitals together even on the first save after loading
+// an older profile that inferred XP from those battles.
+public machine records_experience(
+    progress: Slot,
+    previously_saved: bool8
+) -> bool8 {
+    progress.icefall_warrior_loot != 0 || progress.icefall_grunt_loot != 0 || progress.penguin_warrior_loot != 0 || progress.penguin_grunt_loot != 0
+        || progress.fire_tiger_loot != 0 || progress.asmodeus_loot != 0 || (previously_saved && (progress.guano || progress.squally_xp != (legacy_xp(progress) as u32)))
 }
 
 public machine party_rank(
@@ -2337,6 +2370,8 @@ machine deck_owned(
     bag.loot.ballmer_present = progress.ballmer_present;
     bag.loot.penguin_warrior_loot = progress.penguin_warrior_loot;
     bag.loot.penguin_grunt_loot = progress.penguin_grunt_loot;
+    bag.loot.icefall_warrior_loot = progress.icefall_warrior_loot;
+    bag.loot.icefall_grunt_loot = progress.icefall_grunt_loot;
     bag.special_and = (progress.torches & 32) != 0;
     bag.special_or = (progress.or_torches & 32) != 0;
     bag.special_xor = progress.special_xor;
@@ -2378,6 +2413,7 @@ machine deck_owned(
             fissure_e: progress.fissure_puzzle_e,
             fissure_f: progress.fissure_puzzle_f,
             ballmer_a: progress.ballmer_puzzle_a,
+            ballmer_b: progress.ballmer_puzzle_b,
             crypt_c: progress.crypt_puzzle_c,
             crypt_d: progress.crypt_puzzle_d,
             crypt_e: progress.crypt_puzzle_e,
@@ -2833,6 +2869,19 @@ public machine encode(
     saved
 }
 
+// Only these two maps save a vertical position. Zero asks the loader to
+// place Squally at the authored entrance or checkpoint.
+machine valid_ballmer_height(
+    zone: u64,
+    y: u16
+) -> bool8 {
+    transition zone {
+        |sea_zones|::BALLMER_1_0 -> y <= BALLMER_HEIGHT,
+        |sea_zones|::BALLMER_1_1 -> y <= ICEFALL_HEIGHT,
+        _ -> y == 0
+    }
+}
+
 // Shop interiors use their town as the nested campaign location. SQ4S
 // originally stored only a room number. Its unused high byte is zero in old saves.
 machine encode_shop(
@@ -2860,6 +2909,7 @@ machine encode_shop(
         |sea_zones|::FIREWALL_3_3 -> FISSURE_ASMODEUS,
         |sea_zones|::FIREWALL_3_4 -> FISSURE_VOLCANO,
         |sea_zones|::BALLMER_1_0 -> BALLMER_FRONT + (progress.ruins_layer as u16),
+        |sea_zones|::BALLMER_1_1 -> ICEFALL_FRONT + (progress.ruins_layer as u16),
         _ -> 0
     };
     let capacity: u64 = bytes.length;
@@ -2870,8 +2920,9 @@ machine encode_shop(
         _ -> SHOP_PREFIX
     };
     let saved: u16 = match {
-        progress.ballmer_y != 0 && progress.zone != |sea_zones|::BALLMER_1_0 -> 0,
-        (progress.zone == |sea_zones|::FISSURE_TOWN || progress.zone == |sea_zones|::BALLMER_1_0) && progress.ruins_layer > 1 -> 0,
+        !valid_ballmer_height(progress.zone, progress.ballmer_y) -> 0,
+        (progress.zone == |sea_zones|::FISSURE_TOWN || progress.zone == |sea_zones|::BALLMER_1_0 || progress.zone == |sea_zones|::BALLMER_1_1) && progress.ruins_layer > 1 ->
+            0,
         (room == FISSURE_FIRE_TIGER || room == FISSURE_ASMODEUS || room == FISSURE_VOLCANO) && progress.ruins_layer != 0 -> 0,
         |sea_zones|::brimstone_pass(progress.zone) && (progress.ruins_layer as u16) >= PASS_LAYERS -> 0,
         room == 0 && !has_extended_stock(progress.purchases) -> encode_campaign(position, progress, bytes),
@@ -2879,7 +2930,7 @@ machine encode_shop(
             mutable base: Slot = progress;
             match room != 0 {
                 true -> {
-                    match |sea_zones|::firewall_fissure(progress.zone) || progress.zone == |sea_zones|::BALLMER_1_0 {
+                    match |sea_zones|::firewall_fissure(progress.zone) || progress.zone == |sea_zones|::BALLMER_1_0 || progress.zone == |sea_zones|::BALLMER_1_1 {
                         true -> {
                             base.zone = |sea|::FIREWALL_1_0;
                             base.ruins_layer = 0;
@@ -3205,9 +3256,10 @@ public machine decode_unchecked_position(
         _ -> decode_shop(bytes)
     };
     // The outer room record restores the actual zone after the party record.
-    transition {
-        decoded.ballmer_y != 0 && decoded.zone != |sea_zones|::BALLMER_1_0 -> decode_profile(""),
-        _ -> decoded
+    let valid_height: bool8 = valid_ballmer_height(decoded.zone, decoded.ballmer_y);
+    transition valid_height {
+        false -> decode_profile(""),
+        true -> decoded
     }
 }
 
@@ -3279,9 +3331,12 @@ machine decode_shop(
             match {
                 slot.unavailable || !|shop|::valid(slot.purchases) -> decode_profile(@bytes[0..0]),
                 room == 0 && has_extended_stock(slot.purchases) -> slot,
-                slot.zone == |sea|::FIREWALL_1_0 && (room == BALLMER_FRONT || room == BALLMER_REAR) -> {
-                    slot.zone = |sea_zones|::BALLMER_1_0;
-                    slot.ruins_layer = match room == BALLMER_REAR {
+                slot.zone == |sea|::FIREWALL_1_0 && room >= BALLMER_FRONT && room <= ICEFALL_REAR -> {
+                    slot.zone = match room >= ICEFALL_FRONT {
+                        true -> |sea_zones|::BALLMER_1_1,
+                        false -> |sea_zones|::BALLMER_1_0
+                    };
+                    slot.ruins_layer = match room == BALLMER_REAR || room == ICEFALL_REAR {
                         true -> 1,
                         false -> 0
                     };
@@ -3468,14 +3523,25 @@ machine fissure_header(
     header
 }
 
+machine ballmer_header(
+    bytes: @[u8]
+) -> u64 {
+    transition {
+        bytes.length >= 4 && @bytes[0..4] == "SQBI" -> ICEFALL_HEADER,
+        bytes.length >= 4 && @bytes[0..4] == "SQBP" -> BALLMER_HEADER,
+        _ -> 0
+    }
+}
+
 machine party_size(
     bytes: @[u8]
 ) -> u64 {
-    let size: u64 = match bytes.length >= BALLMER_HEADER + 8 && @bytes[0..4] == "SQBP" {
+    let header: u64 = ballmer_header(bytes);
+    let size: u64 = match header > 0 && header <= ICEFALL_HEADER && bytes.length >= header + 8 {
         true -> {
-            let nested: u64 = fissure_size(@bytes[BALLMER_HEADER..bytes.length]);
-            match nested >= 8 && nested <= PARTY_CAPACITY - BALLMER_HEADER {
-                true -> BALLMER_HEADER + nested,
+            let nested: u64 = fissure_size(@bytes[header..bytes.length]);
+            match nested >= 8 && nested <= PARTY_CAPACITY - header {
+                true -> header + nested,
                 false -> 0
             }
         },
@@ -3627,20 +3693,30 @@ machine encode_experience(
     saved_position
 }
 
+machine has_icefall_progress(
+    progress: Slot
+) -> bool8 {
+    progress.icefall_stone || progress.icefall_traps != 0 || progress.icefall_warrior_dead || progress.icefall_warrior_loot != 0 || progress.icefall_grunt_loot != 0
+        || progress.ballmer_puzzle_b != 0
+}
+
 machine has_ballmer_progress(
     progress: Slot
 ) -> bool8 {
     progress.ballmer_y != 0 || progress.ballmer_stone != 0 || progress.ballmer_dispelled || progress.bp_warp_unlocked || progress.ballmer_chest != 0
         || progress.ballmer_present != 0 || progress.penguin_warrior_loot != 0 || progress.penguin_grunt_loot != 0 || progress.ballmer_puzzle_a != 0
+        || has_icefall_progress(progress)
 }
 
 machine valid_ballmer(
     progress: Slot
 ) -> bool8 {
     progress.ballmer_stone <= 2 && ((progress.last_stone as u64) != |sea_zones|::BALLMER_1_0 || progress.ballmer_stone != 0) && progress.ballmer_y <= BALLMER_HEIGHT
-        && (progress.ballmer_chest == 0 || |bp_chests|::valid(progress.ballmer_chest)) && (progress.ballmer_present == 0 || |bp_chests|::valid(progress.ballmer_present))
-        && (progress.penguin_warrior_loot == 0 || |bp_drops|::valid(progress.penguin_warrior_loot)) && (progress.penguin_grunt_loot == 0 || |bp_drops|::valid(progress.penguin_grunt_loot))
-        && (progress.ballmer_puzzle_a == 0 || |bp_hexus|::valid(progress.ballmer_puzzle_a))
+        && progress.icefall_traps <= ICEFALL_TRAPS && ((progress.last_stone as u64) != |sea_zones|::BALLMER_1_1 || progress.icefall_stone) && (progress.icefall_warrior_loot == 0
+        || |bp_drops|::valid(progress.icefall_warrior_loot)) && (progress.icefall_grunt_loot == 0 || |bp_drops|::valid(progress.icefall_grunt_loot))
+        && (progress.ballmer_puzzle_b == 0 || |bp_hexus|::valid(progress.ballmer_puzzle_b)) && (progress.ballmer_chest == 0 || |bp_chests|::valid(progress.ballmer_chest))
+        && (progress.ballmer_present == 0 || |bp_chests|::valid(progress.ballmer_present)) && (progress.penguin_warrior_loot == 0 || |bp_drops|::valid(progress.penguin_warrior_loot))
+        && (progress.penguin_grunt_loot == 0 || |bp_drops|::valid(progress.penguin_grunt_loot)) && (progress.ballmer_puzzle_a == 0 || |bp_hexus|::valid(progress.ballmer_puzzle_a))
 }
 
 machine encode_party(
@@ -3651,12 +3727,45 @@ machine encode_party(
     requires bytes.length >= 18
 {
     let capacity: u64 = bytes.length;
+    let header: u64 = match has_icefall_progress(progress) {
+        true -> ICEFALL_HEADER,
+        false -> BALLMER_HEADER
+    };
     let result: u16 = match {
         !valid_ballmer(progress) -> 0,
         !has_ballmer_progress(progress) -> encode_fissure(position, progress, bytes),
-        capacity >= BALLMER_HEADER + 18 -> {
+        capacity >= BALLMER_HEADER + 18 && header <= capacity - 18 -> {
             mutable base: Slot = progress;
-            write_tag(bytes, "SQBP");
+            match header == ICEFALL_HEADER && capacity >= ICEFALL_HEADER + 18 {
+                true -> {
+                    write_tag(bytes, "SQBI");
+                    let stone: u8 = match progress.icefall_stone {
+                        true -> ICEFALL_STONE,
+                        false -> 0
+                    };
+                    let dead: u8 = match progress.icefall_warrior_dead {
+                        true -> ICEFALL_WARRIOR_DEAD,
+                        false -> 0
+                    };
+                    bytes[ICEFALL_FLAGS] = progress.icefall_traps | stone | dead;
+                    match (progress.last_stone as u64) == |sea_zones|::BALLMER_1_1 {
+                        true -> {
+                            bytes[ICEFALL_FLAGS] = bytes[ICEFALL_FLAGS] | ICEFALL_LAST_STONE;
+                            base.last_stone = 0;
+                        },
+                        false -> {}
+                    };
+                    bytes[ICEFALL_FLAGS + 1] = 255 - bytes[ICEFALL_FLAGS];
+                    save_quantity(bytes, ICEFALL_WARRIOR, (progress.icefall_warrior_loot % 65536) as u16);
+                    save_quantity(bytes, ICEFALL_WARRIOR + 4, (progress.icefall_warrior_loot / 65536) as u16);
+                    save_quantity(bytes, ICEFALL_GRUNTS, (progress.icefall_grunt_loot % 65536) as u16);
+                    save_quantity(bytes, ICEFALL_GRUNTS + 4, (progress.icefall_grunt_loot / 65536) as u16);
+                    save_quantity(bytes, ICEFALL_PUZZLE, progress.ballmer_puzzle_b);
+                    base.icefall_warrior_loot = 0;
+                    base.icefall_grunt_loot = 0;
+                },
+                false -> write_tag(bytes, "SQBP")
+            };
             let dispelled: u8 = match progress.ballmer_dispelled {
                 true -> BALLMER_DISPELLED,
                 false -> 0
@@ -3684,7 +3793,7 @@ machine encode_party(
             save_quantity(bytes, BALLMER_Y, progress.ballmer_y);
             base.penguin_warrior_loot = 0;
             base.penguin_grunt_loot = 0;
-            encode_fissure(position, base, @mutable bytes[BALLMER_HEADER..capacity])
+            encode_fissure(position, base, @mutable bytes[header..capacity])
         },
         _ -> 0
     };
@@ -3833,13 +3942,46 @@ machine decode_experience(
     decoded
 }
 
+machine restore_icefall(
+    bytes: @[u8],
+    slot: @mutable Slot
+) -> bool8 {
+    let valid: bool8 = match bytes.length >= ICEFALL_HEADER && bytes[ICEFALL_FLAGS] < ICEFALL_WARRIOR_DEAD * 2 && bytes[ICEFALL_FLAGS + 1] == 255 - bytes[ICEFALL_FLAGS]
+            && valid_quantity(bytes, ICEFALL_WARRIOR) && valid_quantity(bytes, ICEFALL_WARRIOR + 4) && valid_quantity(bytes, ICEFALL_GRUNTS) && valid_quantity(
+            bytes,
+            ICEFALL_GRUNTS + 4
+        ) && valid_quantity(bytes, ICEFALL_PUZZLE) {
+        true -> {
+            let flags: u8 = bytes[ICEFALL_FLAGS];
+            let active: bool8 = (flags & ICEFALL_LAST_STONE) != 0;
+            let previous: u8 = slot.last_stone;
+            slot.icefall_traps = flags & ICEFALL_TRAPS;
+            slot.icefall_stone = (flags & ICEFALL_STONE) != 0;
+            slot.icefall_warrior_dead = (flags & ICEFALL_WARRIOR_DEAD) != 0;
+            match active {
+                true -> {
+                    slot.last_stone = |sea_zones|::BALLMER_1_1 as u8;
+                },
+                false -> {}
+            };
+            slot.icefall_warrior_loot = (quantity(bytes, ICEFALL_WARRIOR) as u32) | ((quantity(bytes, ICEFALL_WARRIOR + 4) as u32) * 65536);
+            slot.icefall_grunt_loot = (quantity(bytes, ICEFALL_GRUNTS) as u32) | ((quantity(bytes, ICEFALL_GRUNTS + 4) as u32) * 65536);
+            slot.ballmer_puzzle_b = quantity(bytes, ICEFALL_PUZZLE);
+            (!active || previous == 0) && (flags != 0 || slot.icefall_warrior_loot != 0 || slot.icefall_grunt_loot != 0 || slot.ballmer_puzzle_b != 0)
+        },
+        false -> false
+    };
+    valid
+}
+
 machine decode_party(
     bytes: @[u8]
 ) -> Slot {
+    let header: u64 = ballmer_header(bytes);
     let decoded: Slot = match {
-        bytes.length < 4 || @bytes[0..4] != "SQBP" -> decode_fissure(bytes),
-        bytes.length >= BALLMER_HEADER + 8 && bytes[4] < BALLMER_WARP * 2 && bytes[5] == 255 - bytes[4] && complete_roll(@bytes[BALLMER_CHEST..BALLMER_PRESENT]) && complete_roll(@bytes[BALLMER_PRESENT..BALLMER_WARRIORS]) && valid_quantity(bytes, BALLMER_WARRIORS) && valid_quantity(bytes, BALLMER_WARRIORS + 4) && valid_quantity(bytes, BALLMER_GRUNTS) && valid_quantity(bytes, BALLMER_GRUNTS + 4) && valid_quantity(bytes, BALLMER_PUZZLE) && valid_quantity(bytes, BALLMER_Y) -> {
-            mutable slot: Slot = decode_fissure(@bytes[BALLMER_HEADER..bytes.length]);
+        header == 0 -> decode_fissure(bytes),
+        bytes.length >= BALLMER_HEADER + 8 && header <= bytes.length - 8 && bytes[4] < BALLMER_WARP * 2 && bytes[5] == 255 - bytes[4] && complete_roll(@bytes[BALLMER_CHEST..BALLMER_PRESENT]) && complete_roll(@bytes[BALLMER_PRESENT..BALLMER_WARRIORS]) && valid_quantity(bytes, BALLMER_WARRIORS) && valid_quantity(bytes, BALLMER_WARRIORS + 4) && valid_quantity(bytes, BALLMER_GRUNTS) && valid_quantity(bytes, BALLMER_GRUNTS + 4) && valid_quantity(bytes, BALLMER_PUZZLE) && valid_quantity(bytes, BALLMER_Y) -> {
+            mutable slot: Slot = decode_fissure(@bytes[header..bytes.length]);
             let previous: u8 = slot.last_stone;
             slot.ballmer_stone = bytes[4] & (BALLMER_LAST_STONE - 1);
             slot.ballmer_dispelled = (bytes[4] & BALLMER_DISPELLED) != 0;
@@ -3857,7 +3999,8 @@ machine decode_party(
             slot.penguin_grunt_loot = (quantity(bytes, BALLMER_GRUNTS) as u32) | ((quantity(bytes, BALLMER_GRUNTS + 4) as u32) * 65536);
             slot.ballmer_puzzle_a = quantity(bytes, BALLMER_PUZZLE);
             slot.ballmer_y = quantity(bytes, BALLMER_Y);
-            match !slot.unavailable && (!active || previous == 0) && has_ballmer_progress(slot) && valid_ballmer(slot) {
+            let icefall: bool8 = header == BALLMER_HEADER || restore_icefall(bytes, @mutable slot);
+            match !slot.unavailable && icefall && (!active || previous == 0) && has_ballmer_progress(slot) && valid_ballmer(slot) {
                 true -> slot,
                 false -> decode_profile(@bytes[0..0])
             }
@@ -10548,6 +10691,12 @@ machine decode_profile(
                         penguin_warrior_loot: 0,
                         penguin_grunt_loot: 0,
                         ballmer_puzzle_a: 0,
+                        ballmer_puzzle_b: 0,
+                        icefall_stone: false,
+                        icefall_traps: 0,
+                        icefall_warrior_dead: false,
+                        icefall_warrior_loot: 0,
+                        icefall_grunt_loot: 0,
                         ancient_key: (lazarus_flags(bytes) & ANCIENT_KEY_FLAG) != 0,
                         lesser_crypt_presented: (saved_byte(bytes, ELRIC_RECORD, LESSER_CRYPT_RECORD) & LESSER_PRESENTED) != 0,
                         greater_crypt_presented: (saved_byte(bytes, ELRIC_RECORD, LAZARUS_RECORD) & GREATER_CRYPT_PRESENTED) != 0,
@@ -11164,6 +11313,12 @@ machine decode_profile(
                         penguin_warrior_loot: 0,
                         penguin_grunt_loot: 0,
                         ballmer_puzzle_a: 0,
+                        ballmer_puzzle_b: 0,
+                        icefall_stone: false,
+                        icefall_traps: 0,
+                        icefall_warrior_dead: false,
+                        icefall_warrior_loot: 0,
+                        icefall_grunt_loot: 0,
                         ancient_key: false,
                         lesser_crypt_presented: false,
                         greater_crypt_presented: false,
@@ -11597,6 +11752,12 @@ machine decode_profile(
                 penguin_warrior_loot: 0,
                 penguin_grunt_loot: 0,
                 ballmer_puzzle_a: 0,
+                ballmer_puzzle_b: 0,
+                icefall_stone: false,
+                icefall_traps: 0,
+                icefall_warrior_dead: false,
+                icefall_warrior_loot: 0,
+                icefall_grunt_loot: 0,
                 ancient_key: false,
                 lesser_crypt_presented: false,
                 greater_crypt_presented: false,

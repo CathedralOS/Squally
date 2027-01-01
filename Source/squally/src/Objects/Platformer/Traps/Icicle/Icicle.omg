@@ -1,0 +1,444 @@
+use src/Resources/tmx.omg;
+use src/Engine/Physics/CollisionObject.omg as collision;
+use src/Engine/Physics/CollisionResolver.omg as resolver;
+use src/Scenes/Platformer/Components/Entities/Squally/Collision/SquallyCollisionBehavior.omg as squally;
+use src/Resources/xml.omg;
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {squally_engine}/src/rendering/sprites.omg;
+use {omega}/language/core/math/math.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+
+const CAPSULE_RADIUS: f32 = 8.0;
+const FALL_SPEED: f32 = 768.0;
+// Icicle.cpp rounds nine strokes, then repeats four whole pairs between two half strokes.
+const STROKE: f32 = 0.05;
+const HALF_STROKE: f32 = STROKE * 0.5;
+const RUMBLE_DURATION: f32 = 9.0 * STROKE;
+const ANGLE: f32 = 2.5;
+
+public data Trap {
+    root: |nodes|::NodeHandle;
+    rotation: f32;
+    x: f32;
+    home_y: f32;
+    y: f32;
+    depth: f32;
+    half_width: f32;
+    half_height: f32;
+    trigger: u64;
+    once: u8;
+    silent: bool8;
+    hidden: bool8;
+}
+
+public data Trigger [copy] {
+    id: u64;
+    left: f32;
+    right: f32;
+    bottom: f32;
+    top: f32;
+    depth: f32;
+    active: bool8;
+    rumble: bool8;
+    fall: bool8;
+    elapsed: f32;
+}
+
+public data Field {
+    traps: [Trap; 96];
+    count: u64;
+    triggers: [Trigger; 8];
+    trigger_count: u64;
+    spent: u8;
+    rumble: bool8;
+    fall: bool8;
+}
+
+machine sender(
+    map: @|tmx|::Map,
+    event: @[u8],
+    start: u64
+) -> u64
+    terminates?
+{
+    let index: u64 = |tmx|::search(map, "trigger", "", 0, start);
+    let result: u64 = match {
+        index == 0 || index >= map.objects.length -> 0,
+        index < map.objects.length && |tmx|::has(map, map.objects[index], "send-event", event) -> index,
+        _ -> sender(map, event, index + 1)
+    };
+    result
+}
+
+// Multiple icicles listen to one trigger. Keep its clock and contact area once.
+machine trigger_for(
+    field: @mutable Field,
+    map: @|tmx|::Map,
+    object: |tmx|::Object,
+    index: u64
+) -> u64
+    terminates?
+{
+    let id: u64 = object.id;
+    let result: u64 = match {
+        index >= field.triggers.length -> index,
+        index < field.trigger_count && index < field.triggers.length && field.triggers[index].id == id -> index,
+        index < field.trigger_count -> trigger_for(field, map, object, index + 1),
+        index < field.triggers.length -> {
+            field.triggers[index] = Trigger {
+                id: id,
+                left: |floats|::F32::from_f64(object.x),
+                right: |floats|::F32::from_f64(object.x + object.width),
+                bottom: |floats|::F32::from_f64(map.height - object.y - object.height),
+                top: |floats|::F32::from_f64(map.height - object.y),
+                depth: |floats|::F32::from_f64(object.z),
+                active: false,
+                rumble: false,
+                fall: false,
+                elapsed: 0.0
+            };
+            field.trigger_count = index + 1;
+            index
+        },
+        _ -> field.triggers.length
+    };
+    result
+}
+
+public machine bind(
+    field: @mutable Field,
+    scene: @mutable |nodes|::NodeArena,
+    map: @|tmx|::Map,
+    sprite: |sprites|::SpriteHandle,
+    image_height: f32
+) -> bool8
+    terminates?
+{
+    field.count = 0;
+    field.trigger_count = 0;
+    let ok: bool8 = sprite.index > 0 && image_height > 0.0 && collect(field, scene, map, sprite, image_height, 1, 1);
+    let spent: u8 = field.spent;
+    restore(field, scene, spent);
+    ok
+}
+
+machine collect(
+    field: @mutable Field,
+    scene: @mutable |nodes|::NodeArena,
+    map: @|tmx|::Map,
+    sprite: |sprites|::SpriteHandle,
+    image_height: f32,
+    start: u64,
+    bit: u8
+) -> bool8
+    terminates?
+{
+    let index: u64 = |tmx|::search(map, "icicle", "", 0, start);
+    let slot: u64 = field.count;
+    let ok: bool8 = match {
+        index == 0 -> slot > 0,
+        index < map.objects.length && slot < field.traps.length && image_height > 0.0 -> {
+            let object: |tmx|::Object = map.objects[index];
+            let event: |xml|::Span = |tmx|::prop(map, object, "listen-event");
+            let area: u64 = match event.start < event.end && event.end <= map.bytes.length {
+                true -> sender(map, @map.bytes[event.start..event.end], 1),
+                false -> 0
+            };
+            let once: bool8 = |tmx|::has(map, object, "run-once", "true");
+            match area > 0 && area < map.objects.length && (!once || bit <= 4) && object.width > 0.0 && object.height > 0.0 {
+                true -> {
+                    mutable spike: Trap;
+                    spike.trigger = trigger_for(field, map, map.objects[area], 0);
+                    spike.x = |floats|::F32::from_f64(|tmx|::center(object));
+                    spike.home_y = |floats|::F32::from_f64(|tmx|::anchor(map, object));
+                    spike.depth = |floats|::F32::from_f64(object.z);
+                    spike.half_width = |floats|::F32::from_f64(object.width) * 0.5;
+                    spike.half_height = |floats|::F32::from_f64(object.height) * 0.5;
+                    spike.once = match once {
+                        true -> bit,
+                        false -> 0
+                    };
+                    spike.silent = |tmx|::has(map, object, "no-sound", "true");
+                    mutable node: |nodes|::Node;
+                    node.sprite = sprite;
+                    node.sprite_scale = spike.half_height / image_height;
+                    node.opacity = 255;
+                    node.position = |nodes|::Vec3 {
+                        x: spike.x * 0.5,
+                        y: spike.home_y * 0.5,
+                        z: spike.depth * 0.5
+                    };
+                    spike.root = |nodes|::insert(scene, node);
+                    let bound: bool8 = spike.root.index > 0 && spike.trigger < field.triggers.length;
+                    field.traps[slot] = spike;
+                    field.count = slot + 1;
+                    let next: u8 = match once && bit <= 4 {
+                        true -> bit * 2,
+                        false -> bit
+                    };
+                    match bound {
+                        true -> collect(field, scene, map, sprite, image_height, index + 1, next),
+                        false -> false
+                    }
+                },
+                false -> false
+            }
+        },
+        _ -> false
+    };
+    ok
+}
+
+public machine restore(
+    field: @mutable Field,
+    scene: @mutable |nodes|::NodeArena,
+    spent: u8
+) {
+    field.spent = spent;
+    field.rumble = false;
+    field.fall = false;
+    let count: u64 = field.count;
+    reset(field, scene, count);
+}
+
+machine reset(
+    field: @mutable Field,
+    scene: @mutable |nodes|::NodeArena,
+    remaining: u64
+)
+    terminates by remaining
+{
+    match remaining > 0 && remaining <= field.traps.length {
+        true -> {
+            let index: u64 = remaining - 1;
+            let trigger: u64 = field.traps[index].trigger;
+            match trigger < field.triggers.length {
+                true -> {
+                    field.triggers[trigger].active = false;
+                    field.triggers[trigger].rumble = false;
+                    field.triggers[trigger].fall = false;
+                    field.triggers[trigger].elapsed = 0.0;
+                },
+                false -> {}
+            };
+            let hidden: bool8 = (field.spent & field.traps[index].once) != 0;
+            field.traps[index].hidden = hidden;
+            field.traps[index].rotation = 0.0;
+            field.traps[index].y = field.traps[index].home_y;
+            let root: |nodes|::NodeHandle = field.traps[index].root;
+            match |nodes|::valid(scene, root) && root.index < scene.nodes.length {
+                true -> {
+                    scene.nodes[root.index].position.y = field.traps[index].y * 0.5;
+                    scene.nodes[root.index].rotation_deg = 0.0;
+                    scene.nodes[root.index].opacity = match hidden {
+                        true -> 0,
+                        false -> 255
+                    };
+                },
+                false -> {}
+            };
+            reset(field, scene, index)
+        },
+        false -> {}
+    };
+}
+
+machine cosine(
+    turns: f32
+) -> f32 {
+    |floats|::F32::from_f64(|math|::cos(|floats|::F64::from_f32(turns) * 3.141592653589793f64))
+}
+
+public machine shake(
+    seconds: f32
+) -> f32 {
+    let result: f32 = match {
+        seconds <= 0.0 || seconds >= RUMBLE_DURATION -> 0.0,
+        seconds < HALF_STROKE -> ANGLE * 0.5 * (1.0 - cosine(seconds / HALF_STROKE)),
+        seconds >= RUMBLE_DURATION - HALF_STROKE -> ANGLE * 0.5 * (1.0 + cosine((seconds - RUMBLE_DURATION + HALF_STROKE) / HALF_STROKE)),
+        _ -> ANGLE * cosine((seconds - HALF_STROKE) / STROKE)
+    };
+    result
+}
+
+machine contact(
+    spike: @Trap,
+    x: f32,
+    y: f32,
+    half_width: f32,
+    half_height: f32,
+    depth: f32
+) -> bool8
+    terminates?
+{
+    // Broad phase includes the full sweep of the two half strokes.
+    let extent: f32 = spike.half_width + spike.half_height;
+    let dx: f32 = x - spike.x;
+    let dy: f32 = y - spike.y;
+    let hit: bool8 = match !spike.hidden && |resolver|::is_within_z_threshold(depth, spike.depth) && dx >= -extent - half_width && dx <= extent + half_width
+            && dy >= -extent - half_height && dy <= extent + half_height {
+        true -> {
+            let capsule: [|collision|::Point; 6] = |collision|::create_capsule_polygon(half_width, half_height, CAPSULE_RADIUS);
+            mutable box: [|collision|::Point; 4] = [
+                |collision|::point(-spike.half_width, -spike.half_height),
+                |collision|::point(spike.half_width, -spike.half_height),
+                |collision|::point(spike.half_width, spike.half_height),
+                |collision|::point(-spike.half_width, spike.half_height)
+            ];
+            match spike.rotation != 0.0 {
+                true -> {
+                    let radians: f64 = |floats|::F64::from_f32(-spike.rotation) * 0.017453292519943295f64;
+                    |collision|::rotate(@mutable box[..], |floats|::F32::from_f64(|math|::cos(radians)), |floats|::F32::from_f64(|math|::sin(radians)));
+                },
+                false -> {}
+            };
+            |resolver|::poly_to_poly(@capsule[..], @box[..], dx, dy)
+        },
+        false -> false
+    };
+    hit
+}
+
+public machine touches(
+    field: @Field,
+    x: f32,
+    y: f32,
+    half_width: f32,
+    half_height: f32,
+    depth: f32
+) -> bool8
+    terminates?
+{
+    transition {
+        _ -> any_contact(field, x, y, half_width, half_height, depth, field.count)
+    }
+}
+
+machine any_contact(
+    field: @Field,
+    x: f32,
+    y: f32,
+    half_width: f32,
+    half_height: f32,
+    depth: f32,
+    remaining: u64
+) -> bool8
+    terminates?
+{
+    let hit: bool8 = match remaining > 0 && remaining <= field.traps.length {
+        true ->
+            match contact(@field.traps[remaining - 1], x, y, half_width, half_height, depth) {
+                true -> true,
+                false -> any_contact(field, x, y, half_width, half_height, depth, remaining - 1)
+            },
+        false -> false
+    };
+    hit
+}
+
+machine advance(
+    field: @mutable Field,
+    x: f32,
+    y: f32,
+    depth: f32,
+    dt: f32,
+    remaining: u64
+)
+    terminates by remaining
+{
+    match remaining > 0 && remaining <= field.triggers.length {
+        true -> {
+            let index: u64 = remaining - 1;
+            let area: Trigger = field.triggers[index];
+            match area.active || |squally|::touches_box(
+                    (area.left + area.right) * 0.5,
+                    (area.bottom + area.top) * 0.5,
+                    area.right - area.left,
+                    area.top - area.bottom,
+                    area.depth,
+                    x,
+                    y,
+                    depth
+                ) {
+                true -> {
+                    field.triggers[index].active = true;
+                    field.triggers[index].rumble = field.triggers[index].rumble || !area.active;
+                    field.triggers[index].fall = field.triggers[index].fall || (area.elapsed < RUMBLE_DURATION && area.elapsed + dt >= RUMBLE_DURATION);
+                    field.triggers[index].elapsed = area.elapsed + dt;
+                },
+                false -> {}
+            };
+            advance(field, x, y, depth, dt, index)
+        },
+        false -> {}
+    };
+}
+
+machine animate(
+    field: @mutable Field,
+    scene: @mutable |nodes|::NodeArena,
+    dt: f32,
+    remaining: u64
+)
+    terminates by remaining
+{
+    match remaining > 0 && remaining <= field.traps.length {
+        true -> {
+            let index: u64 = remaining - 1;
+            let trigger: u64 = field.traps[index].trigger;
+            match !field.traps[index].hidden && trigger < field.triggers.length && field.triggers[trigger].active {
+                true -> {
+                    let elapsed: f32 = field.triggers[trigger].elapsed;
+                    match elapsed <= dt {
+                        true -> {
+                            field.spent = field.spent | field.traps[index].once;
+                            field.rumble = field.rumble || !field.traps[index].silent;
+                        },
+                        false -> {}
+                    };
+                    match elapsed >= RUMBLE_DURATION {
+                        true -> {
+                            field.fall = field.fall || (!field.traps[index].silent && elapsed - dt < RUMBLE_DURATION);
+                            field.traps[index].y = field.traps[index].home_y - FALL_SPEED * (elapsed - RUMBLE_DURATION);
+                        },
+                        false -> {}
+                    };
+                    field.traps[index].rotation = shake(elapsed);
+                    let root: |nodes|::NodeHandle = field.traps[index].root;
+                    match |nodes|::valid(scene, root) && root.index < scene.nodes.length {
+                        true -> {
+                            scene.nodes[root.index].position.y = field.traps[index].y * 0.5;
+                            scene.nodes[root.index].rotation_deg = field.traps[index].rotation;
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+            animate(field, scene, dt, index)
+        },
+        false -> {}
+    };
+}
+
+public machine tick(
+    field: @mutable Field,
+    scene: @mutable |nodes|::NodeArena,
+    x: f32,
+    y: f32,
+    depth: f32,
+    dt: f32
+) -> bool8
+    terminates?
+{
+    let count: u64 = field.count;
+    let areas: u64 = field.trigger_count;
+    match dt > 0.0 {
+        true -> {
+            advance(field, x, y, depth, dt, areas);
+            animate(field, scene, dt, count);
+        },
+        false -> {}
+    };
+    any_contact(field, x, y, |squally|::SQUALLY_HALF_SIZE, |squally|::SQUALLY_HALF_SIZE, depth, count)
+}
