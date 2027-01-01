@@ -14,6 +14,8 @@ const BASE_DELAY: f32 = 0.10;
 const FALL_FRAMES: u64 = 10;
 
 public data Fall {
+    cinematic: bool8;
+    parts: |nodes|::HandleSpan;
     x: f32;
     y: f32;
     depth: f32;
@@ -27,6 +29,7 @@ public data Fall {
 }
 
 public data State {
+    cinematic: bool8;
     bases: [|sprites|::SpriteHandle; 8];
     falls: [|sprites|::SpriteHandle; FALL_FRAMES];
     instances: [Fall; 8];
@@ -43,6 +46,7 @@ public machine load(
     terminates?
 {
     state.count = 0;
+    state.cinematic = false;
     |animation|::load(canvas, arena, pool, @mutable state.bases[..], "Objects/Decor/LavaFall/Base_0000.png") && |animation|::load(
         canvas,
         arena,
@@ -138,9 +142,19 @@ public machine bind(
             fall.height = |floats|::F32::from_f64(item.height);
             fall.depth = |floats|::F32::from_f64(item.z);
             fall.speed = |animation|::speed(seed, index);
+            let before: u64 = scene.count;
             fall.base = |animation|::place(scene, state.bases[0], fall.x, fall.y - fall.height * 0.5 - BASE_OFFSET, fall.depth);
-            match fall.base.index > 0 && place_fall(@mutable fall, scene, arena, @state.falls) {
+            match fall.base.index > 0 && place_fall(@mutable fall, scene, arena, @state.falls) && scene.count > before {
                 true -> {
+                    fall.parts = |nodes|::HandleSpan { first: fall.base, length: scene.count - before };
+                    fall.cinematic = |tmx|::has(map, item, "tag", "cinematic-lava-fall");
+                    match fall.cinematic {
+                        true -> {
+                            state.cinematic = true;
+                            move_fall(@mutable fall, scene, 0.0, 0);
+                        },
+                        false -> {}
+                    };
                     state.instances[index] = fall;
                     state.count = index + 1;
                     true
@@ -151,6 +165,79 @@ public machine bind(
         false -> false
     };
     result
+}
+
+// LavaFlood moves every fall while DeliverBomb fades just the tagged one.
+public machine raise(
+    state: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    delta_y: f32,
+    cinematic_opacity: u8
+)
+    terminates?
+{
+    transition {
+        _ -> move_all(state, scene, delta_y, cinematic_opacity, 0)
+    }
+
+    machine move_all(
+        state: @mutable State,
+        scene: @mutable |nodes|::NodeArena,
+        delta_y: f32,
+        cinematic_opacity: u8,
+        index: u64
+    )
+        terminates?
+    {
+        match index < state.count && index < state.instances.length {
+            true -> {
+                let opacity: u8 = match state.instances[index].cinematic {
+                    true -> cinematic_opacity,
+                    false -> 255
+                };
+                move_fall(@mutable state.instances[index], scene, delta_y, opacity);
+                move_all(state, scene, delta_y, cinematic_opacity, index + 1)
+            },
+            false -> {}
+        };
+    }
+}
+
+machine move_fall(
+    fall: @mutable Fall,
+    scene: @mutable |nodes|::NodeArena,
+    delta_y: f32,
+    opacity: u8
+)
+    terminates?
+{
+    // The base, repeated tiles and optional cropped tile are inserted in order.
+    match |nodes|::valid_span(scene, fall.parts) {
+        true -> {
+            fall.y = fall.y + delta_y;
+            move_tiles(scene, fall.parts.first.index, fall.parts.length, delta_y * 0.5, opacity)
+        },
+        false -> {}
+    };
+}
+
+machine move_tiles(
+    scene: @mutable |nodes|::NodeArena,
+    index: u64,
+    remaining: u64,
+    delta_y: f32,
+    opacity: u8
+)
+    terminates?
+{
+    match remaining > 0 && index < scene.nodes.length {
+        true -> {
+            scene.nodes[index].position.y = scene.nodes[index].position.y + delta_y;
+            scene.nodes[index].opacity = opacity;
+            move_tiles(scene, index + 1, remaining - 1, delta_y, opacity)
+        },
+        false -> {}
+    };
 }
 
 public machine tick(

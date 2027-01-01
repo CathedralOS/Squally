@@ -1,6 +1,185 @@
 use src/Objects/Platformer/Switches/Lever/Lever.omg as lever;
+use src/Engine/Terrain/DeveloperTerrain.omg as terrain;
+use src/Resources/tmx.omg;
+use src/Resources/xml.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
 use {squally_engine}/src/nodes/node_arena.omg as nodes;
 use {squally_engine}/src/rendering/sprites.omg;
+
+const DEFAULT_DELTA: f64 = -512.0;
+const DEFAULT_SPEED: f64 = 0.25;
+
+public data PolygonPiece {
+    node: |nodes|::NodeHandle;
+    first: u64;
+    end: u64;
+    home: f32;
+    delta: f32;
+    offset: f32;
+    duration: f32;
+    sound_time: f32;
+    audible: bool8;
+    played: bool8;
+}
+
+// The lava-flood event in Firewall Fissure has ten terrain listeners.
+public data Group {
+    pieces: [PolygonPiece; 10];
+    count: u64;
+}
+
+machine place_polygon(
+    piece: @mutable PolygonPiece,
+    scene: @mutable |nodes|::NodeArena,
+    ground: @mutable |terrain|::Terrain,
+    offset: f32
+)
+    terminates?
+{
+    let index: u64 = piece.node.index;
+    match offset != piece.offset && index < scene.nodes.length && |nodes|::valid(scene, piece.node) {
+        true -> {
+            scene.nodes[index].position.y = piece.home + offset * 0.5;
+            |terrain|::move_range(ground, piece.first, piece.end, offset - piece.offset);
+            piece.offset = offset;
+        },
+        false -> {}
+    };
+}
+
+public machine bind_polygon(
+    group: @mutable Group,
+    scene: @mutable |nodes|::NodeArena,
+    ground: @mutable |terrain|::Terrain,
+    map: @|tmx|::Map,
+    item: |tmx|::Object,
+    before_points: u64,
+    node: |nodes|::NodeHandle
+) -> bool8
+    terminates?
+{
+    let slot: u64 = group.count;
+    let bound: bool8 = match slot < group.pieces.length && before_points < ground.used && node.index < scene.nodes.length && |nodes|::valid(scene, node)
+            && |tmx|::contains (map, item, "components", "bridge") {
+        true -> {
+            let order: f64 = |xml|::value(@map.bytes[..], |tmx|::prop(map, item, "bridge-index"), 0.0);
+            let speed: f64 = |xml|::value(@map.bytes[..], |tmx|::prop(map, item, "bridge-speed"), DEFAULT_SPEED);
+            let delta: f64 = |xml|::value(@map.bytes[..], |tmx|::prop(map, item, "bridge-delta"), DEFAULT_DELTA);
+            let previous: f64 = speed * order - speed * 0.5;
+            mutable piece: PolygonPiece;
+            piece.node = node;
+            piece.home = scene.nodes[node.index].position.y;
+            piece.first = before_points;
+            piece.end = ground.used;
+            piece.delta = |floats|::F32::from_f64(delta);
+            piece.duration = |floats|::F32::from_f64(speed * (order + 1.0) - speed * 0.5);
+            piece.audible = !|tmx|::has(map, item, "bridge-audio-mode", "none");
+            piece.sound_time = match {
+                !|tmx|::has(map, item, "bridge-audio-mode", "pre") -> piece.duration,
+                previous > 0.0 -> |floats|::F32::from_f64(previous),
+                _ -> 0.0
+            };
+            let offset: f32 = piece.delta;
+            place_polygon(@mutable piece, scene, ground, offset);
+            group.pieces[slot] = piece;
+            group.count = slot + 1;
+            true
+        },
+        false -> false
+    };
+    bound
+}
+
+public machine restore_group(
+    group: @mutable Group,
+    scene: @mutable |nodes|::NodeArena,
+    ground: @mutable |terrain|::Terrain,
+    raised: bool8
+)
+    terminates?
+{
+    transition {
+        _ -> restore_pieces(group, scene, ground, raised, 0)
+    }
+
+    machine restore_pieces(
+        group: @mutable Group,
+        scene: @mutable |nodes|::NodeArena,
+        ground: @mutable |terrain|::Terrain,
+        raised: bool8,
+        index: u64
+    )
+        terminates?
+    {
+        match index < group.count && index < group.pieces.length {
+            true -> {
+                let offset: f32 = match raised {
+                    true -> 0.0,
+                    false -> group.pieces[index].delta
+                };
+                group.pieces[index].played = raised;
+                place_polygon(@mutable group.pieces[index], scene, ground, offset);
+                restore_pieces(group, scene, ground, raised, index + 1)
+            },
+            false -> {}
+        };
+    }
+}
+
+machine animate_polygon(
+    piece: @mutable PolygonPiece,
+    scene: @mutable |nodes|::NodeArena,
+    ground: @mutable |terrain|::Terrain,
+    elapsed: f32
+) -> bool8
+    terminates?
+{
+    let offset: f32 = match {
+        elapsed >= piece.duration -> 0.0,
+        elapsed <= 0.0 -> piece.delta,
+        _ -> piece.delta * (1.0 - elapsed / piece.duration)
+    };
+    let play: bool8 = piece.audible && !piece.played && elapsed >= piece.sound_time;
+    piece.played = piece.played || play;
+    place_polygon(piece, scene, ground, offset);
+    transition {
+        _ -> play
+    }
+}
+
+// All MoveTo actions start at the event. bridge-index changes the duration.
+public machine raise_group(
+    group: @mutable Group,
+    scene: @mutable |nodes|::NodeArena,
+    ground: @mutable |terrain|::Terrain,
+    elapsed: f32
+) -> bool8
+    terminates?
+{
+    transition {
+        _ -> animate_group(group, scene, ground, elapsed, 0, false)
+    }
+
+    machine animate_group(
+        group: @mutable Group,
+        scene: @mutable |nodes|::NodeArena,
+        ground: @mutable |terrain|::Terrain,
+        elapsed: f32,
+        index: u64,
+        audible: bool8
+    ) -> bool8
+        terminates?
+    {
+        let result: bool8 = match index < group.count && index < group.pieces.length {
+            true -> {
+                let play: bool8 = animate_polygon(@mutable group.pieces[index], scene, ground, elapsed);
+                animate_group(group, scene, ground, elapsed, index + 1, audible || play)
+            },
+            false -> audible
+        };
+        result
+    }
+}
 
 public data State {
     pieces: [|nodes|::NodeHandle; 3];

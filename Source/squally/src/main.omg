@@ -1,5 +1,8 @@
+use src/Scenes/Platformer/Quests/FirewallFissure/DefeatAsmodeus/DeliverBomb.omg as delivery;
+use src/Objects/Platformer/ItemPools/RecipePools/FirewallFissure/AlchemyPoolFF.omg as fissure_alchemy;
 use src/Scenes/Platformer/Quests/FirewallFissure/DefeatAsmodeus/TalkToQueenElise.omg as elise;
 use src/Scenes/Platformer/Quests/FirewallFissure/DefeatAsmodeus/CraftHeliumBomb.omg as craft_bomb;
+use src/Scenes/Hexus/HexusSounds.omg as hexus_sounds;
 use src/Resources/DefeatAsmodeusResources.omg as asmodeus_art;
 use src/Resources/DialogueResources.omg as dialogue_art;
 use src/Objects/Platformer/Interactables/AlchemyLab/AlchemyLab.omg as lab;
@@ -341,7 +344,7 @@ use src/Resources/MapLoader.omg as map_loader;
 use src/Resources/MenuResources.omg as menu_resources;
 use src/Resources/ProfileMap.omg as profile_map;
 use src/Resources/HexusShrineResources.omg as shrine_resources;
-use src/Objects/Platformer/Interactables/HexusShrine/HexusShrine.omg as shrine;
+
 use {omega}/language/core/authority/filesystem_authority.omg as fs;
 use {omega}/language/core/authority/native_execution_authority.omg as native_exec;
 use {omega}/language/core/authority/presentation_authority.omg as presentation;
@@ -597,6 +600,7 @@ data Game {
     map_error: i32;
     projectile_art: |projectiles|::Art;
     sounds: |effects|::AttackSounds;
+    hexus_music: |hexus_sounds|::Music;
     swim: |water_spell|::State;
     potion: |quick|::State;
     potion_target: u64;
@@ -612,7 +616,7 @@ data Game {
 
     sprites: |sprites|::SpriteArena;
     resources: |map_loader|::Workspace;
-    shrine_art: |shrine|::Artwork;
+
     pixels: [u32; 518400];
     info: [i32; 11];
     message: |gui|::WindowsMessage;
@@ -1281,6 +1285,7 @@ machine launch(
         let checkpoint: u64 = game.zones[zone].life.checkpoint;
         let dead: bool8 = game.zones[current].life.health == 0;
         let position: f32 = match {
+            !dead && |delivery|::busy(@game.zones[zone].delivery) -> game.zones[zone].position.x,
             (dead || game.zones[zone].life.pending || (|forest|::cinematic(@game.zones[zone]) && !game.zones[zone].gauntlet_won)) && checkpoint > 0 && checkpoint < 3 ->
                 game.zones[zone].life.stones[checkpoint].spawn_x,
             dead || (|forest|::cinematic(@game.zones[zone]) && !game.zones[zone].gauntlet_won) -> game.zones[zone].spawn.x,
@@ -3181,6 +3186,23 @@ machine launch(
                         |effects|::menu_feedback(@mutable game.resources.canvas, @mutable game.sounds, |menus|::button_feedback(feedback, false));
                     },
                     _ -> {}
+                };
+                InputResult::Handled
+            },
+            game.playing && game.zone == |zones|::FIREWALL_3_1 && |delivery|::busy(@game.zones[|zones|::FIREWALL_3_1].delivery) && (kind == 256 || kind == 257 || (kind >= 512 && kind <= 522)) -> {
+                let page: u64 = game.zones[|zones|::FIREWALL_3_1].delivery.page;
+                match page != 0 && kind == 256 && (game.message.words[3] & 1073741824) == 0 && |dialogue_art|::confirm(
+                        @game.asmodeus.scaldor_lines[..],
+                        page,
+                        game.conversation.panel,
+                        game.conversation.elapsed,
+                        key
+                    ) {
+                    true -> {
+                        game.conversation.panel.index = 0;
+                        |forest|::advance_delivery(@mutable game.zones[|zones|::FIREWALL_3_1]);
+                    },
+                    false -> {}
                 };
                 InputResult::Handled
             },
@@ -5729,6 +5751,10 @@ machine launch(
             true -> warp_x(game.zones[|zones|::FRONT_STREET].gallery[0].a.x + |floats|::F32::from_u16(slot.x)),
             false -> |profiles|::world_x(slot)
         };
+        match |zones|::brimstone_pass(zone) {
+            true -> |forest|::restore_flood(@mutable game.zones[zone], |craft_bomb|::held(@slot.crafts), slot.crafts.bomb_delivered),
+            false -> {}
+        };
         |forest|::load_profile(
             @mutable game.zones[zone],
             match profile == DEVELOPER_SLOT {
@@ -6412,6 +6438,27 @@ machine launch(
         |effects|::dialogue_voice(@mutable game.resources.canvas, @mutable game.sounds, spotting);
         |effects|::dialogue_voice(@mutable game.resources.canvas, @mutable game.sounds, tutorial);
         |effects|::dialogue_voice(@mutable game.resources.canvas, @mutable game.sounds, warning_voice);
+        match zone == |zones|::FIREWALL_3_1 {
+            true -> {
+                let cue: |voices|::Cue = |delivery|::take_voice(@mutable game.zones[zone].delivery);
+                |effects|::dialogue_voice(@mutable game.resources.canvas, @mutable game.sounds, cue);
+                match game.zones[zone].delivery.explosion_sound {
+                    true -> {
+                        |effects|::explosion(@mutable game.resources.canvas, @mutable game.sounds);
+                        game.zones[zone].delivery.explosion_sound = false;
+                    },
+                    false -> {}
+                };
+                match game.zones[zone].delivery.bridge_sound {
+                    true -> {
+                        |effects|::woosh_pulse(@mutable game.resources.canvas, @mutable game.sounds);
+                        game.zones[zone].delivery.bridge_sound = false;
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
         match zone == |zones|::FISSURE_TOWN {
             true -> {
                 let cue: |voices|::Cue = |elise|::take_voice(@mutable game.zones[zone].elise);
@@ -6548,10 +6595,16 @@ machine launch(
     {
         let now: u64 = Clock::milliseconds();
         let current: u64 = zone_index(game.zone);
-        let request: |tracks|::Request = match game.playing {
+        let background: |tracks|::Request = match game.playing {
             true -> game.zones[current].music,
             false -> |tracks|::title()
         };
+        let request: |tracks|::Request = |hexus_sounds|::track(
+            @mutable game.hexus_music,
+            game.playing && (game.zones[current].challenge.active || game.zones[current].table.active),
+            background,
+            game.sounds.player.current
+        );
         match |effects|::push_track(@mutable game.resources.canvas, @mutable game.sounds, request) {
             true -> |music_overlay|::schedule(@mutable game.music_overlay, request),
             false -> {}
@@ -7414,6 +7467,7 @@ machine current_objective(
 {
     let souls: u8 = |harvest|::count(harvested_souls(game));
     let crypt_objective: |sprites|::SpriteHandle = match {
+        game.zones[4].rewards.crafts.bomb_delivered -> game.asmodeus.find_asmodeus,
         |craft_bomb|::complete(@game.zones[4].rewards.crafts) -> game.asmodeus.deliver,
         |craft_bomb|::active(@game.zones[4].rewards.crafts) -> game.asmodeus.craft,
         game.zones[|sea|::CRYPTS_4_1].king_zul_loot != 0 && game.zones[|sea|::MINES_4_0].passage.hell_gate.item_presented -> game.demon_quest.explore,
@@ -8057,7 +8111,7 @@ machine render_screen(
                 @mutable game.pixels[..],
                 @game.sprites,
                 @game.pool[..],
-                @game.cards_art.deck_faces
+                @game.cards_art.controls.cards
             );
             |sarude|::banner(@game.zones[opponent].table, @mutable game.pixels[..], @game.sprites, @game.pool[..], @game.cards_art.controls, @game.card_banner);
             draw_match_help(game)
@@ -8074,7 +8128,7 @@ machine render_screen(
                 @mutable game.pixels[..],
                 @game.sprites,
                 @game.pool[..],
-                @game.cards_art.deck_faces
+                @game.cards_art.controls.cards
             );
             |hexus|::banner(@game.zones[zone].challenge, @mutable game.pixels[..], @game.sprites, @game.pool[..], @game.cards_art.controls, @game.card_banner);
             draw_match_help(game);
@@ -8105,7 +8159,19 @@ machine render_screen(
             overworld(game, objective);
             let intro_page: u64 = |scrappy|::page(@game.zones[dialogue_zone].encounter);
             let queen: u64 = game.zones[dialogue_zone].elise.resident;
+            let scaldor: u64 = game.zones[dialogue_zone].delivery.resident;
             match {
+                game.zones[dialogue_zone].delivery.page > 0 && scaldor > 0 && scaldor <= game.zones[dialogue_zone].residents.length ->
+                    |asmodeus_art|::draw_scaldor(
+                        @game.asmodeus,
+                        game.zones[dialogue_zone].delivery.page,
+                        @mutable game.conversation,
+                        @game.zones[dialogue_zone].residents[scaldor - 1].rig,
+                        @game.rigs[|actor_rigs|::SCRAPPY],
+                        @mutable game.pixels[..],
+                        @game.sprites,
+                        @game.pool[..]
+                    ),
                 game.zones[dialogue_zone].elise.page > 0 && queen > 0 && queen <= game.zones[dialogue_zone].residents.length ->
                     |asmodeus_art|::draw(
                         @game.asmodeus,
@@ -10234,6 +10300,8 @@ machine load_map(
         !|forge|::workstations(@mutable game.resources, @mutable game.zones[zone], @mutable game.sprites, @mutable game.pool[..]) -> 100 + (zone as i32),
         (zone == |zones|::EF_ALCH || zone == |zones|::EF_SMITH || zone == |zones|::EF_INN || ruins_shop(zone) || |zones|::castle_shop(zone) || |zones|::mines_shop(zone) || |zones|::fissure_shop(zone)) && !load_shop(game, zone) ->
             100 + (zone as i32),
+        zone == |zones|::FIREWALL_3_1 && game.zones[zone].delivery.resident != 0 && (!|asmodeus_art|::load_objectives(@mutable game.resources, @mutable game.asmodeus, @mutable game.sprites, @mutable game.pool[..]) || !|asmodeus_art|::load_scaldor(@mutable game.resources.canvas, @mutable game.asmodeus, @mutable game.sprites, @mutable game.pool[..], 1) || !|map_loader|::scaldor_markers(@mutable game.resources, @mutable game.zones[zone], @mutable game.sprites, @mutable game.pool[..]) || !|discovery_art|::load_local(@mutable game.resources, @mutable game.zones[zone], @mutable game.sprites, @mutable game.pool[..], |fissure_alchemy|::HELIUM_BOMB)) ->
+            100 + (zone as i32),
         zone == |zones|::FISSURE_TOWN && game.zones[zone].elise.attached && (game.zones[zone].elise.resident == 0 || !|asmodeus_art|::load_objectives(@mutable game.resources, @mutable game.asmodeus, @mutable game.sprites, @mutable game.pool[..]) || !|asmodeus_art|::load_lines(@mutable game.resources.canvas, @mutable game.asmodeus, @mutable game.sprites, @mutable game.pool[..], 1)) ->
             100 + (zone as i32),
         (zone == |sea|::FIREWALL_1_0 || |zones|::brimstone_pass(zone) || |zones|::fissure_town(zone)) && !prepare_fissure_hexus(game, zone) ->
@@ -10479,7 +10547,7 @@ machine load_map(
             215,
         game.zones[zone].ambush.commander != 0 && !|gorgon_resources|::load(@mutable game.resources, @mutable game.zones[zone], @mutable game.sprites, @mutable game.pool[..]) ->
             150 + (zone as i32),
-        |shrine_resources|::deserialize(@game.resources.scene, @mutable game.zones[zone], @mutable game.resources.canvas, @mutable game.shrine_art, @mutable game.sprites, @mutable game.pool[..]) && |map_loader|::load_challenge(@mutable game.resources, @mutable game.zones[zone], @mutable game.sprites, @mutable game.pool[..]) && (game.zones[zone].ambush.commander == 0 || |map_loader|::load_gorgon_battle(@mutable game.resources, @mutable game.zones[zone], @mutable game.sprites, @mutable game.pool[..])) -> {
+        |shrine_resources|::deserialize(@game.resources.scene, @mutable game.zones[zone], @mutable game.resources.canvas, @mutable game.resources.shrine_art, @mutable game.sprites, @mutable game.pool[..]) && |map_loader|::load_challenge(@mutable game.resources, @mutable game.zones[zone], @mutable game.sprites, @mutable game.pool[..]) && (game.zones[zone].ambush.commander == 0 || |map_loader|::load_gorgon_battle(@mutable game.resources, @mutable game.zones[zone], @mutable game.sprites, @mutable game.pool[..])) -> {
             match {
                 zone == |ur_gate|::MAGES_WARP && !|ur_gate_resources|::load_castle(@mutable game.resources, @mutable game.zones[zone], @mutable game.sprites, @mutable game.pool[..]) ->
                     516,
@@ -11791,6 +11859,14 @@ machine travel(
                         let completed: bool8 = game.zones[dest].hera.completed;
                         |hera|::reset(@mutable game.zones[dest].hera, arrived, completed);
                         game.zones[dest].hera_notice = 0.0;
+                    },
+                    false -> {}
+                };
+                match |zones|::brimstone_pass(dest) {
+                    true -> {
+                        let held: bool8 = |craft_bomb|::held(@game.zones[4].rewards.crafts);
+                        let delivered: bool8 = game.zones[4].rewards.crafts.bomb_delivered;
+                        |forest|::restore_flood(@mutable game.zones[dest], held, delivered);
                     },
                     false -> {}
                 };
@@ -13146,6 +13222,14 @@ machine animate(
                 false -> {}
             };
             game.conversation.pending_ms = |floats|::F32::from_u64(budget);
+            match current_zone == |zones|::FIREWALL_3_1 && !game.pause_menu.open && !game.inventory_menu.open {
+                true -> {
+                    let seconds: f32 = |floats|::F32::from_u64(budget) * 0.001;
+                    let hacking: bool8 = hacker_visible(@game.zones[current_zone]);
+                    game.zones[current_zone].delivery.roll = |game_camera|::tick(@mutable game.zones[current_zone].delivery.quake, seconds, hacking);
+                },
+                false -> {}
+            };
             match game.zones[current_zone].escape.attached && !game.pause_menu.open && !game.inventory_menu.open {
                 true -> {
                     let seconds: f32 = |floats|::F32::from_u64(budget) * 0.001;
@@ -13370,6 +13454,12 @@ machine animate(
             false -> {}
         };
         let zone: u64 = zone_index(before);
+        match game.zones[zone].delivery.cinematic && |forest|::tick_delivery(@mutable game.zones[zone], ms * 0.001) && |craft_bomb|::deliver(@mutable game.zones[4].rewards.crafts) {
+            true -> {
+                game.inventory_pending = true;
+            },
+            false -> {}
+        };
         |forest|::tick(@mutable game.zones[zone], ms * 0.001);
         let moving: bool8 = game.zones[zone].life.health > 0 && !game.zones[zone].fallen && !game.zones[zone].encounter.active && (game.zones[zone].left != game.zones[zone].right
             || game.zones[zone].rise || game.zones[zone].dive);
@@ -13509,11 +13599,11 @@ machine potion_available(
 machine dialogue_active(
     level: @|forest|::Level
 ) -> bool8 {
-    level.elise.page != 0 || level.escape.page != 0 || level.table.offering || |keeper|::busy(@level.shopkeeper) || |curse|::busy(@level.curse)
-        || |mirror|::busy(@level.mirror) || level.horus.page != 0 || level.cure.page != 0 || level.raise_bridge.page != 0 || level.zeus.page != 0
-        || level.medusa.page != 0 || level.poseidon.page != 0 || level.rupert.page != 0 || level.hera.page != 0 || level.aphrodite.page != 0 || level.garin.speaking
-        || level.bancroft.page.index != 0 || level.sail.page != 0 || level.puzzle.page != 0 || level.after_fight.speaking || level.return_to_queen_again.page != 0
-        || |athens|::busy(@level.athens) || |forest|::cinematic(level) || level.encounter.active || level.passage.navigation.business.speaking
+    level.elise.page != 0 || |delivery|::busy(@level.delivery) || level.escape.page != 0 || level.table.offering || |keeper|::busy(@level.shopkeeper)
+        || |curse|::busy(@level.curse) || |mirror|::busy(@level.mirror) || level.horus.page != 0 || level.cure.page != 0 || level.raise_bridge.page != 0
+        || level.zeus.page != 0 || level.medusa.page != 0 || level.poseidon.page != 0 || level.rupert.page != 0 || level.hera.page != 0 || level.aphrodite.page != 0
+        || level.garin.speaking || level.bancroft.page.index != 0 || level.sail.page != 0 || level.puzzle.page != 0 || level.after_fight.speaking
+        || level.return_to_queen_again.page != 0 || |athens|::busy(@level.athens) || |forest|::cinematic(level) || level.encounter.active || level.passage.navigation.business.speaking
         || level.guard.speaking || level.arrival.speaking || level.greeting.page != 0 || level.pocket.page != 0 || level.warning.phase == 3
 }
 

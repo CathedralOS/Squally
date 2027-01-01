@@ -1,0 +1,243 @@
+use src/Resources/tmx.omg;
+use src/Scenes/Platformer/Dialogue/Voices.omg as voices;
+use src/Entities/Platformer/Npcs/FirewallFissure/Scaldor.omg as scaldor;
+use src/Scenes/Platformer/Components/Entities/Squally/Collision/SquallyCollisionBehavior.omg as collision;
+use src/Menus/Interact/InteractMenu.omg as interact_menu;
+use src/Objects/Platformer/Traps/FloatingBomb/FloatingBomb.omg as floating_bomb;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/numeric/numeric_policy.omg as numeric;
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use src/Engine/Camera/GameCamera.omg as game_camera;
+
+public const CRAFT_BOMB_PLS: u64 = 1;
+public const BOMB_READY: u64 = 2;
+public const EXCELLENT: u64 = 3;
+public const WE_DID_IT: u64 = 4;
+public const LINE_COUNT: u64 = WE_DID_IT;
+const FADE_TIME: f32 = 0.5;
+const EXPLOSION: f32 = FADE_TIME + 4.0;
+const CAMERA_RETURN: f32 = EXPLOSION + 4.0;
+public const BOMB_ZOOM: f32 = 0.5;
+
+public data Quest {
+    resident: u64;
+    x: f32;
+    y: f32;
+    depth: f32;
+    turn_in: |nodes|::NodeHandle;
+    phase: f32;
+    prompt: |interact_menu|::Menu;
+    quake: |game_camera|::Shake;
+    roll: f32;
+    explosion_sound: bool8;
+    bridge_sound: bool8;
+    bomb: |floating_bomb|::State;
+    page: u64;
+    voice: |voices|::Cue;
+    held: bool8;
+    delivered: bool8;
+    dismissed: bool8;
+    cinematic: bool8;
+    elapsed: f32;
+}
+
+public machine bind(
+    quest: @mutable Quest,
+    map: @|tmx|::Map,
+    item: |tmx|::Object,
+    resident: u64
+)
+    terminates?
+{
+    match |tmx|::named(map, item, |scaldor|::name()) && |tmx|::has(map, item, "quest-line", "defeat-asmodeus") && |tmx|::contains (
+            map,
+            item,
+            "quest",
+            "deliver-bomb"
+        ) {
+        true -> {
+            quest.resident = resident;
+            quest.x = |floats|::F32::from_f64(|tmx|::center(item));
+            quest.y = |floats|::F32::from_f64(|tmx|::anchor(map, item));
+            quest.depth = |floats|::F32::from_f64(item.z);
+        },
+        false -> {}
+    };
+}
+
+public machine restore(
+    quest: @mutable Quest,
+    held: bool8,
+    delivered: bool8
+) {
+    quest.page = 0;
+    quest.voice = |voices|::Cue::Silent;
+    quest.held = held;
+    quest.delivered = delivered;
+    quest.dismissed = false;
+    quest.cinematic = false;
+    quest.elapsed = 0.0;
+    quest.prompt.elapsed = 0.0;
+    mutable quiet: |game_camera|::Shake;
+    quest.quake = quiet;
+    quest.roll = 0.0;
+    quest.explosion_sound = false;
+    quest.bridge_sound = false;
+}
+
+public machine path(
+    page: u64
+) -> @[u8] {
+    transition {
+        page == CRAFT_BOMB_PLS -> "Quests/FirewallFissure/DefeatAsmodeus/Scaldor/A_CraftBombPls.json",
+        page == BOMB_READY -> "Quests/FirewallFissure/DefeatAsmodeus/Scaldor/A_BombReady.json",
+        page == EXCELLENT -> "Quests/FirewallFissure/DefeatAsmodeus/Scaldor/B_Excellent.json",
+        page == WE_DID_IT -> "Quests/FirewallFissure/DefeatAsmodeus/Scaldor/C_WeDidIt.json",
+        _ -> ""
+    }
+}
+
+public machine left_aligned(
+    page: u64
+) -> bool8 {
+    page == CRAFT_BOMB_PLS || page == BOMB_READY
+}
+
+public machine busy(
+    quest: @Quest
+) -> bool8 {
+    quest.page != 0 || quest.cinematic
+}
+
+public machine near(
+    quest: @Quest,
+    x: f32,
+    y: f32,
+    depth: f32
+) -> bool8 {
+    quest.resident > 0 && !quest.delivered && !quest.dismissed && !busy(quest) && |collision|::touches_box(
+        quest.x,
+        quest.y,
+        |scaldor|::WIDTH,
+        |scaldor|::HEIGHT,
+        quest.depth,
+        x,
+        y,
+        depth
+    )
+}
+
+public machine talk(
+    quest: @mutable Quest,
+    x: f32,
+    y: f32,
+    depth: f32
+) -> bool8 {
+    let opened: bool8 = near(quest, x, y, depth);
+    match opened {
+        true -> {
+            quest.page = match quest.held {
+                true -> BOMB_READY,
+                false -> CRAFT_BOMB_PLS
+            };
+            quest.voice = match quest.held {
+                true -> |voices|::Cue::DroidShort,
+                false -> |voices|::Cue::HumanLong
+            };
+        },
+        false -> {}
+    };
+    opened
+}
+
+public machine take_voice(
+    quest: @mutable Quest
+) -> |voices|::Cue {
+    let cue: |voices|::Cue = quest.voice;
+    quest.voice = |voices|::Cue::Silent;
+    cue
+}
+
+machine celebrate(
+    quest: @mutable Quest
+) {
+    quest.cinematic = false;
+    quest.page = WE_DID_IT;
+    quest.voice = |voices|::Cue::HumanMedium;
+}
+
+// The discovery is a visual preview. Scaldor only takes the key at detonation.
+public machine advance(
+    quest: @mutable Quest,
+    has_fall: bool8
+) -> bool8 {
+    let discover: bool8 = quest.page == BOMB_READY;
+    match {
+        discover -> {
+            quest.page = EXCELLENT;
+            quest.voice = |voices|::Cue::HumanMedium;
+        },
+        quest.page == EXCELLENT && quest.bomb.node.index > 0 && has_fall -> {
+            quest.page = 0;
+            quest.cinematic = true;
+            quest.elapsed = 0.0;
+        },
+        quest.page == EXCELLENT -> celebrate(quest),
+        quest.page == CRAFT_BOMB_PLS || quest.page == WE_DID_IT -> {
+            quest.page = 0;
+            quest.dismissed = true;
+            quest.voice = |voices|::Cue::Silent;
+        },
+        _ -> {}
+    };
+    discover
+}
+
+public machine tracking(
+    quest: @Quest
+) -> bool8 {
+    quest.cinematic && quest.elapsed >= FADE_TIME
+}
+
+public machine opacity(
+    elapsed: f32
+) -> u8 {
+    let alpha: u8 in |numeric|::Saturating = |floats|::U8::from_f32(elapsed * 255.0 / FADE_TIME);
+    alpha as - |numeric|::Saturating
+}
+
+public machine flight_time(
+    elapsed: f32
+) -> f32 {
+    transition elapsed > FADE_TIME {
+        true -> elapsed - FADE_TIME,
+        false -> 0.0
+    }
+}
+
+public machine flood_time(
+    elapsed: f32
+) -> f32 {
+    transition elapsed > EXPLOSION {
+        true -> elapsed - EXPLOSION,
+        false -> 0.0
+    }
+}
+
+public machine tick(
+    quest: @mutable Quest,
+    dt: f32
+) -> bool8 {
+    let explode: bool8 = quest.cinematic && quest.elapsed < EXPLOSION && quest.elapsed + dt >= EXPLOSION;
+    match quest.cinematic && dt > 0.0 {
+        true -> {
+            quest.elapsed = quest.elapsed + dt;
+            match quest.elapsed >= CAMERA_RETURN {
+                true -> celebrate(quest),
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    explode
+}
