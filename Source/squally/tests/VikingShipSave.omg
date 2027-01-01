@@ -10,6 +10,10 @@ use src/Objects/Platformer/ItemPools/HexusPools/BallmerPeaks/HexusPoolBPGeneric.
 use src/Scenes/Hexus/CardData/CardList.omg as cards;
 use src/inventory.omg;
 use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/FirewallFissure/FFHexusMatches.omg as ff_matches;
+use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/BallmerPeaks/BPHexusMatches.omg as bp_matches;
+use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/BallmerPeaks/BPHexusConfig.omg as bp_duel;
+use src/Scenes/Hexus/HexusReward.omg as reward;
+use src/sarude.omg;
 use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/HexusMatch.omg as hexus_match;
 use tests/FissureChallenge.omg as ff_challenge;
 use src/Scenes/Platformer/Inventory/EquipmentInventory.omg as equipment;
@@ -527,6 +531,99 @@ machine ballmer_lakes(
     slot.lakes_metal_chest = metal;
     slot.frost_fiend_loot = 1;
     expect(|profiles|::encode(1275.0, slot, @mutable bytes[..]) == 0);
+}
+
+machine shared_ballmer_tier()
+    terminates?
+    crashes? Trap
+{
+    // Kringle and Cooper use the same bp-t3-hexus behavior on different maps.
+    mutable table: |sarude|::Table;
+    table.game.forest_tier = |bp_duel|::FIRST + 2;
+    table.active = true;
+    table.game.phase = 4;
+    table.seed = 21;
+    |sarude|::input(@mutable table, 13);
+    expect(table.pending && table.first_win && |sarude|::wins(@table) == 1);
+    let prize: u16 = |bp_matches|::lookup(@table.ballmer_matches, table.game.forest_tier).reward;
+    let received: |reward|::Reward = |reward|::regular(@table);
+    expect(|bp_hexus|::valid(prize) && received.coins >= 21 && received.coins <= 28);
+    expect(received.coins == (|bp_hexus|::coins(prize) as u64) && received.card == (|bp_hexus|::key(|bp_hexus|::card(prize)) as u64));
+    mutable other: |sarude|::Table;
+    other.ballmer_matches = table.ballmer_matches;
+    other.game.forest_tier = table.game.forest_tier;
+    other.active = true;
+    other.game.phase = 4;
+    other.seed = 97;
+    |sarude|::input(@mutable other, 13);
+    expect(other.pending && !other.first_win && |sarude|::wins(@other) == 2);
+    expect(|reward|::regular(@other).coins == 0 && |reward|::regular(@other).card == 0);
+    expect(|bp_matches|::lookup(@other.ballmer_matches, other.game.forest_tier).reward == prize);
+    other.game.forest_tier = |bp_duel|::FIRST;
+    expect(|sarude|::wins(@other) == 0);
+}
+
+machine ballmer_duels(
+    entrance: |profiles|::Slot,
+    widths: @[f32]
+)
+    terminates?
+    crashes? Trap
+{
+    shared_ballmer_tier();
+    mutable slot: |profiles|::Slot = entrance;
+    mutable bytes: [u8; |profiles|::SAVE_CAPACITY];
+    expect(!|bp_matches|::played(@slot.ballmer_matches));
+    |bp_matches|::finish(@mutable slot.ballmer_matches, |bp_duel|::FIRST, 5, 0);
+    |bp_matches|::finish(@mutable slot.ballmer_matches, |bp_duel|::FIRST + 2, 6, 0);
+    expect(|profiles|::encode(5956.0, slot, @mutable bytes[..]) == 5956 && @bytes[0..4] == "SQBH");
+    let size: u64 = |profiles|::save_size(@bytes[..]);
+    match size > |bp_matches|::SIZE && size <= bytes.length {
+        true -> {
+            slot = |profiles|::decode(@bytes[0..size], widths);
+            expect(!slot.unavailable && slot.ballmer_matches.matches[0].losses == 1 && slot.ballmer_matches.matches[2].draws == 1);
+            expect(!|ff_matches|::played(@slot.fissure_matches) && |bp_matches|::coins(@slot.ballmer_matches) == 0);
+            expect(|profiles|::decode(@bytes[0..size - 1], widths).unavailable);
+            bytes[4] = 255 - bytes[4];
+            expect(|profiles|::decode(@bytes[0..size], widths).unavailable);
+        },
+        false -> expect(false)
+    };
+    slot.zone = |zones|::BALLMER_HOME_2;
+    slot.ballmer_y = 1300;
+    slot.goat = true;
+    slot.deck = |cards|::starter();
+    slot.deck.ids[0] = |cards|::SHL;
+    expect(|profiles|::encode(850.0, slot, @mutable bytes[..]) == 0);
+    // One prize pays only currency, the other also owns the deck's SHL.
+    slot.ballmer_matches.matches[0].wins = 1;
+    slot.ballmer_matches.matches[0].reward = 1;
+    slot.ballmer_matches.matches[5].wins = 1;
+    slot.ballmer_matches.matches[5].reward = |bp_hexus|::MAX_REWARD;
+    slot.fissure_matches.matches[0].draws = 1;
+    expect(|profiles|::encode(850.0, slot, @mutable bytes[..]) == 850);
+    let extended: u64 = |profiles|::save_size(@bytes[..]);
+    match extended > size && extended <= bytes.length {
+        true -> {
+            slot = |profiles|::decode(@bytes[0..extended], widths);
+            expect(!slot.unavailable && slot.zone == |zones|::BALLMER_HOME_2 && slot.ballmer_y == 1300 && slot.goat);
+            expect(slot.deck.ids[0] == |cards|::SHL && slot.fissure_matches.matches[0].draws == 1);
+            expect(|bp_matches|::lookup(@slot.ballmer_matches, |bp_duel|::LAST).reward == |bp_hexus|::MAX_REWARD);
+            mutable prizes: |inventory|::HexusRewards;
+            prizes.ballmer = slot.ballmer_matches;
+            mutable bag: |inventory|::Bag;
+            mutable loot: |inventory|::ForestLoot;
+            |inventory|::shrine_rewards(@mutable bag, prizes);
+            |inventory|::shrine_rewards(@mutable bag, prizes);
+            |inventory|::forest_rewards(@mutable bag, loot, 0);
+            expect(bag.ious == 49 && bag.ballmer_keys[0] == 0 && bag.ballmer_keys[5] == |cards|::SHL);
+            let collection: |cards|::Collection = |inventory|::collection(@bag);
+            expect(collection.counts[|cards|::SHL as u64] == 1);
+        },
+        false -> expect(false)
+    };
+    slot.ballmer_matches.matches[5].reward = |bp_hexus|::MAX_REWARD + 1;
+    expect(|profiles|::encode(850.0, slot, @mutable bytes[..]) == 0);
 }
 
 machine ballmer_interior(
@@ -1331,6 +1428,7 @@ machine hearts(
     icefall(slot, widths);
     ballmer_lakes(slot, widths);
     ballmer_town(slot, widths);
+    ballmer_duels(slot, widths);
     icefall_respawn(slot, widths);
     pass_layers(slot, widths, |zones|::FIREWALL_3_0, 0);
     pass_layers(slot, widths, |zones|::FIREWALL_3_1, 0);
