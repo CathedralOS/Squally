@@ -1,13 +1,77 @@
+use {omega}/language/core/math/math.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use src/Scenes/Platformer/Components/Objects/Bridges/BridgeBehavior.omg as bridges;
+use src/Objects/Platformer/Liquids/Lava.omg as lava;
+use src/Objects/Platformer/Decor/LavaFall.omg as lava_fall;
 use src/Resources/xml.omg;
 use src/Resources/tmx.omg;
 use src/Objects/Platformer/Interactables/Doors/Warp.omg as warps;
 
-// LavaFlood::applyLavaFlood disables the tagged portal on the near bank.
-// Preserve its layer marker and the return journey from the far bank.
-public machine set_pathway(
+const RISE: f32 = 144.0;
+public const DURATION: f32 = 2.0;
+
+public data State {
+    offset: f32;
+    crossing: |warps|::Handle;
+    platforms: [|nodes|::NodeHandle; 16];
+    count: u64;
+    bridge: |bridges|::Group;
+}
+
+public machine height(
+    elapsed: f32
+) -> f32
+    terminates?
+{
+    let result: f32 = match {
+        elapsed <= 0.0 -> 0.0,
+        elapsed >= DURATION -> RISE,
+        _ -> RISE * 0.5 * (1.0 - |floats|::F32::from_f64(|math|::cos(|floats|::F64::from_f32(elapsed / DURATION) * 3.141592653589793f64)))
+    };
+    result
+}
+
+public machine move_lava(
+    state: @mutable State,
+    pools: @mutable |lava|::Lava,
+    falls: @mutable |lava_fall|::State,
+    scene: @mutable |nodes|::NodeArena,
+    target: f32,
+    opacity: u8
+)
+    terminates?
+{
+    let delta: f32 = target -state.offset;
+    state.offset = target;
+    |lava|::raise(pools, scene, delta);
+    |lava_fall|::raise(falls, scene, delta, opacity);
+}
+
+public machine bind_platform(
+    state: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    node: |nodes|::NodeHandle
+) -> bool8 {
+    let slot: u64 = state.count;
+    let ready: bool8 = match slot < state.platforms.length && node.index < scene.nodes.length && |nodes|::valid(scene, node) {
+        true -> {
+            state.platforms[slot] = node;
+            state.count = slot + 1;
+            scene.nodes[node.index].opacity = 0;
+            true
+        },
+        false -> false
+    };
+    ready
+}
+
+// The TMX workspace will be reused for the next scene. Keep the tagged
+// portal handle so a cached scene can be restored for a different save.
+public machine bind(
+    state: @mutable State,
     arena: @mutable |warps|::Arena,
-    map: @|tmx|::Map,
-    flooded: bool8
+    map: @|tmx|::Map
 )
     terminates?
 {
@@ -17,16 +81,51 @@ public machine set_pathway(
             let key: |xml|::Span = |tmx|::prop(map, map.objects[index], "from");
             match key.start < key.end && key.end <= map.bytes.length {
                 true -> {
-                    let warp: |warps|::Handle = |warps|::find(arena, @map.bytes[key.start..key.end]);
-                    match |warps|::valid(arena, warp) && warp.index < arena.endpoints.length {
-                        true -> {
-                            arena.endpoints[warp.index].disabled = !flooded;
-                        },
-                        false -> {}
+                    state.crossing = |warps|::find(arena, @map.bytes[key.start..key.end]);
+                    set_pathway(state, arena, false);
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+}
+
+public machine set_pathway(
+    state: @State,
+    arena: @mutable |warps|::Arena,
+    flooded: bool8
+) {
+    let warp: |warps|::Handle = state.crossing;
+    match |warps|::valid(arena, warp) && warp.index < arena.endpoints.length {
+        true -> {
+            arena.endpoints[warp.index].disabled = !flooded;
+        },
+        false -> {}
+    };
+}
+
+public machine reveal(
+    state: @State,
+    scene: @mutable |nodes|::NodeArena,
+    flooded: bool8,
+    index: u64
+)
+    terminates?
+{
+    match index < state.count && index < state.platforms.length {
+        true -> {
+            let node: |nodes|::NodeHandle = state.platforms[index];
+            match node.index < scene.nodes.length && |nodes|::valid(scene, node) {
+                true -> {
+                    scene.nodes[node.index].opacity = match flooded {
+                        true -> 255,
+                        false -> 0
                     };
                 },
                 false -> {}
             };
+            reveal(state, scene, flooded, index + 1)
         },
         false -> {}
     };

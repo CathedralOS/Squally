@@ -2,6 +2,8 @@ use src/Objects/Platformer/ItemPools/HexusPools/FirewallFissure/HexusPoolFFGener
 use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/FirewallFissure/Puzzles/FFPuzzleDBehavior.omg as fissure_d;
 use src/Scenes/Hexus/Components/Banners/BannerBase.omg as banners;
 use src/Scenes/Hexus/Components/Controls.omg as controls;
+use src/Scenes/Hexus/Card.omg as card_art;
+use {squally_engine}/src/rendering/renderer.omg;
 use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/LambdaCrypts/Puzzles/LCPuzzleABehavior.omg as crypt_a;
 use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/LambdaCrypts/Puzzles/LCPuzzleCBehavior.omg as crypt_c;
 use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/LambdaCrypts/Puzzles/LCPuzzleDBehavior.omg as crypt_d;
@@ -98,6 +100,8 @@ public data Match {
     player_pass: |controls|::Choice;
     opponent_pass: |controls|::Choice;
     control_hover: bool8;
+    hovered_card: u64;
+    hovered_row: u64;
     preview: |card_list|::Preview;
     original: [u64; 32];
     stolen: [bool8; 32];
@@ -140,14 +144,38 @@ public data Match {
     pending: bool8;
 }
 
+public const TOTAL_DIGITS: u64 = 2;
+public const ROW_DIGITS: u64 = TOTAL_DIGITS + 10;
+public const LIVES: u64 = ROW_DIGITS + 10;
+public const LESSONS: u64 = LIVES + 3;
+
+public machine lesson_count(
+    tutorial: u64
+) -> u64
+    ensures result <= 7
+{
+    transition {
+        tutorial == 0 -> 7,
+        tutorial == 1 || tutorial == 2 -> 3,
+        tutorial == 3 || tutorial == |forest_puzzle|::PUZZLE_D -> 1,
+        _ -> 0
+    }
+}
+
+// Keep the existing region completion checks while loading only the board,
+// counters and tutorials. Cards are loaded once for all tables.
 public machine texture(
     game: @mutable Match,
-    sprite: |sprites|::SpriteHandle
+    sprite: |sprites|::SpriteHandle,
+    count: u64
 ) -> bool8 {
-    let loaded: bool8 = match game.loaded < game.images.length && sprite.index != 0 {
+    let loaded: bool8 = match game.loaded < count && game.loaded < game.images.length && sprite.index != 0 {
         true -> {
             game.images[game.loaded] = sprite;
-            game.loaded = game.loaded + 1;
+            game.loaded = match game.loaded + 1 == LESSONS + lesson_count(game.tutorial) {
+                true -> count,
+                false -> game.loaded + 1
+            };
             true
         },
         false -> false
@@ -337,7 +365,7 @@ machine puzzle_deal(
     deal(game, 4, 1, 8, 5);
     deal(game, 5, 1, 7, 6);
     deal(game, 6, 1, 5, 7);
-    game.cards[7] = Card { suit: MOV, value: 0, face: FIRST_ACTION };
+    game.cards[7] = Card { suit: ADD, value: 0, face: FIRST_ACTION };
     game.hand[1] = 7;
 }
 
@@ -350,7 +378,7 @@ machine waterfall_deal(
     deal(game, 4, 5, 14, 5);
     deal(game, 5, 1, 15, 6);
     deal(game, 6, 2, 14, 7);
-    game.cards[7] = Card { suit: MOV, value: 0, face: FIRST_ACTION };
+    game.cards[7] = Card { suit: ADD, value: 0, face: FIRST_ACTION };
     game.hand[1] = 7;
 }
 
@@ -1549,6 +1577,8 @@ public machine begin(
     game.sounds.attack = 0;
     game.sounds.increment_zero = false;
     game.preview.id = 0;
+    game.hovered_card = 0;
+    game.hovered_row = NO_ROW;
     game.control_hover = false;
     game.player_pass = |controls|::Choice::None;
     game.opponent_pass = |controls|::Choice::None;
@@ -1937,13 +1967,7 @@ machine combine_pick(
                     game.rows[row].total = remaining + value % 16;
                     game.cards[id].value = value;
                     game.changed = id;
-                    match game.tutorial == |forest_puzzle|::PUZZLE_C {
-                        true -> {
-                            game.cards[id].face = game.cards[source].face;
-                            consume(game);
-                        },
-                        false -> consume(game)
-                    };
+                    consume(game);
                 }
             };
         },
@@ -2393,6 +2417,43 @@ public machine can_preview(
     ))))
 }
 
+// TutorialBase uses the same WoodButton as the other table controls.
+machine next_x(
+    game: @Match
+) -> u64
+    ensures result >= 190 && result <= 515
+{
+    transition {
+        game.tutorial == |forest_puzzle|::PUZZLE_D -> 480,
+        game.tutorial == 3 -> 515,
+        game.page == 0 -> 352,
+        game.tutorial == 0 && game.page == 1 -> 270,
+        game.tutorial != 0 && game.page == 2 -> 193,
+        _ -> 515
+    }
+}
+
+machine next_y(
+    game: @Match
+) -> u64
+    ensures result >= 286 && result <= 342
+{
+    transition {
+        game.tutorial == 3 || (game.tutorial == 0 && game.page == 6) || (game.tutorial != 0 && game.page == 1) -> 342,
+        _ -> 286
+    }
+}
+
+machine next_hit(
+    game: @Match,
+    x: u64,
+    y: u64
+) -> bool8 {
+    let center: u64 = next_x(game);
+    let height: u64 = next_y(game);
+    game.page < 7 && x >= center - 56 && x < center + 56 && y >= height - 28 && y < height + 28
+}
+
 public machine hover(
     game: @mutable Match,
     x: u64,
@@ -2400,10 +2461,15 @@ public machine hover(
 )
     terminates?
 {
-    game.control_hover = (game_end(game) && |controls|::leave_hit(x, y)) || (neutral(game) && |controls|::pass_hit(x, y));
+    game.hovered_card = card_at(game, x, y);
+    game.hovered_row = match x >= ROW_LEFT && x < ROW_LEFT + ROW_WIDTH {
+        true -> row_at(y),
+        false -> NO_ROW
+    };
+    game.control_hover = next_hit(game, x, y) || (game_end(game) && |controls|::leave_hit(x, y)) || (neutral(game) && |controls|::pass_hit(x, y));
     match can_preview(game) {
         true -> {
-            let id: u64 = card_at(game, x, y);
+            let id: u64 = game.hovered_card;
             // Keep the preview while the pointer travels to its help button.
             match id > 0 && id < game.cards.length {
                 true -> {
@@ -2424,6 +2490,8 @@ public machine click(
 )
     terminates?
 {
+    game.hovered_card = 0;
+    game.hovered_row = NO_ROW;
     game.preview.id = 0;
     let row: u64 = row_at(y);
     let slot: u64 = hand_at(game, 0, x, y);
@@ -2461,8 +2529,7 @@ public machine click(
                 _ -> {}
             };
         },
-        game.page < 7 && x >= 744 && x < 934 && y >= 415 && y < 469 -> input(game, 13),
-        game.page < 7 && x >= 736 && x < 942 && y >= 364 && y < 400 -> input(game, 83),
+        next_hit(game, x, y) -> input(game, 13),
         x >= ROW_LEFT && x < ROW_LEFT + ROW_WIDTH && row >= 3 && row < 6 -> play(game, row),
         _ -> {}
     };
@@ -2471,13 +2538,9 @@ public machine click(
 machine life_image(
     lives: u64
 ) -> u64
-    ensures result < 64
+    ensures result < LESSONS
 {
-    transition lives {
-        0 -> 52,
-        2 -> 57,
-        _ -> 53
-    }
+    LIVES + lives % 3
 }
 
 public machine render(
@@ -2489,17 +2552,17 @@ public machine render(
 )
     terminates?
 {
-    |hand_display|::draw(pixels, arena, pool, @game.images[25..35], game.enemy_hand, false);
-    |hand_display|::draw(pixels, arena, pool, @game.images[25..35], occupied(game, game.hand.length, 0), true);
-    rows(game, pixels, arena, pool, 0);
-    hand(game, pixels, arena, pool, 0);
-    number(game, pixels, arena, pool, score(game, false), 15, 182, 210);
-    number(game, pixels, arena, pool, score(game, true), 15, 182, 288);
+    |hand_display|::draw(pixels, arena, pool, @game.images[ROW_DIGITS..LIVES], game.enemy_hand, false);
+    |hand_display|::draw(pixels, arena, pool, @game.images[ROW_DIGITS..LIVES], occupied(game, game.hand.length, 0), true);
+    rows(game, @art.cards, pixels, arena, pool, 0);
+    hand(game, @art.cards, pixels, arena, pool, 0);
+    number(game, pixels, arena, pool, score(game, false), TOTAL_DIGITS, 182, 210);
+    number(game, pixels, arena, pool, score(game, true), TOTAL_DIGITS, 182, 288);
     |ui|::draw(pixels, arena, pool, game.images[life_image(game.enemy_lives)], 38, 213);
     |ui|::draw(pixels, arena, pool, game.images[life_image(game.player_lives)], 38, 291);
     match {
         game_end(game) -> {},
-        game.page >= 7 && game.page != ROUND_END -> {
+        (game.page >= 7 && game.page != ROUND_END) || ((game.tutorial == 1 || game.tutorial == 2) && game.page == 2) -> {
             // Only Aster has a reply left in the opening turn.
             let passed: bool8 = game.tutorial != 1 || game.enemy_reply == 0;
             let locked: bool8 = !(game.player_pass in |controls|::Choice::None);
@@ -2516,24 +2579,6 @@ public machine render(
         },
         _ -> {}
     };
-    match {
-        game.tutorial == |forest_puzzle|::PUZZLE_D && game.page == 0 -> |ui|::draw(pixels, arena, pool, game.images[51], 268, 470),
-        (game.tutorial == 3 && game.page == 0) || (game.tutorial != 0 && game.page == 1) -> |ui|::draw(pixels, arena, pool, game.images[51], 268, 470),
-        game.page < 2 -> {
-            let x: i32 = match game.page == 0 {
-                true -> 147,
-                false -> 36
-            };
-            let y: i32 = match game.page == 0 {
-                true -> 196,
-                false -> 211
-            };
-            |ui|::draw(pixels, arena, pool, game.images[49 + game.page], x, y);
-            |ui|::draw(pixels, arena, pool, game.images[49 + game.page], x, y + 78);
-        },
-        game.page == 6 -> |ui|::draw(pixels, arena, pool, game.images[51], 268, 470),
-        _ -> {}
-    };
 }
 
 machine number(
@@ -2547,10 +2592,10 @@ machine number(
     y: i32
 )
     terminates?
-    requires first <= 25
+    requires first <= ROW_DIGITS
     requires x > 30 && x < 900
 {
-    let width: i32 = match first == 15 {
+    let width: i32 = match first == TOTAL_DIGITS {
         true -> 24,
         false -> 14
     };
@@ -2567,6 +2612,7 @@ machine number(
 
 machine rows(
     game: @Match,
+    art: @|card_art|::Art,
     pixels: @mutable [u32],
     arena: @|sprites|::SpriteArena,
     pool: @[u32],
@@ -2577,20 +2623,21 @@ machine rows(
     match i < 6 {
         true -> {
             let y: i32 = row_y(i) as i32;
-            highlight(game, pixels, arena, pool, i, y);
-            cards(game, pixels, arena, pool, i, 0);
-            number(game, pixels, arena, pool, game.rows[i].total, 25, SOCKET_X as i32, y - 15);
+            highlight(game, art, pixels, arena, pool, i, y);
+            cards(game, art, pixels, arena, pool, i, 0);
+            number(game, pixels, arena, pool, game.rows[i].total, ROW_DIGITS, SOCKET_X as i32, y - 15);
         },
         false -> {}
     };
     transition i < 6 {
-        true -> rows(game, pixels, arena, pool, i + 1),
+        true -> rows(game, art, pixels, arena, pool, i + 1),
         false -> {}
     }
 }
 
 machine highlight(
     game: @Match,
+    art: @|card_art|::Art,
     pixels: @mutable [u32],
     arena: @|sprites|::SpriteArena,
     pool: @[u32],
@@ -2601,98 +2648,54 @@ machine highlight(
     requires i < 6 && y >= 36 && y <= 480
 {
     match {
-        choosing_row(game) -> |ui|::draw(pixels, arena, pool, game.images[14], 258, y - 36),
-        (game.tutorial == 0 && game.page == 2 && i >= 3) || game.page == 3 + i % 3 || (game.tutorial < 3 && i >= 3 && game.page == 5 + i) ->
-            |ui|::draw(pixels, arena, pool, game.images[14], 258, y - 36),
+        choosing_row(game) || (game.tutorial < 3 && i >= PLAYER_BINARY && game.page == 5 + i) -> {
+            let image: |sprites|::SpriteHandle = match i == game.hovered_row {
+                true -> art.row_highlight,
+                false -> art.row
+            };
+            |ui|::draw(pixels, arena, pool, image, 258, y - 36);
+        },
         _ -> {}
     };
 }
 
-// Larger puzzle sets use the original hand frame slot for a card face.
-machine selection_frame(
-    tutorial: u64
-) -> u64
-    ensures result < 70
-{
-    let result: u64 = match tutorial == |puzzle_f|::PUZZLE_F || mines_puzzle(tutorial) || castle_puzzle(tutorial) || crypt_puzzle(tutorial) || tutorial == |fissure_d|::PUZZLE_D {
-        true -> 60,
-        false -> 13
-    };
-    result
-}
-
-machine combine_marker(
+machine render_card(
     game: @Match,
-    row: u64,
+    art: @|card_art|::Art,
     pixels: @mutable [u32],
     arena: @|sprites|::SpriteArena,
     pool: @[u32],
     id: u64,
     x: i32,
-    y: i32
+    y: i32,
+    focused: bool8,
+    hovered: bool8
 )
     terminates?
-    requires id > 0 && id < 32 && row < 6
+    requires id > 0 && id < 32
 {
-    match {
-        game.tutorial >= |forest_puzzle|::PUZZLE_E && x >= 40 && x <= 800 && y >= 3 && y <= 480 -> {
-            puzzle_value(game, row, pixels, arena, pool, id, x, y);
+    let card: Card = game.cards[id];
+    let key: u64 = preview_key(card.suit, game.original[id]) as u64;
+    match key > 0 && key < art.faces.length {
+        true -> {
+            |ui|::draw(pixels, arena, pool, art.faces[key], x, y);
+            match card.suit < 3 {
+                true -> |ui|::draw(pixels, arena, pool, |card_art|::value_label(art, card.suit, game.original[id], card.value), x, y),
+                false -> {}
+            };
             match {
-                selection_frame(game.tutorial) == 60 && game.source == id -> |ui|::draw(pixels, arena, pool, game.images[60], x - 2, y - 2),
-                game.tutorial == |forest_puzzle|::PUZZLE_E && !choosing_row(game) -> mov_marker(game, pixels, arena, pool, id, x, y),
+                hovered -> |ui|::draw(pixels, arena, pool, art.select, x, y),
+                focused -> |ui|::draw_opacity(pixels, arena, pool, art.select, x, y, |card_art|::FOCUS_OPACITY),
                 _ -> {}
-            };
+            }
         },
-        game.tutorial == |forest_puzzle|::PUZZLE_D && (!game.rows[row].shifted || x < 40 || x > 800 || y < 3 || y > 480) -> {},
-        game.tutorial == |forest_puzzle|::PUZZLE_D && row == 0 -> {
-            let face: u64 = match game.cards[id].value == 14 {
-                true -> 65,
-                false -> 66
-            };
-            |ui|::draw(pixels, arena, pool, game.images[face % 70], x + 5, y + 49);
-        },
-        game.tutorial == |forest_puzzle|::PUZZLE_C && x >= 40 && x <= 800 && y >= 3 && y <= 480 -> mov_marker(game, pixels, arena, pool, id, x, y),
-        game.tutorial < 3 || id > 6 || x < 40 || x > 800 || y < 3 || y > 480 -> {},
-        // Preserve the printed value for a zero addend. Only four new
-        // non-decimal labels are reachable with the waterfall deal.
-        game.tutorial == |forest_puzzle|::PUZZLE_B && game.changed == id && game.cards[id].suit != 1 -> {
-            let value: u64 = game.cards[id].value;
-            match {
-                game.cards[id].suit == 0 && value == 1 -> |ui|::draw(pixels, arena, pool, game.images[64], x + 5, y + 49),
-                game.cards[id].suit == 0 && value == 14 -> |ui|::draw(pixels, arena, pool, game.images[65], x + 5, y + 49),
-                game.cards[id].suit == 2 && value == 12 -> |ui|::draw(pixels, arena, pool, game.images[66], x + 5, y + 49),
-                game.cards[id].suit == 2 && value == 15 -> |ui|::draw(pixels, arena, pool, game.images[67], x + 5, y + 49),
-                _ -> {}
-            };
-        },
-        game.tutorial == |forest_puzzle|::PUZZLE_D || (game.tutorial >= |forest_puzzle|::PUZZLE_A && game.changed == id) -> {
-            |ui|::draw(pixels, arena, pool, game.images[8], x, y + 36);
-            number(game, pixels, arena, pool, game.cards[id].value, 25, x + 21, y + 36);
-        },
-        game.changed == id -> {
-            let bar: u64 = match game.cards[id].value == 0 {
-                true -> 62,
-                false -> 63
-            };
-            |ui|::draw(pixels, arena, pool, game.images[bar % 64], x, y + 40);
-        },
-        game.source == id -> |ui|::draw(pixels, arena, pool, game.images[61], x - 2, y - 2),
-        game.tutorial >= |forest_puzzle|::PUZZLE_A && ((game.page == TARGET && id <= own_cards(game.tutorial)) || game.page == DESTINATION) -> {
-            let slot: u64 = match id > 4 {
-                true -> 57 + id,
-                false -> 56 + id
-            };
-            |ui|::draw(pixels, arena, pool, game.images[slot % 64], x, y);
-        },
-        (game.page == TARGET && id <= 2) || game.page == DESTINATION -> {
-            |ui|::draw(pixels, arena, pool, game.images[56 + id], x, y);
-        },
-        _ -> {}
+        false -> {}
     };
 }
 
 machine cards(
     game: @Match,
+    art: @|card_art|::Art,
     pixels: @mutable [u32],
     arena: @|sprites|::SpriteArena,
     pool: @[u32],
@@ -2709,31 +2712,11 @@ machine cards(
             let id: u64 = game.rows[row].cards[i];
             let x: i32 = (card_x(game, row, i) - CARD_WIDTH / 2) as i32;
             let y: i32 = (row_y(row) - CARD_HEIGHT / 2) as i32;
-            match id > 0 && id < 32 && game.cards[id].face < game.images.length {
+            match id > 0 && id < 32 {
                 true -> {
-                    |ui|::draw(pixels, arena, pool, game.images[game.cards[id].face], x, y);
-                    combine_marker(game, row, pixels, arena, pool, id, x, y);
-                    match ((game.tutorial == |puzzle_d|::PUZZLE_D && game.page == TARGET && !choosing_row(game) && row < 3) || (individual_targets(game.tutorial)
-                            && selectable(game, row, id))) && x < 800 && y < 480 {
-                        true -> {
-                            let shortcut: u64 = match individual_targets(game.tutorial) {
-                                true -> id,
-                                false -> steal_key(row, i)
-                            };
-                            let label: u64 = match {
-                                game.tutorial == |mines_d|::PUZZLE_D && shortcut == |mines_d|::HEX_TARGET -> |mines_d|::HEX_SHORTCUT,
-                                game.tutorial == |mines_f|::PUZZLE_F && shortcut == |mines_f|::DECIMAL_TARGET -> |mines_f|::Q_SHORTCUT,
-                                game.tutorial == |mines_f|::PUZZLE_F && shortcut == |mines_f|::FIRST_HEX -> |mines_f|::W_SHORTCUT,
-                                game.tutorial == |mines_f|::PUZZLE_F && shortcut == |mines_f|::SECOND_HEX -> |mines_f|::E_SHORTCUT,
-                                game.tutorial == |castle_f|::PUZZLE_F && shortcut == 11 -> |castle_f|::Q_SHORTCUT,
-                                game.tutorial == |crypt_d|::PUZZLE_D && shortcut == 11 -> |crypt_d|::Q_SHORTCUT,
-                                game.tutorial == |crypt_d|::PUZZLE_D && shortcut == 12 -> |crypt_d|::W_SHORTCUT,
-                                _ -> 25 + shortcut % 10
-                            };
-                            |ui|::draw(pixels, arena, pool, game.images[label], x + 1, y);
-                        },
-                        false -> {}
-                    };
+                    let target: bool8 = game.tutorial >= 3 && selectable(game, row, id);
+                    let source: bool8 = game.page == DESTINATION && game.source == id;
+                    render_card(game, art, pixels, arena, pool, id, x, y, target || source, target && id == game.hovered_card);
                     drawn = true;
                 },
                 false -> {}
@@ -2742,13 +2725,14 @@ machine cards(
         false -> {}
     };
     transition drawn && i < count && count <= 8 {
-        true -> cards(game, pixels, arena, pool, row, i + 1),
+        true -> cards(game, art, pixels, arena, pool, row, i + 1),
         false -> {}
     }
 }
 
 machine hand(
     game: @Match,
+    art: @|card_art|::Art,
     pixels: @mutable [u32],
     arena: @|sprites|::SpriteArena,
     pool: @[u32],
@@ -2763,19 +2747,11 @@ machine hand(
                 true -> {
                     let x: i32 = (hand_x(game, i) - CARD_WIDTH / 2) as i32;
                     let y: i32 = (HAND_Y - CARD_HEIGHT / 2) as i32;
-                    let face: u64 = match game.tutorial >= |forest_puzzle|::PUZZLE_C {
-                        true -> game.cards[held].face,
-                        false -> 10 + i
-                    };
-                    |ui|::draw(pixels, arena, pool, game.images[face % 70], x, y);
                     let selected: bool8 = match game.tutorial >= |forest_puzzle|::PUZZLE_C {
                         true -> (game.page == TARGET || game.page == DESTINATION) && i == game.staged_slot,
                         false -> game.page == 8 + i || (game.tutorial >= 3 && game.page == DESTINATION)
                     };
-                    match selected {
-                        true -> |ui|::draw(pixels, arena, pool, game.images[selection_frame(game.tutorial)], x - 2, y - 2),
-                        false -> {}
-                    };
+                    render_card(game, art, pixels, arena, pool, held, x, y, selected, held == game.hovered_card && neutral(game));
                 },
                 false -> {}
             };
@@ -2783,86 +2759,48 @@ machine hand(
         false -> {}
     };
     transition i < game.hand.length {
-        true -> hand(game, pixels, arena, pool, i + 1),
+        true -> hand(game, art, pixels, arena, pool, i + 1),
         false -> {}
     }
 }
 
-machine mov_marker(
+// FocusTakeOver leaves the subject of each lesson above the dark layer.
+machine lesson_focus(
     game: @Match,
-    pixels: @mutable [u32],
-    arena: @|sprites|::SpriteArena,
-    pool: @[u32],
-    id: u64,
-    x: i32,
-    y: i32
-)
-    terminates?
-    requires x >= 40 && x <= 800 && y >= 3 && y <= 480
-{
-    match {
-        game.source == id -> |ui|::draw(pixels, arena, pool, game.images[61], x - 2, y - 2),
-        (game.page == TARGET && id <= 2) || (game.page == DESTINATION && id <= 8) -> {
-            let slot: u64 = match {
-                id <= 4 -> 56 + id,
-                id <= 6 -> 57 + id,
-                _ -> 58 + id
-            };
-            |ui|::draw(pixels, arena, pool, game.images[slot % 70], x, y);
-        },
-        _ -> {}
+    y: u64,
+    x: u64
+) -> bool8 {
+    let focused: bool8 = match {
+        game.tutorial == |forest_puzzle|::PUZZLE_D -> false,
+        game.tutorial == 3 || (game.tutorial == 0 && game.page == 6) || (game.tutorial != 0 && game.page == 1) ->
+            y >= 472 && x >= ROW_LEFT && x < ROW_LEFT + ROW_WIDTH,
+        game.page == 0 -> x >= 149 && x < 215 && ((y >= 198 && y < 264) || (y >= 276 && y < 342)),
+        game.page == 1 -> x >= 38 && x < 130 && ((y >= 213 && y < 249) || (y >= 291 && y < 327)),
+        game.tutorial != 0 -> |controls|::pass_hit(x, y),
+        game.page == 2 -> x >= SOCKET_X - 27 && x < SOCKET_X + 28 && row_at(y) < 6,
+        _ -> x >= ROW_LEFT && x < ROW_LEFT + ROW_WIDTH && row_at(y) < 6 && row_at(y) % 3 + 3 == game.page
     };
+    focused
 }
 
-machine puzzle_value(
+machine focus_lesson(
     game: @Match,
-    row: u64,
     pixels: @mutable [u32],
-    arena: @|sprites|::SpriteArena,
-    pool: @[u32],
-    id: u64,
-    x: i32,
-    y: i32
+    index: u64
 )
     terminates?
-    requires id > 0 && id < 32 && row < 6
-    requires x >= 40 && x <= 800 && y >= 3 && y <= 480
 {
-    let value: u64 = game.cards[id].value;
-    match {
-        !game.rows[row].shifted && game.changed != id -> {},
-        first_hand_slot(game.tutorial) && game.cards[id].suit == 0 -> |ui|::draw(pixels, arena, pool, game.images[70 + value % 16], x + 5, y + 49),
-        first_hand_slot(game.tutorial) && game.cards[id].suit == 2 -> |ui|::draw(pixels, arena, pool, game.images[86 + value % 16], x + 5, y + 49),
-        game.tutorial == |puzzle_a|::PUZZLE_A && row % 3 != 0 -> {},
-        (game.tutorial == |puzzle_a|::PUZZLE_A || game.tutorial == |puzzle_b|::PUZZLE_B) && (row == PLAYER_BINARY || row == ENEMY_BINARY) -> {
-            let label: u64 = match game.tutorial == |puzzle_a|::PUZZLE_A {
-                true -> |puzzle_a|::binary_label(value),
-                false -> |puzzle_b|::binary_label(value)
+    match index < pixels.length && index < 960 * 540 {
+        true -> {
+            match lesson_focus(game, index / 960, index % 960) {
+                true -> {},
+                false -> {
+                    pixels[index] = |renderer|::blend(0xC4000000, pixels[index], 255);
+                }
             };
-            match label > 0 && label < game.images.length {
-                true -> |ui|::draw(pixels, arena, pool, game.images[label], x + 5, y + 49),
-                false -> {}
-            };
+            focus_lesson(game, pixels, index + 1)
         },
-        game.tutorial == |puzzle_b|::PUZZLE_B && row == ENEMY_HEX && value == 12 -> |ui|::draw(pixels, arena, pool, game.images[60], x + 5, y + 49),
-        game.tutorial == |puzzle_b|::PUZZLE_B && row == ENEMY_HEX && value == 14 -> |ui|::draw(pixels, arena, pool, game.images[62], x + 5, y + 49),
-        row == ENEMY_BINARY -> {
-            let label: u64 = match value {
-                0 -> 72,
-                2 -> 7,
-                _ -> 51
-            };
-            |ui|::draw(pixels, arena, pool, game.images[label % 73], x + 5, y + 49);
-        },
-        row == PLAYER_BINARY && value == 1 -> |ui|::draw(pixels, arena, pool, game.images[65], x + 5, y + 49),
-        row == PLAYER_BINARY && value == 4 -> |ui|::draw(pixels, arena, pool, game.images[66], x + 5, y + 49),
-        row == PLAYER_BINARY -> {},
-        row == ENEMY_HEX && value == 12 -> |ui|::draw(pixels, arena, pool, game.images[70], x + 5, y + 49),
-        row == ENEMY_HEX && value == 10 -> |ui|::draw(pixels, arena, pool, game.images[71], x + 5, y + 49),
-        _ -> {
-            |ui|::draw(pixels, arena, pool, game.images[8], x, y + 36);
-            number(game, pixels, arena, pool, value, 25, x + 21, y + 36);
-        }
+        false -> {}
     };
 }
 
@@ -2896,14 +2834,11 @@ public machine banner(
     let opacity: u8 = |banners|::opacity(animation);
     match {
         game.page < 7 -> {
-            let lesson: u64 = match game.tutorial == |forest_puzzle|::PUZZLE_D && game.page == 0 {
-                true -> 64,
-                false -> 35 + game.page % 7
-            };
-            match lesson < game.images.length {
-                true -> |ui|::draw(pixels, arena, pool, game.images[lesson], 730, 12),
-                false -> {}
-            };
+            let center: i32 = next_x(game) as i32;
+            let height: i32 = next_y(game) as i32;
+            focus_lesson(game, pixels, 0);
+            |ui|::draw(pixels, arena, pool, game.images[LESSONS + game.page], center - 160, height - 160);
+            |ui|::draw(pixels, arena, pool, |controls|::next_image(art, game.control_hover), center - 56, height - 28);
         },
         opacity == 0 -> {},
         animation.kind != banner_kind(game) -> {},

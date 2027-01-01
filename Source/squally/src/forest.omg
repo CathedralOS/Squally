@@ -1,3 +1,10 @@
+use src/Objects/Platformer/Decor/LavaFX.omg as lava_fx;
+use src/Scenes/Platformer/Quests/FirewallFissure/DefeatAsmodeus/DeliverBomb.omg as delivery;
+use src/Scenes/Platformer/Quests/FirewallFissure/DefeatAsmodeus/LavaFlood.omg as lava_flood;
+use src/Scenes/Platformer/Components/Entities/Visual/EntityQuestVisualBehavior.omg as quest_visual;
+use src/Entities/Platformer/Npcs/FirewallFissure/Scaldor.omg as scaldor;
+use src/Objects/Platformer/Traps/FloatingBomb/FloatingBomb.omg as floating_bomb;
+use src/Engine/Camera/GameCamera.omg as game_camera;
 use src/Scenes/Platformer/Quests/FirewallFissure/DefeatAsmodeus/TalkToQueenElise.omg as elise;
 use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/FirewallFissure/Puzzles/FFPuzzleDBehavior.omg as fissure_d;
 use src/Resources/FirewallFissureResidents.omg as ff_residents;
@@ -612,9 +619,12 @@ public data Level {
     water_left: f32;
     water_width: f32;
     lava: |lava|::Lava;
+    lava_bubbles: |lava_fx|::State;
     rising: |rising|::State;
     escape: |lava_escape|::Quest;
     elise: |elise|::Quest;
+    delivery: |delivery|::Quest;
+    flood: |lava_flood|::State;
     lava_falls: |lava_fall|::State;
     lava_geysers: |lava_geyser|::State;
     waterline: f32;
@@ -1694,6 +1704,13 @@ public machine load_profile(
                 y: level.life.stones[checkpoint].spawn_y
             },
         saved_x == 0 -> level.spawn,
+        |zones|::brimstone_pass(level.passage.zone) && level.passage.warp_depth != 0.0 -> {
+            // The back walkways can be above the default spawn. Search for
+            // supporting terrain from this layer's own bridge landing.
+            let marker: |warps|::Handle = |warps|::layer_at_depth(@level.warps, level.passage.warp_depth, 0);
+            let landing: |warps|::Endpoint = |warps|::get(@level.warps, marker);
+            Point { x: |floats|::F32::from_u16(saved_x), y: landing.y }
+        },
         _ ->
             Point {
                 x: |floats|::F32::from_u16(saved_x),
@@ -1814,15 +1831,95 @@ machine falling_rocks(
     result
 }
 
+public machine restore_flood(
+    level: @mutable Level,
+    held: bool8,
+    delivered: bool8
+)
+    terminates?
+{
+    |delivery|::restore(@mutable level.delivery, held, delivered);
+    |floating_bomb|::reset(@mutable level.delivery.bomb, @mutable level.scene);
+    |lava_flood|::set_pathway(@level.flood, @mutable level.warps, delivered);
+    |lava_flood|::reveal(@level.flood, @mutable level.scene, delivered, 0);
+    |bridges|::restore_group(@mutable level.flood.bridge, @mutable level.scene, @mutable level.developer_terrain, delivered);
+    let elapsed: f32 = match delivered {
+        true -> |lava_flood|::DURATION,
+        false -> 0.0
+    };
+    |lava_flood|::move_lava(
+        @mutable level.flood,
+        @mutable level.lava,
+        @mutable level.lava_falls,
+        @mutable level.scene,
+        |lava_flood|::height(elapsed),
+        |delivery|::opacity(elapsed)
+    );
+}
+
+public machine advance_delivery(
+    level: @mutable Level
+) {
+    match |delivery|::advance(@mutable level.delivery, level.lava_falls.cinematic) {
+        true -> |discovery|::discover_item(@mutable level.discovery, @mutable level.scene, level.portal_item, false),
+        false -> {}
+    };
+}
+
+// DeliverBomb pushes a camera target after the bomb fades in. The explosion
+// broadcasts both bridge and flood events while the camera is still away.
+public machine tick_delivery(
+    level: @mutable Level,
+    dt: f32
+) -> bool8
+    terminates?
+{
+    let previous: f32 = |delivery|::flight_time(level.delivery.elapsed);
+    let detonate: bool8 = |delivery|::tick(@mutable level.delivery, dt);
+    let elapsed: f32 = level.delivery.elapsed;
+    |floating_bomb|::update(@mutable level.delivery.bomb, @mutable level.scene, |delivery|::flight_time(elapsed) - previous, |delivery|::opacity(elapsed));
+    match detonate {
+        true -> {
+            level.delivery.held = false;
+            level.delivery.delivered = true;
+            level.delivery.explosion_sound = true;
+            |game_camera|::shake_camera(@mutable level.delivery.quake, 0.5, 12.0, 1.5);
+        },
+        false -> {}
+    };
+    match level.delivery.delivered {
+        true -> {
+            let flooded: f32 = |delivery|::flood_time(elapsed);
+            |lava_flood|::move_lava(
+                @mutable level.flood,
+                @mutable level.lava,
+                @mutable level.lava_falls,
+                @mutable level.scene,
+                |lava_flood|::height(flooded),
+                |delivery|::opacity(flooded)
+            );
+            match |bridges|::raise_group(@mutable level.flood.bridge, @mutable level.scene, @mutable level.developer_terrain, flooded) {
+                true -> {
+                    level.delivery.bridge_sound = true;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    detonate
+}
+
 public machine tick(
     level: @mutable Level,
     dt: f32
 )
     terminates?
 {
-    match level.tracking.layer_zoom > 0.0 {
-        true -> |follow_camera|::advance(@mutable level.tracking, level.passage.warp_depth, dt),
-        false -> {}
+    match {
+        |delivery|::tracking(@level.delivery) -> |follow_camera|::advance_zoom(@mutable level.tracking, level.delivery.bomb.depth, |delivery|::BOMB_ZOOM, dt),
+        level.tracking.layer_zoom > 0.0 -> |follow_camera|::advance(@mutable level.tracking, level.passage.warp_depth, dt),
+        _ -> {}
     };
     match level.layers.count > 0 && |sea|::layered(@level.passage) && (level.layers.active.index == 0 || level.layers.depth != |sea|::depth(@level.passage)) {
         true -> relayer(level, 0),
@@ -2096,7 +2193,7 @@ public machine tick(
             debris_physics(level, dt);
         },
         level.horus.page != 0 || level.cure.page != 0 || level.raise_bridge.page != 0 || level.medusa.page != 0 || level.poseidon.page != 0 || level.rupert.page != 0 || level.hera.page != 0 || level.aphrodite.page != 0 || level.garin.speaking || level.bancroft.page.index > 0 || level.ship_wheel.open || level.sail.page != 0 || level.after_fight.speaking || level.return_to_queen_again.page != 0 || level.greeting.page != 0 || level.puzzle.page != 0 -> {},
-        level.passage.rez_lazarus.speaking || level.escape.page != 0 || level.elise.page != 0 -> pause_for_dialogue(level),
+        level.passage.rez_lazarus.speaking || level.escape.page != 0 || level.elise.page != 0 || |delivery|::busy(@level.delivery) -> pause_for_dialogue(level),
         level.battle.active -> tick_combat(level, dt),
         level.corridor.open -> {},
         level.fallen || (level.life.health == 0 && level.defeated + dt < 1.5) -> {
@@ -2278,8 +2375,8 @@ public machine pause_for_dialogue(
 public machine cinematic(
     level: @Level
 ) -> bool8 {
-    level.viking.mounted || level.escape.page != 0 || level.elise.page != 0 || level.osiris.awakening || level.cleopatra.page != 0 || (!level.gauntlet_won
-        && level.colosseum.phase != |introduction|::WAITING)
+    level.viking.mounted || level.escape.page != 0 || level.elise.page != 0 || |delivery|::busy(@level.delivery) || level.osiris.awakening || level.cleopatra.page != 0
+        || (!level.gauntlet_won && level.colosseum.phase != |introduction|::WAITING)
 }
 
 // Keep ordinary platform physics during the escort. Squally walks off the
@@ -3293,14 +3390,17 @@ machine settle_after_death(
 )
     terminates?
 {
-    match !level.grounded && dt > 0.0 {
+    match (!level.grounded || level.defeated == 0.0) && dt > 0.0 {
         true -> {
+            // A living character's hover collider can be grounded while the
+            // movement capsule is still above the floor.
+            level.grounded = false;
             let x: f32 = level.position.x;
             let depth: f32 = |sea|::depth(@level.passage);
             let progress: f32 = level.passage.navigation.portals.crouch_progress;
             let posture: f32 = |collision|::update(progress, false, dt);
             let swimming: bool8 = immersed(level);
-            let feet: f32 = movement_feet(level, swimming);
+            let feet: f32 = level.position.y - |collision|::MOVEMENT_HALF_HEIGHT;
             resolve_vertical(level, x, depth, feet, posture, swimming, 0.0, dt);
             level.passage.navigation.portals.crouch_progress = posture;
             sync(level, 0.0);
@@ -3440,8 +3540,9 @@ machine resolve_vertical(
 )
     terminates?
 {
+    let alive: bool8 = level.life.health > 0 && !level.fallen;
     let standing_height: f32 = |collision|::center_height(0.0);
-    let standing_y: f32 = match swimming || level.passage.navigation.portals.crouch_progress == 0.0 {
+    let standing_y: f32 = match alive && (swimming || level.passage.navigation.portals.crouch_progress == 0.0) {
         true -> level.position.y,
         false -> feet + standing_height
     };
@@ -3466,7 +3567,7 @@ machine resolve_vertical(
     let upper: bool8 = deck > 0.0 && standing_y >= deck + clearance;
     let surface: f32 = match upper {
         true -> deck + standing_height,
-        false -> ground(level, next) + standing_height
+        false -> ground_below(level, next, feet) + standing_height
     };
     // Allow small changes along the tunnel roof but never snap through its side.
     let headroom: f32 = match level.passage.zone == |sea|::ZONE_2_1 {
@@ -3513,7 +3614,7 @@ machine resolve_vertical(
         level.on_summit -> summit(level, x) + standing_height,
         level.on_gallery -> gallery(level, x, 0) + standing_height,
         on_top -> platform (level, x, 0) + standing_height,
-        _ -> ground(level, x) + standing_height
+        _ -> ground_below(level, x, feet) + standing_height
     };
     let tread: f32 = |logic|::floor(@level.puzzle, x, feet, base_floor - standing_height, 0);
     let ledge: f32 = |temple|::floor(@level.temple_frames, x, feet, tread, 0);
@@ -3547,11 +3648,11 @@ machine resolve_vertical(
     let rail_floor: f32 = |rails|::vertical(@level.rails, x, standing_y, fixed_floor, false, depth);
     let standing_floor: f32 = |stair|::floor(@level.steps, x, standing_y, level.velocity_y, rail_floor);
     // Swimming disables the hover force. Down controls the swimming stroke instead.
-    let floor: f32 = match swimming {
-        true -> standing_floor,
-        false -> standing_floor - (standing_height - |collision|::center_height(posture))
+    let floor: f32 = match {
+        !alive -> standing_floor - (standing_height - |collision|::MOVEMENT_HALF_HEIGHT),
+        swimming -> standing_floor,
+        _ -> standing_floor - (standing_height - |collision|::center_height(posture))
     };
-    let alive: bool8 = level.life.health > 0 && !level.fallen;
     let launch: bool8 = alive && (level.jump || (|zones|::polygon_terrain(level.passage.zone) && level.rise)) && level.grounded && !level.encounter.active;
     let gust: f32 = |wind|::acceleration(@level.wind, x, level.position.y, 0);
     let stroke: |movement|::Stroke = match swimming && alive {
@@ -4045,6 +4146,26 @@ machine update_interact_menus(
     terminates?
 {
     update_switch_menus(level, dt);
+    match level.delivery.resident != 0 {
+        true -> {
+            let visible: bool8 = !level.fallen && level.life.health > 0 && |delivery|::near(
+                @level.delivery,
+                level.position.x,
+                level.position.y,
+                |sea|::depth(@level.passage)
+            );
+            |interact_menu|::update(@mutable level.delivery.prompt, visible, level.delivery.x, level.delivery.y, dt);
+            level.delivery.phase = |quest_visual|::turn_in(
+                @mutable level.scene,
+                level.delivery.turn_in,
+                |scaldor|::HEIGHT,
+                !level.delivery.delivered,
+                level.delivery.phase,
+                dt
+            );
+        },
+        false -> {}
+    };
     match level.mine_cart.root.index > 0 || level.upper_cart.root.index > 0 {
         true -> {
             let enabled: bool8 = !level.fallen && !level.passage.rear && !level.mine_cart.mounted && !level.upper_cart.mounted;
@@ -4857,6 +4978,8 @@ public machine use_action(
     match {
         |discovery|::hijacked(@level.discovery) || level.table.offering || |keeper|::busy(@level.shopkeeper) || cinematic(level) || level.passage.navigation.business.speaking || |curse|::busy(@level.curse) || cistern_dialogue(level) || level.horus.page != 0 || level.cure.page != 0 || level.raise_bridge.page != 0 || level.medusa.page != 0 || level.poseidon.page != 0 || level.rupert.page != 0 || level.hera.page != 0 || level.aphrodite.page != 0 || level.garin.speaking || level.bancroft.page.index > 0 || level.ship_wheel.open || level.sail.page != 0 || level.after_fight.speaking || level.return_to_queen_again.page != 0 || level.greeting.page != 0 || level.puzzle.page != 0 -> {},
         level.train.moving || level.passage.rez_lazarus.speaking || level.drak.page.index > 0 -> {},
+        level.delivery.resident != 0 && level.life.health > 0 && !level.fallen && |delivery|::talk(@mutable level.delivery, level.position.x, level.position.y, depth) ->
+            pause_for_dialogue(level),
         level.keepers.count > 0 && level.life.health > 0 && !level.fallen && talk_to_keeper(level) -> pause_for_dialogue(level),
         |viking_ship|::mount(@mutable level.viking, level.position.x, level.position.y, depth) -> {
             pause_for_dialogue(level);
@@ -5605,6 +5728,7 @@ machine sync(
             let arena_focus: bool8 = |sea|::focused(@level.passage, level.position.x, level.position.y);
             let focused: bool8 = |mages|::contains (level.siege.camera, level.position.x, level.position.y);
             let tracking: bool8 = level.tracking.layer_zoom > 0.0;
+            let bomb_camera: bool8 = |delivery|::tracking(@level.delivery);
             match tracking {
                 true -> {
                     level.scene.nodes[eye].position.z = level.passage.warp_depth * 0.5;
@@ -5636,6 +5760,7 @@ machine sync(
             let half_width: f32 = 960.0 * distance;
             let half_height: f32 = 540.0 * distance;
             level.scene.nodes[eye].position.x = match {
+                bomb_camera -> |game_camera|::follow(level.scene.nodes[eye].position.x * 2.0, level.delivery.bomb.x, level.width, half_width) * 0.5,
                 tracking ->
                     |follow_camera|::follow(
                         level.scene.nodes[eye].position.x * 2.0,
@@ -5658,6 +5783,7 @@ machine sync(
             let t: f32 = level.warp_cooldown * 2.0;
             let y: f32 = level.position.y + level.warp_offset_y * t * t * (3.0 - 2.0 * t);
             level.scene.nodes[eye].position.y = match {
+                bomb_camera -> |game_camera|::follow(level.scene.nodes[eye].position.y * 2.0, level.delivery.bomb.y, level.height, half_height) * 0.5,
                 tracking ->
                     |follow_camera|::follow(
                         level.scene.nodes[eye].position.y * 2.0,
@@ -5973,7 +6099,7 @@ public machine world_camera(
     level: @Level
 ) -> |camera|::Camera {
     mutable lens: |camera|::Camera = |camera|::perspective(level.eye);
-    lens.roll_deg = level.escape.roll;
+    lens.roll_deg = level.escape.roll + level.delivery.roll;
     lens.signed_depth = level.tracking.layer_zoom > 0.0;
     // GameCamera scales distance, while the renderer scales projection.
     lens.zoom = match {
@@ -6011,6 +6137,7 @@ public machine render(
         true -> {
             let eye: |nodes|::Vec3 = level.scene.nodes[wall_eye].position;
             |interact_menu|::draw(@level.warp_menu, eye.x, eye.y, lens.zoom, pixels, arena, pool);
+            |interact_menu|::draw(@level.delivery.prompt, eye.x, eye.y, lens.zoom, pixels, arena, pool);
             |interact_menu|::draw(@level.closed_menu, eye.x, eye.y, lens.zoom, pixels, arena, pool);
             |interact_menu|::draw(@level.locked_menu, eye.x, eye.y, lens.zoom, pixels, arena, pool);
             |interact_menu|::draw(@level.pop_menu, eye.x, eye.y, lens.zoom, pixels, arena, pool);

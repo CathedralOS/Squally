@@ -7,6 +7,7 @@ use src/Scenes/Hexus/CardRow.omg as card_row;
 use {squally_engine}/src/rendering/renderer.omg;
 use src/Scenes/Hexus/Components/Banners/BannerBase.omg as banners;
 use src/Scenes/Hexus/Components/Controls.omg as controls;
+use src/Scenes/Hexus/Card.omg as card_art;
 use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/DataMines/DMHexusConfig.omg as dm_duel;
 use src/Scenes/Hexus/CardData/CardList.omg as cards;
 use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/EndianForest/Tier4EFHexusBehavior.omg as robin_duel;
@@ -35,6 +36,8 @@ public data Opponent {
 }
 
 public data Table {
+    hovered_card: u64;
+    hovered_row: u64;
     opponents: [Opponent; |ff_duel|::COUNT];
     opponent_count: u64;
     speaker: |nodes|::NodeHandle;
@@ -49,12 +52,11 @@ public data Table {
     speech: [|sprites|::SpriteHandle; 4];
     speech_ms: u64;
     deck: |cards|::Deck;
-    deck_faces: [|sprites|::SpriteHandle; |cards|::FACE_COUNT];
     peeking: bool8;
     hand_ms: u64;
     peek_ms: u64;
     game: |duel|::Game;
-    images: [|sprites|::SpriteHandle; |table_images|::EXTENDED_COUNT];
+    images: [|sprites|::SpriteHandle; |table_images|::SARUDE_COUNT];
     loaded: u64;
     active: bool8;
     pending: bool8;
@@ -139,6 +141,8 @@ public machine begin(
     t.active = true;
     t.first_win = false;
     t.control_hover = false;
+    t.hovered_card = 0;
+    t.hovered_row = 6;
     t.player_choice = |controls|::Choice::None;
     t.enemy_choice = |controls|::Choice::None;
     t.dialogue = match t.trained && t.game.forest_tier == 0 {
@@ -192,6 +196,8 @@ machine updated(
         _ -> {}
     };
     t.control_hover = false;
+    t.hovered_card = 0;
+    t.hovered_row = 6;
     t.preview.id = 0;
     t.cursor = 0;
     t.blocked = false;
@@ -739,6 +745,12 @@ public machine hover(
         _ -> pass_enabled(t) && |controls|::pass_hit(x, y)
     };
     let id: u64 = hovered(t, x, y);
+    t.hovered_card = id;
+    let visual: u64 = |hexus|::row_at(y);
+    t.hovered_row = match visual < 6 && x >= |hexus|::ROW_LEFT && x < |hexus|::ROW_LEFT + |hexus|::ROW_WIDTH {
+        true -> (visual + 3) % 6,
+        false -> 6
+    };
     match id > 0 && id < t.game.cards.length {
         true -> {
             let card_data: |duel|::Card = t.game.cards[id];
@@ -763,6 +775,8 @@ public machine click(
     let slot: u64 = hand_hit(t, x, y, 0, t.game.sides[0].hand.count);
     let visual: u64 = |hexus|::row_at(y);
     t.preview.id = 0;
+    t.hovered_card = 0;
+    t.hovered_row = 6;
     match {
         !t.active -> {},
         t.peeking && |controls|::peek_done_hit(x, y) -> {
@@ -833,8 +847,8 @@ machine number(
     requires x >= 50 && x < 920
 {
     let base: u64 = match large {
-        true -> 77,
-        false -> 67
+        true -> |table_images|::TOTAL_DIGITS,
+        false -> |table_images|::ROW_DIGITS
     };
     let width: u64 = match large {
         true -> 23,
@@ -859,8 +873,6 @@ machine number(
     };
 }
 
-// Opponent-only faces follow the player's collectible cards. Absorb retains
-// its original board art because the stored base identifies its chosen row.
 public machine face_key(
     card: |duel|::Card
 ) -> u64 {
@@ -874,6 +886,7 @@ machine layer(
     sprite: |sprites|::SpriteHandle,
     x: i32,
     y: i32,
+    opacity: u8,
     time: u64
 )
     terminates?
@@ -882,12 +895,13 @@ machine layer(
     image.x = x;
     image.y = y;
     image.sprite = sprite;
-    image.opacity = 255;
+    image.opacity = opacity;
     |renderer|::blit_scaled(pixels, |renderer|::Size { width: 960, height: 540 }, arena, pool, image, |card_row|::scale(time));
 }
 
 machine card(
     t: @Table,
+    art: @|card_art|::Art,
     pixels: @mutable [u32],
     arena: @|sprites|::SpriteArena,
     pool: @[u32],
@@ -895,7 +909,7 @@ machine card(
     center_x: u64,
     center_y: i32,
     time: u64,
-    selected: bool8
+    interactive: bool8
 )
     terminates?
 {
@@ -904,36 +918,19 @@ machine card(
             let x: i32 = (center_x as i32) - (|card_row|::extent(|hexus|::CARD_WIDTH, time) / 2) as i32;
             let y: i32 = center_y - (|card_row|::extent(|hexus|::CARD_HEIGHT, time) / 2) as i32;
             let c: |duel|::Card = t.game.cards[id];
-            let face: u64 = match {
-                c.suit == |burch_duel|::ABSORB -> |table_images|::ABSORB,
-                c.suit < 3 && c.base >= 5 && c.base <= 7 -> |table_images|::BINARY_FIVE + c.suit * 3 + (c.base - 5),
-                c.suit == 4 -> 18,
-                c.suit == 3 -> 17,
-                _ -> 2 + (c.suit % 3) * 5 + c.base % 5
-            };
             let key: u64 = face_key(c);
-            let sprite: |sprites|::SpriteHandle = match key > 0 && key < t.deck_faces.length && t.deck_faces[key].index > 0 {
-                true -> t.deck_faces[key],
-                false -> t.images[face]
-            };
-            layer(pixels, arena, pool, sprite, x, y, time);
-            match c.suit < 3 {
-                true ->
-                    layer(
-                        pixels,
-                        arena,
-                        pool,
-                        t.images[19 + c.suit * 16 + c.value % 16],
-                        x + |card_row|::extent(5, time) as i32,
-                        y + |card_row|::extent(50, time) as i32,
-                        time
-                    ),
+            match key > 0 && key < art.faces.length {
+                true -> layer(pixels, arena, pool, art.faces[key], x, y, 255, time),
                 false -> {}
             };
-            let border: i32 = |card_row|::extent(2, time) as i32;
+            match c.suit < 3 {
+                true -> layer(pixels, arena, pool, |card_art|::value_label(art, c.suit, c.base, c.value), x, y, 255, time),
+                false -> {}
+            };
+            let target: bool8 = t.operation != 0 && !row_target(operation_suit(t)) && eligible(t, id);
             match {
-                id == t.source -> layer(pixels, arena, pool, t.images[|table_images|::SOURCE], x - border, y - border, time),
-                selected || id == t.focus -> layer(pixels, arena, pool, t.images[|table_images|::SELECTED], x - border, y - border, time),
+                id == t.hovered_card && (target || interactive) -> layer(pixels, arena, pool, art.select, x, y, 255, time),
+                target || id == t.source || id == t.operation -> layer(pixels, arena, pool, art.select, x, y, |card_art|::FOCUS_OPACITY, time),
                 _ -> {}
             }
         },
@@ -943,6 +940,7 @@ machine card(
 
 machine field(
     t: @Table,
+    art: @|card_art|::Art,
     pixels: @mutable [u32],
     arena: @|sprites|::SpriteArena,
     pool: @[u32],
@@ -951,26 +949,34 @@ machine field(
 )
     terminates?
 {
+    let suit: u64 = operation_suit(t);
+    match i == 0 && row < 6 && row_target(suit) && (suit != |burch_duel|::ABSORB || row < 3) {
+        true -> {
+            let image: |sprites|::SpriteHandle = match t.hovered_row == row {
+                true -> art.row_highlight,
+                false -> art.row
+            };
+            |ui|::draw(pixels, arena, pool, image, 258, (row_y(row) - 36) as i32);
+        },
+        false -> {}
+    };
     match {
         row >= 6 -> {},
         i < t.game.rows[row].count && i < |cards|::MAX_CARDS -> {
-            card(t, pixels, arena, pool, t.game.rows[row].ids[i], card_x(t, row, i), row_y(row) as i32, 0, false);
-            field(t, pixels, arena, pool, row, i + 1)
+            card(t, art, pixels, arena, pool, t.game.rows[row].ids[i], card_x(t, row, i), row_y(row) as i32, 0, false);
+            field(t, art, pixels, arena, pool, row, i + 1)
         },
         _ -> {
             let center: u64 = row_y(row);
-            match row_target(operation_suit(t)) && row == t.selected_row {
-                true -> draw(t, pixels, arena, pool, |table_images|::SELECTED, |hexus|::SOCKET_X - 24, center - 35),
-                false -> {}
-            };
             number(t, pixels, arena, pool, t.game.rows[row].total, |hexus|::SOCKET_X, center - 11, false);
-            field(t, pixels, arena, pool, row + 1, 0)
+            field(t, art, pixels, arena, pool, row + 1, 0)
         }
     };
 }
 
 machine hand(
     t: @Table,
+    art: @|card_art|::Art,
     pixels: @mutable [u32],
     arena: @|sprites|::SpriteArena,
     pool: @[u32],
@@ -989,6 +995,7 @@ machine hand(
         true -> {
             card(
                 t,
+                art,
                 pixels,
                 arena,
                 pool,
@@ -996,9 +1003,9 @@ machine hand(
                 |card_row|::x(index, count, time),
                 |card_row|::y(side == 1, time),
                 time,
-                side == 0 && !t.peeking && index == t.cursor
+                side == 0 && !t.peeking && t.operation == 0
             );
-            hand(t, pixels, arena, pool, side, index + 1)
+            hand(t, art, pixels, arena, pool, side, index + 1)
         },
         false -> {}
     };
@@ -1016,9 +1023,9 @@ machine stats(
 {
     let y: u64 = (1 - side) * 78;
     number(t, pixels, arena, pool, |duel|::score(@t.game, side), 182, 210 + y, true);
-    |hand_display|::draw(pixels, arena, pool, @t.images[67..77], t.game.sides[side].hand.count, side == 0);
+    |hand_display|::draw(pixels, arena, pool, @t.images[|table_images|::ROW_DIGITS..|table_images|::TOTAL_DIGITS], t.game.sides[side].hand.count, side == 0);
     transition {
-        _ -> draw(t, pixels, arena, pool, 87 + t.game.sides[side].lives % 3, 38, 213 + y)
+        _ -> draw(t, pixels, arena, pool, |table_images|::LIVES + t.game.sides[side].lives % 3, 38, 213 + y)
     }
 }
 
@@ -1033,11 +1040,11 @@ public machine render(
 {
     stats(t, pixels, arena, pool, 1);
     stats(t, pixels, arena, pool, 0);
-    field(t, pixels, arena, pool, 0, 0);
-    hand(t, pixels, arena, pool, 0, 0);
+    field(t, @art.cards, pixels, arena, pool, 0, 0);
+    hand(t, @art.cards, pixels, arena, pool, 0, 0);
     match t.peek_ms > 0 && t.peek_ms <= |card_row|::MOVE_MS {
         true -> {
-            hand(t, pixels, arena, pool, 1, 0);
+            hand(t, @art.cards, pixels, arena, pool, 1, 0);
             |controls|::peek_done(art, pixels, arena, pool, t.peeking && t.control_hover, (t.peek_ms * 255 / |card_row|::MOVE_MS) as u8);
         },
         false -> {}
