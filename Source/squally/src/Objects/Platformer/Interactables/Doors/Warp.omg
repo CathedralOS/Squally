@@ -38,6 +38,7 @@ public data Endpoint [copy] {
     save: Key;
     relayer: bool8;
     no_warp_camera: bool8;
+    disabled: bool8;
     gated: bool8;
     closed_text: bool8;
     hide_locked: bool8;
@@ -50,6 +51,8 @@ public data Arena {
     count: u64;
     generation: u64;
     endpoints: [Endpoint; CAPACITY];
+    depths: [f32; CAPACITY];
+    depth_count: u64;
 }
 
 public machine supported(
@@ -80,6 +83,65 @@ public machine valid(
     handle: Handle
 ) -> bool8 {
     handle.generation != 0 && handle.generation == arena.generation && handle.index < arena.count && handle.index < arena.endpoints.length
+}
+
+// Save slot zero is the map's spawn plane. Sort the other playable depths
+// front to back so moving a warp in the TMX object list cannot change a save.
+machine register_depth(
+    arena: @mutable Arena,
+    depth: f32,
+    index: u64
+)
+    terminates?
+{
+    match {
+        depth == 0.0 || index >= arena.depths.length -> {},
+        index >= arena.depth_count -> {
+            arena.depths[index] = depth;
+            arena.depth_count = index + 1;
+        },
+        arena.depths[index] == depth -> {},
+        arena.depths[index] < depth -> {
+            let displaced: f32 = arena.depths[index];
+            arena.depths[index] = depth;
+            register_depth(arena, displaced, index + 1)
+        },
+        _ -> register_depth(arena, depth, index + 1)
+    };
+}
+
+public machine saved_layer(
+    arena: @Arena,
+    depth: f32
+) -> u8 {
+    transition {
+        _ -> find_depth(arena, depth, arena.depth_count)
+    }
+
+    machine find_depth(
+        arena: @Arena,
+        depth: f32,
+        remaining: u64
+    ) -> u8
+        terminates by remaining
+    {
+        transition {
+            remaining == 0 || remaining > arena.depths.length -> 0,
+            arena.depths[remaining - 1] == depth -> remaining as u8,
+            _ -> find_depth(arena, depth, remaining - 1)
+        }
+    }
+}
+
+public machine saved_depth(
+    arena: @Arena,
+    layer: u8
+) -> f32 {
+    let slot: u64 = layer as u64;
+    transition slot > 0 && slot <= arena.depth_count && slot <= arena.depths.length {
+        true -> arena.depths[slot - 1],
+        false -> 0.0
+    }
 }
 
 // A door or saved position can put the party on a bridge layer without
@@ -228,7 +290,7 @@ machine nearby(
             box.width = arena.endpoints[index].width;
             box.height = arena.endpoints[index].height;
             match {
-                arena.endpoints[index].cooldown <= 0.0 && |portal|::overlaps(@box, x, y, z) -> at(arena, index),
+                !arena.endpoints[index].disabled && arena.endpoints[index].cooldown <= 0.0 && |portal|::overlaps(@box, x, y, z) -> at(arena, index),
                 _ -> nearby(arena, x, y, z, index + 1)
             }
         },
@@ -245,7 +307,7 @@ public machine travel(
 ) -> Handle
     terminates?
 {
-    let result: Handle = match valid(arena, source) && source.index < arena.endpoints.length && arena.endpoints[source.index].cooldown <= 0.0 {
+    let result: Handle = match valid(arena, source) && source.index < arena.endpoints.length && !arena.endpoints[source.index].disabled && arena.endpoints[source.index].cooldown <= 0.0 {
         true -> {
             arena.endpoints[source.index].cooldown = COOLDOWN;
             broadcast(arena, source, 0, missing())
@@ -397,6 +459,10 @@ machine append(
                 },
                 false -> {}
             };
+            match layered && endpoint.relayer {
+                true -> register_depth(arena, endpoint.z, 0),
+                false -> {}
+            };
             arena.endpoints[index] = endpoint;
             arena.count = index + 1;
             true
@@ -532,6 +598,7 @@ machine load_map(
     terminates?
 {
     arena.count = 0;
+    arena.depth_count = 0;
     arena.needs_closed = false;
     arena.needs_locked = false;
     mutable outline: |contours|::Shape;
