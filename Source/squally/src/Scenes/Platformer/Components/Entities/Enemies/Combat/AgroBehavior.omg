@@ -7,6 +7,7 @@ use src/Scenes/Platformer/Components/Entities/Enemies/Overworld/LambdaCrypts/Kin
 use src/prison.omg;
 use src/Resources/MinesRoute.omg as mines;
 use src/Resources/SeaRoute.omg as sea;
+use src/Engine/Terrain/DeveloperTerrain.omg as terrain;
 
 use src/Scenes/Platformer/Level/Combat/CombatMap.omg as combat;
 use src/interactions.omg;
@@ -76,6 +77,8 @@ public data Desert {
     crypt_patrols: bool8;
     patrol_enemy: u8;
     fissure: bool8;
+    peaks: bool8;
+    fighting_penguin_warriors: bool8;
     fighting_asmodeus: bool8;
     greater_crypt: bool8;
     fighting_king_zul: bool8;
@@ -257,6 +260,7 @@ public machine reset(
     desert.first_strike = false;
     desert.fighting_king_zul = false;
     desert.fighting_asmodeus = false;
+    desert.fighting_penguin_warriors = false;
     desert.group_b.meme.remaining = 0.0;
     desert.group_b.meme.triggered = false;
     desert.fighting_lazarus = false;
@@ -312,6 +316,54 @@ machine weapon_contact(
     result
 }
 
+// Keep the spawn floor for return_home while the patrol follows the
+// terrain polygons beneath its current position.
+public machine follow_surface(
+    patrol: @mutable Desert,
+    ground: @|terrain|::Terrain
+)
+    terminates?
+{
+    match {
+        patrol.fissure -> stand(@mutable patrol.group_a, ground),
+        patrol.peaks -> {
+            stand(@mutable patrol.group_b, ground);
+            stand(@mutable patrol.group_c, ground);
+        },
+        _ -> {}
+    };
+}
+
+machine stand(
+    group: @mutable Group,
+    ground: @|terrain|::Terrain
+)
+    terminates?
+{
+    match !group.defeated && group.root.index > 0 && group.speed > 0.0 {
+        true -> {
+            let floor: f32 = |terrain|::floor_at(ground, group.x, group.y, 0.0);
+            match floor > 0.0 {
+                true -> {
+                    group.y = floor;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+}
+
+machine same_layer(
+    group: @Group,
+    route: @|sea|::Passage
+) -> bool8 {
+    transition {
+        route.zone == |sea|::BALLMER_1_0 -> route.warp_depth == 0.0,
+        _ -> route.zone == |sea|::ZONE_1_1 || route.ruins.layer == group.layer
+    }
+}
+
 machine pursue(
     group: @mutable Group,
     route: @|sea|::Passage,
@@ -322,7 +374,7 @@ machine pursue(
 {
     let dx: f32 = player.x - group.x;
     let dy: f32 = player.y - group.y - group.height * 0.5;
-    let nearby: bool8 = (route.zone == |sea|::ZONE_1_1 || route.ruins.layer == group.layer) && within(dx, AGRO_RANGE_X) && within(dy, AGRO_RANGE_Y);
+    let nearby: bool8 = same_layer(group, route) && within(dx, AGRO_RANGE_X) && within(dy, AGRO_RANGE_Y);
     let speed: f32 = group.speed + RUN_ACCELERATION * dt;
     group.speed = 0.0;
     match group.attacking {
@@ -359,8 +411,8 @@ machine pursue(
                 _ -> player.x
             };
             let floor: f32 = match {
-                route.zone == |sea|::FIREWALL_3_3 || route.zone == |sea|::ZONE_1_1 || route.zone == |sea|::ZONE_2_1 || route.zone == |sea|::ZONE_2_4 ->
-                    group.floor,
+                route.zone == |sea|::BALLMER_1_0 || route.zone == |sea|::FIREWALL_3_3 -> group.y,
+                route.zone == |sea|::ZONE_1_1 || route.zone == |sea|::ZONE_2_1 || route.zone == |sea|::ZONE_2_4 -> group.floor,
                 route.zone == |sea|::CASTLE_2_0 -> |sea|::tunnel_surface(route, next, group.y + 48.0, |sea|::depth(route)),
                 route.zone == |sea|::MINES_2_0 -> |mines|::upper_floor(@route.mine, next, group.layer),
                 _ -> |sea|::ground_at(route, next)
@@ -601,7 +653,7 @@ machine advance(
             pose(group, scene, dt);
             let swinging: bool8 = group.attacking && group.swing >= SWING_ONSET && group.swing < SWING_ONSET + SWING_SUSTAIN;
             match {
-                route.zone != |sea|::ZONE_1_1 && route.ruins.layer != group.layer -> Strike { engaged: false, first: false },
+                !same_layer(group, route) -> Strike { engaged: false, first: false },
                 _ -> contact(group, scene, player, elapsed, false, swinging)
             }
         }
@@ -787,6 +839,18 @@ public machine tick(
             desert.first_strike = cleavers.first || priestesses.first || knights.first;
             desert.patrol_enemy != 0
         },
+        desert.peaks -> {
+            desert.elapsed = desert.elapsed + dt;
+            let elapsed: f32 = desert.elapsed;
+            let grunts: Strike = advance(@mutable desert.group_c, scene, route, player, elapsed, dt);
+            let warriors: Strike = advance(@mutable desert.group_b, scene, route, player, elapsed, dt);
+            desert.fighting_penguin_warriors = !grunts.engaged && warriors.engaged;
+            desert.first_strike = match grunts.engaged {
+                true -> grunts.first,
+                false -> warriors.first
+            };
+            grunts.engaged || warriors.engaged
+        },
         desert.fissure -> {
             desert.elapsed = desert.elapsed + dt;
             let elapsed: f32 = desert.elapsed;
@@ -969,6 +1033,10 @@ public machine select(
             |combat|::select_crypt_patrol(formation, desert.group_b.leader, desert.group_b.ally, desert.first_strike, desert.patrol_enemy),
         desert.patrol_enemy == |combat|::SKELETAL_KNIGHTS ->
             |combat|::select_crypt_patrol(formation, desert.group_c.leader, desert.group_c.ally, desert.first_strike, desert.patrol_enemy),
+        desert.peaks -> {
+            formation.first_strike = desert.first_strike;
+            |combat|::penguin_party(formation, desert.fighting_penguin_warriors)
+        },
         desert.fissure -> {
             formation.first_strike = desert.first_strike;
             |combat|::fissure_party(formation, desert.fighting_asmodeus)
@@ -1028,7 +1096,7 @@ public machine defeat(
             pose(@mutable desert.group_a, scene, 0.0);
             pose(@mutable desert.group_b, scene, 0.0)
         },
-        desert.fighting_king_zul || desert.fighting_asmodeus -> {
+        desert.fighting_king_zul || desert.fighting_asmodeus || desert.fighting_penguin_warriors -> {
             desert.group_b.defeated = true;
             pose(@mutable desert.group_b, scene, 0.0)
         },
@@ -1040,7 +1108,7 @@ public machine defeat(
             desert.elric.defeated = true;
             pose(@mutable desert.elric, scene, 0.0)
         },
-        desert.patrol_enemy == |combat|::SKELETAL_KNIGHTS || desert.graveyard_enemy == |combat|::UNDEAD || desert.fighting_mystics || desert.fighting_elementals || desert.haunting == |spirits|::REAPER -> {
+        desert.peaks || desert.patrol_enemy == |combat|::SKELETAL_KNIGHTS || desert.graveyard_enemy == |combat|::UNDEAD || desert.fighting_mystics || desert.fighting_elementals || desert.haunting == |spirits|::REAPER -> {
             desert.group_c.defeated = true;
             pose(@mutable desert.group_c, scene, 0.0)
         },
