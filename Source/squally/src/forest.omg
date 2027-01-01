@@ -473,6 +473,7 @@ public data Level {
     icefall_warrior_dead: bool8;
     icefall_warrior_loot: u32;
     icefall_grunt_loot: u32;
+    frost_fiend_loot: u32;
     elric_loot: u32;
     bone_fiend_loot: u32;
     mystic_loot: u32;
@@ -1754,7 +1755,7 @@ public machine load_profile(
         |zones|::brimstone_pass(level.passage.zone) && level.passage.warp_depth != 0.0 -> {
             // The back walkways can be above the default spawn. Search for
             // supporting terrain from this layer's own bridge landing.
-            let marker: |warps|::Handle = |warps|::layer_at_depth(@level.warps, level.passage.warp_depth, 0);
+            let marker: |warps|::Handle = |warps|::layer_at_depth(@level.warps, level.passage.warp_depth, |floats|::F32::from_u16(saved_x));
             let landing: |warps|::Endpoint = |warps|::get(@level.warps, marker);
             Point { x: |floats|::F32::from_u16(saved_x), y: landing.y }
         },
@@ -2554,11 +2555,12 @@ public machine load_respawn(
     let upper: bool8 = ((zone == 18 || zone == 26 || zone == 28 || zone == 33) && checkpoint == 2) || (zone == 38 && checkpoint == 1);
     level.on_summit = zone == 28 && upper;
     level.on_gallery = zone == 26 && upper;
-    match |sea|::ruins_path(zone) {
-        true -> {
+    match {
+        |zones|::bridge_layers(zone) -> restore_bridge_spawn(level, checkpoint),
+        |sea|::ruins_path(zone) -> {
             let restored: bool8 = |sea|::select_ruins(@mutable level.passage, stone_layer(zone, checkpoint));
         },
-        false -> {}
+        _ -> {}
     };
     let saved_x: u16 = match profile == |debug_profile|::PROFILE && checkpoint == 0 {
         true -> 0,
@@ -2575,6 +2577,20 @@ public machine load_respawn(
         false -> {}
     };
     level.life.pending = true;
+}
+
+// The map can still be resident on the last bridge crossed. A checkpoint
+// returns to its spawn listener, independent of the old position and zoom.
+machine restore_bridge_spawn(
+    level: @mutable Level,
+    checkpoint: u64
+) {
+    let depth: f32 = match level.life.layered && checkpoint > 0 && checkpoint < level.life.spawn_depths.length {
+        true -> level.life.spawn_depths[checkpoint],
+        false -> 0.0
+    };
+    level.passage.saved_floor = 0;
+    |sea|::restore_bridge(@mutable level.passage, depth);
 }
 
 // A LifeStone's spawn can be on a different walkway from both the door
@@ -2611,7 +2627,7 @@ machine respawn(
             level.tracking.layer_zoom = level.tracking.spawn_zoom;
             level.tracking.positioned = false;
         },
-        |zones|::bridge_layers(zone) -> |sea|::restore(@mutable level.passage, false),
+        |zones|::bridge_layers(zone) -> restore_bridge_spawn(level, id),
         id == 1 && (zone == |sea|::MINES_1_0 || zone == |sea|::MINES_1_2 || zone == |sea|::ZONE_2_2) ->
             |sea|::enter_lane(@mutable level.passage, stone_layer(zone, id)),
         id == 1 && |sea|::ruins_path(zone) -> {
@@ -4154,7 +4170,7 @@ machine update_chest_menu(
     let x: f32 = level.position.x;
     let y: f32 = level.position.y;
     let depth: f32 = |sea|::depth(@level.passage);
-    let layer: u8 = level.passage.ruins.layer;
+    let layer: u8 = |ruins_chests|::active_layer(@level.ruins_chests, level.passage.ruins.layer, depth);
     let crouch: f32 = level.passage.navigation.portals.crouch_progress;
     let cart: u64 = |ore|::target (@level.ore, x, y, depth, crouch);
     let locked: bool8 = !level.fallen && !level.shadow_book.opened && |shadow_book|::contact(@level.shadow_book, x, y, depth, crouch);
@@ -4170,6 +4186,8 @@ machine update_chest_menu(
             |interact_menu|::update(@mutable level.chest_menu, true, level.mirror.x, level.mirror.y, dt),
         |ruins_chests|::primary_near(@level.ruins_chests, layer, x, y, crouch) ->
             |interact_menu|::update(@mutable level.chest_menu, true, level.ruins_chests.water.x, level.ruins_chests.water.y, dt),
+        |ruins_chests|::metal_near(@level.ruins_chests, layer, x, y, crouch) ->
+            |interact_menu|::update(@mutable level.chest_menu, true, level.ruins_chests.metal.x, level.ruins_chests.metal.y, dt),
         |ruins_chests|::near(@level.ruins_chests, layer, x, y, crouch) ->
             |interact_menu|::update(@mutable level.chest_menu, true, level.ruins_chests.back.x, level.ruins_chests.back.y, dt),
         |treasure|::near(@level.metal_chest, x, y, crouch) ->
@@ -4648,6 +4666,7 @@ machine rewarded(
         level.formation.king_zul -> level.king_zul_loot != 0,
         level.formation.fire_tigers -> level.fire_tiger_loot != 0,
         level.formation.asmodeus -> level.asmodeus_loot != 0,
+        level.formation.frost_fiends -> level.frost_fiend_loot != 0,
         level.passage.zone == |zones|::BALLMER_1_1 && level.formation.penguin_warriors -> level.icefall_warrior_loot != 0,
         level.formation.penguin_warriors -> level.penguin_warrior_loot != 0,
         level.passage.zone == |zones|::BALLMER_1_1 && level.formation.penguin_grunts -> level.icefall_grunt_loot != 0,
@@ -4753,6 +4772,10 @@ public machine settle_boss(
                         },
                         level.formation.fire_tigers -> {
                             level.fire_tiger_loot = |ff_drops|::sample(level.formation.timeline.seed);
+                        },
+                        level.formation.frost_fiends -> {
+                            level.frost_fiend_loot = |bp_drops|::sample(level.formation.timeline.seed);
+                            |receive_items|::post_card(@mutable level.item_notices, |bp_drops|::card_key(level.frost_fiend_loot));
                         },
                         level.passage.zone == |zones|::BALLMER_1_1 && level.formation.penguin_warriors -> {
                             level.icefall_warrior_loot = |bp_drops|::sample(level.formation.timeline.seed);
@@ -5119,6 +5142,7 @@ public machine use_action(
     sync_gates(level);
     update_portal(level, 0.0);
     let depth: f32 = |sea|::depth(@level.passage);
+    let chest_layer: u8 = |ruins_chests|::active_layer(@level.ruins_chests, level.passage.ruins.layer, depth);
     let crouch: f32 = level.passage.navigation.portals.crouch_progress;
     let opponent: u64 = nearby_opponent(level, level.table.opponent_count);
     match {
@@ -5212,16 +5236,8 @@ public machine use_action(
             |discovery|::discover_item(@mutable level.discovery, @mutable level.scene, icon, true);
             pause_for_dialogue(level);
         },
-        |ruins_chests|::near(@level.ruins_chests, level.passage.ruins.layer, level.position.x, level.position.y, crouch) -> {
-            |ruins_chests|::open_at(
-                @mutable level.ruins_chests,
-                @mutable level.scene,
-                level.passage.ruins.layer,
-                level.position.x,
-                level.position.y,
-                level.seed,
-                crouch
-            );
+        |ruins_chests|::near(@level.ruins_chests, chest_layer, level.position.x, level.position.y, crouch) -> {
+            |ruins_chests|::open_at(@mutable level.ruins_chests, @mutable level.scene, chest_layer, level.position.x, level.position.y, level.seed, crouch);
             |ruins_chests|::receive(@mutable level.item_notices, @level.ruins_chests);
         },
         |treasure|::near(@level.metal_chest, level.position.x, level.position.y, crouch) -> {
@@ -5427,7 +5443,7 @@ machine restore_player_layer(
     terminates?
 {
     let depth: f32 = |sea|::depth(@level.passage);
-    let handle: |warps|::Handle = |warps|::layer_at_depth(@level.warps, depth, 0);
+    let handle: |warps|::Handle = |warps|::layer_at_depth(@level.warps, depth, level.position.x);
     let rear: bool8 = depth != 0.0 && |warps|::valid(@level.warps, handle);
     let marker: |nodes|::NodeHandle = match rear && handle.index < level.warp_layers.length {
         true -> level.warp_layers[handle.index],

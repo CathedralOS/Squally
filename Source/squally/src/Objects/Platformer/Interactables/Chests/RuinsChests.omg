@@ -1,5 +1,8 @@
 use src/Objects/Platformer/Interactables/Chests/ChestBase.omg as chest_base;
 use src/Objects/Platformer/ItemPools/ChestPools/BallmerPeaks/ChestPoolBPGeneric.omg as bp_generic;
+use src/Objects/Platformer/ItemPools/ChestPools/BallmerPeaks/ChestPoolBPRare.omg as bp_rare;
+use src/Resources/tmx.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
 use src/Objects/Platformer/ItemPools/Tiered/Tier7/Tier7.omg as tier_seven;
 use src/Objects/Platformer/ItemPools/ChestPools/LambdaCrypts/ChestPoolLCRare.omg as crypt_chests;
 use src/Objects/Platformer/ItemPools/ChestPools/CastleValgrind/ChestPoolCVGeneric.omg as cv_generic;
@@ -12,6 +15,8 @@ use src/Resources/RuinsRoute.omg as ruins;
 use src/Scenes/Platformer/Components/Entities/Squally/Inventory/SquallyReceiveItemBehavior.omg as receive_items;
 use {squally_engine}/src/nodes/node_arena.omg as nodes;
 use {squally_engine}/src/rendering/sprites.omg;
+
+const NO_LAYER: u8 = 255;
 
 public data Chest {
     root: |nodes|::NodeHandle;
@@ -32,7 +37,11 @@ public data State {
     castle: bool8;
     castle_generic: bool8;
     ballmer: bool8;
+    ballmer_depth: f32;
     back: Chest;
+    metal: Chest;
+    metal_closed: |sprites|::SpriteHandle;
+    metal_opened: |sprites|::SpriteHandle;
     closed: |sprites|::SpriteHandle;
     opened: |sprites|::SpriteHandle;
     wooden_closed: |sprites|::SpriteHandle;
@@ -53,13 +62,27 @@ public machine bind(
     y: f32,
     depth: f32
 ) -> bool8 {
-    let result: bool8 = match chest.root.index == 0 && closed.index != 0 {
+    transition closed.index > 0 {
+        true -> reserve(chest, scene, closed, x, y, depth),
+        false -> false
+    }
+}
+
+machine reserve(
+    chest: @mutable Chest,
+    scene: @mutable |nodes|::NodeArena,
+    sprite: |sprites|::SpriteHandle,
+    x: f32,
+    y: f32,
+    depth: f32
+) -> bool8 {
+    let result: bool8 = match chest.root.index == 0 {
         true -> {
             mutable node: |nodes|::Node;
             node.position = |nodes|::Vec3 { x: x * 0.5, y: y * 0.5, z: depth * 0.5 };
             node.sprite_scale = 1.0;
             node.opacity = 255;
-            node.sprite = closed;
+            node.sprite = sprite;
             chest.root = |nodes|::insert(scene, node);
             chest.x = x;
             chest.y = y;
@@ -68,6 +91,58 @@ public machine bind(
         false -> false
     };
     result
+}
+
+// Insert at the authored layer position. The two BP generic chests occur in
+// separate object groups at the same depth. The lower group is drawn first.
+public machine reserve_ballmer(
+    state: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    map: @|tmx|::Map,
+    object: |tmx|::Object
+) -> bool8
+    terminates?
+{
+    let x: f32 = |floats|::F32::from_f64(|tmx|::center(object));
+    let y: f32 = |floats|::F32::from_f64(|tmx|::anchor(map, object));
+    let depth: f32 = |floats|::F32::from_f64(object.z);
+    let metal: bool8 = |tmx|::named(map, object, "metal-chest");
+    let name: @[u8] = match metal {
+        true -> "bp-rare",
+        false -> "bp-generic"
+    };
+    let accepted: bool8 = |tmx|::has(map, object, "chest-pool", name) || |tmx|::has(map, object, "reward-pool", name);
+    mutable unbound: |sprites|::SpriteHandle;
+    let bound: bool8 = match {
+        !accepted || (state.ballmer && state.ballmer_depth != depth) -> false,
+        metal -> reserve(@mutable state.metal, scene, unbound, x, y, depth),
+        state.water.root.index == 0 -> reserve(@mutable state.water, scene, unbound, x, y, depth),
+        _ -> reserve(@mutable state.back, scene, unbound, x, y, depth)
+    };
+    match bound {
+        true -> {
+            state.ballmer = true;
+            state.ballmer_depth = depth;
+            state.same_layer = true;
+            state.primary_layer = 1;
+        },
+        false -> {}
+    };
+    bound
+}
+
+// Both -64 and -256 are behind the player layer in Zone_1_2. Only the
+// bridge endpoint at the authored chest depth can activate its prompt.
+public machine active_layer(
+    state: @State,
+    layer: u8,
+    depth: f32
+) -> u8 {
+    transition {
+        !state.ballmer -> layer,
+        depth == state.ballmer_depth -> state.primary_layer,
+        _ -> NO_LAYER
+    }
 }
 
 machine reachable(
@@ -89,6 +164,16 @@ public machine primary_near(
     layer == state.primary_layer && reachable(@state.water, x, y, crouch)
 }
 
+public machine metal_near(
+    state: @State,
+    layer: u8,
+    x: f32,
+    y: f32,
+    crouch: f32
+) -> bool8 {
+    layer == state.primary_layer && reachable(@state.metal, x, y, crouch)
+}
+
 public machine near(
     state: @State,
     layer: u8,
@@ -96,7 +181,12 @@ public machine near(
     y: f32,
     crouch: f32
 ) -> bool8 {
-    primary_near(state, layer, x, y, crouch) || (layer == secondary_layer(state) && reachable(@state.back, x, y, crouch))
+    primary_near(state, layer, x, y, crouch) || metal_near(state, layer, x, y, crouch) || (layer == secondary_layer(state) && reachable(
+        @state.back,
+        x,
+        y,
+        crouch
+    ))
 }
 
 machine secondary_layer(
@@ -149,6 +239,18 @@ public machine restore(
     state.back.loot = back;
     display(scene, @state.water, state.closed, state.opened);
     display_back(scene, state);
+}
+
+public machine restore_ballmer(
+    state: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    lower: u32,
+    upper: u32,
+    metal: u32
+) {
+    restore(state, scene, lower, upper);
+    state.metal.loot = metal;
+    display(scene, @state.metal, state.metal_closed, state.metal_opened);
 }
 
 // The crypts' gem chests stay open after the key is handed to the altar.
@@ -210,10 +312,12 @@ public machine open_at(
 {
     let water: bool8 = primary_near(state, layer, x, y, crouch);
     let back: bool8 = layer == secondary_layer(state) && reachable(@state.back, x, y, crouch);
-    match state.gem == 0 && (water || back) {
+    let metal: bool8 = !water && metal_near(state, layer, x, y, crouch);
+    match state.gem == 0 && (water || back || metal) {
         true -> {
             let secondary_wooden: bool8 = !water && state.castle && state.same_layer;
             let loot: u32 = match {
+                metal -> |bp_rare|::sample(seed),
                 state.ballmer -> |bp_generic|::sample(seed, state.potions),
                 secondary_wooden || state.castle_generic -> |cv_generic|::sample(seed, state.potions),
                 state.cavern -> |dm_chest|::sample(seed, state.potions),
@@ -223,15 +327,19 @@ public machine open_at(
                 state.egyptian -> |rare|::sample(seed),
                 _ -> |rewards_pool|::sample(seed, state.potions)
             };
-            state.last_secondary_wooden = secondary_wooden;
+            state.last_secondary_wooden = secondary_wooden || (state.metal.root.index > 0 && !metal);
             state.last_reward = loot;
             state.pending = true;
-            match water {
-                true -> {
+            match {
+                metal -> {
+                    state.metal.loot = loot;
+                    display(scene, @state.metal, state.metal_closed, state.metal_opened);
+                },
+                water -> {
                     state.water.loot = loot;
                     display(scene, @state.water, state.closed, state.opened);
                 },
-                false -> {
+                _ -> {
                     state.back.loot = loot;
                     display_back(scene, state);
                 }
@@ -248,7 +356,7 @@ public machine receive(
     terminates?
 {
     |receive_items|::receive_chest(notices, state.last_reward, state.last_secondary_wooden, @state.drops[..], 0);
-    match state.ballmer {
+    match state.ballmer && (state.metal.root.index == 0 || state.last_secondary_wooden) {
         true -> |receive_items|::post_card(notices, |bp_generic|::card_key(state.last_reward)),
         false -> {}
     };
@@ -300,9 +408,10 @@ public machine item_mask(
                 state.egyptian -> |rare|::item(index),
                 _ -> |rewards_pool|::item(index)
             };
-            let bit: u32 = match candidate == item {
-                true -> 1 << index,
-                false -> 0
+            let bit: u32 = match {
+                candidate != item -> 0,
+                state.ballmer && state.metal.root.index > 0 && !wooden -> |bp_rare|::item_mask(index),
+                _ -> 1 << index
             };
             item_mask(state, item, wooden, index + 1, mask | bit)
         }

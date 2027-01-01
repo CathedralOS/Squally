@@ -976,50 +976,24 @@ machine upload_decoded(
     }
 }
 
-// Tiki Golem's motion blur and Reaper's alternate arms and chest
-// are absent from Idle. Neither rig has a key using every image.
-machine catalog_parts(
-    scratch: @mutable Scratch,
-    index: u64
-) -> bool8
-    terminates?
-{
-    let result: bool8 = match {
-        index == scratch.catalog.count -> {
-            scratch.count = index;
-            index > 0
-        },
-        index < scratch.parts.length && index < scratch.catalog.count -> {
-            scratch.parts[index].file = index;
-            scratch.parts[index].mainhand = false;
-            scratch.parts[index].hat = false;
-            catalog_parts(scratch, index + 1)
-        },
-        _ -> false
-    };
-    result
-}
-
-machine load_parts(
+// A mainline can introduce another sprite, or another instance of a sprite,
+// in any clip. Preserve the previously assigned part indices.
+machine append_part(
     scratch: @mutable Scratch,
     rig: @mutable |animation|::Rig,
     arena: @mutable |sprites|::SpriteArena,
     pool: @mutable [u32],
     canvas: @mutable |d|::Canvas,
-    directory: u64
+    directory: u64,
+    part: Part
 ) -> bool8
     reaches |d|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
     terminates?
 {
     let index: u64 = scratch.total;
     let result: bool8 = match {
-        index == scratch.count -> {
-            rig.count = index;
-            (index > 0)
-        },
-        index < |animation|::PART_CAPACITY && scratch.parts[index].file < FILE_CAPACITY -> {
-            let part: Part = scratch.parts[index];
-            let file: u64 = scratch.parts[index].file;
+        index < |animation|::PART_CAPACITY && part.file < FILE_CAPACITY -> {
+            let file: u64 = part.file;
             let shared: u64 = locate(scratch, file, 0, 0);
             let replaceable: bool8 = scratch.hero && (part.mainhand || part.hat);
             mutable sprite: |sprites|::SpriteHandle;
@@ -1068,11 +1042,13 @@ machine load_parts(
                 },
                 false -> {}
             };
-            scratch.base[index] = file;
-            scratch.total = index + 1;
-            match {
-                loaded -> load_parts(scratch, rig, arena, pool, canvas, directory),
-                _ -> false
+            match loaded {
+                true -> {
+                    scratch.base[index] = file;
+                    scratch.total = index + 1;
+                    |animation|::append_slot(rig)
+                },
+                false -> false
             }
         },
         _ -> false
@@ -1128,25 +1104,35 @@ machine hide_unused(
 }
 
 machine store_poses(
-    scratch: @Scratch,
+    scratch: @mutable Scratch,
     rig: @mutable |animation|::Rig,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32],
+    canvas: @mutable |d|::Canvas,
+    directory: u64,
     frame: u64,
     index: u64,
     seen: u64
 ) -> bool8
+    reaches |d|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
     terminates?
     requires frame < 128
 {
     let result: bool8 = match {
-        index == scratch.total -> true,
         index == scratch.count -> hide_unused(rig, frame, index, seen, 0),
         index < |animation|::PART_CAPACITY -> {
             let part: Part = scratch.parts[index];
-            let source: u64 = locate(scratch, part.file, seen, 0);
+            let found: u64 = locate(scratch, part.file, seen, 0);
+            let next: u64 = scratch.total;
+            let source: u64 = match {
+                found < |animation|::PART_CAPACITY -> found,
+                append_part(scratch, rig, arena, pool, canvas, directory, part) -> next,
+                _ -> |animation|::PART_CAPACITY
+            };
             match source < |animation|::PART_CAPACITY && scratch.base[source] == part.file && (seen & (1 << source)) == 0 && part.pose.alpha >= 0.0
                     && part.pose.alpha <= 1.0 {
                 true -> {
-                    // Catalog entries get their socket name only when referenced by a timeline.
+                    // A socket can initially be referenced by an ordinary sprite timeline.
                     match part.mainhand && !scratch.hero && rig.mainhand.index == 0 {
                         true -> {
                             rig.mainhand = rig.sprites[source];
@@ -1155,7 +1141,7 @@ machine store_poses(
                     };
                     rig.keys[frame].order[index] = (source % |animation|::PART_CAPACITY) as u8;
                     rig.keys[frame].parts[source] = project_pose(part.pose, scratch.scale, scratch.flipped);
-                    store_poses(scratch, rig, frame, index + 1, seen | (1 << (source % |animation|::PART_CAPACITY)))
+                    store_poses(scratch, rig, arena, pool, canvas, directory, frame, index + 1, seen | (1 << (source % |animation|::PART_CAPACITY)))
                 },
                 false -> false
             }
@@ -1268,9 +1254,7 @@ machine load_frames(
                     && (
                     match rig.frame_images {
                         true -> store_image_key(scratch, rig, arena, pool, canvas, directory, frame, 0),
-                        false ->
-                            (scratch.total > 0 || load_parts(scratch, rig, arena, pool, canvas, directory)) && scratch.count > 0 && scratch.count <= scratch.total
-                                && store_poses(scratch, rig, frame, 0, 0)
+                        false -> scratch.count > 0 && store_poses(scratch, rig, arena, pool, canvas, directory, frame, 0, 0)
                     }
                 ) {
                 true -> {
@@ -1353,7 +1337,33 @@ machine reference_parts(
         0,
         0,
         0
-    ) && load_parts(scratch, rig, arena, pool, canvas, directory))
+    ) && preload(scratch, rig, arena, pool, canvas, directory, 0))
+
+    machine preload(
+        scratch: @mutable Scratch,
+        rig: @mutable |animation|::Rig,
+        arena: @mutable |sprites|::SpriteArena,
+        pool: @mutable [u32],
+        canvas: @mutable |d|::Canvas,
+        directory: u64,
+        index: u64
+    ) -> bool8
+        reaches |d|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+        terminates?
+    {
+        let result: bool8 = match {
+            index == scratch.count -> index > 0,
+            index < scratch.parts.length -> {
+                let part: Part = scratch.parts[index];
+                match append_part(scratch, rig, arena, pool, canvas, directory, part) {
+                    true -> preload(scratch, rig, arena, pool, canvas, directory, index + 1),
+                    false -> false
+                }
+            },
+            _ -> false
+        };
+        result
+    }
 }
 
 machine load_clips(
@@ -1466,21 +1476,7 @@ public machine load_entity(
                                 AnimationProfile::Locomotive -> reference_parts(scratch, rig, arena, pool, canvas, directory, span, initial_clip),
                                 _ -> true
                             }
-                            // These rigs introduce parts after Idle. Gecky uses 15 parts
-                            // at rest, 16 when attacking and 17 on death.
-                        ) && ((path != "Entities/Enemies/DataMines/TikiGolem/" && path != "Entities/Enemies/CastleValgrind/Reaper/" && path != "Entities/Helpers/DataMines/Gecky/")
-                            || (catalog_parts(scratch, 0) && load_parts(scratch, rig, arena, pool, canvas, directory))) && load_clips(
-                            scratch,
-                            rig,
-                            arena,
-                            pool,
-                            canvas,
-                            directory,
-                            span.start,
-                            span.end,
-                            profile,
-                            initial_clip
-                        )
+                        ) && load_clips(scratch, rig, arena, pool, canvas, directory, span.start, span.end, profile, initial_clip)
                     )
             }
         },
