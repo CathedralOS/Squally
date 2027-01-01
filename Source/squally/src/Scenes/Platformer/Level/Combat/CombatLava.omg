@@ -1,0 +1,136 @@
+use src/Objects/Platformer/Liquids/Lava.omg as lava;
+use src/Objects/Platformer/Decor/LavaFX.omg as fx;
+use src/Objects/Platformer/Decor/LavaFall.omg as falls;
+use src/Engine/Physics/Liquid/LiquidNode.omg as liquid;
+use src/Resources/tmx.omg;
+use src/Resources/xml.omg;
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {squally_engine}/src/rendering/sprites.omg;
+use {squally_engine}/src/rendering/camera.omg;
+
+// Combat_Lava puts its surfaces, actors, falls and terrain in a single layer.
+// The two combat scenes share textures and springs, but not arena handles.
+public data Scenery {
+    pools: |lava|::Lava;
+    falls: |falls|::State;
+    bubbles: |fx|::State;
+    surface: [u8; 4096];
+}
+
+public data Stage {
+    tigers: Scenery;
+    boss: Scenery;
+    waves: |liquid|::Waves;
+}
+
+public machine bind(
+    scenery: @mutable Scenery,
+    arena: @mutable |nodes|::NodeArena,
+    sprites: @mutable |sprites|::SpriteArena,
+    map: @|tmx|::Map,
+    columns: @|falls|::State,
+    bubbles: @|fx|::State,
+    seed: u64
+) -> bool8
+    terminates?
+{
+    scenery.falls.bases = columns.bases;
+    scenery.falls.falls = columns.falls;
+    scenery.bubbles.bubbles = bubbles.bubbles;
+    scenery.bubbles.whisps = bubbles.whisps;
+    |fx|::reset(@mutable scenery.bubbles, seed);
+    objects(scenery, arena, sprites, map, seed, 1) && scenery.pools.count > 0
+}
+
+machine objects(
+    scenery: @mutable Scenery,
+    arena: @mutable |nodes|::NodeArena,
+    sprites: @mutable |sprites|::SpriteArena,
+    map: @|tmx|::Map,
+    seed: u64,
+    index: u64
+) -> bool8
+    terminates?
+{
+    let result: bool8 = match {
+        index > map.count -> true,
+        index < map.objects.length -> {
+            mutable item: |tmx|::Object = map.objects[index];
+            item.z = item.z + |xml|::value(@map.bytes[..], |tmx|::prop(map, item, "depth"), 0.0);
+            let ok: bool8 = match {
+                |tmx|::named(map, item, "lava-fall") -> |falls|::bind(@mutable scenery.falls, arena, sprites, map, item, seed),
+                |tmx|::named(map, item, "lava") -> surface(scenery, arena, map, item),
+                _ -> true
+            };
+            match {
+                ok -> objects(scenery, arena, sprites, map, seed, index + 1),
+                _ -> false
+            }
+        },
+        _ -> false
+    };
+    result
+}
+
+machine surface(
+    scenery: @mutable Scenery,
+    arena: @mutable |nodes|::NodeArena,
+    map: @|tmx|::Map,
+    item: |tmx|::Object
+) -> bool8
+    terminates?
+{
+    let slot: u64 = scenery.pools.count;
+    let ok: bool8 = match slot < scenery.pools.pools.length && |lava|::add(@mutable scenery.pools, map, item) {
+        true -> {
+            let pool: |lava|::Pool = scenery.pools.pools[slot];
+            mutable marker: |nodes|::Node;
+            marker.position.z = pool.depth * 0.5;
+            let layer: |nodes|::NodeHandle = |nodes|::insert(arena, marker);
+            match layer.index > 0 && layer.index < scenery.surface.length && slot < 255 {
+                true -> {
+                    scenery.pools.pools[slot].layer = layer;
+                    scenery.surface[layer.index] = (slot + 1) as u8;
+                    |fx|::bind(@mutable scenery.bubbles, arena, pool.left, pool.top, pool.width, pool.depth)
+                },
+                false -> false
+            }
+        },
+        false -> false
+    };
+    ok
+}
+
+public machine tick(
+    scenery: @mutable Scenery,
+    arena: @mutable |nodes|::NodeArena,
+    waves: @mutable |liquid|::Waves,
+    dt: f32
+)
+    terminates?
+{
+    |falls|::tick(@mutable scenery.falls, arena, dt);
+    |fx|::tick(@mutable scenery.bubbles, arena, dt);
+    |liquid|::tick(waves, @scenery.pools, dt);
+}
+
+public machine draw(
+    scenery: @Scenery,
+    waves: @|liquid|::Waves,
+    handle: |nodes|::NodeHandle,
+    view: |camera|::View,
+    pixels: @mutable [u32]
+)
+    terminates?
+{
+    match handle.index < scenery.surface.length {
+        true -> {
+            let layer: u64 = scenery.surface[handle.index] as u64;
+            match layer > 0 && layer <= scenery.pools.pools.length && scenery.pools.pools[layer - 1].layer.generation == handle.generation {
+                true -> |liquid|::draw(scenery.pools.pools[layer - 1], waves, layer - 1, view, pixels),
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+}

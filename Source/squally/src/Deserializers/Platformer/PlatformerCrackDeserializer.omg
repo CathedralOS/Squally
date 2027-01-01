@@ -1,0 +1,281 @@
+use src/Resources/xml.omg;
+use src/Resources/drawing.omg;
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {squally_engine}/src/rendering/sprites.omg;
+use {omega}/language/core/authority/filesystem_authority.omg as fs;
+
+public data Properties [copy] {
+    visible: bool8;
+    tint: u64;
+}
+
+const WHITE: u64 = 0;
+const BLACK: u64 = 1;
+const YELLOW: u64 = 2;
+const ORANGE: u64 = 3;
+const CYAN: u64 = 4;
+const BLUE: u64 = 5;
+const GREEN: u64 = 6;
+const GRAY: u64 = 7;
+const MAGENTA: u64 = 8;
+
+public machine deserialize(
+    bytes: @[u8],
+    show: |xml|::Span,
+    color: |xml|::Span
+) -> Properties {
+    let tint: u64 = match {
+        |xml|::equals(bytes, color, "black") -> BLACK,
+        |xml|::equals(bytes, color, "yellow") -> YELLOW,
+        |xml|::equals(bytes, color, "orange") -> ORANGE,
+        |xml|::equals(bytes, color, "cyan") -> CYAN,
+        |xml|::equals(bytes, color, "blue") -> BLUE,
+        |xml|::equals(bytes, color, "green") -> GREEN,
+        |xml|::equals(bytes, color, "gray") || |xml|::equals(bytes, color, "grey") -> GRAY,
+        |xml|::equals(bytes, color, "magenta") -> MAGENTA,
+        _ -> WHITE
+    };
+    Properties {
+        visible: |xml|::equals(bytes, show, "true") || |xml|::equals(bytes, show, "1"),
+        tint: tint
+    }
+}
+
+public machine progress(
+    medusa: bool8,
+    asmodeus: bool8
+) -> u8 {
+    transition {
+        asmodeus -> 2,
+        medusa -> 1,
+        _ -> 0
+    }
+}
+
+public machine image(
+    stage: u8
+) -> @[u8] {
+    transition stage {
+        0 -> "Backgrounds/Cracks/CrackSmallWhite.png",
+        1 -> "Backgrounds/Cracks/CrackMediumWhite.png",
+        _ -> "Backgrounds/Cracks/CrackLargeWhite.png"
+    }
+}
+
+// Background::create anchors each sprite at the lower left. The three
+// source rectangles together span (832,512) to (2025,1101). Keeping this
+// extent fixed lets cached maps share one replaceable sprite per tint.
+const WIDTH: u64 = (1193 + 1) / 2;
+const HEIGHT: u64 = (525 + 64 + 1) / 2;
+const BYTES: u64 = WIDTH * HEIGHT * 4;
+
+public data Catalog {
+    stage: u8;
+    sprites: [|sprites|::SpriteHandle; 9];
+}
+
+public machine node(
+    sprite: |sprites|::SpriteHandle
+) -> |nodes|::Node {
+    mutable crack: |nodes|::Node;
+    crack.sprite = sprite;
+    crack.opacity = 255;
+    crack.render_at_camera = true;
+    crack.sprite_scale = 1.0;
+    crack.position.x = (832.0 - 960.0 + 597.0) * 0.5;
+    crack.position.y = (512.0 - 540.0 + 295.0) * 0.5;
+    crack
+}
+
+public machine attach(
+    scene: @mutable |nodes|::NodeArena,
+    sprite: |sprites|::SpriteHandle
+) -> bool8
+    terminates?
+{
+    let sky: |nodes|::NodeHandle = |nodes|::at(scene, 1);
+    let result: bool8 = match sky.index > 0 && sprite.index > 0 {
+        true -> {
+            let handle: |nodes|::NodeHandle = |nodes|::insert(scene, node(sprite));
+            |nodes|::move_span(scene, |nodes|::HandleSpan { first: handle, length: 1 }, sky, true);
+            (handle.index > 0)
+        },
+        false -> false
+    };
+    result
+}
+
+public machine color(
+    tint: u64
+) -> u32 {
+    let colors: [u32; 9] = [
+        0xFFFFFF, 0, 0xFFFF00, 0xFF7F00, 0x00FFFF, 0x0000FF, 0x00FF00, 0xA6A6A6, 0xFF00FF
+    ];
+    transition tint < colors.length {
+        true -> colors[tint],
+        false -> 0xFFFFFF
+    }
+}
+
+// The decoded canvas is straight-alpha BGRA. Apply the original Color3B
+// channel multipliers before the sprite arena premultiplies the pixels.
+machine paint(
+    canvas: @mutable |drawing|::Canvas,
+    stage: u8,
+    tint: u64
+) -> bool8
+    terminates?
+{
+    let left: u64 = match stage {
+        0 -> (1024 - 832) / 2,
+        1 -> (1024 - 32 - 832) / 2,
+        _ -> 0
+    };
+    let bottom: u64 = match stage < 2 {
+        true -> 0,
+        false -> 64 / 2
+    };
+    let width: u64 = canvas.width as u64;
+    let height: u64 = canvas.height as u64;
+    let result: bool8 = match width > 0 && height > 0 && bottom <= HEIGHT && left <= WIDTH && width <= WIDTH - left && height <= HEIGHT - bottom {
+        true -> {
+            let top: u64 = HEIGHT - bottom - height;
+            pixels(@mutable canvas.decoded[0..BYTES], @canvas.pixels[..], color(tint), left, top, width, height, 0);
+            true
+        },
+        false -> false
+    };
+    result
+}
+
+machine pixels(
+    out: @mutable [u8],
+    src: @[u8],
+    color: u32,
+    left: u64,
+    top: u64,
+    width: u64,
+    height: u64,
+    index: u64
+)
+    terminates?
+{
+    match index < WIDTH * HEIGHT && out.length >= BYTES && width <= WIDTH && height <= HEIGHT {
+        true -> {
+            let offset: u64 = index * 4;
+            let x: u64 = index % WIDTH;
+            let y: u64 = index / WIDTH;
+            match x >= left && x - left < width && y >= top && y - top < height {
+                true -> {
+                    let source: u64 = ((y - top) * width + (x - left)) * 4;
+                    match source <= BYTES && source < src.length && source + 1 < src.length && source + 2 < src.length && source + 3 < src.length {
+                        true -> {
+                            out[offset] = |sprites|::scale(src[source], (color & 255) as u8);
+                            out[offset + 1] = |sprites|::scale(src[source + 1], ((color >> 8) & 255) as u8);
+                            out[offset + 2] = |sprites|::scale(src[source + 2], ((color >> 16) & 255) as u8);
+                            out[offset + 3] = src[source + 3];
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {
+                    out[offset] = 0;
+                    out[offset + 1] = 0;
+                    out[offset + 2] = 0;
+                    out[offset + 3] = 0;
+                }
+            };
+            pixels(out, src, color, left, top, width, height, index + 1)
+        },
+        false -> {}
+    };
+}
+
+public machine load(
+    catalog: @mutable Catalog,
+    canvas: @mutable |drawing|::Canvas,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32],
+    properties: Properties
+) -> |sprites|::SpriteHandle
+    reaches |drawing|::Native + |fs|::FilesystemContentRead
+    terminates?
+{
+    let tint: u64 = properties.tint;
+    let result: |sprites|::SpriteHandle = match {
+        !properties.visible || tint >= catalog.sprites.length -> |sprites|::SpriteHandle { index: 0 },
+        tint < catalog.sprites.length && catalog.sprites[tint].index != 0 -> catalog.sprites[tint],
+        tint < catalog.sprites.length && |drawing|::decor(canvas, image(catalog.stage)) && paint(canvas, catalog.stage, tint) -> {
+            let loaded: |sprites|::SpriteHandle = |sprites|::upload_bgra(arena, pool, WIDTH as u16, HEIGHT as u16, @canvas.decoded[0..BYTES]);
+            catalog.sprites[tint] = loaded;
+            loaded
+        },
+        _ -> |sprites|::SpriteHandle { index: 0 }
+    };
+    result
+}
+
+public machine set_progress(
+    catalog: @mutable Catalog,
+    canvas: @mutable |drawing|::Canvas,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32],
+    medusa: bool8,
+    asmodeus: bool8
+) -> bool8
+    reaches |drawing|::Native + |fs|::FilesystemContentRead
+    terminates?
+{
+    let stage: u8 = progress(medusa, asmodeus);
+    let result: bool8 = match {
+        stage == catalog.stage -> true,
+        refresh(catalog, canvas, arena, pool, stage, 0) -> {
+            catalog.stage = stage;
+            true
+        },
+        _ -> false
+    };
+    result
+}
+
+machine refresh(
+    catalog: @mutable Catalog,
+    canvas: @mutable |drawing|::Canvas,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32],
+    stage: u8,
+    tint: u64
+) -> bool8
+    reaches |drawing|::Native + |fs|::FilesystemContentRead
+    terminates?
+{
+    let result: bool8 = match {
+        tint >= catalog.sprites.length -> true,
+        tint < catalog.sprites.length && (catalog.sprites[tint].index == 0 || (|drawing|::decor(canvas, image(stage)) && paint(canvas, stage, tint) && |sprites|::replace_bgra(arena, pool, catalog.sprites[tint], WIDTH as u16, HEIGHT as u16, @canvas.decoded[0..BYTES]))) ->
+            refresh(catalog, canvas, arena, pool, stage, tint + 1),
+        _ -> false
+    };
+    result
+}
+
+// A developer scene can be the first owner of a particular tint.
+public machine release(
+    catalog: @mutable Catalog,
+    retained: u64,
+    count: u64
+)
+    terminates by count
+{
+    match count > 0 && count <= catalog.sprites.length {
+        true -> {
+            match catalog.sprites[count - 1].index > retained {
+                true -> {
+                    catalog.sprites[count - 1].index = 0;
+                },
+                false -> {}
+            };
+            release(catalog, retained, count - 1)
+        },
+        false -> {}
+    };
+}
