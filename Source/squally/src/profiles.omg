@@ -8,6 +8,7 @@ use src/Scenes/Platformer/Inventory/Items/Recipes/Dismantle/DismantleRecipe.omg 
 use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/HexusMatch.omg as hexus_match;
 use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/FirewallFissure/FFHexusMatches.omg as ff_matches;
 use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/BallmerPeaks/BPHexusMatches.omg as bp_matches;
+use src/Objects/Platformer/ItemPools/PocketPools/ResidentLoot.omg as resident_loot;
 use src/Objects/Platformer/ItemPools/Tiered/CardPool.omg as card_pool;
 use src/Scenes/Platformer/Components/Entities/Stats/EntityEqBehavior.omg as entity_eq;
 use src/Scenes/Platformer/Quests/LambdaCrypts/ElricsDemise/ElricsDemiseLine.omg as quests;
@@ -1423,6 +1424,7 @@ public data Slot [copy] {
     roger_match: |hexus_match|::Record;
     fissure_matches: |ff_matches|::History;
     ballmer_matches: |bp_matches|::History;
+    resident_pockets: |resident_loot|::Loot;
     fissure_puzzle_d: u16;
     fissure_puzzle_e: u16;
     fissure_puzzle_f: u16;
@@ -2235,7 +2237,10 @@ const SHOP_CAPACITY: u64 = INN_CARDS_PREFIX + INN_CHEST_PREFIX + WARP_PREFIX + D
 const LEGACY_DISMANTLE_PREFIX: u64 = 4 + 4 * |dismantle_recipe|::LEGACY_COUNT;
 const CASTLE_DISMANTLE_PREFIX: u64 = 4 + 4 * |dismantle_recipe|::CASTLE_COUNT;
 const DISMANTLE_PREFIX: u64 = 4 + 4 * |dismantle_recipe|::COUNT;
-public const SAVE_CAPACITY: u64 = DISMANTLE_PREFIX + SHOP_CAPACITY;
+// SQRP stores a roll and its complement per resident. Empty pockets leave
+// the existing record untouched until the first successful pickpocket.
+const RESIDENT_PREFIX: u64 = 4 + 2 * |resident_loot|::COUNT;
+public const SAVE_CAPACITY: u64 = RESIDENT_PREFIX + DISMANTLE_PREFIX + SHOP_CAPACITY;
 public const READ_CAPACITY: u64 = SAVE_CAPACITY + 1;
 
 public machine legacy_xp(
@@ -2633,8 +2638,25 @@ machine dismantle_prefix(
     }
 }
 
-// Saves without any dismantled equipment keep the original format.
 public machine save_size(
+    bytes: @[u8]
+) -> u64 {
+    let size: u64 = match {
+        bytes.length < 4 || @bytes[0..4] != "SQRP" -> dismantle_size(bytes),
+        bytes.length >= RESIDENT_PREFIX + 8 -> {
+            let nested: u64 = dismantle_size(@bytes[RESIDENT_PREFIX..bytes.length]);
+            match nested >= 8 && nested <= SAVE_CAPACITY - RESIDENT_PREFIX {
+                true -> RESIDENT_PREFIX + nested,
+                false -> 0
+            }
+        },
+        _ -> 0
+    };
+    size
+}
+
+// Saves without any dismantled equipment keep the original format.
+machine dismantle_size(
     bytes: @[u8]
 ) -> u64 {
     let prefix: u64 = dismantle_prefix(bytes);
@@ -2892,7 +2914,53 @@ machine write_removals(
     }
 }
 
+machine has_resident_pockets(
+    loot: @|resident_loot|::Loot
+) -> bool8 {
+    let empty: |resident_loot|::Loot = |resident_loot|::empty();
+    !|resident_loot|::same(loot, @empty)
+}
+
+machine write_resident_pockets(
+    bytes: @mutable [u8],
+    loot: @|resident_loot|::Loot,
+    remaining: u64
+)
+    terminates by remaining
+{
+    match remaining > 0 && remaining <= loot.rolls.length && bytes.length >= RESIDENT_PREFIX {
+        true -> {
+            let index: u64 = remaining - 1;
+            let offset: u64 = 4 + 2 * index;
+            bytes[offset] = loot.rolls[index];
+            bytes[offset + 1] = 255 - loot.rolls[index];
+            write_resident_pockets(bytes, loot, remaining - 1)
+        },
+        false -> {}
+    };
+}
+
 public machine encode(
+    position: f32,
+    progress: Slot,
+    bytes: @mutable [u8]
+) -> u16
+    requires bytes.length >= 18
+{
+    let capacity: u64 = bytes.length;
+    let saved: u16 = match {
+        !has_resident_pockets(@progress.resident_pockets) -> encode_dismantle(position, progress, bytes),
+        capacity >= RESIDENT_PREFIX + 18 && |resident_loot|::valid(@progress.resident_pockets) -> {
+            write_tag(bytes, "SQRP");
+            write_resident_pockets(bytes, @progress.resident_pockets, |resident_loot|::COUNT);
+            encode_dismantle(position, progress, @mutable bytes[RESIDENT_PREFIX..capacity])
+        },
+        _ -> 0
+    };
+    saved
+}
+
+machine encode_dismantle(
     position: f32,
     progress: Slot,
     bytes: @mutable [u8]
@@ -3314,8 +3382,49 @@ machine read_removals(
     }
 }
 
+machine read_resident_pockets(
+    bytes: @[u8],
+    loot: @mutable |resident_loot|::Loot,
+    remaining: u64
+) -> bool8
+    terminates by remaining
+{
+    let read: bool8 = match remaining > 0 && remaining <= loot.rolls.length && bytes.length >= RESIDENT_PREFIX {
+        true -> {
+            let index: u64 = remaining - 1;
+            let offset: u64 = 4 + 2 * index;
+            loot.rolls[index] = bytes[offset];
+            bytes[offset + 1] == 255 - bytes[offset]
+        },
+        false -> false
+    };
+    transition {
+        remaining == 0 -> true,
+        remaining > 0 && read -> read_resident_pockets(bytes, loot, remaining - 1),
+        _ -> false
+    }
+}
+
 // Save selection needs the zone before it can read the playable bounds.
 public machine decode_unchecked_position(
+    bytes: @[u8]
+) -> Slot {
+    let decoded: Slot = match {
+        bytes.length < 4 || @bytes[0..4] != "SQRP" -> decode_dismantle(bytes),
+        bytes.length >= RESIDENT_PREFIX + 8 && save_size(bytes) == bytes.length -> {
+            mutable progress: Slot = decode_dismantle(@bytes[RESIDENT_PREFIX..bytes.length]);
+            match !progress.unavailable && read_resident_pockets(bytes, @mutable progress.resident_pockets, |resident_loot|::COUNT) && has_resident_pockets(@progress.resident_pockets)
+                    && |resident_loot|::valid(@progress.resident_pockets) {
+                true -> progress,
+                false -> decode_profile("")
+            }
+        },
+        _ -> decode_profile("")
+    };
+    decoded
+}
+
+machine decode_dismantle(
     bytes: @[u8]
 ) -> Slot {
     let prefix: u64 = dismantle_prefix(bytes);
@@ -11006,6 +11115,7 @@ machine decode_profile(
                         roger_pocket: saved_byte(bytes, SECRET_RECORD, ROGER_RECORD),
                         fissure_matches: |ff_matches|::empty(),
                         ballmer_matches: |bp_matches|::empty(),
+                        resident_pockets: |resident_loot|::empty(),
                         fissure_puzzle_d: 0,
                         fissure_puzzle_e: 0,
                         fissure_puzzle_f: 0,
@@ -11643,6 +11753,7 @@ machine decode_profile(
                         roger_match: |lc_duel|::empty(),
                         fissure_matches: |ff_matches|::empty(),
                         ballmer_matches: |bp_matches|::empty(),
+                        resident_pockets: |resident_loot|::empty(),
                         fissure_puzzle_d: 0,
                         fissure_puzzle_e: 0,
                         fissure_puzzle_f: 0,
@@ -12092,6 +12203,7 @@ machine decode_profile(
                 roger_match: |lc_duel|::empty(),
                 fissure_matches: |ff_matches|::empty(),
                 ballmer_matches: |bp_matches|::empty(),
+                resident_pockets: |resident_loot|::empty(),
                 fissure_puzzle_d: 0,
                 fissure_puzzle_e: 0,
                 fissure_puzzle_f: 0,
