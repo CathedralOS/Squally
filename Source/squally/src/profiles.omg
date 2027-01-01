@@ -1389,6 +1389,8 @@ public data Slot [copy] {
     roger_match: |hexus_match|::Record;
     fissure_matches: |ff_matches|::History;
     fissure_puzzle_d: u16;
+    fissure_puzzle_e: u16;
+    fissure_puzzle_f: u16;
     crypt_puzzle_c: u16;
     crypt_puzzle_d: u16;
     crypt_puzzle_e: u16;
@@ -2093,9 +2095,12 @@ const GREATER_PATROL_RECORD: u64 = KNIGHT_START + 6;
 const FISSURE_HEXUS_PREFIX: u64 = 4 + |ff_matches|::SIZE;
 // SQKP retains the SQKM match records and appends the checked shrine reward.
 const FISSURE_PUZZLE_PREFIX: u64 = FISSURE_HEXUS_PREFIX + 4;
+// SQKT appends Demon Archer and Fire Tiger. The shrines can be cleared in any order.
+const FISSURE_ARCHER_PREFIX: u64 = FISSURE_PUZZLE_PREFIX + 4;
+const FISSURE_TIGER_PREFIX: u64 = FISSURE_ARCHER_PREFIX + 4;
 const ADVENTURE_CAPACITY: u64 = GREATER_PATROL_RECORD + INN_HEXUS + LIONESS_HEADER;
 const EQUIPPED_CAPACITY: u64 = ADVENTURE_CAPACITY + FISSURE_ALCHEMY_HEADER + EQUIPMENT_HEADER;
-const PARTY_CAPACITY: u64 = FISSURE_PUZZLE_PREFIX + EQUIPPED_CAPACITY + EXTENDED_EXPERIENCE_HEADER;
+const PARTY_CAPACITY: u64 = FISSURE_TIGER_PREFIX + EQUIPPED_CAPACITY + EXTENDED_EXPERIENCE_HEADER;
 const DECK_PREFIX: u64 = 6;
 // Older profiles share the return-map byte with the lake checkpoint. Keep
 // their representation intact and prefix later maps with a checked zone ID.
@@ -2126,6 +2131,7 @@ const FISSURE_SMITH_SHOP: u16 = 8;
 const PASS_LAYERS: u16 = 4;
 const FISSURE_PASS: u16 = FISSURE_SMITH_SHOP + 1;
 const FISSURE_BOMB: u16 = FISSURE_PASS + PASS_LAYERS;
+const FISSURE_FIRE_TIGER: u16 = FISSURE_BOMB + PASS_LAYERS;
 const SHOP_CAPACITY: u64 = INN_CARDS_PREFIX + INN_CHEST_PREFIX + WARP_PREFIX + DECK_CAPACITY;
 const LEGACY_DISMANTLE_PREFIX: u64 = 4 + 4 * |dismantle_recipe|::LEGACY_COUNT;
 const DISMANTLE_PREFIX: u64 = 4 + 4 * |dismantle_recipe|::COUNT;
@@ -2326,6 +2332,8 @@ machine deck_owned(
             roger: progress.roger_match.reward,
             fissure: progress.fissure_matches,
             fissure_d: progress.fissure_puzzle_d,
+            fissure_e: progress.fissure_puzzle_e,
+            fissure_f: progress.fissure_puzzle_f,
             crypt_c: progress.crypt_puzzle_c,
             crypt_d: progress.crypt_puzzle_d,
             crypt_e: progress.crypt_puzzle_e,
@@ -2804,6 +2812,7 @@ machine encode_shop(
         |sea_zones|::FISSURE_SMITH -> FISSURE_SMITH_SHOP,
         |sea_zones|::FIREWALL_3_0 -> FISSURE_PASS + (progress.ruins_layer as u16),
         |sea_zones|::FIREWALL_3_1 -> FISSURE_BOMB + (progress.ruins_layer as u16),
+        |sea_zones|::FIREWALL_3_2 -> FISSURE_FIRE_TIGER,
         _ -> 0
     };
     let capacity: u64 = bytes.length;
@@ -2815,13 +2824,14 @@ machine encode_shop(
     };
     let saved: u16 = match {
         progress.zone == |sea_zones|::FISSURE_TOWN && progress.ruins_layer > 1 -> 0,
+        progress.zone == |sea_zones|::FIREWALL_3_2 && progress.ruins_layer != 0 -> 0,
         |sea_zones|::brimstone_pass(progress.zone) && (progress.ruins_layer as u16) >= PASS_LAYERS -> 0,
         room == 0 && !has_extended_stock(progress.purchases) -> encode_campaign(position, progress, bytes),
         capacity >= SHOP_PREFIX + 18 && prefix <= capacity - 18 && |shop|::valid(progress.purchases) -> {
             mutable base: Slot = progress;
             match room != 0 {
                 true -> {
-                    match |sea_zones|::brimstone_pass(progress.zone) || |sea_zones|::fissure_town(progress.zone) {
+                    match |sea_zones|::firewall_fissure(progress.zone) {
                         true -> {
                             base.zone = |sea|::FIREWALL_1_0;
                             base.ruins_layer = 0;
@@ -3217,7 +3227,11 @@ machine decode_shop(
             match {
                 slot.unavailable || !|shop|::valid(slot.purchases) -> decode_profile(@bytes[0..0]),
                 room == 0 && has_extended_stock(slot.purchases) -> slot,
-                slot.zone == |sea|::FIREWALL_1_0 && room >= FISSURE_PASS && room < FISSURE_BOMB + PASS_LAYERS -> {
+                slot.zone == |sea|::FIREWALL_1_0 && room == FISSURE_FIRE_TIGER -> {
+                    slot.zone = |sea_zones|::FIREWALL_3_2;
+                    slot
+                },
+                slot.zone == |sea|::FIREWALL_1_0 && room >= FISSURE_PASS && room < FISSURE_FIRE_TIGER -> {
                     slot.zone = match room < FISSURE_BOMB {
                         true -> |sea_zones|::FIREWALL_3_0,
                         false -> |sea_zones|::FIREWALL_3_1
@@ -3382,6 +3396,7 @@ machine fissure_header(
     bytes: @[u8]
 ) -> u64 {
     let header: u64 = match {
+        bytes.length >= FISSURE_TIGER_PREFIX + 8 && @bytes[0..4] == "SQKT" -> FISSURE_TIGER_PREFIX,
         bytes.length >= FISSURE_PUZZLE_PREFIX + 8 && @bytes[0..4] == "SQKP" -> FISSURE_PUZZLE_PREFIX,
         bytes.length >= FISSURE_HEXUS_PREFIX + 8 && @bytes[0..4] == "SQKM" -> FISSURE_HEXUS_PREFIX,
         _ -> 0
@@ -3525,6 +3540,22 @@ machine encode_party(
 {
     let capacity: u64 = bytes.length;
     let result: u16 = match {
+        progress.fissure_puzzle_e != 0 || progress.fissure_puzzle_f != 0 -> {
+            match capacity >= FISSURE_TIGER_PREFIX + 18 && progress.fissure_puzzle_d <= |fissure_pool|::MAX_REWARD && progress.fissure_puzzle_e <= |fissure_pool|::MAX_REWARD
+                    && progress.fissure_puzzle_f <= |fissure_pool|::MAX_REWARD && |ff_matches|::encode(
+                    @progress.fissure_matches,
+                    @mutable bytes[4..FISSURE_HEXUS_PREFIX]
+                ) {
+                true -> {
+                    write_tag(bytes, "SQKT");
+                    save_quantity(@mutable bytes[FISSURE_HEXUS_PREFIX..FISSURE_PUZZLE_PREFIX], 0, progress.fissure_puzzle_d);
+                    save_quantity(@mutable bytes[FISSURE_PUZZLE_PREFIX..FISSURE_ARCHER_PREFIX], 0, progress.fissure_puzzle_e);
+                    save_quantity(@mutable bytes[FISSURE_ARCHER_PREFIX..FISSURE_TIGER_PREFIX], 0, progress.fissure_puzzle_f);
+                    encode_party_record(position, progress, @mutable bytes[FISSURE_TIGER_PREFIX..capacity])
+                },
+                false -> 0
+            }
+        },
         progress.fissure_puzzle_d != 0 -> {
             match capacity >= FISSURE_PUZZLE_PREFIX + 18 && |fissure_pool|::valid(progress.fissure_puzzle_d) && |ff_matches|::encode(
                     @progress.fissure_matches,
@@ -3610,6 +3641,22 @@ machine decode_party(
     bytes: @[u8]
 ) -> Slot {
     let decoded: Slot = match {
+        bytes.length >= FISSURE_TIGER_PREFIX + 8 && @bytes[0..4] == "SQKT" && |ff_matches|::intact(@bytes[4..FISSURE_HEXUS_PREFIX]) && valid_quantity(@bytes[FISSURE_HEXUS_PREFIX..FISSURE_PUZZLE_PREFIX], 0) && valid_quantity(@bytes[FISSURE_PUZZLE_PREFIX..FISSURE_ARCHER_PREFIX], 0) && valid_quantity(@bytes[FISSURE_ARCHER_PREFIX..FISSURE_TIGER_PREFIX], 0) -> {
+            let dragon: u16 = quantity(@bytes[FISSURE_HEXUS_PREFIX..FISSURE_PUZZLE_PREFIX], 0);
+            let archer: u16 = quantity(@bytes[FISSURE_PUZZLE_PREFIX..FISSURE_ARCHER_PREFIX], 0);
+            let tiger: u16 = quantity(@bytes[FISSURE_ARCHER_PREFIX..FISSURE_TIGER_PREFIX], 0);
+            match (archer != 0 || tiger != 0) && dragon <= |fissure_pool|::MAX_REWARD && archer <= |fissure_pool|::MAX_REWARD && tiger <= |fissure_pool|::MAX_REWARD {
+                true -> {
+                    mutable progress: Slot = decode_party_record(@bytes[FISSURE_TIGER_PREFIX..bytes.length]);
+                    progress.fissure_matches = |ff_matches|::decode(@bytes[4..FISSURE_HEXUS_PREFIX]);
+                    progress.fissure_puzzle_d = dragon;
+                    progress.fissure_puzzle_e = archer;
+                    progress.fissure_puzzle_f = tiger;
+                    progress
+                },
+                false -> decode_profile(@bytes[0..0])
+            }
+        },
         bytes.length >= FISSURE_PUZZLE_PREFIX + 8 && @bytes[0..4] == "SQKP" && |ff_matches|::intact(@bytes[4..FISSURE_HEXUS_PREFIX]) && valid_quantity(@bytes[FISSURE_HEXUS_PREFIX..FISSURE_PUZZLE_PREFIX], 0) && |fissure_pool|::valid(quantity(@bytes[FISSURE_HEXUS_PREFIX..FISSURE_PUZZLE_PREFIX], 0)) -> {
             mutable progress: Slot = decode_party_record(@bytes[FISSURE_PUZZLE_PREFIX..bytes.length]);
             progress.fissure_matches = |ff_matches|::decode(@bytes[4..FISSURE_HEXUS_PREFIX]);
@@ -10266,6 +10313,8 @@ machine decode_profile(
                         roger_pocket: saved_byte(bytes, SECRET_RECORD, ROGER_RECORD),
                         fissure_matches: |ff_matches|::empty(),
                         fissure_puzzle_d: 0,
+                        fissure_puzzle_e: 0,
+                        fissure_puzzle_f: 0,
                         roger_match: match bytes.length >= ROGER_RECORD {
                             true -> |lc_duel|::decode(@bytes[ROGER_MATCH_START..ROGER_RECORD]),
                             false -> |lc_duel|::empty()
@@ -10873,6 +10922,8 @@ machine decode_profile(
                         roger_match: |lc_duel|::empty(),
                         fissure_matches: |ff_matches|::empty(),
                         fissure_puzzle_d: 0,
+                        fissure_puzzle_e: 0,
+                        fissure_puzzle_f: 0,
                         crypt_puzzle_c: 0,
                         crypt_puzzle_d: 0,
                         crypt_puzzle_e: 0,
@@ -11292,6 +11343,8 @@ machine decode_profile(
                 roger_match: |lc_duel|::empty(),
                 fissure_matches: |ff_matches|::empty(),
                 fissure_puzzle_d: 0,
+                fissure_puzzle_e: 0,
+                fissure_puzzle_f: 0,
                 crypt_puzzle_c: 0,
                 crypt_puzzle_d: 0,
                 crypt_puzzle_e: 0,
