@@ -1,0 +1,266 @@
+use tests/FixtureBytes.omg as fixtures;
+use src/Resources/SeaZones.omg as zones;
+use src/Resources/tmx.omg;
+use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/BallmerPeaks/BPHexusConfig.omg as bp_duel;
+use src/Scenes/Hexus/CardData/CardList.omg as cards;
+use src/duel.omg;
+
+public trait BallmerDeck {
+    machine check()
+        terminates?
+        crashes? Trap;
+}
+
+machine expect(
+    ok: bool8
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> {
+            crash Trap;
+        }
+    }
+}
+
+machine components()
+    satisfies BallmerDeck::check
+    terminates?
+    crashes? Trap
+{
+    mutable map: |tmx|::Map;
+    let source: @[u8] = "<map width=\"24\" height=\"18\" tilewidth=\"128\" tileheight=\"128\"><objectgroup id=\"24\" name=\"entities\"><properties><property name=\"type\" value=\"objects\"/></properties><object id=\"692\" name=\"kringle\" type=\"entity\"><properties><property name=\"components\" value=\"friendly,bp-t3-hexus,pacing,pick-pocket\"/></properties></object><object id=\"693\" name=\"cooper\" type=\"entity\"><properties><property name=\"components\" value=\"friendly,bp-t3-hexus,pick-pocket,pacing\"/></properties></object><object id=\"694\" name=\"kringle\" type=\"entity\"><properties><property name=\"components\" value=\"friendly\"/></properties></object><object id=\"850\" name=\"bodom\" type=\"entity\"><properties><property name=\"components\" value=\"friendly,bp-t2-hexus,pacing,pick-pocket\"/></properties></object><object id=\"695\" name=\"jingles\" type=\"entity\"><properties><property name=\"components\" value=\"friendly,pacing,bp-t4-hexus,pick-pocket\"/></properties></object></objectgroup></map>";
+    let end: u64 = |fixtures|::append(@mutable map.bytes[..], 0, source, 0);
+    expect(|tmx|::parse(@mutable map, |zones|::BALLMER_TOWN, end, false));
+    expect(|bp_duel|::opponent(@map, map.objects[1]) == 23 && |bp_duel|::opponent(@map, map.objects[2]) == 23);
+    expect(|bp_duel|::opponent(@map, map.objects[3]) == 0);
+    expect(|bp_duel|::opponent(@map, map.objects[4]) == 22 && |bp_duel|::opponent(@map, map.objects[5]) == 24);
+    expect(!|bp_duel|::regular(20) && !|bp_duel|::regular(27));
+}
+
+const FIRST_CARD: u64 = |duel|::FIRST_CUSTOM_CARD - |cards|::MAX_CARDS;
+
+machine fixed_cards(
+    game: @|duel|::Game,
+    specials: @[u8],
+    fixed: u64,
+    index: u64
+)
+    terminates?
+    crashes? Trap
+{
+    match index < 20 && index < fixed {
+        true -> {
+            let card: |duel|::Card = game.cards[FIRST_CARD + index];
+            expect(card.side == 1 && card.base == 0 && card.value == 0);
+            match {
+                index < 6 -> expect(card.suit == index % 3),
+                index >= 6 && index - 6 < specials.length -> expect(|duel|::face_key(card) == specials[index - 6]),
+                _ -> expect(false)
+            };
+        },
+        false -> {}
+    };
+    transition index < 20 && index < fixed {
+        true -> fixed_cards(game, specials, fixed, index + 1),
+        false -> {}
+    }
+}
+
+// AlgoUtils::subsetSum may accept a 38th number to finish the target sum.
+// Check every run from attack 15 down to 9, including each radix restart.
+machine numbers(
+    game: @|duel|::Game,
+    counts: @[u8; 7],
+    first: u64,
+    run: u64,
+    repeat: u64
+)
+    terminates?
+    crashes? Trap
+{
+    match {
+        run >= 7 -> expect(first < |duel|::CARD_SLOTS && game.cards[first].zone == 0),
+        run < 7 && repeat >= (counts[run] as u64) -> numbers(game, counts, first, run + 1, 0),
+        run < 7 && first < |duel|::CARD_SLOTS && repeat < 9 -> {
+            let card: |duel|::Card = game.cards[first];
+            let suit: u64 = match repeat % 3 {
+                0 -> 0,
+                1 -> 2,
+                _ -> 1
+            };
+            expect(card.side == 1 && card.base == 15 - run && card.value == card.base && card.suit == suit);
+            numbers(game, counts, first + 1, run, repeat + 1)
+        },
+        _ -> expect(false)
+    };
+}
+
+machine verify(
+    tier: u8,
+    specials: @[u8],
+    attack: u64,
+    counts: @[u8; 7]
+)
+    terminates?
+    crashes? Trap
+{
+    mutable game: |duel|::Game;
+    game.forest_tier = tier;
+    |duel|::begin(@mutable game, 17);
+    expect(|bp_duel|::regular(tier) && |bp_duel|::total_attack(tier) == attack);
+    let fixed: u64 = match specials.length <= 14 {
+        true -> 6 + specials.length,
+        false -> 0
+    };
+    expect(|bp_duel|::guaranteed_count(tier) == fixed);
+    expect(game.sides[1].hand.count == 8 && game.sides[1].deck.count == fixed + 38 - 8);
+    let strongest: u64 = match counts[0] == 0 {
+        true -> 14,
+        false -> 15
+    };
+    expect(game.pass_threshold == strongest * 5 / 2);
+    fixed_cards(@game, specials, fixed, 0);
+    numbers(@game, counts, FIRST_CARD + fixed, 0, 0);
+}
+
+machine tier_one()
+    satisfies BallmerDeck::check
+    terminates?
+    crashes? Trap
+{
+    let specials: [u8; 13] = [
+        |cards|::FLIP4,
+        |cards|::MOV,
+        |cards|::ADD,
+        |cards|::SHL,
+        |cards|::AND,
+        |cards|::ABSORB,
+        |cards|::GREED,
+        |cards|::BONUS_MOVES,
+        |cards|::SUB,
+        |cards|::STEAL,
+        |cards|::NOT,
+        |cards|::RETURN_TO_HAND,
+        |cards|::CLEAR
+    ];
+    let counts: [u8; 7] = [0, 2, 9, 9, 9, 8, 1];
+    verify(21, @specials[..], 441, @counts);
+}
+
+machine bodom()
+    satisfies BallmerDeck::check
+    terminates?
+    crashes? Trap
+{
+    let specials: [u8; 14] = [
+        |cards|::FLIP3,
+        |cards|::FLIP4,
+        |cards|::MOV,
+        |cards|::ADD,
+        |cards|::SHL,
+        |cards|::XOR,
+        |cards|::AND,
+        |cards|::PUSH,
+        |cards|::ABSORB,
+        |cards|::GREED,
+        |cards|::BONUS_MOVES,
+        |cards|::SUB,
+        |cards|::NOT,
+        |cards|::CLEAR
+    ];
+    let counts: [u8; 7] = [0, 4, 9, 9, 8, 8, 0];
+    verify(22, @specials[..], 449, @counts);
+}
+
+machine kringle_and_cooper()
+    satisfies BallmerDeck::check
+    terminates?
+    crashes? Trap
+{
+    let specials: [u8; 12] = [
+        |cards|::MOV,
+        |cards|::ADD,
+        |cards|::ROR,
+        |cards|::SHR,
+        |cards|::XOR,
+        |cards|::AND,
+        |cards|::PUSH,
+        |cards|::ABSORB,
+        |cards|::GREED,
+        |cards|::BONUS_MOVES,
+        |cards|::STEAL,
+        |cards|::RETURN_TO_HAND
+    ];
+    let counts: [u8; 7] = [0, 6, 9, 8, 9, 6, 0];
+    verify(23, @specials[..], 456, @counts);
+}
+
+machine jingles()
+    satisfies BallmerDeck::check
+    terminates?
+    crashes? Trap
+{
+    let specials: [u8; 13] = [
+        |cards|::MOV,
+        |cards|::ADD,
+        |cards|::ROR,
+        |cards|::SHR,
+        |cards|::XOR,
+        |cards|::AND,
+        |cards|::PUSH,
+        |cards|::ABSORB,
+        |cards|::GREED,
+        |cards|::BONUS_MOVES,
+        |cards|::STEAL,
+        |cards|::NOT,
+        |cards|::CLEAR
+    ];
+    let counts: [u8; 7] = [0, 8, 8, 9, 9, 4, 0];
+    verify(24, @specials[..], 463, @counts);
+}
+
+machine tier_five()
+    satisfies BallmerDeck::check
+    terminates?
+    crashes? Trap
+{
+    let specials: [u8; 11] = [
+        |cards|::FLIP4,
+        |cards|::MOV,
+        |cards|::ADD,
+        |cards|::SHL,
+        |cards|::AND,
+        |cards|::PUSH,
+        |cards|::POP,
+        |cards|::GREED,
+        |cards|::SUB,
+        |cards|::RETURN_TO_HAND,
+        |cards|::CLEAR
+    ];
+    let counts: [u8; 7] = [1, 8, 9, 9, 9, 2, 0];
+    verify(25, @specials[..], 471, @counts);
+}
+
+machine tier_six()
+    satisfies BallmerDeck::check
+    terminates?
+    crashes? Trap
+{
+    let specials: [u8; 11] = [
+        |cards|::FLIP4,
+        |cards|::MOV,
+        |cards|::SHL,
+        |cards|::SHR,
+        |cards|::XOR,
+        |cards|::AND,
+        |cards|::PUSH,
+        |cards|::POP,
+        |cards|::STEAL,
+        |cards|::NOT,
+        |cards|::RETURN_TO_HAND
+    ];
+    let counts: [u8; 7] = [2, 9, 9, 8, 9, 1, 0];
+    verify(26, @specials[..], 478, @counts);
+}
