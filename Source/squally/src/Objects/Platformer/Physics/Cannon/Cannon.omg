@@ -1,0 +1,213 @@
+use src/Resources/drawing.omg;
+use src/Resources/MapResources.omg as maps;
+use src/Resources/motion.omg;
+use src/Resources/tmx.omg;
+use src/Objects/Platformer/Interactables/Doors/Portal.omg as portal;
+use src/Scenes/Platformer/Components/Entities/Collision/EntityHoverCollisionBehavior.omg as collision;
+use {squally_engine}/src/animation.omg;
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {squally_engine}/src/rendering/sprites.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/authority/presentation_authority.omg as presentation;
+use {omega}/language/core/authority/filesystem_authority.omg as fs;
+
+const HALF_WIDTH: f32 = 160.0;
+const HALF_HEIGHT: f32 = 112.0;
+const SCALE: f32 = 1.75;
+const MOUNT_X: f32 = 156.0;
+const MOUNT_Y: f32 = 188.0;
+const VELOCITY_X: f32 = 1400.0;
+const VELOCITY_Y: f32 = 1040.0;
+const INTERACT_COOLDOWN: f32 = 3.0;
+const LAUNCHED_AT: f32 = 0.2;
+const FIRE_AT: f32 = LAUNCHED_AT + 1.0;
+const ARRIVE_AT: f32 = FIRE_AT + 1.0;
+
+public data State {
+    root: |nodes|::NodeHandle;
+    x: f32;
+    y: f32;
+    z: f32;
+    sky_portal: |portal|::Handle;
+    mounted: bool8;
+    launched: bool8;
+    fired: bool8;
+    elapsed: f32;
+    cooldown: f32;
+}
+
+public machine bind(
+    cannon: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    map: @|tmx|::Map,
+    item: |tmx|::Object
+) -> bool8 {
+    cannon.x = |floats|::F32::from_f64(|tmx|::center(item));
+    cannon.y = |floats|::F32::from_f64(|tmx|::anchor(map, item));
+    cannon.z = |floats|::F32::from_f64(item.z);
+    mutable anchor: |nodes|::Node;
+    anchor.position = |nodes|::Vec3 {
+        x: cannon.x * 0.5,
+        y: (cannon.y - |floats|::F32::from_f64(item.height) * 0.5) * 0.5,
+        z: cannon.z * 0.5
+    };
+    cannon.root = |nodes|::insert(scene, anchor);
+    transition {
+        _ -> cannon.root.index > 0
+    }
+}
+
+public machine attach(
+    cannon: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    map: @|tmx|::Map,
+    item: |tmx|::Object,
+    scratch: @mutable |motion|::Scratch,
+    canvas: @mutable |drawing|::Canvas,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32]
+) -> bool8
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    // The original cannon SCML contains one Idle key and no Launch clip.
+    // Bind that pose once, including BALL beneath CANNON. Cannon.cpp leaves
+    // its separate launchBall projectile disabled.
+    mutable rig: |animation|::Rig;
+    mutable pose: |animation|::Playback;
+    pose.appearance.scale = SCALE * 0.5;
+    let result: bool8 = match |motion|::load(
+            scratch,
+            @mutable rig,
+            arena,
+            pool,
+            canvas,
+            "Objects/Traps/Cannon/",
+            |motion|::AnimationProfile::SingleWithDrawOrder,
+            "Idle",
+            false
+        ) && bind(cannon, scene, map, item) && |animation|::bind_parts(@rig, scene, @mutable pose, cannon.root, false) {
+        true -> {
+            |animation|::play(@rig, scene, @mutable pose, 0, 0.0, false);
+            true
+        },
+        false -> false
+    };
+    result
+}
+
+machine touches(
+    cannon: @State,
+    body: |collision|::Body
+) -> bool8 {
+    let reach_x: f32 = HALF_WIDTH + body.half_width;
+    let reach_y: f32 = HALF_HEIGHT + body.half_height;
+    let depth: f32 = 2.0 * |portal|::DEPTH_THRESHOLD;
+    body.z >= cannon.z - depth && body.z <= cannon.z + depth && body.x >= cannon.x - reach_x && body.x <= cannon.x + reach_x && body.y >= cannon.y - reach_y
+        && body.y <= cannon.y + reach_y
+}
+
+machine reachable(
+    portals: @|portal|::Arena,
+    handle: |portal|::Handle
+) -> bool8
+    terminates?
+{
+    let door: |portal|::Portal = |portal|::get(portals, handle);
+    let path: @[u8] = |portal|::map_path(portals, handle);
+    // An unresolved destination and the opening zone both have index zero.
+    |portal|::valid(portals, handle) && !|portal|::valid(portals, portals.pending) && |portal|::available(@door) && |maps|::matches(
+        path,
+        |maps|::map_path(|maps|::lookup(path))
+    )
+}
+
+public machine can_mount(
+    cannon: @State,
+    portals: @|portal|::Arena,
+    body: |collision|::Body
+) -> bool8
+    terminates?
+{
+    cannon.root.index > 0 && !cannon.mounted && cannon.cooldown <= 0.0 && body.half_width > 0.0 && body.half_height > 0.0 && (touches(cannon, body)
+        || touches(cannon, |collision|::hover(body, portals.crouch_progress))) && reachable(portals, |portal|::tagged(portals, "sky-portal", 0))
+}
+
+public machine interact(
+    cannon: @mutable State,
+    portals: @|portal|::Arena,
+    body: |collision|::Body
+) -> bool8
+    terminates?
+{
+    let result: bool8 = match can_mount(cannon, portals, body) {
+        true -> {
+            cannon.sky_portal = |portal|::tagged(portals, "sky-portal", 0);
+            cannon.cooldown = INTERACT_COOLDOWN;
+            cannon.elapsed = 0.0;
+            cannon.mounted = true;
+            cannon.launched = false;
+            cannon.fired = false;
+            true
+        },
+        false -> false
+    };
+    result
+}
+
+// MountBase attaches the entity origin to the cannon. The movement solver
+// stores the center of the body and suspends hover and gravity while mounted.
+public machine rider(
+    cannon: @State
+) -> |collision|::Body {
+    let flight: f32 = match {
+        cannon.elapsed <= FIRE_AT -> 0.0,
+        cannon.elapsed >= ARRIVE_AT -> 1.0,
+        _ -> cannon.elapsed - FIRE_AT
+    };
+    |collision|::movement(cannon.x + MOUNT_X + VELOCITY_X * flight, cannon.y + MOUNT_Y + VELOCITY_Y * flight + |collision|::MOVEMENT_HALF_HEIGHT, cannon.z)
+}
+
+// Launched is the rider's looping animation. fired is the one-frame
+// ExplosionReverb1 cue. At the end, let Portal retain its normal delay.
+public machine tick(
+    cannon: @mutable State,
+    portals: @mutable |portal|::Arena,
+    dt: f32
+) -> bool8
+    terminates?
+{
+    cannon.fired = false;
+    let result: bool8 = match dt > 0.0 {
+        true -> {
+            cannon.cooldown = match cannon.cooldown > dt {
+                true -> cannon.cooldown - dt,
+                false -> 0.0
+            };
+            match {
+                !cannon.mounted -> false,
+                !|portal|::valid(portals, cannon.sky_portal) -> {
+                    cannon.mounted = false;
+                    cannon.launched = false;
+                    false
+                },
+                _ -> {
+                    let elapsed: f32 = cannon.elapsed + dt;
+                    cannon.fired = cannon.elapsed < FIRE_AT && elapsed >= FIRE_AT;
+                    cannon.elapsed = elapsed;
+                    cannon.launched = elapsed >= LAUNCHED_AT;
+                    match elapsed >= ARRIVE_AT {
+                        true -> {
+                            cannon.mounted = false;
+                            cannon.launched = false;
+                            reachable(portals, cannon.sky_portal) && |portal|::trigger(portals, cannon.sky_portal)
+                        },
+                        false -> false
+                    }
+                }
+            }
+        },
+        false -> false
+    };
+    result
+}

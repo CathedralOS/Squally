@@ -33,6 +33,8 @@ use src/Scenes/Platformer/Level/Combat/Attacks/Buffs/Fortitude/Fortitude.omg as 
 use src/Scenes/Platformer/Components/Entities/Enemies/Combat/EndianForest/OgreCombatBehavior.omg as ogre;
 use src/Scenes/Platformer/Components/Entities/Enemies/Combat/EndianForest/OrcWarriorCombatBehavior.omg as orc_warrior;
 use src/Scenes/Platformer/Level/Combat/Attacks/Buffs/Strength/Strength.omg as strength;
+use src/Scenes/Platformer/Level/Combat/Attacks/Buffs/Strength/CastStrength.omg as cast_strength;
+use src/Scenes/Platformer/Components/Entities/Enemies/Combat/BallmerPeaks/PenguinCombatBehavior.omg as penguin;
 use src/Scenes/Platformer/Components/Entities/Helpers/Combat/Guano/GuanoAttackBehavior.omg as guano_attack;
 use src/Scenes/Platformer/Components/Entities/Helpers/Recruitable/RecruitableBehavior.omg as recruitable;
 use src/Scenes/Platformer/Level/Combat/Buffs/Distract/CastDistract.omg as distract;
@@ -362,6 +364,9 @@ public data Timeline {
     thugs: bool8;
     heavy_blade: [|heavy_blade|::Buff; 5];
     fire_tigers: bool8;
+    penguin_grunts: bool8;
+    penguin_warriors: bool8;
+    penguin_strength: [|strength|::Buff; 5];
     asmodeus: bool8;
     seeking_blade: [|seeking_blade|::Buff; 5];
     lava_axe: |lava_axe|::Axe;
@@ -929,6 +934,23 @@ public machine start_thugs(
     start_pair(t, first_strike, |thug|::SPEED, |stats|::thug());
 }
 
+public machine start_penguins(
+    t: @mutable Timeline,
+    rank: u16,
+    warriors: bool8,
+    first_strike: bool8
+) {
+    initialize(t, rank, first_strike);
+    t.desert = true;
+    t.penguin_warriors = warriors;
+    t.penguin_grunts = !warriors;
+    let enemy: |stats|::Vitals = match warriors {
+        true -> |stats|::penguin_warrior(),
+        false -> |stats|::penguin_grunt()
+    };
+    start_pair(t, first_strike, |penguin|::SPEED, enemy);
+}
+
 public machine start_fire_tigers(
     t: @mutable Timeline,
     rank: u16,
@@ -1257,6 +1279,10 @@ machine initialize(
     mutable empty_blades: [|heavy_blade|::Buff; 5];
     t.heavy_blade = empty_blades;
     t.fire_tigers = false;
+    t.penguin_grunts = false;
+    t.penguin_warriors = false;
+    mutable empty_strength: [|strength|::Buff; 5];
+    t.penguin_strength = empty_strength;
     t.asmodeus = false;
     mutable empty_seeking: [|seeking_blade|::Buff; 5];
     t.seeking_blade = empty_seeking;
@@ -2044,6 +2070,35 @@ machine forest_flask(
     }
 }
 
+machine penguin_action(
+    caster: u64,
+    target: u64,
+    mana: u16,
+    active: |strength|::Buff,
+    roll_damage: u16
+) -> Cast {
+    mutable attack: Cast;
+    match |cast_strength|::can_cast(mana, active) {
+        true -> {
+            attack.target = caster;
+            attack.clip = 2;
+            attack.label = CAST_STRENGTH;
+            attack.cost = |cast_strength|::COST;
+            attack.impact = |cast_strength|::CAST_TIME;
+            attack.recover = |cast_strength|::CAST_TIME + |cast_strength|::RECOVERY;
+        },
+        false -> {
+            attack.target = target;
+            attack.clip = 1;
+            attack.label = SLASH;
+            attack.damage = |penguin|::slash(roll_damage);
+            attack.impact = |penguin|::SLASH_TIME;
+            attack.recover = |penguin|::SLASH_TIME + |penguin|::RECOVERY;
+        }
+    };
+    attack
+}
+
 machine firewall_action(
     battle: @Timeline,
     fighters: @[|stats|::Vitals; 5],
@@ -2137,6 +2192,7 @@ machine enemy(
                 impact: 0.7,
                 recover: 1.7
             },
+        t.penguin_grunts || t.penguin_warriors -> penguin_action(i, target, mp, t.penguin_strength[i], n),
         t.fire_tigers || t.asmodeus -> firewall_action(t, v, i, target, n),
         t.desert -> desert_action(t, v, i, target, mp, n),
         t.gorgon && target < 2 -> gorgon_action(t, v, i, target, pick),
@@ -3436,6 +3492,7 @@ machine party_damage(
     };
     let modified: i32 = match {
         t.ogre_party && t.actor == 2 -> |strength|::damage(t.strength, base),
+        (t.penguin_warriors || t.penguin_grunts) && t.actor >= FIRST_ENEMY && t.actor < 5 -> |strength|::damage(t.penguin_strength[t.actor], base),
         t.thugs && t.actor >= 2 && t.actor < 5 -> |heavy_blade|::damage(t.heavy_blade[t.actor], base),
         _ -> base as i32
     };
@@ -3519,13 +3576,18 @@ machine apply(
             t.strength = |strength|::cast();
             t.hackable_cue = true;
         },
+        (t.penguin_warriors || t.penguin_grunts) && j >= FIRST_ENEMY && j < 5 && j == t.actor && a.label == CAST_STRENGTH -> {
+            t.penguin_strength[j] = |strength|::cast();
+            t.hackable_cue = true;
+        },
         forest_party(t) && (t.actor == 2 || t.actor == 3) && a.label == THROW_FLASK && (j == 2 || j == 3) -> {
             let caster: u64 = t.actor;
             t.spent_flask[caster] = true;
             |flask_ticks|::cast(@mutable t.restoration, j, t.entries[j].progress);
             t.hackable_cue = true;
         },
-        (forest_party(t) || t.thugs) && t.actor >= 2 && (a.label == SLASH || a.label == THROW_WEAPON) && j < 2 -> party_damage(t, v, j, a.damage),
+        (forest_party(t) || t.thugs || t.penguin_warriors || t.penguin_grunts) && t.actor >= 2 && (a.label == SLASH || a.label == THROW_WEAPON) && j < 2 ->
+            party_damage(t, v, j, a.damage),
         t.asmodeus && t.actor == FIRST_ENEMY && a.label == CAST_LAVA_AXE -> {
             |lava_axe|::cast(@mutable t.lava_axe);
             t.hackable_cue = true;
@@ -4861,9 +4923,13 @@ public machine tick(
         _ -> {
             // Timeline::updateTimeline dispatches BuffTimeElapsed before
             // advancing entries, so the axe can interrupt a staged attack.
-            match t.asmodeus {
-                true -> advance_asmodeus(t, v, dt),
-                false -> {}
+            match {
+                t.asmodeus -> advance_asmodeus(t, v, dt),
+                t.penguin_grunts || t.penguin_warriors -> {
+                    |strength|::advance(@mutable t.penguin_strength[2], dt);
+                    |strength|::advance(@mutable t.penguin_strength[3], dt);
+                },
+                _ -> {}
             };
             |flask_ticks|::elapse(@mutable t.restoration, dt);
             |flask_ticks|::elapse(@mutable t.superior_health, dt);
@@ -4899,7 +4965,7 @@ public machine tick(
                     t.won = v[2].health == 0;
                 },
                 t.training_dummy -> advance_training_heal(t, v, dt),
-                t.fire_tigers || t.asmodeus -> {
+                t.fire_tigers || t.asmodeus || t.penguin_grunts || t.penguin_warriors -> {
                     t.won = v[2].health == 0 && v[3].health == 0 && v[4].health == 0;
                     t.lost = v[0].health == 0 && v[1].health == 0;
                 },
