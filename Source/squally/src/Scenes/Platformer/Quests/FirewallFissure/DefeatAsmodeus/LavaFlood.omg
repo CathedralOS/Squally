@@ -1,3 +1,5 @@
+use src/Resources/FirewallFissureEnemies.omg as enemies;
+use {squally_engine}/src/animation.omg;
 use {omega}/language/core/math/math.omg;
 use {omega}/language/core/float/float_operations.omg as floats;
 use {squally_engine}/src/nodes/node_arena.omg as nodes;
@@ -11,7 +13,18 @@ use src/Objects/Platformer/Interactables/Doors/Warp.omg as warps;
 const RISE: f32 = 144.0;
 public const DURATION: f32 = 2.0;
 
+const IDLE: u64 = 0;
+const DEAD: u64 = 3;
+
+public data Enemy {
+    rig: u64;
+    flipped: bool8;
+    playback: |animation|::Playback;
+}
+
 public data State {
+    enemies: [Enemy; 24];
+    enemy_count: u64;
     offset: f32;
     crossing: |warps|::Handle;
     platforms: [|nodes|::NodeHandle; 16];
@@ -126,6 +139,119 @@ public machine reveal(
                 false -> {}
             };
             reveal(state, scene, flooded, index + 1)
+        },
+        false -> {}
+    };
+}
+
+// In Zone_3_0 the lava-flood quest belongs to a background Asmodeus.
+// Other enemies on the playable layers do not participate in the flood.
+public machine target(
+    map: @|tmx|::Map,
+    object: |tmx|::Object
+) -> bool8
+    terminates?
+{
+    |tmx|::typed(map, object, "entity") && (|tmx|::has(map, object, "tag", "lava-killable") || (|enemies|::identify(map, object) == |enemies|::ASMODEUS
+        && |tmx|::has(map, object, "quest", "lava-flood")))
+}
+
+public machine attach(
+    state: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    rigs: @|enemies|::Rigs,
+    slot: u64,
+    map: @|tmx|::Map,
+    object: |tmx|::Object
+) -> bool8
+    terminates?
+{
+    let index: u64 = state.enemy_count;
+    let added: bool8 = match index < state.enemies.length && slot < rigs.actors.length {
+        true -> {
+            mutable anchor: |nodes|::Node;
+            anchor.position.x = |floats|::F32::from_f64(|tmx|::center(object)) * 0.5;
+            anchor.position.y = |floats|::F32::from_f64(|tmx|::anchor(map, object)) * 0.5;
+            anchor.position.z = |floats|::F32::from_f64(object.z) * 0.5;
+            let root: |nodes|::NodeHandle = |nodes|::insert(scene, anchor);
+            state.enemies[index].rig = slot;
+            state.enemies[index].flipped = |tmx|::has(map, object, "flip-x", "true");
+            state.enemies[index].playback.appearance.scale = |enemies|::scale(slot, map, object) * 0.5;
+            state.enemies[index].playback.appearance.equipped = true;
+            match root.index > 0 && |animation|::bind_parts(@rigs.actors[slot], scene, @mutable state.enemies[index].playback, root, false) {
+                true -> {
+                    state.enemy_count = index + 1;
+                    true
+                },
+                false -> false
+            }
+        },
+        false -> false
+    };
+    added
+}
+
+// Preserve the arena slots for a cached map. Loading an earlier save
+// replays Idle on those same nodes in the original TMX draw order.
+machine despawn(
+    scene: @mutable |nodes|::NodeArena,
+    index: u64,
+    remaining: u64
+)
+    terminates?
+{
+    match remaining > 0 && index < scene.nodes.length {
+        true -> {
+            scene.nodes[index].opacity = 0;
+            despawn(scene, index + 1, remaining - 1)
+        },
+        false -> {}
+    };
+}
+
+machine update_enemy(
+    enemy: @mutable Enemy,
+    rig: @|animation|::Rig,
+    scene: @mutable |nodes|::NodeArena,
+    flooded: bool8,
+    dt_ms: f32
+)
+    terminates?
+{
+    match {
+        !|nodes|::valid_span(scene, enemy.playback.span) -> {},
+        !flooded -> {
+            enemy.playback.appearance.offset_y = 0.0;
+            |animation|::play(rig, scene, @mutable enemy.playback, IDLE, dt_ms, enemy.flipped);
+        },
+        enemy.rig == |enemies|::ASMODEUS -> despawn(scene, enemy.playback.span.first.index, enemy.playback.span.length),
+        _ -> {
+            // EntityHealthBehavior::kill(false) goes straight to Dead.
+            // LavaFlood moves the animation only, leaving its root in place.
+            enemy.playback.appearance.offset_y = (RISE - 64.0) * 0.5;
+            |animation|::play_once(rig, scene, @mutable enemy.playback, DEAD, dt_ms, enemy.flipped);
+        }
+    };
+}
+
+public machine animate(
+    state: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    rigs: @|enemies|::Rigs,
+    dt_ms: f32,
+    index: u64
+)
+    terminates?
+{
+    match index < state.enemy_count && index < state.enemies.length {
+        true -> {
+            let slot: u64 = state.enemies[index].rig;
+            let flooded: bool8 = state.offset >= RISE;
+            match slot < rigs.actors.length {
+                true -> update_enemy(@mutable state.enemies[index], @rigs.actors[slot], scene, flooded, dt_ms),
+                false -> {}
+            };
+            animate(state, scene, rigs, dt_ms, index + 1)
         },
         false -> {}
     };
