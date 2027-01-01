@@ -1,0 +1,242 @@
+use src/Engine/Hackables/LaunchTimerCode.omg as timer_code;
+use src/Objects/Platformer/Decor/LavaAnimation.omg as sequence;
+use src/Objects/Platformer/Traps/Launchers/PivotLauncher.omg as pivot;
+use src/Resources/drawing.omg;
+use src/Resources/motion.omg;
+use src/Resources/tmx.omg;
+use src/Resources/xml.omg;
+use src/Scenes/Platformer/Components/Entities/Squally/Collision/SquallyCollisionBehavior.omg as squally;
+use {squally_engine}/src/animation.omg;
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {squally_engine}/src/rendering/sprites.omg;
+use {omega}/language/core/authority/filesystem_authority.omg as fs;
+use {omega}/language/core/authority/presentation_authority.omg as presentation;
+use {omega}/language/core/float/float_operations.omg as floats;
+
+const POOL_CAPACITY: u64 = 3;
+const FRAME_COUNT: u64 = 8;
+const FRAME_SECONDS: f32 = 0.05;
+const POOL_OFFSET: f32 = 112.0;
+const WATERBALL_SIZE: f32 = 128.0;
+
+public data Waterball {
+    node: |nodes|::NodeHandle;
+    active: bool8;
+    age: f32;
+    y: f32;
+}
+
+public data State {
+    root: |nodes|::NodeHandle;
+    x: f32;
+    y: f32;
+    depth: f32;
+    speed: f32;
+    timer: |pivot|::Timer;
+    random: |pivot|::Random;
+    frames: [|sprites|::SpriteHandle; FRAME_COUNT];
+    projectiles: [Waterball; POOL_CAPACITY];
+    next: u64;
+}
+
+// Town_Main's only water launcher has a fixed vertical shot. The pool is
+// relative to the object center, but the launcher animation sits at its foot.
+public machine bind(
+    launcher: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    map: @|tmx|::Map,
+    item: |tmx|::Object
+) -> bool8
+    terminates?
+{
+    let angle: f64 = |xml|::value(@map.bytes[..], |tmx|::prop(map, item, "fixed"), 0.0);
+    let result: bool8 = match angle == 90.0 && scene.count < scene.nodes.length - (POOL_CAPACITY + 1) {
+        true -> {
+            launcher.x = |floats|::F32::from_f64(|tmx|::center(item));
+            launcher.y = |floats|::F32::from_f64(|tmx|::anchor(map, item));
+            launcher.depth = |floats|::F32::from_f64(item.z);
+            launcher.speed = |floats|::F32::from_f64(|xml|::value(@map.bytes[..], |tmx|::prop(map, item, "speed"), |pivot|::DEFAULT_LAUNCH_SPEED));
+            launcher.next = 0;
+            launcher.timer.remaining = 0.0;
+            mutable anchor: |nodes|::Node;
+            anchor.position.x = launcher.x * 0.5;
+            anchor.position.y = (launcher.y - |floats|::F32::from_f64(item.height) * 0.5) * 0.5;
+            anchor.position.z = launcher.depth * 0.5;
+            launcher.root = |nodes|::insert(scene, anchor);
+            // PivotLauncher draws the projectile pool before its own animation.
+            mutable shot: |nodes|::Node;
+            shot.position.x = launcher.x * 0.5;
+            shot.position.z = launcher.depth * 0.5;
+            shot.rotation_deg = |floats|::F32::from_f64(angle - 180.0);
+            reserve(launcher, scene, shot, 0)
+        },
+        false -> false
+    };
+    result
+}
+
+machine reserve(
+    launcher: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    shot: |nodes|::Node,
+    slot: u64
+) -> bool8
+    terminates?
+{
+    let result: bool8 = match slot < POOL_CAPACITY {
+        true -> {
+            launcher.projectiles[slot].active = false;
+            launcher.projectiles[slot].node = |nodes|::insert(scene, shot);
+            match launcher.projectiles[slot].node.index > 0 {
+                true -> reserve(launcher, scene, shot, slot + 1),
+                false -> false
+            }
+        },
+        false -> true
+    };
+    result
+}
+
+public machine attach(
+    launcher: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    map: @|tmx|::Map,
+    item: |tmx|::Object,
+    scratch: @mutable |motion|::Scratch,
+    canvas: @mutable |drawing|::Canvas,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32]
+) -> bool8
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    mutable rig: |animation|::Rig;
+    mutable pose: |animation|::Playback;
+    pose.appearance.scale = 0.5;
+    let ready: bool8 = bind(launcher, scene, map, item) && |sequence|::load(
+        canvas,
+        arena,
+        pool,
+        @mutable launcher.frames[..],
+        "FX/WaterBall/WaterBall_0000.png"
+    ) && |motion|::load(
+        scratch,
+        @mutable rig,
+        arena,
+        pool,
+        canvas,
+        "Objects/Traps/WaterLauncher/",
+        |motion|::AnimationProfile::SingleWithDrawOrder,
+        "Idle",
+        false
+    ) && |animation|::bind_parts(@rig, scene, @mutable pose, launcher.root, false);
+    match ready {
+        true -> {
+            // Animations.scml contains one Idle key.
+            |animation|::play(@rig, scene, @mutable pose, 0, 0.0, false);
+        },
+        false -> {}
+    };
+    ready
+}
+
+public machine tick(
+    launcher: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    dt: f32
+) {
+    match dt > 0.0 && |nodes|::valid(scene, launcher.root) {
+        true -> {
+            // WaterLauncher passes skipRegisterHackables to PivotLauncher.
+            mutable unmodified: |timer_code|::Code;
+            let ready: bool8 = |pivot|::update_shoot_timer(@mutable launcher.timer, @mutable launcher.random, @unmodified, dt);
+            let slot: u64 = launcher.next;
+            match ready && slot < POOL_CAPACITY {
+                true -> {
+                    launcher.projectiles[slot].active = true;
+                    launcher.projectiles[slot].age = 0.0;
+                    launcher.projectiles[slot].y = launcher.y + POOL_OFFSET;
+                    launcher.next = (slot + 1) % POOL_CAPACITY;
+                },
+                false -> {}
+            };
+            advance(launcher, scene, dt, POOL_CAPACITY);
+        },
+        false -> {}
+    };
+}
+
+machine advance(
+    launcher: @mutable State,
+    scene: @mutable |nodes|::NodeArena,
+    dt: f32,
+    remaining: u64
+)
+    terminates by remaining
+{
+    match remaining > 0 && remaining <= POOL_CAPACITY {
+        true -> {
+            let slot: u64 = remaining - 1;
+            let handle: |nodes|::NodeHandle = launcher.projectiles[slot].node;
+            let index: u64 = handle.index;
+            match launcher.projectiles[slot].active && |nodes|::valid(scene, handle) && index < scene.nodes.length {
+                true -> {
+                    launcher.projectiles[slot].y = launcher.projectiles[slot].y + launcher.speed * dt;
+                    launcher.projectiles[slot].age = launcher.projectiles[slot].age + dt;
+                    let frame: u64 = |sequence|::frame(launcher.projectiles[slot].age, FRAME_SECONDS, FRAME_COUNT);
+                    scene.nodes[index].position.y = launcher.projectiles[slot].y * 0.5;
+                    scene.nodes[index].sprite = launcher.frames[frame % FRAME_COUNT];
+                    scene.nodes[index].opacity = 255;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition remaining > 0 && remaining <= POOL_CAPACITY {
+        true -> advance(launcher, scene, dt, remaining - 1),
+        false -> {}
+    }
+}
+
+// Waterball.cpp registers a Water collision, not a Damage callback.
+// Swimming uses Squally's movement capsule and leaves the projectile alive.
+public machine immersed(
+    launcher: @State,
+    x: f32,
+    y: f32,
+    depth: f32
+) -> bool8 {
+    launcher.root.index > 0 && overlaps(launcher, x, y, depth, POOL_CAPACITY)
+}
+
+machine overlaps(
+    launcher: @State,
+    x: f32,
+    y: f32,
+    depth: f32,
+    remaining: u64
+) -> bool8
+    terminates by remaining
+{
+    let hit: bool8 = match remaining > 0 && remaining <= POOL_CAPACITY {
+        true ->
+            launcher.projectiles[remaining - 1].active && |squally|::capsule_touches_box(
+                |squally|::MOVEMENT_HALF_SIZE,
+                launcher.x,
+                launcher.projectiles[remaining - 1].y,
+                WATERBALL_SIZE,
+                WATERBALL_SIZE,
+                launcher.depth,
+                x,
+                y,
+                depth
+            ),
+        false -> false
+    };
+    transition {
+        hit -> true,
+        remaining > 0 && remaining <= POOL_CAPACITY -> overlaps(launcher, x, y, depth, remaining - 1),
+        _ -> false
+    }
+}
