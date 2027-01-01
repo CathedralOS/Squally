@@ -2072,12 +2072,7 @@ public machine tick(
         false -> {}
     };
     match !level.fallen && falling_rocks(level, dt) {
-        true -> {
-            level.fallen = true;
-            level.life.health = 0;
-            level.attacking = false;
-            level.requested = 0;
-        },
+        true -> kill_overworld(level),
         false -> {}
     };
     |dispel|::tick(@mutable level.illusion, @mutable level.scene, @mutable level.wall, dt);
@@ -2227,6 +2222,7 @@ public machine tick(
     |addition|::tick(@mutable level.addition, dt);
     |guano|::tick(@mutable level.cell, level.position.x, level.battle.won, dt);
     match {
+        level.fallen -> settle_after_death(level, dt),
         level.addition.editing || level.passage.navigation.business.speaking || level.guard.speaking || level.arrival.speaking || level.pocket.page != 0 || |guano|::busy(@level.cell) || |prison|::hijacked(@level.warning) -> {
             level.left = false;
             level.right = false;
@@ -2242,8 +2238,8 @@ public machine tick(
             let speed: f32 = level.train.speed;
             sync(level, speed);
         },
-        level.viking.mounted && !level.fallen -> ride_ship(level, dt),
-        (level.mine_cart.mounted || level.upper_cart.mounted) && !level.fallen -> ride(level, dt),
+        level.viking.mounted -> ride_ship(level, dt),
+        level.mine_cart.mounted || level.upper_cart.mounted -> ride(level, dt),
         mines_busy(level) -> {},
         level.osiris.awakening -> {
             let fight: bool8 = |osiris|::tick(@mutable level.osiris, @mutable level.scene, dt);
@@ -2263,10 +2259,7 @@ public machine tick(
             pause_for_dialogue(level),
         level.battle.active -> tick_combat(level, dt),
         level.corridor.open -> {},
-        level.fallen || (level.life.health == 0 && level.defeated + dt < 1.5) -> {
-            settle_after_death(level, dt);
-            level.defeated = level.defeated + dt;
-        },
+        level.life.health == 0 && level.defeated + dt < RESPAWN_DELAY -> settle_after_death(level, dt),
         level.life.health == 0 || level.recall -> respawn(level),
         level.ambush.approach.started -> approach_gorgon(level, dt),
         level.passage.zone == |sea|::ZONE_2_7 -> {
@@ -2509,8 +2502,7 @@ machine introduction_tick(
         },
         |win_gauntlet|::encounter(@mutable level.gauntlet, dt) -> finish_gauntlet(level),
         |win_gauntlet|::contact(@level.gauntlet, level.position.x) -> {
-            level.life.health = 0;
-            level.fallen = true;
+            kill_overworld(level);
             level.gauntlet.pending = false;
         },
         _ -> {}
@@ -2527,10 +2519,25 @@ machine finish_gauntlet(
     |stair|::raise(@mutable level.steps);
 }
 
+const RESPAWN_DELAY: f32 = 1.5;
+
+machine kill_overworld(
+    level: @mutable Level
+) {
+    level.life.health = 0;
+    level.fallen = true;
+    level.attacking = false;
+    level.punch = false;
+    level.jump = false;
+    level.requested = 0;
+    level.requested_x = 0;
+    level.pending_warp.generation = 0;
+}
+
 public machine respawn_due(
     level: @Level
 ) -> bool8 {
-    level.fallen && level.defeated >= 1.5
+    level.fallen && level.defeated >= RESPAWN_DELAY
 }
 
 // A damage collision reloads the recorded LifeStone's map, not the current entrance.
@@ -2547,9 +2554,11 @@ public machine load_respawn(
 {
     let checkpoint: u64 = level.life.checkpoint;
     let won: bool8 = level.battle.won;
+    // Without a checkpoint, load_profile uses the authored spawn (including
+    // its height) when the saved position is zero.
     let entry: f32 = match checkpoint > 0 && checkpoint < level.life.stones.length {
         true -> level.life.stones[checkpoint].spawn_x,
-        false -> level.spawn.x
+        false -> 0.0
     };
     let spawn: u16 in |numeric|::Saturating = |floats|::U16::from_f32(entry);
     let upper: bool8 = ((zone == 18 || zone == 26 || zone == 28 || zone == 33) && checkpoint == 2) || (zone == 38 && checkpoint == 1);
@@ -2562,10 +2571,7 @@ public machine load_respawn(
         },
         _ -> {}
     };
-    let saved_x: u16 = match profile == |debug_profile|::PROFILE && checkpoint == 0 {
-        true -> 0,
-        false -> spawn as - |numeric|::Saturating
-    };
+    let saved_x: u16 = spawn as - |numeric|::Saturating;
     load_profile(level, profile, saved_x, joined, checkpoint, warned, won, upper);
     level.life.mana = mana;
     match joined {
@@ -3523,6 +3529,7 @@ machine settle_after_death(
         },
         false -> {}
     };
+    level.defeated = level.defeated + dt;
 }
 
 machine move_player(
@@ -3871,7 +3878,6 @@ machine finish_move(
     terminates?
 {
     let x: f32 = level.position.x;
-    let landed: bool8 = level.grounded;
     |wind|::advance(@mutable level.wind, dt);
     match dt > 0.0 && level.elise.attached && |elise|::enter(@mutable level.elise, x, level.position.y, depth) {
         true -> pause_for_dialogue(level),
@@ -3904,42 +3910,13 @@ machine finish_move(
         false -> {}
     };
     level.jump = false;
-    briefing(level);
-    sync(level, dx);
-    sync_gates(level);
     level.passage.navigation.portals.crouch_progress = posture;
-    |platformer_map|::update(@mutable level.passage.navigation, level.position.x, level.position.y, depth, dt);
-    |platformer_map|::sync(@level.passage.navigation, @mutable level.scene);
-    interact(level, dt);
-    // SquallyCollisionBehavior kills Squally on contact with a Damage collider.
-    match |hacking|::tick(@mutable level.corridor, @mutable level.scene, x, level.position.y, depth, dt, level.encounter.joined) {
-        true -> {
-            level.life.health = 0;
-        },
-        false -> {}
-    };
-    |button|::tick(@mutable level.switch_link, @mutable level.scene, x, level.position.y, dt);
-    |life_stones|::tick_layer(
-        @mutable level.life,
-        @mutable level.scene,
-        x,
-        level.position.y,
-        dt,
-        level.encounter.joined,
-        (level.passage.zone != |sea|::CRYPTS_4_0 || level.passage.ruins.layer == |crypts|::GREATER_CRYPT_STONE) && (!|zones|::crypt_streets(level.passage.zone)
-            || level.passage.ruins.layer == |crypts|::FRONT) && (level.passage.zone != |sea|::CASTLE_TOWN || !level.passage.rear) && ((level.passage.zone != |sea|::MINES_3_1
-            && level.passage.zone != |sea|::MINES_3_3) || !level.passage.rear) && (level.passage.zone != |sea|::MINES_TOWN || level.passage.ruins.layer == |drammol|::FRONT)
-            && (level.passage.zone != |sea|::MINES_1_0 || !level.passage.rear) && (level.passage.zone != |sea|::MINES_1_2 || level.passage.rear)
-            && (!(level.passage.zone == |sea|::ZONE_3_3 || level.passage.zone == |sea|::ZONE_3_7) || level.passage.ruins.layer == |temple_route|::MIDDLE)
-            && (level.passage.zone != |sea|::ZONE_2_2 || level.passage.ruins.layer == |junction|::MIDDLE) && (level.passage.zone != |sea|::ATHENS
-            || level.passage.ruins.layer == |ruins|::ATHENS_FRONT) && (level.passage.zone != |sea|::ZONE_1_0 || level.passage.ruins.layer == |ruins|::STONE)
-            && (level.passage.zone != |sea|::ZONE_1_2 || level.passage.ruins.layer == |ruins|::PYRAMID_FRONT),
-        |sea|::depth(@level.passage),
-        posture
-    );
+    // SquallyCollisionBehavior kills on Damage before another collider can
+    // start an encounter, activate a LifeStone or trigger a portal.
+    let hit: bool8 = |hacking|::tick(@mutable level.corridor, @mutable level.scene, x, level.position.y, depth, dt, level.encounter.joined);
     // Portal arrivals and save restores place the player before CartSpawn
     // attaches the rider. Test the pit only after a movement step.
-    match (dt > 0.0 && (level.passage.zone == |sea|::MINES_3_1 || level.passage.zone == |sea|::MINES_3_2 || level.passage.zone == |sea|::MINES_3_3
+    match hit || (dt > 0.0 && (level.passage.zone == |sea|::MINES_3_1 || level.passage.zone == |sea|::MINES_3_2 || level.passage.zone == |sea|::MINES_3_3
             || level.passage.zone == |sea|::MINES_3_6) && !level.passage.rear && x >= level.passage.mine.shaft.kill_left && x <= level.passage.mine.shaft.kill_right
             && |collision|::feet(level.position.y, posture) <= level.passage.mine.shaft.kill_top) || (dt > 0.0 && level.passage.zone == |sea|::MINES_3_0
             && x >= level.passage.mine.shaft.kill_left && |collision|::feet(level.position.y, posture) <= level.passage.mine.shaft.kill_top) || |crusher|::tick(
@@ -3967,13 +3944,49 @@ machine finish_move(
             dt
         ) || |rails|::touches_damage(@level.rails, x, level.position.y, depth) {
         true -> {
-            level.life.health = 0;
-            level.fallen = true;
-            level.attacking = false;
-            level.requested = 0;
+            kill_overworld(level);
+            sync(level, dx);
         },
-        false -> {}
+        false -> live_contacts(level, dx, depth, posture, dt)
     };
+}
+
+machine live_contacts(
+    level: @mutable Level,
+    dx: f32,
+    depth: f32,
+    posture: f32,
+    dt: f32
+)
+    terminates?
+{
+    let x: f32 = level.position.x;
+    let landed: bool8 = level.grounded;
+    briefing(level);
+    sync(level, dx);
+    sync_gates(level);
+    |platformer_map|::update(@mutable level.passage.navigation, level.position.x, level.position.y, depth, dt);
+    |platformer_map|::sync(@level.passage.navigation, @mutable level.scene);
+    interact(level, dt);
+    |button|::tick(@mutable level.switch_link, @mutable level.scene, x, level.position.y, dt);
+    |life_stones|::tick_layer(
+        @mutable level.life,
+        @mutable level.scene,
+        x,
+        level.position.y,
+        dt,
+        level.encounter.joined,
+        (level.passage.zone != |sea|::CRYPTS_4_0 || level.passage.ruins.layer == |crypts|::GREATER_CRYPT_STONE) && (!|zones|::crypt_streets(level.passage.zone)
+            || level.passage.ruins.layer == |crypts|::FRONT) && (level.passage.zone != |sea|::CASTLE_TOWN || !level.passage.rear) && ((level.passage.zone != |sea|::MINES_3_1
+            && level.passage.zone != |sea|::MINES_3_3) || !level.passage.rear) && (level.passage.zone != |sea|::MINES_TOWN || level.passage.ruins.layer == |drammol|::FRONT)
+            && (level.passage.zone != |sea|::MINES_1_0 || !level.passage.rear) && (level.passage.zone != |sea|::MINES_1_2 || level.passage.rear)
+            && (!(level.passage.zone == |sea|::ZONE_3_3 || level.passage.zone == |sea|::ZONE_3_7) || level.passage.ruins.layer == |temple_route|::MIDDLE)
+            && (level.passage.zone != |sea|::ZONE_2_2 || level.passage.ruins.layer == |junction|::MIDDLE) && (level.passage.zone != |sea|::ATHENS
+            || level.passage.ruins.layer == |ruins|::ATHENS_FRONT) && (level.passage.zone != |sea|::ZONE_1_0 || level.passage.ruins.layer == |ruins|::STONE)
+            && (level.passage.zone != |sea|::ZONE_1_2 || level.passage.ruins.layer == |ruins|::PYRAMID_FRONT),
+        |sea|::depth(@level.passage),
+        posture
+    );
     level.battle.island.seed = level.seed;
     level.battle.island.helper_alive = level.encounter.joined && level.life.helper_health > 0;
     match !level.battle.warrior {
