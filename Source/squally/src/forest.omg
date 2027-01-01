@@ -4,6 +4,7 @@ use src/Scenes/Platformer/Quests/FirewallFissure/DefeatAsmodeus/DefeatAsmodeus.o
 use src/Objects/Platformer/ItemPools/DropPools/FirewallFissure/DropPoolFFGeneric.omg as ff_drops;
 use src/Objects/Platformer/ItemPools/DropPools/BallmerPeaks/DropPoolBPGeneric.omg as bp_drops;
 use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/BallmerPeaks/Puzzles/BPPuzzleABehavior.omg as ballmer_a;
+use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/BallmerPeaks/Puzzles/BPPuzzleBBehavior.omg as ballmer_b;
 use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/FirewallFissure/Puzzles/FFPuzzleEBehavior.omg as fissure_e;
 use src/Objects/Platformer/Decor/LavaFX.omg as lava_fx;
 use src/Scenes/Platformer/Quests/FirewallFissure/DefeatAsmodeus/DeliverBomb.omg as delivery;
@@ -136,6 +137,7 @@ use src/Objects/Platformer/Interactables/Doors/Mayan/MayanDoor.omg as mayan;
 use src/Objects/Platformer/Interactables/Doors/Mayan/RegisterStone.omg as register_stone;
 use src/Objects/Platformer/Interactables/Doors/Mayan/MayanDoorArt.omg as mayan_art;
 use src/Objects/Platformer/Interactables/Spawns/CartSpawn.omg as cart_spawn;
+use src/Objects/Platformer/Traps/Icicle/Icicle.omg as icicle;
 use src/Objects/Platformer/Traps/Stalactite/Stalactite.omg as stalactite;
 use src/Objects/Platformer/Interactables/Mounts/MineCart/MineCart.omg as mine_cart;
 use src/Resources/MineCavern.omg as cavern;
@@ -468,6 +470,9 @@ public data Level {
     asmodeus_loot: u32;
     penguin_warrior_loot: u32;
     penguin_grunt_loot: u32;
+    icefall_warrior_dead: bool8;
+    icefall_warrior_loot: u32;
+    icefall_grunt_loot: u32;
     elric_loot: u32;
     bone_fiend_loot: u32;
     mystic_loot: u32;
@@ -493,6 +498,7 @@ public data Level {
     upper_repairable: |repairable|::State;
     repairable: |repairable|::State;
     upper_cart: |mine_cart|::State;
+    icicles: |icicle|::Field;
     stalactites: |stalactite|::Group;
     mayan: |mayan|::State;
     mayan_art: |mayan_art|::State;
@@ -1625,6 +1631,10 @@ public machine load_profile(
     |lifts|::reset(@mutable level.upper_lift);
     |mine_cart|::reset(@mutable level.upper_cart, @mutable level.scene);
     match {
+        level.passage.zone == |zones|::BALLMER_1_1 -> {
+            let spent: u8 = level.icicles.spent;
+            |icicle|::restore(@mutable level.icicles, @mutable level.scene, spent);
+        },
         level.passage.zone == |sea|::MINES_3_1 -> |stalactite|::reset(@mutable level.stalactite, @mutable level.scene),
         level.passage.zone == |sea|::MINES_3_2 -> |stalactite|::reset_all(@mutable level.stalactites, @mutable level.scene),
         level.passage.zone == |sea|::MINES_3_3 -> {
@@ -1730,7 +1740,7 @@ public machine load_profile(
     level.air_swim = false;
     let target: Point = match {
         // The high path from the volcano crosses the low path at the same X.
-        level.passage.zone == |zones|::BALLMER_1_0 && saved_x > 0 && level.passage.saved_floor != 0 ->
+        |zones|::ballmer_peaks(level.passage.zone) && saved_x > 0 && level.passage.saved_floor != 0 ->
             Point {
                 x: |floats|::F32::from_u16(saved_x),
                 y: |floats|::F32::from_u16(level.passage.saved_floor)
@@ -1756,6 +1766,12 @@ public machine load_profile(
                     false -> |sea|::saved_spawn_y(@level.passage, saved_x)
                 }
             }
+    };
+    match |zones|::ballmer_peaks(level.passage.zone) {
+        true -> {
+            level.passage.saved_floor = 0;
+        },
+        false -> {}
     };
     // The introduction is replayed from the approach, before the drop into the pit.
     let track_spawn: bool8 = profile == |debug_profile|::PROFILE && saved_x == 0 && |zones|::mine_tracks(level.passage.zone);
@@ -1855,6 +1871,15 @@ machine falling_rocks(
     terminates?
 {
     let result: bool8 = match {
+        level.passage.zone == |zones|::BALLMER_1_1 -> {
+            let before: u8 = level.icicles.spent;
+            let depth: f32 = |sea|::depth(@level.passage);
+            let hit: bool8 = |icicle|::tick(@mutable level.icicles, @mutable level.scene, level.position.x, level.position.y, depth, dt);
+            let killed: bool8 = |agro|::damage_contact(@mutable level.desert, @mutable level.scene, @level.icicles);
+            level.icefall_warrior_dead = level.icefall_warrior_dead || killed;
+            level.passage.pending = level.passage.pending || killed || before != level.icicles.spent;
+            hit
+        },
         level.passage.zone == |sea|::MINES_3_2 ->
             |stalactite|::tick_all(@mutable level.stalactites, @mutable level.scene, level.position.x, level.position.y, !level.passage.rear, dt)
                 || (level.mine_cart.mounted && |stalactite|::group_hits_cart(@level.stalactites, @level.scene, level.mine_cart.x, level.mine_cart.y)),
@@ -2785,6 +2810,23 @@ machine ground_patrol(
     requires i < level.residents.length
 {
     let id: u64 = level.residents[i].patrol.root.index;
+    match level.passage.zone == |zones|::BALLMER_1_1 && id > 0 && id < level.scene.nodes.length {
+        true -> {
+            let ground: f32 = |developer_terrain|::floor_at(
+                @level.developer_terrain,
+                level.residents[i].patrol.x,
+                level.scene.nodes[id].position.y * 2.0,
+                level.scene.nodes[id].position.z * 2.0
+            );
+            match ground > 0.0 {
+                true -> {
+                    level.scene.nodes[id].position.y = ground * 0.5;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
     let inset: f32 = level.residents[i].foot_inset;
     match inset > 0.0 && id > 0 && id < 4096 {
         true -> {
@@ -4514,6 +4556,7 @@ machine fissure_challenger(
         |zones|::FISSURE_TOWN -> |fissure_d|::ready(puzzle, images),
         |zones|::FIREWALL_3_0 -> |fissure_e|::ready(puzzle, images),
         |zones|::FIREWALL_3_2 -> |fissure_f|::ready(puzzle, images),
+        |zones|::BALLMER_1_1 -> |ballmer_b|::ready(puzzle, images),
         |zones|::BALLMER_1_0 -> |ballmer_a|::ready(puzzle, images),
         _ -> false
     };
@@ -4610,7 +4653,9 @@ machine rewarded(
         level.formation.king_zul -> level.king_zul_loot != 0,
         level.formation.fire_tigers -> level.fire_tiger_loot != 0,
         level.formation.asmodeus -> level.asmodeus_loot != 0,
+        level.passage.zone == |zones|::BALLMER_1_1 && level.formation.penguin_warriors -> level.icefall_warrior_loot != 0,
         level.formation.penguin_warriors -> level.penguin_warrior_loot != 0,
+        level.passage.zone == |zones|::BALLMER_1_1 && level.formation.penguin_grunts -> level.icefall_grunt_loot != 0,
         level.formation.penguin_grunts -> level.penguin_grunt_loot != 0,
         level.formation.zombie_elric -> level.elric_loot != 0,
         level.formation.undead -> level.graveyard_loot.undead != 0,
@@ -4714,9 +4759,17 @@ public machine settle_boss(
                         level.formation.fire_tigers -> {
                             level.fire_tiger_loot = |ff_drops|::sample(level.formation.timeline.seed);
                         },
+                        level.passage.zone == |zones|::BALLMER_1_1 && level.formation.penguin_warriors -> {
+                            level.icefall_warrior_loot = |bp_drops|::sample(level.formation.timeline.seed);
+                            |receive_items|::post_card(@mutable level.item_notices, |bp_drops|::card_key(level.icefall_warrior_loot));
+                        },
                         level.formation.penguin_warriors -> {
                             level.penguin_warrior_loot = |bp_drops|::sample(level.formation.timeline.seed);
                             |receive_items|::post_card(@mutable level.item_notices, |bp_drops|::card_key(level.penguin_warrior_loot));
+                        },
+                        level.passage.zone == |zones|::BALLMER_1_1 && level.formation.penguin_grunts -> {
+                            level.icefall_grunt_loot = |bp_drops|::sample(level.formation.timeline.seed);
+                            |receive_items|::post_card(@mutable level.item_notices, |bp_drops|::card_key(level.icefall_grunt_loot));
                         },
                         level.formation.penguin_grunts -> {
                             level.penguin_grunt_loot = |bp_drops|::sample(level.formation.timeline.seed);

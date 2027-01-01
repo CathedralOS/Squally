@@ -8,6 +8,7 @@ use src/prison.omg;
 use src/Resources/MinesRoute.omg as mines;
 use src/Resources/SeaRoute.omg as sea;
 use src/Engine/Terrain/DeveloperTerrain.omg as terrain;
+use src/Objects/Platformer/Traps/Icicle/Icicle.omg as icicle;
 
 use src/Scenes/Platformer/Level/Combat/CombatMap.omg as combat;
 use src/interactions.omg;
@@ -18,6 +19,7 @@ use {squally_engine}/src/rendering/sprites.omg;
 const IDLE: u64 = 0;
 const ATTACK: u64 = 1;
 const ATTACK_CAST: u64 = 2;
+const DEATH: u64 = 3;
 const CAST_ONSET: f32 = 0.2;
 const CAST_SUSTAIN: f32 = 0.15;
 const CAST_COOLDOWN: f32 = 3.5;
@@ -41,6 +43,7 @@ public data Group {
     ally: u16;
     second_ally: u16;
     layer: u8;
+    depth: f32;
     scale: f32;
     home: f32;
     floor: f32;
@@ -66,6 +69,8 @@ public data Group {
     attacking: bool8;
     meme: |zul_meme|::State;
     harvestable: bool8;
+    killable: bool8;
+    dying: bool8;
     defeated: bool8;
 }
 
@@ -208,6 +213,8 @@ machine pose(
             };
             let left: bool8 = group.left;
             match {
+                group.dying -> |animation|::play_once(@group.rig, scene, @mutable group.playback, DEATH, dt * 1000.0, left),
+                group.defeated && group.killable -> |animation|::play_once(@group.rig, scene, @mutable group.playback, DEAD, 0.0, left),
                 group.defeated && group.harvestable -> |animation|::play(@group.rig, scene, @mutable group.playback, DEAD, 0.0, left),
                 group.defeated -> hide(scene, group.playback.span.first.index, group.playback.span.length),
                 _ -> |animation|::play(@group.rig, scene, @mutable group.playback, clip, dt * 1000.0, left)
@@ -225,6 +232,7 @@ machine return_home(
 {
     group.x = group.home;
     group.y = group.floor;
+    group.dying = false;
     group.speed = 0.0;
     group.swing = 0.0;
     group.attacking = false;
@@ -342,7 +350,7 @@ machine stand(
 {
     match !group.defeated && group.root.index > 0 && group.speed > 0.0 {
         true -> {
-            let floor: f32 = |terrain|::floor_at(ground, group.x, group.y, 0.0);
+            let floor: f32 = |terrain|::floor_at(ground, group.x, group.y, group.depth);
             match floor > 0.0 {
                 true -> {
                     group.y = floor;
@@ -359,7 +367,7 @@ machine same_layer(
     route: @|sea|::Passage
 ) -> bool8 {
     transition {
-        route.zone == |sea|::BALLMER_1_0 -> route.warp_depth == 0.0,
+        route.zone == |sea|::BALLMER_1_0 || route.zone == |sea|::BALLMER_1_1 -> route.warp_depth == group.depth,
         _ -> route.zone == |sea|::ZONE_1_1 || route.ruins.layer == group.layer
     }
 }
@@ -411,7 +419,7 @@ machine pursue(
                 _ -> player.x
             };
             let floor: f32 = match {
-                route.zone == |sea|::BALLMER_1_0 || route.zone == |sea|::FIREWALL_3_3 -> group.y,
+                route.zone == |sea|::BALLMER_1_0 || route.zone == |sea|::BALLMER_1_1 || route.zone == |sea|::FIREWALL_3_3 -> group.y,
                 route.zone == |sea|::ZONE_1_1 || route.zone == |sea|::ZONE_2_1 || route.zone == |sea|::ZONE_2_4 -> group.floor,
                 route.zone == |sea|::CASTLE_2_0 -> |sea|::tunnel_surface(route, next, group.y + 48.0, |sea|::depth(route)),
                 route.zone == |sea|::MINES_2_0 -> |mines|::upper_floor(@route.mine, next, group.layer),
@@ -633,6 +641,38 @@ machine player_hit(
     )
 }
 
+// EntityCollisionBehaviorBase centers its 90% body collider half a body
+// above the feet. Only enemies with EntityKillableBehavior listen for Damage.
+public machine damage_contact(
+    desert: @mutable Desert,
+    scene: @mutable |nodes|::NodeArena,
+    field: @|icicle|::Field
+) -> bool8
+    terminates?
+{
+    let killed: bool8 = desert.peaks && !desert.group_b.defeated && desert.group_b.killable && |nodes|::valid(scene, desert.group_b.root) && |icicle|::touches(
+        field,
+        desert.group_b.x,
+        desert.group_b.y + desert.group_b.height * 0.5,
+        desert.group_b.width * 0.45,
+        desert.group_b.height * 0.45,
+        desert.group_b.depth
+    );
+    match killed {
+        true -> {
+            desert.group_b.defeated = true;
+            desert.group_b.dying = true;
+            desert.group_b.attacking = false;
+            desert.group_b.chasing = false;
+            desert.group_b.speed = 0.0;
+            desert.group_b.warning = 0.0;
+            pose(@mutable desert.group_b, scene, 0.0);
+        },
+        false -> {}
+    };
+    killed
+}
+
 machine advance(
     group: @mutable Group,
     scene: @mutable |nodes|::NodeArena,
@@ -644,6 +684,13 @@ machine advance(
     terminates?
 {
     let result: Strike = match {
+        group.dying -> {
+            match group.playback.elapsed < group.rig.clips[DEATH].length {
+                true -> pose(group, scene, dt),
+                false -> {}
+            };
+            Strike { engaged: false, first: false }
+        },
         group.defeated || group.root.index == 0 -> Strike { engaged: false, first: false },
         _ -> {
             match elapsed >= INITIAL_DELAY {
