@@ -1,0 +1,153 @@
+use src/Engine/Actions/FadeTo.omg as fade;
+use src/Scenes/Hexus/CardData/CardList.omg as cards;
+use src/Resources/drawing.omg;
+use src/hacker_mode.omg as ui;
+use {squally_engine}/src/rendering/sprites.omg;
+
+const FADE_MS: u16 = 500;
+// The 16 four-bit attacks are followed by "____" and "*" in the readout.
+public const UNKNOWN: u64 = 16;
+public const MANY: u64 = 17;
+public const WIDTH: u32 = 176;
+public const HEIGHT: u32 = 40;
+
+public data Text [copy] {
+    operation: u8;
+    source: u64;
+    destination: u64;
+}
+
+public data State [copy] {
+    text: Text;
+    fade: |fade|::Fade;
+    over_field: bool8;
+}
+
+public data Art {
+    sprite: |sprites|::SpriteHandle;
+    rendered: Text;
+    language: u8;
+    pattern: [u8; 128];
+    length: u64;
+}
+
+// CardData::getCardOperationString maps each single-bit flip to XOR.
+public machine operation_path(
+    key: u8
+) -> @[u8] {
+    transition {
+        key == |cards|::MOV -> "../Hexus/Cards/Abbreviations/MOV.json",
+        key == |cards|::AND -> "../Hexus/Cards/Abbreviations/AND.json",
+        key == |cards|::OR -> "../Hexus/Cards/Abbreviations/OR.json",
+        key == |cards|::XOR || key == |cards|::FLIP1 || key == |cards|::FLIP2 || key == |cards|::FLIP3 || key == |cards|::FLIP4 ->
+            "../Hexus/Cards/Abbreviations/XOR.json",
+        key == |cards|::SHL -> "../Hexus/Cards/Abbreviations/SHL.json",
+        key == |cards|::SHR -> "../Hexus/Cards/Abbreviations/SHR.json",
+        key == |cards|::ROL -> "../Hexus/Cards/Abbreviations/ROL.json",
+        key == |cards|::ROR -> "../Hexus/Cards/Abbreviations/ROR.json",
+        key == |cards|::NOT -> "../Hexus/Cards/Abbreviations/NOT.json",
+        key == |cards|::ADD -> "../Hexus/Cards/Abbreviations/ADD.json",
+        key == |cards|::SUB -> "../Hexus/Cards/Abbreviations/SUB.json",
+        _ -> ""
+    }
+}
+
+machine immediate(
+    key: u8
+) -> u64 {
+    transition {
+        key == |cards|::FLIP1 || key == |cards|::SHL || key == |cards|::SHR || key == |cards|::ROL || key == |cards|::ROR -> 1,
+        key == |cards|::FLIP2 -> 2,
+        key == |cards|::FLIP3 -> 4,
+        key == |cards|::FLIP4 -> 8,
+        _ -> UNKNOWN
+    }
+}
+
+// Field and graveyard previews supply operands. The selected source
+// stays pinned on mouse-out and cannot also be the hovered destination.
+public machine update(
+    state: @mutable State,
+    action: u8,
+    source: u64,
+    hovered: u64,
+    elapsed: u64
+) {
+    let path: @[u8] = operation_path(action);
+    match path.length > 0 {
+        true -> {
+            let fixed: u64 = immediate(action);
+            let row: bool8 = fixed != UNKNOWN && action != |cards|::ROL && action != |cards|::ROR;
+            let entering: bool8 = state.text.operation != action || state.fade.target == 0;
+            state.text.operation = action;
+            state.text.source = match {
+                row -> fixed,
+                fixed != UNKNOWN && (entering || hovered < UNKNOWN) -> fixed,
+                source < UNKNOWN -> source,
+                hovered < UNKNOWN -> hovered,
+                fixed != UNKNOWN && !state.over_field -> state.text.source,
+                _ -> UNKNOWN
+            };
+            state.text.destination = match {
+                row -> MANY,
+                hovered < UNKNOWN -> hovered,
+                _ -> UNKNOWN
+            };
+            state.over_field = hovered < UNKNOWN;
+            |fade|::tick(@mutable state.fade, 255, FADE_MS, elapsed);
+        },
+        false -> |fade|::tick(@mutable state.fade, 0, FADE_MS, elapsed)
+    };
+}
+
+machine operand(
+    buffer: @mutable [u8],
+    template: @[u8],
+    key: @[u8],
+    value: u64
+) -> u64
+    terminates?
+{
+    let bits: [u8; 4] = [
+        48 + ((value / 8 % 2) as u8),
+        48 + ((value / 4 % 2) as u8),
+        48 + ((value / 2 % 2) as u8),
+        48 + ((value % 2) as u8)
+    ];
+    transition {
+        value == MANY -> |drawing|::replace(buffer, template, key, "*", 0, 0),
+        value == UNKNOWN -> |drawing|::replace(buffer, template, key, "____", 0, 0),
+        _ -> |drawing|::replace(buffer, template, key, @bits[..], 0, 0)
+    }
+}
+
+public machine format(
+    buffer: @mutable [u8],
+    pattern: @[u8],
+    text: Text
+) -> u64
+    terminates?
+{
+    mutable line: [u8; 128];
+    let count: u64 = operand(@mutable line[..], pattern, "%s2", text.source);
+    transition count > 0 && count <= line.length {
+        true -> operand(buffer, @line[0..count], "%s3", text.destination),
+        false -> 0
+    }
+}
+
+public machine draw(
+    art: @Art,
+    state: State,
+    pixels: @mutable [u32],
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32]
+)
+    terminates?
+{
+    // rightColumnCenter, boardCenterOffsetY + 212 at half resolution.
+    match state.fade.opacity > 0 && art.sprite.index != 0 {
+        true -> |ui|::draw_opacity(pixels, arena, pool, art.sprite, 870 - (WIDTH / 2) as i32, 125 - (HEIGHT / 2) as i32, state.fade.opacity),
+        false -> {}
+    };
+}
