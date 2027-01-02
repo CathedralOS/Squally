@@ -3294,6 +3294,7 @@ machine launch(
             game.playing && kind == 8 -> {
                 |clickable|::reset(@mutable game.swap.buttons);
                 |clickable|::reset(@mutable game.warp.buttons);
+                |clickable|::reset(@mutable game.zones[zone_index(game.zone)].shop.buttons);
                 |clickable|::reset(@mutable game.potion.shortcut);
                 |clickable|::reset(@mutable game.shortcut.okay);
                 game.potion.hover = false;
@@ -3570,7 +3571,7 @@ machine launch(
                 handle_swap(game, kind, key);
                 InputResult::Handled
             },
-            game.playing && kind == 513 && (game.inventory_menu.open || game.party.open || game.crafting.open || game.pause_menu.open || game.cards_menu.open || |shop|::busy(@game.zones[zone_index(game.zone)].shop)) ->
+            game.playing && kind == 513 && (game.inventory_menu.open || game.party.open || game.crafting.open || game.pause_menu.open || game.cards_menu.open) ->
                 InputResult::Handled,
             game.playing && (game.inventory_menu.open || game.party.open) && (kind == 256 || kind == 257 || kind == 512 || kind == 514 || kind == 522) -> {
                 let party_open: bool8 = game.party.open;
@@ -3804,7 +3805,7 @@ machine launch(
                 };
                 InputResult::Handled
             },
-            game.playing && |shop|::busy(@game.zones[zone_index(game.zone)].shop) && (kind == 256 || kind == 257 || kind == 514) -> {
+            game.playing && |shop|::busy(@game.zones[zone_index(game.zone)].shop) && (kind == 256 || kind == 257 || (kind >= 512 && kind <= 514)) -> {
                 shop_dialog(game, kind, key);
                 InputResult::Handled
             },
@@ -3971,8 +3972,8 @@ machine launch(
                 };
                 InputResult::Handled
             },
-            game.playing && kind == 514 && (key & 4) == 0 && game.zones[zone_index(game.zone)].shop.count > 0 && !game.inventory_menu.open && free(@game.zones[zone_index(game.zone)]) -> {
-                shop_click(game);
+            game.playing && kind >= 512 && kind <= 514 && (key & 4) == 0 && game.zones[zone_index(game.zone)].shop.count > 0 && !game.inventory_menu.open && free(@game.zones[zone_index(game.zone)]) -> {
+                shop_pointer(game, kind, key);
                 InputResult::Handled
             },
             game.playing && game.potion.open && kind == 257 -> InputResult::Handled,
@@ -8756,7 +8757,6 @@ machine render_screen(
                 },
                 game.zones[zone_index(game.zone)].table.offering || |keeper|::busy(@game.zones[zone_index(game.zone)].shopkeeper) -> {},
                 |shop|::busy(@game.zones[zone_index(game.zone)].shop) -> {
-                    wallet(game);
                     let zone: u64 = zone_index(game.zone);
                     match zone == |zones|::DEVELOPER {
                         true ->
@@ -9347,8 +9347,7 @@ machine world_cursor(
 {
     let depth: f32 = |sea|::depth(@level.passage);
     let result: |sprites|::SpriteHandle = match {
-        level.shop.insufficient -> |mouse|::sprite(@game.mouse, game.cursors.normal, |shop_resources|::okay(x, y)),
-        level.shop.confirming -> |mouse|::sprite(@game.mouse, game.cursors.normal, |shop_resources|::yes(x, y) || |shop_resources|::no(x, y)),
+        |shop|::busy(@level.shop) -> |mouse|::sprite(@game.mouse, game.cursors.normal, |shop|::control(@level.shop, x, y) != 0),
         (game.warp.buttons.hovered != 0 && warp_available(game)) || (game.swap.buttons.hovered != 0 && swap_available(game)) || (game.potion.hover && potion_available(game)) ->
             |mouse|::sprite(@game.mouse, game.cursors.normal, true),
         uses_choices(level) -> |mouse|::sprite(@game.mouse, game.cursors.normal, game.combat_menu.hover != |choices|::NO_HIT),
@@ -9790,15 +9789,8 @@ machine warp_confirmation(
     let selected: u64 = game.warp.buttons.hovered;
     match selected > 0 && selected <= 3 {
         true -> {
-            let x: i32 = match {
-                selected == |confirmation_menu|::CANCEL -> 344,
-                selected == |confirmation_menu|::ACCEPT -> 504,
-                _ -> 566
-            };
-            let y: i32 = match selected == |confirmation_menu|::CLOSE {
-                true -> 138,
-                false -> 338
-            };
+            let x: i32 = |confirmation_menu|::left(selected);
+            let y: i32 = |confirmation_menu|::top(selected);
             |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.warp_art.panels[selected + 3], x, y);
         },
         false -> {}
@@ -15085,9 +15077,12 @@ machine potion_event(
     };
 }
 
-machine shop_click(
-    game: @mutable Game
+machine shop_pointer(
+    game: @mutable Game,
+    kind: u64,
+    key: u64
 )
+    reaches |drawing|::Native + |sound|::Native + |fs|::FilesystemContentRead
     terminates?
 {
     let zone: u64 = zone_index(game.zone);
@@ -15100,7 +15095,15 @@ machine shop_click(
         (point / 65536) & 65535
     );
     let balance: u64 = game.zones[4].rewards.ious;
-    match shop_available(zone, @game.zones[zone]) && |shop|::click(@mutable game.zones[zone].shop, world.x, world.y, balance) {
+    let event: |clickable|::Event = match shop_available(zone, @game.zones[zone]) {
+        true -> |shop|::item_pointer(@mutable game.zones[zone].shop, world.x, world.y, kind == 513, kind == 514, kind == 512 && (key & 1) != 0),
+        false -> {
+            |clickable|::reset(@mutable game.zones[zone].shop.buttons);
+            |clickable|::Event { clicked: false, rollover: false }
+        }
+    };
+    |effects|::menu_feedback(@mutable game.resources.canvas, @mutable game.sounds, |menus|::button_feedback(event, false));
+    match event.clicked && |shop|::click(@mutable game.zones[zone].shop, world.x, world.y, balance) {
         true -> {
             stop_movement(game, zone);
             match game.zones[zone].shop.insufficient {
@@ -15117,26 +15120,32 @@ machine shop_dialog(
     kind: u64,
     key: u64
 )
+    reaches |drawing|::Native + |sound|::Native + |fs|::FilesystemContentRead
     terminates?
 {
     let zone: u64 = zone_index(game.zone);
     let point: u64 = game.message.words[3];
-    let x: u64 = point & 65535;
-    let y: u64 = (point / 65536) & 65535;
-    let pressed: bool8 = kind == 256 && (point & 1073741824) == 0;
-    let accept: bool8 = pressed && (key == 13 || key == 32);
-    let dismiss: bool8 = pressed && key == 27;
+    let action: |shop|::Action = match {
+        kind == 256 && (point & 1073741824) == 0 -> |shop|::keyboard(@game.zones[zone].shop, key),
+        kind >= 512 && kind <= 514 -> {
+            let response: |shop|::Response = |shop|::dialog_pointer(
+                @mutable game.zones[zone].shop,
+                point & 65535,
+                (point / 65536) & 65535,
+                kind == 513,
+                kind == 514,
+                kind == 512 && (key & 1) != 0
+            );
+            |effects|::menu_feedback(@mutable game.resources.canvas, @mutable game.sounds, response.feedback);
+            response.action
+        },
+        _ -> |shop|::Action::None
+    };
     let balance: u64 = game.zones[4].rewards.ious;
     match {
-        dismiss -> |shop|::cancel(@mutable game.zones[zone].shop),
-        game.zones[zone].shop.insufficient -> {
-            match accept || (kind == 514 && |shop_resources|::okay(x, y)) {
-                true -> |shop|::cancel(@mutable game.zones[zone].shop),
-                false -> {}
-            }
-        },
-        kind == 514 && |shop_resources|::no(x, y) -> |shop|::cancel(@mutable game.zones[zone].shop),
-        (accept || (kind == 514 && |shop_resources|::yes(x, y))) && |shop|::sell(@mutable game.zones[zone].shop, @mutable game.purchases, balance, @mutable game.zones[zone].item_notices) -> {
+        action in |shop|::Action::None -> {},
+        action in |shop|::Action::Dismiss -> |shop|::cancel(@mutable game.zones[zone].shop),
+        |shop|::sell(@mutable game.zones[zone].shop, @mutable game.purchases, balance, @mutable game.zones[zone].item_notices) -> {
             game.inventory_pending = true;
             collect_rewards(game);
             match game.zones[zone].shop.inn_pool > 0 {
