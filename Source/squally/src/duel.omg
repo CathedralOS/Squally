@@ -66,6 +66,7 @@ use src/Scenes/Hexus/Components/ScoreTotal.omg as score_total;
 use src/Scenes/Hexus/Card.omg as card_art;
 use src/Scenes/Hexus/GameState.omg as game_state;
 use src/Scenes/Hexus/States/StateCoinFlip.omg as coin;
+use src/Scenes/Hexus/States/HexusAIHelper.omg as ai;
 
 public const COIN_FLIP: u64 = 0;
 
@@ -479,29 +480,56 @@ machine compact_hand(
     }
 }
 
-machine index_cards(
+// CardRow::insertCard appends in play order. The same order is used
+// for rendering, AI tie breaking and sending cards to the graveyard.
+machine insert_card(
     game: @mutable Game,
     id: u64
 )
-    terminates?
+    requires id < CARD_SLOTS
 {
-    match id < CARD_SLOTS {
-        true -> {
-            let card: Card = game.cards[id];
-            let row: u64 = lane(card);
-            match {
-                card.zone == 3 && row < 6 && game.rows[row].total <= 885 && card.value < 16 -> {
-                    game.rows[row].total = game.rows[row].total + card.value;
-                    push(@mutable game.rows[row], id);
-                },
-                _ -> {}
-            };
-        },
+    game.cards[id].zone = 3;
+    let row: u64 = lane(game.cards[id]);
+    match row < 6 {
+        true -> push(@mutable game.rows[row], id),
         false -> {}
     };
-    transition id < CARD_SLOTS {
-        true -> index_cards(game, id + 1),
-        false -> {}
+}
+
+machine compact_row(
+    game: @mutable Game,
+    row: u64,
+    column: u64,
+    kept: u64,
+    total: u64
+)
+    terminates?
+    requires row < 6
+{
+    let more: bool8 = column < game.rows[row].count && column < |cards|::MAX_CARDS && kept <= column;
+    let id: u64 = match column < game.rows[row].count && column < |cards|::MAX_CARDS {
+        true -> game.rows[row].ids[column],
+        false -> 0
+    };
+    let keep: bool8 = id > 0 && id < CARD_SLOTS && game.cards[id].zone == 3 && lane(game.cards[id]) == row;
+    let value: u64 = match id < CARD_SLOTS {
+        true -> game.cards[id].value % 16,
+        false -> 0
+    };
+    match {
+        !more -> {
+            game.rows[row].count = kept;
+            game.rows[row].total = total;
+        },
+        keep && kept < |cards|::MAX_CARDS -> {
+            game.rows[row].ids[kept] = id;
+        },
+        _ -> {}
+    };
+    transition {
+        column >= |cards|::MAX_CARDS || kept > column || !more -> {},
+        keep && total <= 885 && value < 16 -> compact_row(game, row, column + 1, kept + 1, total + value),
+        _ -> compact_row(game, row, column + 1, kept, total)
     }
 }
 
@@ -513,13 +541,11 @@ machine refresh(
 {
     match i < 6 {
         true -> {
-            game.rows[i].count = 0;
-            game.rows[i].total = 0;
+            compact_row(game, i, 0, 0, 0);
         },
         false -> {
             compact_hand(game, 0, 0, 0);
             compact_hand(game, 1, 0, 0);
-            index_cards(game, 1);
         }
     };
     transition i < 6 {
@@ -866,9 +892,16 @@ machine revive(
             game.cards[id].zone = 4;
             match restored > 0 && restored < CARD_SLOTS {
                 true -> {
-                    match game.cards[restored].suit < 3 {
+                    match game.cards[restored].suit < 3 || game.cards[restored].suit == |burch_duel|::ABSORB {
                         true -> {
-                            game.cards[restored].zone = 3;
+                            match game.cards[restored].suit == |burch_duel|::ABSORB {
+                                true -> {
+                                    game.cards[restored].base = 0;
+                                    game.cards[restored].value = 0;
+                                },
+                                false -> {}
+                            };
+                            insert_card(game, restored);
                         },
                         false -> {
                             game.cards[restored].zone = 2;
@@ -1439,20 +1472,32 @@ public machine neutral(
 machine horde(
     game: @mutable Game,
     side: u64,
-    id: u64
+    from_deck: bool8,
+    i: u64
 )
     terminates?
+    requires side < 2
 {
-    match {
-        id >= CARD_SLOTS -> {},
-        game.cards[id].side == side && game.cards[id].suit == 2 && game.cards[id].base == 1 && (game.cards[id].zone == 1 || game.cards[id].zone == 2) -> {
-            game.cards[id].zone = 3;
-        },
-        _ -> {}
+    let count: u64 = match from_deck {
+        true -> game.sides[side].deck.count,
+        false -> game.sides[side].hand.count
     };
-    transition {
-        id >= CARD_SLOTS -> {},
-        _ -> horde(game, side, id + 1)
+    match i < count && i < |cards|::MAX_CARDS {
+        true -> {
+            let id: u64 = match from_deck {
+                true -> game.sides[side].deck.ids[i],
+                false -> game.sides[side].hand.ids[i]
+            };
+            match id > 0 && id < CARD_SLOTS && game.cards[id].suit == 2 && game.cards[id].base == 1 && (game.cards[id].zone == 1 || game.cards[id].zone == 2) {
+                true -> insert_card(game, id),
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition i < count && i < |cards|::MAX_CARDS {
+        true -> horde(game, side, from_deck, i + 1),
+        false -> {}
     }
 }
 
@@ -1590,19 +1635,21 @@ public machine play(
         game.phase != 2 || passing(game) || side >= 2 || id == 0 || id >= CARD_SLOTS || game.cards[id].zone != 2 || game.cards[id].side != side -> {},
         game.cards[id].suit == 2 && game.cards[id].base == 1 -> {
             game.sounds.movement = true;
-            horde(game, side, 1);
+            insert_card(game, id);
+            horde(game, side, true, 0);
+            horde(game, side, false, 0);
             compact(game, side, 0, 0);
             played(game);
         },
         game.cards[id].suit == 1 && game.cards[id].base == 0 -> {
             game.sounds.movement = true;
-            game.cards[id].zone = 3;
+            insert_card(game, id);
             draw(game, side, 1);
             played(game);
         },
         game.cards[id].suit <= 2 -> {
             game.sounds.movement = true;
-            game.cards[id].zone = 3;
+            insert_card(game, id);
             played(game);
         },
         game.cards[id].suit == BONUS_MOVES && game.moves <= U64_MAX - EXTRA_PLAYS -> {
@@ -1647,12 +1694,18 @@ public machine play(
             let row: u64 = lane(game.cards[target]);
             discard(game, id);
             // Transfer the same card with its current attack and radix.
-            // played rebuilds both rows from the updated handle.
+            // The next refresh removes the handle from its previous row.
             match !absorbed(game, row, 0) {
                 true -> {
                     game.sounds.attack = face_key(game.cards[id]);
                     game.feedback[target].pending = |cards|::STEAL;
-                    game.cards[target].side = side;
+                    match game.cards[target].side != side {
+                        true -> {
+                            game.cards[target].side = side;
+                            insert_card(game, target);
+                        },
+                        false -> {}
+                    };
                 },
                 false -> {}
             };
@@ -1679,8 +1732,8 @@ public machine play(
         game.cards[id].suit == |burch_duel|::ABSORB && target < 6 -> {
             game.cards[id].side = target / 3;
             game.sounds.movement = true;
-            game.cards[id].zone = 3;
             game.cards[id].base = target % 3;
+            insert_card(game, id);
             played(game);
         },
         row_operation(game.cards[id].suit) && target < 6 -> {
@@ -1748,39 +1801,44 @@ machine targets(
     game: @Game,
     move: @mutable Move,
     suit: u64,
-    src: u64,
-    dst: u64
+    source: u64,
+    row: u64,
+    column: u64
 )
     terminates?
-    requires src < CARD_SLOTS
+    requires source < CARD_SLOTS && row < 6
 {
+    let target: u64 = match column < game.rows[row].count && column < |cards|::MAX_CARDS {
+        true -> game.rows[row].ids[column],
+        false -> 0
+    };
     match {
-        dst >= CARD_SLOTS -> {},
-        dst == src || game.cards[dst].zone != 3 -> {},
+        // Card::applyOperation always leaves ABSORB at zero attack.
+        target == 0 || target >= CARD_SLOTS || target == source || game.cards[target].suit == |burch_duel|::ABSORB -> {},
         _ -> {
-            let value: u64 = game.cards[src].value % 16;
-            let before: u64 = game.cards[dst].value % 16;
+            let value: u64 = game.cards[source].value % 16;
+            let before: u64 = game.cards[target].value % 16;
             let after: u64 = match suit == CLEAR {
-                true -> game.cards[dst].base % 16,
+                true -> game.cards[target].base % 16,
                 false -> apply_operation(suit, value, before)
             };
             let gain: u64 = match {
-                game.cards[dst].side == 1 && after > before -> after - before,
-                game.cards[dst].side == 0 && before > after -> before - after,
+                game.cards[target].side == 1 && after > before -> after - before,
+                game.cards[target].side == 0 && before > after -> before - after,
                 _ -> 0
             };
             match gain > move.gain {
                 true -> {
-                    move.source = src;
-                    move.target = dst;
+                    move.source = source;
+                    move.target = target;
                     move.gain = gain;
                 },
                 false -> {}
             };
         }
     };
-    transition dst < CARD_SLOTS {
-        true -> targets(game, move, suit, src, dst + 1),
+    transition column < game.rows[row].count && column < |cards|::MAX_CARDS {
+        true -> targets(game, move, suit, source, row, column + 1),
         false -> {}
     }
 }
@@ -1790,19 +1848,24 @@ machine best_row(
     game: @Game,
     move: @mutable Move,
     suit: u64,
-    row: u64,
+    index: u64,
     i: u64,
     after: u64
 )
     terminates?
 {
+    let row: u64 = |ai|::row(index);
     mutable invalid_card: bool8 = false;
     let next_total: u64 = match {
-        row >= 6 -> after,
+        index >= 6 -> after,
         i < |cards|::MAX_CARDS && i < game.rows[row].count && after <= 885 -> {
             let id: u64 = game.rows[row].ids[i];
             match id > 0 && id < CARD_SLOTS {
-                true -> after + shifted(game.cards[id].value, suit) % 16,
+                true ->
+                    match game.cards[id].suit == |burch_duel|::ABSORB {
+                        true -> after,
+                        false -> after + shifted(game.cards[id].value, suit) % 16
+                    },
                 false -> {
                     invalid_card = true;
                     after
@@ -1816,7 +1879,8 @@ machine best_row(
                 row >= 3 && after > before -> after - before,
                 _ -> 0
             };
-            match gain > move.gain {
+            // getBestRow chooses the last tied row, unlike individual card effects.
+            match gain > 0 && gain >= move.gain {
                 true -> {
                     move.target = row;
                     move.gain = gain;
@@ -1827,9 +1891,9 @@ machine best_row(
         }
     };
     transition {
-        row >= 6 || invalid_card -> {},
-        i < |cards|::MAX_CARDS && i < game.rows[row].count && after <= 885 -> best_row(game, move, suit, row, i + 1, next_total),
-        _ -> best_row(game, move, suit, row + 1, 0, 0)
+        index >= 6 || invalid_card -> {},
+        i < |cards|::MAX_CARDS && i < game.rows[row].count && after <= 885 -> best_row(game, move, suit, index, i + 1, next_total),
+        _ -> best_row(game, move, suit, index + 1, 0, 0)
     }
 }
 
@@ -1844,7 +1908,7 @@ machine strongest_player_card(
 )
     terminates?
 {
-    let row: u64 = (lane_index % 3 + 1) % 3;
+    let row: u64 = |ai|::row(lane_index) % 3;
     match {
         lane_index >= 3 -> {},
         column >= game.rows[row].count || column >= |cards|::MAX_CARDS -> {},
@@ -1888,32 +1952,76 @@ machine evaluate(
             strongest_player_card(game, move, !decisive, 0, 0);
         },
         row_operation(suit) -> best_row(game, move, suit, 0, 0, 0),
-        suit == CLEAR || suit == INVERSE || rotation(suit) -> targets(game, move, suit, 0, 1),
-        pair_operation(suit) -> sources(game, move, suit, 1),
+        suit == CLEAR || suit == INVERSE || rotation(suit) -> best_target(game, move, suit, false, 0),
+        pair_operation(suit) -> best_target(game, move, suit, true, 0),
         // CardRow::simulateCardEffect returns zero gain for ABSORB.
         _ -> {}
     };
 }
 
+// For each destination row, try the opponent's cards in row order.
+// HexusAIHelper keeps the first source and target with the best gain.
 machine sources(
     game: @Game,
     move: @mutable Move,
     suit: u64,
-    i: u64
+    destination: u64,
+    index: u64,
+    column: u64
+)
+    terminates?
+    requires destination < 6
+{
+    let row: u64 = |ai|::row(index);
+    match index < 3 && column < game.rows[row].count && column < |cards|::MAX_CARDS {
+        true -> {
+            let source: u64 = game.rows[row].ids[column];
+            match source > 0 && source < CARD_SLOTS {
+                true -> targets(game, move, suit, source, destination, 0),
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition {
+        index >= 3 -> {},
+        column < game.rows[row].count && column < |cards|::MAX_CARDS -> sources(game, move, suit, destination, index, column + 1),
+        _ -> sources(game, move, suit, destination, index + 1, 0)
+    }
+}
+
+machine best_target(
+    game: @Game,
+    move: @mutable Move,
+    suit: u64,
+    paired: bool8,
+    index: u64
 )
     terminates?
 {
+    let row: u64 = |ai|::row(index);
     match {
-        i >= CARD_SLOTS -> {},
-        game.cards[i].zone == 3 && game.cards[i].side == 1 -> {
-            targets(game, move, suit, i, 1);
-        },
-        _ -> {}
+        index >= 6 || game.rows[row].count == 0 -> {},
+        paired -> sources(game, move, suit, row, 0, 0),
+        _ -> targets(game, move, suit, 0, row, 0)
     };
-    transition {
-        i >= CARD_SLOTS -> {},
-        _ -> sources(game, move, suit, i + 1)
+    transition index < 6 {
+        true -> best_target(game, move, suit, paired, index + 1),
+        false -> {}
     }
+}
+
+// A revived special needs a later round or another play this turn.
+// Round numbers here start at one.
+machine worthwhile_pop(
+    game: @Game
+) -> bool8 {
+    let count: u64 = game.sides[1].graveyard.count;
+    let top: u64 = match count > 0 && count <= |cards|::MAX_CARDS {
+        true -> game.sides[1].graveyard.ids[count - 1],
+        false -> 0
+    };
+    top > 0 && top < CARD_SLOTS && (game.cards[top].suit < 3 || game.cards[top].suit == |burch_duel|::ABSORB || game.round <= 2 || game.moves > 1)
 }
 
 // Randomize a copy of the hand, then visit priority cards first.
@@ -1953,11 +2061,11 @@ machine choose(
         true -> {
             let id: u64 = ids[i] % CARD_SLOTS;
             let card: Card = game.cards[id];
-            let zero: bool8 = card.suit < 3 && card.base == 0;
-            let early: bool8 = (card.suit == 1 && card.base == 1) || zero != game.sides[0].passed;
+            let early: bool8 = |ai|::preferred(face_key(card), game.sides[0].passed);
             match {
                 early != preferred -> CARD_SLOTS,
-                card.suit < 3 || card.suit == BONUS_MOVES || card.suit == |burch_duel|::GREED -> id,
+                card.suit < 3 || card.suit == BONUS_MOVES || card.suit == |burch_duel|::GREED || card.suit == PEEK -> id,
+                card.suit == POP && worthwhile_pop(game) -> id,
                 _ -> {
                     evaluate(game, @mutable move, card.suit);
                     match move.gain > 0 || ((card.suit == PUSH || card.suit == STEAL) && move.target != 0) {
@@ -2009,6 +2117,7 @@ machine select_card(
 {
     let count: u64 = game.sides[1].hand.count;
     game.selected.card = 0;
+    game.selected.gain = 0;
     game.selected.source = 0;
     game.selected.target = 0;
     match {
