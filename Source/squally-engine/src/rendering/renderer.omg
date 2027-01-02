@@ -88,9 +88,33 @@ machine modulate(
     (alpha * 16777216) | (red * 65536) | (green * 256) | blue
 }
 
+// Particle Designer stores OpenGL blend factors in the emitter plist.
+public data ParticleBlend [copy] {
+    source: u64;
+    destination: u64;
+}
+const ONE: u64 = 1;
+const SRC_ALPHA: u64 = 770;
+const ONE_MINUS_SRC_ALPHA: u64 = 771;
+const DST_ALPHA: u64 = 772;
+const ONE_MINUS_DST_COLOR: u64 = 775;
+
+machine particle_factor(
+    factor: u64,
+    alpha: u8
+) -> u8 {
+    // The software framebuffer is opaque.
+    transition {
+        factor == SRC_ALPHA -> alpha,
+        factor == ONE_MINUS_SRC_ALPHA -> 255 - alpha,
+        factor == ONE || factor == DST_ALPHA -> 255,
+        _ -> 0
+    }
+}
+
 data Blend [copy] {
     tint: u32;
-    screen_blend: bool8;
+    factors: ParticleBlend;
     opacity: u8;
     additive: bool8;
     multiply: bool8;
@@ -139,13 +163,21 @@ machine composite(
 ) -> u32 {
     let color: u32 = match {
         mode.multiply -> multiply(source, destination, mode.opacity),
-        mode.screen_blend -> {
+        mode.factors.source == ONE_MINUS_DST_COLOR -> {
             let red: u32 = screen_channel(source / 65536, destination / 65536, mode.tint / 65536, mode.opacity);
             let green: u32 = screen_channel(source / 256, destination / 256, mode.tint / 256, mode.opacity);
             let blue: u32 = screen_channel(source, destination, mode.tint, mode.opacity);
             ((red & 255) * 65536) | ((green & 255) * 256) | (blue & 255)
         },
         !mode.additive -> blend(source, destination, mode.opacity),
+        mode.factors.source != 0 -> {
+            let alpha: u8 = |sprites|::scale((source / 16777216) as u8, mode.opacity);
+            let factor: u8 = particle_factor(mode.factors.source, alpha);
+            let red: u32 = multiply_channel(source / 65536, mode.tint / 65536, factor);
+            let green: u32 = multiply_channel(source / 256, mode.tint / 256, factor);
+            let blue: u32 = multiply_channel(source, mode.tint, factor);
+            mix(((red & 255) * 65536) | ((green & 255) * 256) | (blue & 255), destination, particle_factor(mode.factors.destination, alpha) as u32)
+        },
         mode.tint != 0xFFFFFF -> {
             let red: u32 = multiply_channel(source / 65536, mode.tint / 65536, mode.opacity);
             let green: u32 = multiply_channel(source / 256, mode.tint / 256, mode.opacity);
@@ -467,7 +499,7 @@ machine raster(
         let count: u64 = (image.width as u64) * (image.height as u64);
         let mode: Blend = Blend {
             tint: 0xFFFFFF,
-            screen_blend: false,
+            factors: ParticleBlend { source: 0, destination: 0 },
             opacity: draw.opacity,
             additive: draw.additive,
             multiply: draw.multiply
@@ -848,7 +880,19 @@ public machine paint(
                         true -> node.scale_y,
                         false -> factor
                     };
-                    transformed(dst, size, arena, pool, draw, point, point.scale * sy / factor, angle, bounds, 0xFFFFFF, false);
+                    transformed(
+                        dst,
+                        size,
+                        arena,
+                        pool,
+                        draw,
+                        point,
+                        point.scale * sy / factor,
+                        angle,
+                        bounds,
+                        0xFFFFFF,
+                        ParticleBlend { source: 0, destination: 0 }
+                    );
                 },
                 false -> raster(dst, size, arena, pool, draw, point, true, node.crop_top, bounds)
             };
@@ -901,7 +945,7 @@ public machine blit_transformed(
         y_up: |float_operations|::F32::from_u16(size.height) - |float_operations|::F32::from_i32(draw.y),
         scale: scale_x
     };
-    transformed(dst, size, arena, pool, draw, center, scale_y, degrees, screen(size), 0xFFFFFF, false);
+    transformed(dst, size, arena, pool, draw, center, scale_y, degrees, screen(size), 0xFFFFFF, ParticleBlend { source: 0, destination: 0 });
 }
 
 // The texture already contains premultiplied alpha. Modulate its channels
@@ -940,6 +984,35 @@ public machine particle_sprite(
 )
     terminates?
 {
+    mutable factors: ParticleBlend;
+    match screen_blend {
+        true -> {
+            factors.source = ONE_MINUS_DST_COLOR;
+            factors.destination = ONE;
+        },
+        false -> {}
+    };
+    particle_quad(dst, size, arena, pool, sprite, x, y, scale, scale, degrees, color, opacity, factors);
+}
+
+// Particle quads are square even when the embedded texture isn't.
+public machine particle_quad(
+    dst: @mutable [u32],
+    size: Size,
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32],
+    sprite: |sprites|::SpriteHandle,
+    x: f32,
+    y: f32,
+    scale: f32,
+    scale_y: f32,
+    degrees: f32,
+    color: u32,
+    opacity: u8,
+    factors: ParticleBlend
+)
+    terminates?
+{
     mutable draw: Draw;
     draw.sprite = sprite;
     draw.additive = true;
@@ -949,7 +1022,7 @@ public machine particle_sprite(
         y_up: |float_operations|::F32::from_u16(size.height) - y,
         scale: scale
     };
-    transformed(dst, size, arena, pool, draw, center, scale, degrees, screen(size), color, screen_blend);
+    transformed(dst, size, arena, pool, draw, center, scale_y, degrees, screen(size), color, factors);
 }
 
 machine transformed(
@@ -963,7 +1036,7 @@ machine transformed(
     angle: f32,
     bounds: Scissor,
     tint: u32,
-    screen_blend: bool8
+    factors: ParticleBlend
 )
     terminates?
 {
@@ -1001,7 +1074,7 @@ machine transformed(
                 bottom: bounded(cy + height + 1.0, bounds.bottom),
                 mode: Blend {
                     tint: tint,
-                    screen_blend: screen_blend,
+                    factors: factors,
                     opacity: draw.opacity,
                     additive: draw.additive,
                     multiply: draw.multiply
