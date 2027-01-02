@@ -2,8 +2,11 @@ use src/Resources/MapLoader.omg as loader;
 use src/Resources/drawing.omg;
 use src/Scenes/Hexus/CardData/CardList.omg as cards;
 use src/Scenes/Hexus/Card.omg as card_art;
+use src/Scenes/Hexus/Components/RemainingCardDisplay.omg as remaining_display;
 use src/hexus.omg;
 use src/sarude.omg;
+use src/duel.omg;
+use src/Scenes/Hexus/Components/DrawCountDisplay.omg as draw_count;
 use src/hacker_mode.omg as ui;
 use {squally_engine}/src/rendering/sprites.omg;
 use {omega}/language/core/authority/presentation_authority.omg as presentation;
@@ -14,7 +17,6 @@ const DECK_X: i32 = 902;
 const GRAVEYARD_X: i32 = 838;
 const PLAYER_Y: i32 = 480;
 const ENEMY_Y: i32 = 60;
-const ICON_OFFSET: i32 = 72;
 const WIDTH: i32 = 45;
 const HEIGHT: i32 = 67;
 
@@ -24,6 +26,8 @@ public data Art {
     light: |sprites|::SpriteHandle;
     shadow: |sprites|::SpriteHandle;
     remaining: |sprites|::SpriteHandle;
+    display: |remaining_display|::Display;
+    draw_count: |draw_count|::Display;
     draws: |sprites|::SpriteHandle;
     count_frame: |sprites|::SpriteHandle;
     infinity: |sprites|::SpriteHandle;
@@ -136,12 +140,16 @@ public machine load(
             art.count_frame = |loader|::finish_image(resources, arena, pool, frame);
         }
     };
-    transition {
+    let ready: bool8 = match {
         cached -> true,
-        art.pad.index > 0 && art.earth.index > 0 && art.light.index > 0 && art.shadow.index > 0 && art.remaining.index > 0 && art.draws.index > 0 && art.infinity.index > 0 && art.count_frame.index > 0 ->
-            digits(resources, art, arena, pool, 0),
+        art.pad.index > 0 && art.earth.index > 0 && art.light.index > 0 && art.shadow.index > 0 && art.remaining.index > 0 && art.draws.index > 0 && art.infinity.index > 0 && art.count_frame.index > 0 -> {
+            art.display.tooltip = |remaining_display|::tooltip(@mutable resources.canvas, arena, pool, "../Hexus/CardsToPlayToolTip.json");
+            art.draw_count.tooltip = |remaining_display|::tooltip(@mutable resources.canvas, arena, pool, "../Hexus/DrawToolTip.json");
+            art.display.tooltip.index > 0 && art.draw_count.tooltip.index > 0 && digits(resources, art, arena, pool, 0)
+        },
         _ -> false
-    }
+    };
+    ready
 }
 
 public machine top(
@@ -298,39 +306,36 @@ machine remaining_cards(
 )
     terminates?
 {
-    let y: i32 = match player {
-        true -> PLAYER_Y - ICON_OFFSET,
-        false -> ENEMY_Y + ICON_OFFSET
+    let label: |sprites|::SpriteHandle = match unlimited {
+        true -> art.infinity,
+        false -> art.digits[moves % 10]
     };
-    |ui|::draw(pixels, arena, pool, art.remaining, GRAVEYARD_X - 20, y - 20);
-    transition unlimited {
-        true -> |ui|::draw(pixels, arena, pool, art.infinity, GRAVEYARD_X, y + 2),
-        false -> |ui|::draw(pixels, arena, pool, art.digits[moves % 10], GRAVEYARD_X, y + 2)
-    }
+    |remaining_display|::draw(@art.display, pixels, arena, pool, art.remaining, player, label)
 }
 
-machine draw_count_icon(
-    art: @Art,
-    pixels: @mutable [u32],
-    arena: @|sprites|::SpriteArena,
-    pool: @[u32],
-    player: bool8,
-    draw_count: u64
+public machine update(
+    art: @mutable Art,
+    table: @|sarude|::Table,
+    puzzle: @|hexus|::Match,
+    mouse_x: u64,
+    mouse_y: u64,
+    elapsed: u64
 )
     terminates?
 {
-    let y: i32 = match player {
-        true -> PLAYER_Y - ICON_OFFSET,
-        false -> ENEMY_Y + ICON_OFFSET
+    let match_open: bool8 = table.active && table.dialogue == 0;
+    let turn: bool8 = match_open && table.game.phase == 2;
+    let player: bool8 = (turn && table.game.turn == 0) || |hexus|::card_display_turn(puzzle);
+    let opponent: bool8 = turn && table.game.turn == 1;
+    let interactive: bool8 = puzzle.active || (!table.peeking && !|duel|::passing(@table.game) && !table.game.sides[0].passed);
+    let passed: bool8 = match puzzle.active {
+        true -> puzzle.tutorial != 1 || puzzle.enemy_reply == 0,
+        false -> table.game.sides[0].passed || table.game.sides[1].passed
     };
-    |ui|::draw(pixels, arena, pool, art.draws, DECK_X - 20, y - 20);
-    match draw_count >= 10 {
-        true -> |ui|::draw(pixels, arena, pool, art.digits[draw_count / 10 % 10], DECK_X - 8, y + 2),
-        false -> {}
-    };
-    transition {
-        _ -> |ui|::draw(pixels, arena, pool, art.digits[draw_count % 10], DECK_X, y + 2)
-    }
+    // Losses update before the round banner. Wait for the next coin flip.
+    let last_round: bool8 = turn && table.game.sides[0].lives <= 1 && table.game.sides[1].lives <= 1;
+    |remaining_display|::update(@mutable art.display, match_open || puzzle.active, player, opponent, interactive, mouse_x, mouse_y, elapsed);
+    |draw_count|::update(@mutable art.draw_count, match_open || puzzle.active, player, opponent, interactive, last_round, passed, mouse_x, mouse_y, elapsed);
 }
 
 public machine draw_table(
@@ -345,34 +350,34 @@ public machine draw_table(
 {
     piles(art, pixels, arena, pool, artwork, true, art.earth, table.game.sides[0].deck.count, top(table, true));
     piles(art, pixels, arena, pool, artwork, false, art.light, table.game.sides[1].deck.count, top(table, false));
-    let last_round: bool8 = table.game.sides[0].lives <= 1 && table.game.sides[1].lives <= 1;
     let passed: bool8 = table.game.sides[0].passed || table.game.sides[1].passed;
-    match table.game.phase == 2 && table.game.turn < 2 {
-        true -> {
-            // DrawCountDisplay retains the player's icon until the deciding round.
-            match !last_round {
-                true -> draw_count_icon(art, pixels, arena, pool, true, table.game.sides[0].draws),
-                false -> {}
-            };
-            match table.game.turn == 0 {
-                true -> remaining_cards(art, pixels, arena, pool, true, table.game.moves, passed),
-                false -> {
-                    // Only the opponent's remaining-card icon fades at TurnEnd.
-                    // start_turn increments draws on the first player turn of each round.
-                    match table.game.round > 1 || table.game.sides[0].draws > 0 {
-                        true -> remaining_cards(art, pixels, arena, pool, true, 0, false),
-                        false -> {}
-                    };
-                    match !last_round && !passed {
-                        true -> draw_count_icon(art, pixels, arena, pool, false, table.game.sides[1].draws),
-                        false -> {}
-                    };
-                    remaining_cards(art, pixels, arena, pool, false, table.game.moves, passed);
-                }
-            };
+    |draw_count|::draw(@art.draw_count, pixels, arena, pool, art.draws, @art.digits, true, table.game.sides[0].draws);
+    |draw_count|::draw(@art.draw_count, pixels, arena, pool, art.draws, @art.digits, false, table.game.sides[1].draws);
+    let player: bool8 = table.game.turn == 0;
+    remaining_cards(
+        art,
+        pixels,
+        arena,
+        pool,
+        true,
+        match player {
+            true -> table.game.moves,
+            false -> 0
         },
-        false -> {}
-    };
+        player && passed
+    );
+    remaining_cards(
+        art,
+        pixels,
+        arena,
+        pool,
+        false,
+        match player {
+            true -> 0,
+            false -> table.game.moves
+        },
+        !player && passed
+    )
 }
 
 public machine draw_challenge(
@@ -387,7 +392,7 @@ public machine draw_challenge(
 {
     piles(art, pixels, arena, pool, artwork, true, art.earth, |hexus|::deck_count(game, true), |hexus|::graveyard_key(game, true));
     piles(art, pixels, arena, pool, artwork, false, art.shadow, |hexus|::deck_count(game, false), |hexus|::graveyard_key(game, false));
-    match (game.page >= 7 && game.page <= 11) || (game.page >= 15 && game.page <= 17) {
+    match |hexus|::card_display_turn(game) {
         true -> {
             // Aster can still play his scripted reply in the first round.
             let passed: bool8 = game.tutorial != 1 || game.enemy_reply == 0;
@@ -396,7 +401,7 @@ public machine draw_challenge(
                 false -> 2
             };
             match !passed {
-                true -> draw_count_icon(art, pixels, arena, pool, true, 1),
+                true -> |draw_count|::draw(@art.draw_count, pixels, arena, pool, art.draws, @art.digits, true, 1),
                 false -> {}
             };
             remaining_cards(art, pixels, arena, pool, true, remaining, passed);
