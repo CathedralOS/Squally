@@ -2083,7 +2083,7 @@ public machine tick(
         },
         false -> {}
     };
-    match !level.fallen && falling_rocks(level, dt) {
+    match falling_rocks(level, dt) && !level.fallen {
         true -> kill_overworld(level),
         false -> {}
     };
@@ -3530,13 +3530,16 @@ machine settle_after_death(
 )
     terminates?
 {
+    // The respawn delay belongs to Squally. World actions continue even
+    // after the movement collider comes to rest.
+    let depth: f32 = |sea|::depth(@level.passage);
+    advance_environment(level, 0.0, dt);
     match (!level.grounded || level.defeated == 0.0) && dt > 0.0 {
         true -> {
             // A living character's hover collider can be grounded while the
             // movement capsule is still above the floor.
             level.grounded = false;
             let x: f32 = level.position.x;
-            let depth: f32 = |sea|::depth(@level.passage);
             let progress: f32 = level.passage.navigation.portals.crouch_progress;
             let posture: f32 = |collision|::update(progress, false, dt);
             let swimming: bool8 = immersed(level);
@@ -3547,6 +3550,7 @@ machine settle_after_death(
         },
         false -> {}
     };
+    _ = advance_traps(level, depth, dt, false);
     level.defeated = level.defeated + dt;
 }
 
@@ -3559,7 +3563,6 @@ machine move_player(
     match level.passage.zone == |sea|::ZONE_2_0 || level.passage.zone == |sea|::ZONE_2_1 || level.passage.zone == |sea|::ZONE_2_5 || level.passage.zone == |sea|::ZONE_2_6 {
         true -> {
             level.waterline = |cistern|::waterline(@level.passage.cistern, level.position.x);
-            |electricity|::tick(@mutable level.electricity, @mutable level.scene, dt);
         },
         false -> {}
     };
@@ -3577,14 +3580,13 @@ machine move_player(
         },
         false -> {}
     };
-    |logic|::tick(@mutable level.puzzle, @mutable level.scene, dt, false);
-    waves(level, dt, 0);
     let locked: bool8 = level.encounter.active || level.life.health == 0 || level.fallen;
     let direction: f32 = match {
         locked || level.left == level.right -> 0.0,
         level.left -> -1.0,
         _ -> 1.0
     };
+    advance_environment(level, direction, dt);
     // A sharp downward step begins free fall. Reject the reverse step when
     // the player is below the lip, including while jumping at the wall.
     // Below the bank, keep the player clear of the nearly vertical shaft wall.
@@ -3634,7 +3636,6 @@ machine move_player(
     let feet: f32 = movement_feet(level, swimming);
     let gate: f32 = |logic|::side(@level.puzzle, level.position.x, target, feet, 0);
     let depth: f32 = |sea|::depth(@level.passage);
-    |rails|::tick(@mutable level.rails, @mutable level.scene, direction, dt);
     let shaft_side: f32 = match level.passage.zone == |sea|::ZONE_2_2 {
         true -> |junction|::side(@level.passage.junction, level.passage.ruins.layer, level.position.x, gate, level.position.y),
         false -> |cistern|::side(@level.passage.cistern, level.position.x, gate, level.position.y)
@@ -3889,6 +3890,53 @@ machine resolve_vertical(
     level.grounded = landed;
 }
 
+machine advance_environment(
+    level: @mutable Level,
+    direction: f32,
+    dt: f32
+)
+    terminates?
+{
+    match level.passage.zone == |sea|::ZONE_2_0 || level.passage.zone == |sea|::ZONE_2_1 || level.passage.zone == |sea|::ZONE_2_5 || level.passage.zone == |sea|::ZONE_2_6 {
+        true -> |electricity|::tick(@mutable level.electricity, @mutable level.scene, dt),
+        false -> {}
+    };
+    |logic|::tick(@mutable level.puzzle, @mutable level.scene, dt, false);
+    waves(level, dt, 0);
+    |rails|::tick(@mutable level.rails, @mutable level.scene, direction, dt);
+}
+
+// Advance each action before combining contacts. A hit on one trap must
+// not skip another trap's update or start a second respawn.
+machine advance_traps(
+    level: @mutable Level,
+    depth: f32,
+    dt: f32,
+    allow_warning: bool8
+) -> bool8
+    terminates?
+{
+    |wind|::advance(@mutable level.wind, dt);
+    match level.rising.bound {
+        true -> |rising|::tick(@mutable level.rising, @mutable level.lava, @mutable level.scene, dt),
+        false -> {}
+    };
+    match level.lava_falls.count > 0 {
+        true -> |lava_fall|::tick(@mutable level.lava_falls, @mutable level.scene, dt),
+        false -> {}
+    };
+    match level.lava_geysers.count > 0 {
+        true -> |lava_geyser|::tick(@mutable level.lava_geysers, @mutable level.scene, dt),
+        false -> {}
+    };
+    let x: f32 = level.position.x;
+    let y: f32 = level.position.y;
+    let corridor: bool8 = |hacking|::tick(@mutable level.corridor, @mutable level.scene, x, y, depth, dt, allow_warning);
+    let crushed: bool8 = |crusher|::tick(@mutable level.passage.crusher, @mutable level.scene, x, y, level.passage.rear, dt);
+    let spikes: bool8 = |hug|::tick(@mutable level.heaven_hug, @mutable level.scene, x, y, depth, dt);
+    corridor || crushed || spikes
+}
+
 machine finish_move(
     level: @mutable Level,
     dx: f32,
@@ -3900,27 +3948,13 @@ machine finish_move(
     terminates?
 {
     let x: f32 = level.position.x;
-    |wind|::advance(@mutable level.wind, dt);
     match dt > 0.0 && level.elise.attached && |elise|::enter(@mutable level.elise, x, level.position.y, depth) {
         true -> pause_for_dialogue(level),
         false -> {}
     };
-    match level.rising.bound {
-        true -> {
-            |rising|::tick(@mutable level.rising, @mutable level.lava, @mutable level.scene, dt);
-            match dt > 0.0 && |lava_escape|::enter(@mutable level.escape, x, level.position.y, depth) {
-                true -> pause_for_dialogue(level),
-                false -> {}
-            };
-        },
-        false -> {}
-    };
-    match level.lava_falls.count > 0 {
-        true -> |lava_fall|::tick(@mutable level.lava_falls, @mutable level.scene, dt),
-        false -> {}
-    };
-    match level.lava_geysers.count > 0 {
-        true -> |lava_geyser|::tick(@mutable level.lava_geysers, @mutable level.scene, dt),
+    let hit: bool8 = advance_traps(level, depth, dt, level.encounter.joined);
+    match level.rising.bound && dt > 0.0 && |lava_escape|::enter(@mutable level.escape, x, level.position.y, depth) {
+        true -> pause_for_dialogue(level),
         false -> {}
     };
     let submerged: bool8 = in_water(level);
@@ -3935,20 +3969,13 @@ machine finish_move(
     level.passage.navigation.portals.crouch_progress = posture;
     // SquallyCollisionBehavior kills on Damage before another collider can
     // start an encounter, activate a LifeStone or trigger a portal.
-    let hit: bool8 = |hacking|::tick(@mutable level.corridor, @mutable level.scene, x, level.position.y, depth, dt, level.encounter.joined);
     // Portal arrivals and save restores place the player before CartSpawn
     // attaches the rider. Test the pit only after a movement step.
     match hit || (dt > 0.0 && (level.passage.zone == |sea|::MINES_3_1 || level.passage.zone == |sea|::MINES_3_2 || level.passage.zone == |sea|::MINES_3_3
             || level.passage.zone == |sea|::MINES_3_6) && !level.passage.rear && x >= level.passage.mine.shaft.kill_left && x <= level.passage.mine.shaft.kill_right
             && |collision|::feet(level.position.y, posture) <= level.passage.mine.shaft.kill_top) || (dt > 0.0 && level.passage.zone == |sea|::MINES_3_0
-            && x >= level.passage.mine.shaft.kill_left && |collision|::feet(level.position.y, posture) <= level.passage.mine.shaft.kill_top) || |crusher|::tick(
-            @mutable level.passage.crusher,
-            @mutable level.scene,
-            x,
-            level.position.y,
-            level.passage.rear,
-            dt
-        ) || (dt > 0.0 && ((level.lava.count > 0 && |lava|::kills(@level.lava, x, level.position.y, depth)) || (level.lava_falls.count > 0 && |lava_fall|::touching(
+            && x >= level.passage.mine.shaft.kill_left && |collision|::feet(level.position.y, posture) <= level.passage.mine.shaft.kill_top) || (dt > 0.0
+            && ((level.lava.count > 0 && |lava|::kills(@level.lava, x, level.position.y, depth)) || (level.lava_falls.count > 0 && |lava_fall|::touching(
             @level.lava_falls,
             x,
             level.position.y,
@@ -3957,14 +3984,7 @@ machine finish_move(
             @level.electricity,
             x,
             level.position.y
-        ) || |ruins|::touches_damage(@level.passage.ruins, x, level.position.y) || |hug|::tick(
-            @mutable level.heaven_hug,
-            @mutable level.scene,
-            x,
-            level.position.y,
-            depth,
-            dt
-        ) || |rails|::touches_damage(@level.rails, x, level.position.y, depth) {
+        ) || |ruins|::touches_damage(@level.passage.ruins, x, level.position.y) || |rails|::touches_damage(@level.rails, x, level.position.y, depth) {
         true -> {
             kill_overworld(level);
             sync(level, dx);
