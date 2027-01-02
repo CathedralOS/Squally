@@ -8,6 +8,7 @@ use src/Resources/MapLoader.omg as loader;
 use src/Resources/drawing.omg as d;
 use src/Scenes/Hexus/Deck.omg as deck_widgets;
 use src/Scenes/Hexus/Components/Controls.omg as controls;
+use src/Scenes/Hexus/Components/ScoreTotal.omg as score_total;
 use src/sarude.omg;
 use src/Resources/CraftingResources.omg as common;
 use src/Resources/InventoryResources.omg as inventory_art;
@@ -308,6 +309,8 @@ machine preview_font(
 }
 
 data PreviewLabel {
+    left: f32;
+    width: f32;
     context: u64;
     text: [u16; 1024];
     length: i32;
@@ -325,7 +328,7 @@ machine draw_label(
 ) -> bool8
     reaches |d|::Native + |presentation|::SurfacePresentation
 {
-    let rect: [f32; 4] = [4.25 + dx, label.top + dy, 104.5, label.height];
+    let rect: [f32; 4] = [label.left + dx, label.top + dy, label.width, label.height];
     |d|::Native::GdipDrawString(label.context, @label.text, label.length, label.font, @rect, label.format, brush) == 0
 }
 
@@ -340,18 +343,6 @@ machine preview_label(
     reaches |d|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
     terminates?
 {
-    mutable label: PreviewLabel;
-    mutable bytes: [u8; 4096];
-    label.context = canvas.context;
-    label.top = match coding {
-        true -> 0.0,
-        false -> 3.5
-    };
-    label.height = bottom - label.top;
-    label.length = match value.length > 0 && value.length <= bytes.length && |d|::buffer_text(@mutable bytes, value, 0) {
-        true -> |d|::Native::MultiByteToWideChar(65001, 8, @bytes, value.length as i32, @mutable label.text, 1024),
-        false -> 0
-    };
     let path: @[u8] = preview_font(|languages|::code(canvas.language), coding);
     let size: f32 = match {
         !coding -> 10.0,
@@ -370,6 +361,46 @@ machine preview_label(
         true -> 0,
         false -> 2
     };
+    let top: f32 = match coding {
+        true -> 0.0,
+        false -> 3.5
+    };
+    paint_label(canvas, value, color, path, size, weight, outline, alignment, top, bottom)
+}
+
+machine paint_label(
+    canvas: @mutable |d|::Canvas,
+    value: @[u8],
+    color: u32,
+    path: @[u8],
+    size: f32,
+    weight: i32,
+    outline: f32,
+    alignment: i32,
+    top: f32,
+    bottom: f32
+) -> bool8
+    reaches |d|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    mutable label: PreviewLabel;
+    mutable bytes: [u8; 4096];
+    label.context = canvas.context;
+    let centered: bool8 = alignment == 1;
+    label.left = match centered {
+        true -> -12.0,
+        false -> 4.25
+    };
+    label.width = match centered {
+        true -> 48.0,
+        false -> 104.5
+    };
+    label.top = top;
+    label.height = bottom - top;
+    label.length = match value.length > 0 && value.length <= bytes.length && |d|::buffer_text(@mutable bytes, value, 0) {
+        true -> |d|::Native::MultiByteToWideChar(65001, 8, @bytes, value.length as i32, @mutable label.text, 1024),
+        false -> 0
+    };
     mutable collection: u64;
     mutable family: u64;
     mutable found: i32;
@@ -386,10 +417,14 @@ machine preview_label(
         0,
         0,
         @mutable label.format
-    ) == 0 && |d|::Native::GdipSetStringFormatLineAlign(label.format, alignment) == 0 && |d|::Native::GdipCreateSolidFill(0xFF000000, @mutable black) == 0
-        && |d|::Native::GdipCreateSolidFill(color, @mutable foreground) == 0;
-    let drawn: bool8 = loaded && draw_label(@label, black, -outline, 0.0) && draw_label(@label, black, outline, 0.0) && draw_label(@label, black, 0.0, -outline)
-        && draw_label(@label, black, 0.0, outline) && draw_label(@label, foreground, 0.0, 0.0);
+    ) == 0 && (!centered || |d|::Native::GdipSetStringFormatAlign(label.format, 1) == 0) && |d|::Native::GdipSetStringFormatLineAlign(label.format, alignment) == 0
+        && |d|::Native::GdipCreateSolidFill(0xFF000000, @mutable black) == 0 && |d|::Native::GdipCreateSolidFill(color, @mutable foreground) == 0;
+    let drawn: bool8 = loaded && (outline == 0.0 || draw_label(@label, black, -outline, 0.0) && draw_label(@label, black, outline, 0.0) && draw_label(
+        @label,
+        black,
+        0.0,
+        -outline
+    ) && draw_label(@label, black, 0.0, outline)) && draw_label(@label, foreground, 0.0, 0.0);
     let released: bool8 = foreground == 0 || |d|::Native::GdipDeleteBrush(foreground) == 0;
     let cleared: bool8 = black == 0 || |d|::Native::GdipDeleteBrush(black) == 0;
     let reset: bool8 = label.format == 0 || |d|::Native::GdipDeleteStringFormat(label.format) == 0;
@@ -483,6 +518,84 @@ machine instructions(
     length > 0 && length <= path.length && |d|::begin(canvas, 600, 94, 0) && |common|::label(canvas, @path[0..length], 0.0, 0.0, 600.0, 94.0, 15.0, 0xFFFFFFFF)
 }
 
+machine score_glyphs(
+    resources: @mutable |loader|::Workspace,
+    glyphs: @mutable [|sprites|::SpriteHandle],
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32],
+    text: @[u8],
+    color: u32,
+    hand: bool8,
+    index: u64
+) -> bool8
+    reaches |d|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let ready: bool8 = match index < glyphs.length && index < text.length {
+        true -> {
+            let path: @[u8] = preview_font(|languages|::code(resources.canvas.language), true);
+            let standard: bool8 = path == "../../Public/UI/Fonts/Coding/Standard/UbuntuMono-Bold.ttf";
+            // LocalizedLabel::H1 for the hand count and M3 for scores.
+            let size: f32 = match {
+                hand && standard -> 18.0,
+                hand -> 16.0,
+                standard -> 27.0,
+                _ -> 24.0
+            };
+            let outline: f32 = match hand {
+                true -> 0.0,
+                false -> 1.5
+            };
+            let painted: bool8 = |d|::begin(@mutable resources.canvas, 24, 40, 0) && paint_label(
+                @mutable resources.canvas,
+                @text[index..index + 1],
+                color,
+                path,
+                size,
+                1,
+                outline,
+                1,
+                0.0,
+                40.0
+            );
+            glyphs[index] = |loader|::finish_image(resources, arena, pool, painted);
+            glyphs[index].index != 0
+        },
+        false -> false
+    };
+    transition {
+        index == glyphs.length -> true,
+        ready && index < glyphs.length -> score_glyphs(resources, glyphs, arena, pool, text, color, hand, index + 1),
+        _ -> false
+    }
+}
+
+machine load_totals(
+    resources: @mutable |loader|::Workspace,
+    art: @mutable |score_total|::Art,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32]
+) -> bool8
+    reaches |d|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let emblem: bool8 = |d|::begin(@mutable resources.canvas, 45, 47, 0) && |d|::picture(@mutable resources.canvas, "../Hexus/LeaderEmblem.png", 0, 0, 45, 47);
+    art.leader = |loader|::finish_image(resources, arena, pool, emblem);
+    let skull: bool8 = |d|::begin(@mutable resources.canvas, 36, 36, 0) && |d|::picture(@mutable resources.canvas, "../Hexus/Skull.png", 0, 0, 36, 36);
+    art.skull = |loader|::finish_image(resources, arena, pool, skull);
+    art.leader.index > 0 && art.skull.index > 0 && score_glyphs(resources, @mutable art.hand[..], arena, pool, "0123456789", 0xFFFFFFFF, true, 0)
+        && score_glyphs(resources, @mutable art.digits[..], arena, pool, "0123456789", 0xFFFFFFFF, false, 0) && score_glyphs(
+        resources,
+        @mutable art.increase[..],
+        arena,
+        pool,
+        "0123456789+",
+        0xFFFFFF00,
+        false,
+        0
+    ) && score_glyphs(resources, @mutable art.decrease[..], arena, pool, "0123456789-", 0xFFFF0000, false, 0)
+}
+
 public machine load_table(
     resources: @mutable |loader|::Workspace,
     art: @mutable Art,
@@ -496,17 +609,20 @@ public machine load_table(
     art.preview_pad = |loader|::finish_image(resources, arena, pool, painted);
     let highlighted: bool8 = help_button(@mutable resources.canvas, true);
     art.help_selected = |loader|::finish_image(resources, arena, pool, highlighted);
-    art.preview_pad.index > 0 && art.help_selected.index > 0 && load_help_button(resources, art, arena, pool) && |deck_widgets|::load(
+    art.preview_pad.index > 0 && art.help_selected.index > 0 && load_totals(resources, @mutable art.controls.totals, arena, pool) && load_help_button(
         resources,
-        @mutable art.deck,
+        art,
         arena,
         pool
-    ) && |loader|::numbered_frames(resources, arena, pool, @mutable art.controls.coin_frames[..], "../Hexus/CoinFlip_0000.png", 0, 0) && |controls|::load(
-        @mutable resources.canvas,
-        @mutable art.controls,
+    ) && |deck_widgets|::load(resources, @mutable art.deck, arena, pool) && |loader|::numbered_frames(
+        resources,
         arena,
-        pool
-    ) && deck_faces(resources, art, arena, pool, 1)
+        pool,
+        @mutable art.controls.coin_frames[..],
+        "../Hexus/CoinFlip_0000.png",
+        0,
+        0
+    ) && |controls|::load(@mutable resources.canvas, @mutable art.controls, arena, pool) && deck_faces(resources, art, arena, pool, 1)
 }
 
 // The collection can be opened before the player's first match.
