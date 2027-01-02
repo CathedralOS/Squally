@@ -1,6 +1,7 @@
 use src/Scenes/Hexus/CardEffects.omg as card_effects;
 use src/Scenes/Hexus/CardData/CardList.omg as cards;
 use src/Resources/drawing.omg;
+use src/hacker_mode.omg as ui;
 use {squally_engine}/src/rendering/sprites.omg;
 use {omega}/language/core/authority/presentation_authority.omg as presentation;
 use {omega}/language/core/authority/filesystem_authority.omg as fs;
@@ -18,7 +19,117 @@ const RANKS: u64 = 16;
 const RADICES: u64 = 3;
 const VALUES: u64 = RANKS * RADICES;
 
+// Card::runOverflowEffect and runUnderflowEffect are independent actions.
+// They stay with the card handle while its parent row or pile changes.
+const FADE_MS: u64 = 1000;
+const CARD_UNITS_PER_PIXEL: u64 = 5;
+public const LABEL_WIDTH: u32 = 128;
+public const LABEL_HEIGHT: u32 = 24;
+
+public data FloatingLabel [copy] {
+    remaining: u64;
+    staggered: bool8;
+    downward: bool8;
+}
+
+public data Feedback [copy] {
+    overflow: FloatingLabel;
+    underflow: FloatingLabel;
+    good_underflow: bool8;
+}
+
+public machine applied(
+    feedback: @mutable Feedback,
+    operation: u8,
+    before: u64,
+    after: u64,
+    column: u64,
+    high_on_screen: bool8
+) {
+    let shift: bool8 = operation == |cards|::SHL || operation == |cards|::SHR;
+    let label: FloatingLabel = FloatingLabel {
+        remaining: FADE_MS,
+        staggered: shift && column % 2 == 1,
+        downward: high_on_screen
+    };
+    match {
+        (operation == |cards|::ADD || operation == |cards|::SHL) && after < before -> {
+            feedback.overflow = label;
+        },
+        (operation == |cards|::SUB && after > before) || (operation == |cards|::SHR && before % 2 == 1) -> {
+            feedback.underflow = label;
+            feedback.good_underflow = operation == |cards|::SUB;
+        },
+        _ -> {}
+    };
+}
+
+machine fade(
+    remaining: u64,
+    elapsed: u64
+) -> u64 {
+    transition remaining > elapsed {
+        true -> remaining - elapsed,
+        false -> 0
+    }
+}
+
+public machine tick_feedback(
+    cards: @mutable [Feedback],
+    elapsed: u64,
+    remaining: u64
+)
+    terminates by remaining
+{
+    match remaining > 0 && remaining <= cards.length {
+        true -> {
+            let index: u64 = remaining - 1;
+            cards[index].overflow.remaining = fade(cards[index].overflow.remaining, elapsed);
+            cards[index].underflow.remaining = fade(cards[index].underflow.remaining, elapsed);
+        },
+        false -> {}
+    };
+    transition remaining > 0 && remaining <= cards.length {
+        true -> tick_feedback(cards, elapsed, remaining - 1),
+        false -> {}
+    }
+}
+
+public machine opacity(
+    label: FloatingLabel
+) -> u8 {
+    transition label.remaining <= FADE_MS {
+        true -> (label.remaining * 255 / FADE_MS) as u8,
+        false -> 0
+    }
+}
+
+public machine offset_y(
+    label: FloatingLabel
+) -> i32
+    ensures result >= -39 && result <= 39
+{
+    let elapsed: u64 = fade(FADE_MS, label.remaining);
+    // The original card is scaled to 0.4 in a viewport twice this size.
+    let start: u64 = match label.staggered {
+        true -> 64 + 32,
+        false -> 64
+    };
+    let divisor: u64 = FADE_MS * CARD_UNITS_PER_PIXEL;
+    let distance: u64 = match elapsed <= FADE_MS && start <= 96 {
+        true -> (start * FADE_MS + 96 * elapsed + divisor / 2) / divisor,
+        false -> 0
+    };
+    transition label.downward {
+        true -> distance as i32,
+        false -> 0 - (distance as i32)
+    }
+}
+
 public data Art {
+    overflow: |sprites|::SpriteHandle;
+    underflow: |sprites|::SpriteHandle;
+    shift_underflow: |sprites|::SpriteHandle;
     effects: |card_effects|::Selection;
     select: |sprites|::SpriteHandle;
     row: |sprites|::SpriteHandle;
@@ -26,6 +137,40 @@ public data Art {
     board_selection: |sprites|::SpriteHandle;
     faces: [|sprites|::SpriteHandle; |cards|::FACE_COUNT];
     values: [|sprites|::SpriteHandle; VALUES * 3];
+}
+
+public machine draw_feedback(
+    feedback: @Feedback,
+    art: @Art,
+    pixels: @mutable [u32],
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32],
+    center_x: i32,
+    center_y: i32
+)
+    terminates?
+{
+    match center_x >= 0 && center_x < 960 && center_y >= -100 && center_y <= 540 {
+        true -> {
+            let x: i32 = center_x - (LABEL_WIDTH / 2) as i32;
+            let y: i32 = center_y - (LABEL_HEIGHT / 2) as i32;
+            match feedback.overflow.remaining > 0 {
+                true -> |ui|::draw_opacity(pixels, arena, pool, art.overflow, x, y + offset_y(feedback.overflow), opacity(feedback.overflow)),
+                false -> {}
+            };
+            match feedback.underflow.remaining > 0 {
+                true -> {
+                    let sprite: |sprites|::SpriteHandle = match feedback.good_underflow {
+                        true -> art.underflow,
+                        false -> art.shift_underflow
+                    };
+                    |ui|::draw_opacity(pixels, arena, pool, sprite, x, y + offset_y(feedback.underflow), opacity(feedback.underflow))
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
 }
 
 public machine front(
