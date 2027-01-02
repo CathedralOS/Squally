@@ -9,6 +9,7 @@ use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/HexusMatch.omg as h
 use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/FirewallFissure/FFHexusMatches.omg as ff_matches;
 use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/BallmerPeaks/BPHexusMatches.omg as bp_matches;
 use src/Objects/Platformer/ItemPools/PocketPools/ResidentLoot.omg as resident_loot;
+use src/Objects/Platformer/ItemPools/ChestPools/FirewallFissure/ChestPoolFFGeneric.omg as ff_chest;
 use src/Objects/Platformer/ItemPools/Tiered/CardPool.omg as card_pool;
 use src/Scenes/Platformer/Components/Entities/Stats/EntityEqBehavior.omg as entity_eq;
 use src/Scenes/Platformer/Quests/LambdaCrypts/ElricsDemise/ElricsDemiseLine.omg as quests;
@@ -1385,6 +1386,8 @@ public data Slot [copy] {
     bunny: bool8;
     goat: bool8;
     ara_chest: bool8;
+    toucan: bool8;
+    fissure_inn_chest: u32;
     ancient_key: bool8;
     lesser_crypt_presented: bool8;
     greater_crypt_presented: bool8;
@@ -2233,13 +2236,20 @@ const BALLMER_HOME_1: u16 = BALLMER_INN + 1;
 const BALLMER_HOME_2: u16 = BALLMER_HOME_1 + 1;
 const BALLMER_HOME_3: u16 = BALLMER_HOME_2 + 1;
 const BALLMER_HALL: u16 = BALLMER_HOME_3 + 1;
+const FISSURE_HOME_1: u16 = BALLMER_HALL + 1;
+const FISSURE_HOME_2: u16 = FISSURE_HOME_1 + 1;
+const FISSURE_INN: u16 = FISSURE_HOME_2 + 1;
+const FISSURE_INN_UPSTAIRS: u16 = FISSURE_INN + 1;
 const SHOP_CAPACITY: u64 = INN_CARDS_PREFIX + INN_CHEST_PREFIX + WARP_PREFIX + DECK_CAPACITY;
 const LEGACY_DISMANTLE_PREFIX: u64 = 4 + 4 * |dismantle_recipe|::LEGACY_COUNT;
 const CASTLE_DISMANTLE_PREFIX: u64 = 4 + 4 * |dismantle_recipe|::CASTLE_COUNT;
 const DISMANTLE_PREFIX: u64 = 4 + 4 * |dismantle_recipe|::COUNT;
-// SQRP stores a roll and its complement per resident. Empty pockets leave
-// the existing record untouched until the first successful pickpocket.
-const RESIDENT_PREFIX: u64 = 4 + 2 * |resident_loot|::COUNT;
+// SQRP ends at Jingles. SQR2 appends Mittens, Hades and the upstairs rewards.
+const ORIGINAL_RESIDENTS: u64 = |resident_loot|::JINGLES + 1;
+const ORIGINAL_RESIDENT_PREFIX: u64 = 4 + 2 * ORIGINAL_RESIDENTS;
+const TOUCAN: u64 = 4 + 2 * |resident_loot|::COUNT;
+const FISSURE_INN_REWARD: u64 = TOUCAN + 2;
+const RESIDENT_PREFIX: u64 = FISSURE_INN_REWARD + 6;
 public const SAVE_CAPACITY: u64 = RESIDENT_PREFIX + DISMANTLE_PREFIX + SHOP_CAPACITY;
 public const READ_CAPACITY: u64 = SAVE_CAPACITY + 1;
 
@@ -2409,8 +2419,16 @@ machine valid_party(
 
 const MAX_DECK_HEADER: u64 = DECK_PREFIX + 2 * |card_list|::MAX_CARDS;
 
-// A deck stores only the ordered equipment. Rebuild ownership from saved
-// loot, shop receipts and puzzle rewards, just as the live inventory does.
+machine custom_deck(
+    deck: @|card_list|::Deck
+) -> bool8 {
+    let starter: |card_list|::Deck = |card_list|::starter();
+    let count: u64 = deck.count;
+    count != 0 && !(count == starter.count && count <= starter.ids.length && count <= deck.ids.length && @deck.ids[0..count] == @starter.ids[0..count])
+}
+
+// Rebuild deck ownership from saved loot, shop receipts and puzzle rewards,
+// just as the live inventory does.
 machine deck_owned(
     progress: Slot
 ) -> bool8 {
@@ -2638,15 +2656,26 @@ machine dismantle_prefix(
     }
 }
 
+machine resident_prefix(
+    bytes: @[u8]
+) -> u64 {
+    transition {
+        bytes.length >= 4 && @bytes[0..4] == "SQRP" -> ORIGINAL_RESIDENT_PREFIX,
+        bytes.length >= 4 && @bytes[0..4] == "SQR2" -> RESIDENT_PREFIX,
+        _ -> 0
+    }
+}
+
 public machine save_size(
     bytes: @[u8]
 ) -> u64 {
+    let prefix: u64 = resident_prefix(bytes);
     let size: u64 = match {
-        bytes.length < 4 || @bytes[0..4] != "SQRP" -> dismantle_size(bytes),
-        bytes.length >= RESIDENT_PREFIX + 8 -> {
-            let nested: u64 = dismantle_size(@bytes[RESIDENT_PREFIX..bytes.length]);
+        prefix == 0 -> dismantle_size(bytes),
+        prefix <= RESIDENT_PREFIX && bytes.length >= prefix + 8 -> {
+            let nested: u64 = dismantle_size(@bytes[prefix..bytes.length]);
             match nested >= 8 && nested <= SAVE_CAPACITY - RESIDENT_PREFIX {
-                true -> RESIDENT_PREFIX + nested,
+                true -> prefix + nested,
                 false -> 0
             }
         },
@@ -2921,6 +2950,12 @@ machine has_resident_pockets(
     !|resident_loot|::same(loot, @empty)
 }
 
+machine has_fissure_rewards(
+    progress: @Slot
+) -> bool8 {
+    progress.toucan || progress.fissure_inn_chest != 0 || progress.resident_pockets.rolls[|resident_loot|::MITTENS] != 0 || progress.resident_pockets.rolls[|resident_loot|::HADES] != 0
+}
+
 machine write_resident_pockets(
     bytes: @mutable [u8],
     loot: @|resident_loot|::Loot,
@@ -2928,13 +2963,18 @@ machine write_resident_pockets(
 )
     terminates by remaining
 {
-    match remaining > 0 && remaining <= loot.rolls.length && bytes.length >= RESIDENT_PREFIX {
+    match remaining > 0 && remaining <= loot.rolls.length {
         true -> {
             let index: u64 = remaining - 1;
             let offset: u64 = 4 + 2 * index;
-            bytes[offset] = loot.rolls[index];
-            bytes[offset + 1] = 255 - loot.rolls[index];
-            write_resident_pockets(bytes, loot, remaining - 1)
+            match offset < RESIDENT_PREFIX && offset < bytes.length && offset + 1 < bytes.length {
+                true -> {
+                    bytes[offset] = loot.rolls[index];
+                    bytes[offset + 1] = 255 - loot.rolls[index];
+                    write_resident_pockets(bytes, loot, remaining - 1)
+                },
+                false -> {}
+            }
         },
         false -> {}
     };
@@ -2948,12 +2988,27 @@ public machine encode(
     requires bytes.length >= 18
 {
     let capacity: u64 = bytes.length;
+    let extended: bool8 = has_fissure_rewards(@progress);
     let saved: u16 = match {
-        !has_resident_pockets(@progress.resident_pockets) -> encode_dismantle(position, progress, bytes),
-        capacity >= RESIDENT_PREFIX + 18 && |resident_loot|::valid(@progress.resident_pockets) -> {
-            write_tag(bytes, "SQRP");
+        !|resident_loot|::valid(@progress.resident_pockets) -> 0,
+        progress.fissure_inn_chest != 0 && !|ff_chest|::valid(progress.fissure_inn_chest) -> 0,
+        extended && capacity >= RESIDENT_PREFIX + 18 -> {
+            write_tag(bytes, "SQR2");
             write_resident_pockets(bytes, @progress.resident_pockets, |resident_loot|::COUNT);
+            bytes[TOUCAN] = match progress.toucan {
+                true -> 1,
+                false -> 0
+            };
+            bytes[TOUCAN + 1] = 255 - bytes[TOUCAN];
+            write_ruins_roll(@mutable bytes[FISSURE_INN_REWARD..RESIDENT_PREFIX], progress.fissure_inn_chest);
             encode_dismantle(position, progress, @mutable bytes[RESIDENT_PREFIX..capacity])
+        },
+        extended -> 0,
+        !has_resident_pockets(@progress.resident_pockets) -> encode_dismantle(position, progress, bytes),
+        capacity >= ORIGINAL_RESIDENT_PREFIX + 18 -> {
+            write_tag(bytes, "SQRP");
+            write_resident_pockets(bytes, @progress.resident_pockets, ORIGINAL_RESIDENTS);
+            encode_dismantle(position, progress, @mutable bytes[ORIGINAL_RESIDENT_PREFIX..capacity])
         },
         _ -> 0
     };
@@ -3040,6 +3095,10 @@ machine encode_shop(
             },
         |sea_zones|::FISSURE_ALCH -> FISSURE_ALCH_SHOP,
         |sea_zones|::FISSURE_SMITH -> FISSURE_SMITH_SHOP,
+        |sea_zones|::FISSURE_HOME_1 -> FISSURE_HOME_1,
+        |sea_zones|::FISSURE_HOME_2 -> FISSURE_HOME_2,
+        |sea_zones|::FISSURE_INN -> FISSURE_INN,
+        |sea_zones|::FISSURE_INN_UPSTAIRS -> FISSURE_INN_UPSTAIRS,
         |sea_zones|::FIREWALL_3_0 -> FISSURE_PASS + (progress.ruins_layer as u16),
         |sea_zones|::FIREWALL_3_1 -> FISSURE_BOMB + (progress.ruins_layer as u16),
         |sea_zones|::FIREWALL_3_2 -> FISSURE_FIRE_TIGER,
@@ -3067,6 +3126,10 @@ machine encode_shop(
     };
     let saved: u16 = match {
         !valid_ballmer_height(progress.zone, progress.ballmer_y) -> 0,
+        |sea_zones|::fissure_interior(progress.zone) && progress.ruins_layer != 0 -> 0,
+        // Inn receipts live in this outer record. Validate before removing
+        // them from the nested campaign and after restoring them on load.
+        custom_deck(@progress.deck) && !deck_owned(progress) -> 0,
         progress.zone == |sea_zones|::BALLMER_TOWN && progress.ruins_layer > 1 -> 0,
         room >= BALLMER_ALCH_SHOP && room <= BALLMER_HALL && progress.ruins_layer != 0 -> 0,
         progress.zone == |sea_zones|::BALLMER_1_2 && progress.ruins_layer > 2 -> 0,
@@ -3279,12 +3342,10 @@ machine encode_deck(
 {
     let capacity: u64 = bytes.length;
     let count: u64 = progress.deck.count;
-    let starter: |card_list|::Deck = |card_list|::starter();
     let saved_position: u16 = match {
         !valid_drammol_flags(drammol_flags(progress)) || !valid_gems(progress.crypt_gems, progress.turned_in_gems) -> 0,
-        count == 0 || (count == starter.count && count <= starter.ids.length && count <= progress.deck.ids.length && @progress.deck.ids[0..count] == @starter.ids[0..count]) ->
-            encode_party(position, progress, bytes),
-        count >= |card_list|::MIN_CARDS && count <= |card_list|::MAX_CARDS && deck_owned(progress) -> {
+        !custom_deck(@progress.deck) -> encode_party(position, progress, bytes),
+        count >= |card_list|::MIN_CARDS && count <= |card_list|::MAX_CARDS -> {
             let header: u64 = DECK_PREFIX + 2 * count;
             match header <= MAX_DECK_HEADER && capacity >= header + 18 {
                 true -> {
@@ -3389,12 +3450,17 @@ machine read_resident_pockets(
 ) -> bool8
     terminates by remaining
 {
-    let read: bool8 = match remaining > 0 && remaining <= loot.rolls.length && bytes.length >= RESIDENT_PREFIX {
+    let read: bool8 = match remaining > 0 && remaining <= loot.rolls.length {
         true -> {
             let index: u64 = remaining - 1;
             let offset: u64 = 4 + 2 * index;
-            loot.rolls[index] = bytes[offset];
-            bytes[offset + 1] == 255 - bytes[offset]
+            match offset < RESIDENT_PREFIX && offset < bytes.length && offset + 1 < bytes.length {
+                true -> {
+                    loot.rolls[index] = bytes[offset];
+                    bytes[offset + 1] == 255 - bytes[offset]
+                },
+                false -> false
+            }
         },
         false -> false
     };
@@ -3405,16 +3471,40 @@ machine read_resident_pockets(
     }
 }
 
+machine read_fissure_rewards(
+    bytes: @[u8],
+    progress: @mutable Slot
+) -> bool8 {
+    let valid: bool8 = match bytes.length >= RESIDENT_PREFIX && bytes[TOUCAN] <= 1 && bytes[TOUCAN + 1] == 255 - bytes[TOUCAN] && complete_roll(@bytes[FISSURE_INN_REWARD..RESIDENT_PREFIX]) {
+        true -> {
+            progress.toucan = bytes[TOUCAN] != 0;
+            progress.fissure_inn_chest = ruins_mask(@bytes[FISSURE_INN_REWARD..RESIDENT_PREFIX]);
+            (progress.fissure_inn_chest == 0 || |ff_chest|::valid(progress.fissure_inn_chest)) && has_fissure_rewards($progress)
+        },
+        false -> false
+    };
+    valid
+}
+
 // Save selection needs the zone before it can read the playable bounds.
 public machine decode_unchecked_position(
     bytes: @[u8]
 ) -> Slot {
+    let prefix: u64 = resident_prefix(bytes);
     let decoded: Slot = match {
-        bytes.length < 4 || @bytes[0..4] != "SQRP" -> decode_dismantle(bytes),
-        bytes.length >= RESIDENT_PREFIX + 8 && save_size(bytes) == bytes.length -> {
-            mutable progress: Slot = decode_dismantle(@bytes[RESIDENT_PREFIX..bytes.length]);
-            match !progress.unavailable && read_resident_pockets(bytes, @mutable progress.resident_pockets, |resident_loot|::COUNT) && has_resident_pockets(@progress.resident_pockets)
-                    && |resident_loot|::valid(@progress.resident_pockets) {
+        prefix == 0 -> decode_dismantle(bytes),
+        prefix <= RESIDENT_PREFIX && bytes.length >= prefix + 8 && save_size(bytes) == bytes.length -> {
+            mutable progress: Slot = decode_dismantle(@bytes[prefix..bytes.length]);
+            let count: u64 = match prefix == ORIGINAL_RESIDENT_PREFIX {
+                true -> ORIGINAL_RESIDENTS,
+                false -> |resident_loot|::COUNT
+            };
+            let checked: bool8 = !progress.unavailable && read_resident_pockets(bytes, @mutable progress.resident_pockets, count) && |resident_loot|::valid(@progress.resident_pockets);
+            let present: bool8 = match prefix == ORIGINAL_RESIDENT_PREFIX {
+                true -> has_resident_pockets(@progress.resident_pockets),
+                false -> read_fissure_rewards(bytes, @mutable progress)
+            };
+            match checked && present {
                 true -> progress,
                 false -> decode_profile("")
             }
@@ -3522,6 +3612,15 @@ machine decode_shop(
             match {
                 slot.unavailable || !|shop|::valid(slot.purchases) -> decode_profile(@bytes[0..0]),
                 room == 0 && has_extended_stock(slot.purchases) -> slot,
+                slot.zone == |sea|::FIREWALL_1_0 && room >= FISSURE_HOME_1 && room <= FISSURE_INN_UPSTAIRS -> {
+                    slot.zone = match {
+                        room == FISSURE_HOME_1 -> |sea_zones|::FISSURE_HOME_1,
+                        room == FISSURE_HOME_2 -> |sea_zones|::FISSURE_HOME_2,
+                        room == FISSURE_INN -> |sea_zones|::FISSURE_INN,
+                        _ -> |sea_zones|::FISSURE_INN_UPSTAIRS
+                    };
+                    slot
+                },
                 slot.zone == |sea|::FIREWALL_1_0 && room >= BALLMER_TOWN_FRONT && room <= BALLMER_HALL -> {
                     slot.zone = match {
                         room == BALLMER_ALCH_SHOP -> |sea_zones|::BALLMER_ALCH,
@@ -3607,7 +3706,11 @@ machine decode_shop(
         },
         _ -> decode_profile(@bytes[0..0])
     };
-    decoded
+    let valid_deck: bool8 = !custom_deck(@decoded.deck) || deck_owned(decoded);
+    transition valid_deck {
+        true -> decoded,
+        false -> decode_profile("")
+    }
 }
 
 machine decode_campaign(
@@ -3709,7 +3812,7 @@ machine decode_deck(
                     let checked: bool8 = read_deck(bytes, @mutable deck, count);
                     progress.deck = deck;
                     match {
-                        checked && !progress.unavailable && deck_owned(progress) -> progress,
+                        checked && !progress.unavailable -> progress,
                         _ -> decode_profile(@bytes[0..0])
                     }
                 },
@@ -11081,6 +11184,8 @@ machine decode_profile(
                         bunny: false,
                         goat: false,
                         ara_chest: false,
+                        toucan: false,
+                        fissure_inn_chest: 0,
                         ancient_key: (lazarus_flags(bytes) & ANCIENT_KEY_FLAG) != 0,
                         lesser_crypt_presented: (saved_byte(bytes, ELRIC_RECORD, LESSER_CRYPT_RECORD) & LESSER_PRESENTED) != 0,
                         greater_crypt_presented: (saved_byte(bytes, ELRIC_RECORD, LAZARUS_RECORD) & GREATER_CRYPT_PRESENTED) != 0,
@@ -11714,6 +11819,8 @@ machine decode_profile(
                         bunny: false,
                         goat: false,
                         ara_chest: false,
+                        toucan: false,
+                        fissure_inn_chest: 0,
                         ancient_key: false,
                         lesser_crypt_presented: false,
                         greater_crypt_presented: false,
@@ -12164,6 +12271,8 @@ machine decode_profile(
                 bunny: false,
                 goat: false,
                 ara_chest: false,
+                toucan: false,
+                fissure_inn_chest: 0,
                 ancient_key: false,
                 lesser_crypt_presented: false,
                 greater_crypt_presented: false,
