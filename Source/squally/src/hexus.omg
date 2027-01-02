@@ -9,6 +9,8 @@ use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/FirewallFissure/Puz
 use src/Scenes/Hexus/Components/Banners/BannerBase.omg as banners;
 use src/Scenes/Hexus/Components/Controls.omg as controls;
 use src/Scenes/Hexus/CardEffects.omg as card_effects;
+use src/Scenes/Hexus/Components/RowTotals.omg as row_totals;
+use src/Scenes/Hexus/Components/ScoreTotal.omg as score_total;
 use src/Scenes/Hexus/Card.omg as card_art;
 use src/Scenes/Hexus/CardRow.omg as card_row;
 use {squally_engine}/src/rendering/renderer.omg;
@@ -112,6 +114,8 @@ public data Match {
     hovered_row: u64;
     selection: |staged|::Motion;
     travel: [|card_row|::Travel; 32];
+    totals: |score_total|::Score;
+    row_totals: |row_totals|::Rows;
     feedback: [|card_art|::Feedback; 32];
     preview: |card_list|::Preview;
     original: [u64; 32];
@@ -156,10 +160,8 @@ public data Match {
     pending: bool8;
 }
 
-public const TOTAL_DIGITS: u64 = 2;
-public const ROW_DIGITS: u64 = TOTAL_DIGITS + 10;
-public const LIVES: u64 = ROW_DIGITS + 10;
-public const LESSONS: u64 = LIVES + 3;
+use src/Scenes/Hexus/TableImages.omg as table_images;
+public const LESSONS: u64 = |table_images|::COMMON_COUNT;
 
 public machine lesson_count(
     tutorial: u64
@@ -174,8 +176,7 @@ public machine lesson_count(
     }
 }
 
-// Keep the existing region completion checks while loading only the board,
-// counters and tutorials. Cards are loaded once for all tables.
+// Only the board, prompt, and tutorials vary between puzzles.
 public machine texture(
     game: @mutable Match,
     sprite: |sprites|::SpriteHandle,
@@ -1224,6 +1225,7 @@ machine play_draw_card(
                     consume(game);
                 },
                 card.suit < 3 && place(game, handle, PLAYER_BINARY + card.suit) -> {
+                    game.row_totals.played = true;
                     game.sounds.movement = true;
                     match card.suit == 1 && game.original[handle] == 0 {
                         true -> draw_card(game),
@@ -1754,6 +1756,10 @@ public machine begin(
     mutable empty_paths: [|card_row|::Travel; 32];
     game.travel = empty_paths;
     mutable empty_feedback: [|card_art|::Feedback; 32];
+    mutable empty_score: |score_total|::Score;
+    mutable empty_rows: |row_totals|::Rows;
+    game.totals = empty_score;
+    game.row_totals = empty_rows;
     game.feedback = empty_feedback;
     game.control_hover = false;
     game.player_pass = |controls|::Choice::None;
@@ -1835,6 +1841,33 @@ public machine begin(
     }
 }
 
+public machine update_totals(
+    game: @mutable Match,
+    elapsed: u64
+)
+    terminates?
+{
+    |score_total|::update(@mutable game.totals, score(game, true), score(game, false), game.player_lives, game.enemy_lives, elapsed);
+    update_row(game, 0, elapsed);
+    game.row_totals.played = false;
+}
+
+machine update_row(
+    game: @mutable Match,
+    index: u64,
+    elapsed: u64
+)
+    terminates?
+{
+    match index < 6 {
+        true -> {
+            |row_totals|::update(@mutable game.row_totals.values[index], game.rows[index].total, game.row_totals.played, elapsed);
+            update_row(game, index + 1, elapsed)
+        },
+        false -> {}
+    };
+}
+
 public machine score(
     game: @Match,
     player: bool8
@@ -1859,6 +1892,7 @@ public machine play(
             let id: u64 = game.hand[i];
             match place(game, id, row) {
                 true -> {
+                    game.row_totals.played = true;
                     game.sounds.movement = true;
                     game.hand[i] = 0;
                     match {
@@ -1991,6 +2025,7 @@ machine defend(
     let reply: u64 = game.enemy_reply;
     match place(game, reply, 2) {
         true -> {
+            game.row_totals.played = true;
             game.sounds.movement = true;
             game.enemy_hand = 0;
             game.enemy_reply = 0;
@@ -2136,6 +2171,7 @@ public machine tick_round_end(
         game.page == PLAYER_PASS && game.tutorial == 1 && game.enemy_reply != 0 -> defend(game),
         _ -> enter_round_end(game)
     };
+    update_totals(game, elapsed);
     arrange(game, elapsed)
 }
 
@@ -2294,6 +2330,7 @@ machine next_round(
     let reply: u64 = game.enemy_reply;
     match reply != 0 && place(game, reply, 1) {
         true -> {
+            game.row_totals.played = true;
             game.sounds.movement = true;
             game.enemy_hand = 0;
             game.enemy_reply = 0;
@@ -2416,6 +2453,7 @@ machine consume(
 machine finish_play(
     game: @mutable Match
 ) {
+    game.row_totals.played = true;
     // PUSH and POP already arranged their discards. Other played cards
     // go on top, so a later POP can also restore a special card.
     let played: Card = staged_card(game);
@@ -2621,7 +2659,7 @@ machine select_action(
 // HexusConfig and GameState use a 1920 x 1080 viewport with the y axis up.
 // Rows are stored binary first on both sides, mirrored around the center.
 public const HAND_Y: u64 = 506;
-public const SOCKET_X: u64 = 253;
+public const SOCKET_X: u64 = |row_totals|::SOCKET_X as u64;
 const BOARD_Y: u64 = 231;
 const ROW_STEP: u64 = 78;
 public const ROW_LEFT: u64 = 283;
@@ -2967,14 +3005,6 @@ public machine click(
     };
 }
 
-machine life_image(
-    lives: u64
-) -> u64
-    ensures result < LESSONS
-{
-    LIVES + lives % 3
-}
-
 public machine render(
     game: @Match,
     pixels: @mutable [u32],
@@ -2988,14 +3018,12 @@ public machine render(
         true -> |ui|::draw(pixels, arena, pool, art.cards.board_selection, |staged|::BOARD_LEFT as i32, 0),
         false -> {}
     };
-    |hand_display|::draw(pixels, arena, pool, @game.images[ROW_DIGITS..LIVES], game.enemy_hand, false);
-    |hand_display|::draw(pixels, arena, pool, @game.images[ROW_DIGITS..LIVES], occupied(game, game.hand.length, 0), true);
-    rows(game, @art.cards, pixels, arena, pool, 0);
+    |hand_display|::draw(pixels, arena, pool, @art.totals.hand[..], game.enemy_hand, false);
+    |hand_display|::draw(pixels, arena, pool, @art.totals.hand[..], occupied(game, game.hand.length, 0), true);
+    rows(game, art, pixels, arena, pool, 0);
     hand(game, @art.cards, pixels, arena, pool, 0);
-    number(game, pixels, arena, pool, score(game, false), TOTAL_DIGITS, 182, 210);
-    number(game, pixels, arena, pool, score(game, true), TOTAL_DIGITS, 182, 288);
-    |ui|::draw(pixels, arena, pool, game.images[life_image(game.enemy_lives)], 38, 213);
-    |ui|::draw(pixels, arena, pool, game.images[life_image(game.player_lives)], 38, 291);
+    |score_total|::draw(@art.totals, @game.totals.enemy, pixels, arena, pool, score(game, false), false);
+    |score_total|::draw(@art.totals, @game.totals.player, pixels, arena, pool, score(game, true), true);
     match {
         game_end(game) -> {},
         (game.page >= 7 && game.page != ROUND_END) || ((game.tutorial == 1 || game.tutorial == 2) && game.page == 2) -> {
@@ -3017,43 +3045,9 @@ public machine render(
     };
 }
 
-machine number(
-    game: @Match,
-    pixels: @mutable [u32],
-    arena: @|sprites|::SpriteArena,
-    pool: @[u32],
-    n: u64,
-    first: u64,
-    x: i32,
-    y: i32
-)
-    terminates?
-    requires first <= ROW_DIGITS
-    requires x > 30 && x < 900
-{
-    let width: i32 = match first == TOTAL_DIGITS {
-        true -> 24,
-        false -> 14
-    };
-    let right: i32 = match {
-        n >= 100 -> x + width / 2,
-        n >= 10 -> x,
-        _ -> x - width / 2
-    };
-    |ui|::draw(pixels, arena, pool, game.images[first + n % 10], right, y);
-    match n >= 10 {
-        true -> |ui|::draw(pixels, arena, pool, game.images[first + (n / 10) % 10], right - width, y),
-        false -> {}
-    };
-    match n >= 100 {
-        true -> |ui|::draw(pixels, arena, pool, game.images[first + (n / 100) % 10], right - 2 * width, y),
-        false -> {}
-    };
-}
-
 machine rows(
     game: @Match,
-    art: @|card_art|::Art,
+    art: @|controls|::Art,
     pixels: @mutable [u32],
     arena: @|sprites|::SpriteArena,
     pool: @[u32],
@@ -3064,9 +3058,9 @@ machine rows(
     match i < 6 {
         true -> {
             let y: i32 = row_y(i) as i32;
-            highlight(game, art, pixels, arena, pool, i, y);
-            cards(game, art, pixels, arena, pool, i, 0);
-            number(game, pixels, arena, pool, game.rows[i].total, ROW_DIGITS, SOCKET_X as i32, y - 15);
+            highlight(game, @art.cards, pixels, arena, pool, i, y);
+            cards(game, @art.cards, pixels, arena, pool, i, 0);
+            |row_totals|::draw(@game.row_totals.values[i], @art.totals, pixels, arena, pool, game.rows[i].total, y);
         },
         false -> {}
     };
