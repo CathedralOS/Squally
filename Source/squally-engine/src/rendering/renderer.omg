@@ -89,6 +89,7 @@ machine modulate(
 }
 
 data Blend [copy] {
+    tint: u32;
     opacity: u8;
     additive: bool8;
     multiply: bool8;
@@ -125,6 +126,12 @@ machine composite(
     let color: u32 = match {
         mode.multiply -> multiply(source, destination, mode.opacity),
         !mode.additive -> blend(source, destination, mode.opacity),
+        mode.tint != 0xFFFFFF -> {
+            let red: u32 = multiply_channel(source / 65536, mode.tint / 65536, mode.opacity);
+            let green: u32 = multiply_channel(source / 256, mode.tint / 256, mode.opacity);
+            let blue: u32 = multiply_channel(source, mode.tint, mode.opacity);
+            mix(((red & 255) * 65536) | ((green & 255) * 256) | (blue & 255), destination, 255)
+        },
         mode.opacity == 255 -> mix(source, destination, 255),
         _ -> mix(modulate(source, mode.opacity), destination, 255)
     };
@@ -439,6 +446,7 @@ machine raster(
         };
         let count: u64 = (image.width as u64) * (image.height as u64);
         let mode: Blend = Blend {
+            tint: 0xFFFFFF,
             opacity: draw.opacity,
             additive: draw.additive,
             multiply: draw.multiply
@@ -819,7 +827,7 @@ public machine paint(
                         true -> node.scale_y,
                         false -> factor
                     };
-                    transformed(dst, size, arena, pool, draw, point, point.scale * sy / factor, angle, bounds);
+                    transformed(dst, size, arena, pool, draw, point, point.scale * sy / factor, angle, bounds, 0xFFFFFF);
                 },
                 false -> raster(dst, size, arena, pool, draw, point, true, node.crop_top, bounds)
             };
@@ -872,7 +880,36 @@ public machine blit_transformed(
         y_up: |float_operations|::F32::from_u16(size.height) - |float_operations|::F32::from_i32(draw.y),
         scale: scale_x
     };
-    transformed(dst, size, arena, pool, draw, center, scale_y, degrees, screen(size));
+    transformed(dst, size, arena, pool, draw, center, scale_y, degrees, screen(size), 0xFFFFFF);
+}
+
+// The texture already contains premultiplied alpha. Modulate its channels
+// with the live particle color before adding to the framebuffer.
+public machine additive_sprite(
+    dst: @mutable [u32],
+    size: Size,
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32],
+    sprite: |sprites|::SpriteHandle,
+    x: f32,
+    y: f32,
+    scale: f32,
+    degrees: f32,
+    color: u32,
+    opacity: u8
+)
+    terminates?
+{
+    mutable draw: Draw;
+    draw.sprite = sprite;
+    draw.additive = true;
+    draw.opacity = opacity;
+    let center: |camera|::Projection = |camera|::Projection {
+        x: x,
+        y_up: |float_operations|::F32::from_u16(size.height) - y,
+        scale: scale
+    };
+    transformed(dst, size, arena, pool, draw, center, scale, degrees, screen(size), color);
 }
 
 machine transformed(
@@ -884,7 +921,8 @@ machine transformed(
     p: |camera|::Projection,
     sy: f32,
     angle: f32,
-    bounds: Scissor
+    bounds: Scissor,
+    tint: u32
 )
     terminates?
 {
@@ -921,6 +959,7 @@ machine transformed(
                 end: bounded(p.x + width + 1.0, bounds.right),
                 bottom: bounded(cy + height + 1.0, bounds.bottom),
                 mode: Blend {
+                    tint: tint,
                     opacity: draw.opacity,
                     additive: draw.additive,
                     multiply: draw.multiply
