@@ -1,0 +1,147 @@
+use src/Engine/UI/FX/TypeWriterEffect.omg as writer;
+use src/Menus/Dialogue/PlatformerDialogueBox.omg as box;
+use src/Menus/Interact/InteractMenu.omg as interact_menu;
+use src/Resources/DialogueResources.omg as dialogue;
+use src/Resources/HelperNotificationResources.omg as strings;
+use src/Resources/MapLoader.omg as loader;
+use src/Resources/drawing.omg;
+use src/Scenes/Platformer/Components/Entities/Helpers/Recruitable/RecruitableBehavior.omg as recruitable;
+use {squally_engine}/src/rendering/sprites.omg;
+use {omega}/language/core/authority/presentation_authority.omg as presentation;
+use {omega}/language/core/authority/filesystem_authority.omg as fs;
+
+public const GUANO: u64 = 1;
+public const GECKY: u64 = 2;
+public const GRIM: u64 = 3;
+public const CHOICES: u64 = 4;
+const DIALOGUE_BACKDROP: u32 = 0xC41C2A2E;
+
+// Every inn shares the same lines. DialogueEvents supplies the live speaker previews.
+public data Art {
+    hint: |sprites|::SpriteHandle;
+    frame: |sprites|::SpriteHandle;
+    lines: [|writer|::Layout; CHOICES];
+}
+
+public machine line(
+    helper: |recruitable|::Helper,
+    choices: bool8
+) -> u64 {
+    transition {
+        helper in |recruitable|::Helper::None -> 0,
+        choices -> CHOICES,
+        helper in |recruitable|::Helper::Guano -> GUANO,
+        helper in |recruitable|::Helper::Gecky -> GECKY,
+        _ -> GRIM
+    }
+}
+
+public machine greeting_path(
+    page: u64
+) -> @[u8] {
+    transition {
+        page == GUANO -> "Dialogue/Recruitable/GuanoRecruitable.json",
+        page == GECKY -> "Dialogue/Recruitable/GeckyRecruitable.json",
+        page == GRIM -> "Dialogue/Recruitable/GrimRecruitable.json",
+        _ -> ""
+    }
+}
+
+public machine load(
+    resources: @mutable |loader|::Workspace,
+    art: @mutable Art,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32]
+) -> bool8
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let prompt: bool8 = |interact_menu|::paint(@mutable resources.canvas, DIALOGUE_BACKDROP);
+    art.hint = |loader|::finish_image(resources, arena, pool, prompt);
+    let frame: bool8 = |box|::frame(@mutable resources.canvas);
+    art.frame = |dialogue|::finish(@mutable resources.canvas, arena, pool, frame);
+    art.hint.index != 0 && art.frame.index != 0 && load_lines(@mutable resources.canvas, art, arena, pool, GUANO)
+}
+
+machine load_lines(
+    canvas: @mutable |drawing|::Canvas,
+    art: @mutable Art,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32],
+    page: u64
+) -> bool8
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let ready: bool8 = match page > 0 && page <= art.lines.length {
+        true -> {
+            let index: u64 = page - 1;
+            let path: @[u8] = greeting_path(page);
+            let painted: bool8 = match path.length > 0 {
+                true -> |dialogue|::text(canvas, @mutable art.lines[index], path, "", false),
+                false -> options(canvas, @mutable art.lines[index])
+            };
+            art.lines[index].image = |dialogue|::finish(canvas, arena, pool, painted);
+            art.lines[index].image.index > 0 && art.lines[index].count > 0
+        },
+        false -> false
+    };
+    transition {
+        !ready -> false,
+        page == CHOICES -> true,
+        _ -> load_lines(canvas, art, arena, pool, page + 1)
+    }
+}
+
+// DialogueEvents::BuildOptions inserts a newline after the introduction and
+// each numbered option. Keep the dash order from the active locale.
+machine option(
+    canvas: @mutable |drawing|::Canvas,
+    message: @mutable [u8],
+    offset: u64,
+    number: @[u8],
+    path: @[u8]
+) -> u64
+    reaches |drawing|::Native + |fs|::FilesystemContentRead
+    terminates?
+{
+    mutable key: [u8; 32];
+    mutable format: [u8; 64];
+    mutable label: [u8; 256];
+    let bracketed: u64 = |strings|::formatted(canvas, "../Common/Brackets.json", number, @mutable key[..]);
+    let size: u64 = |strings|::formatted(canvas, path, "", @mutable label[..]);
+    let result: u64 = match offset > 0 && offset < message.length && bracketed > 0 && bracketed <= key.length && size > 0 && size <= label.length
+            && |drawing|::insert(message, "\n", offset, 0) {
+        true -> {
+            let length: u64 = |strings|::formatted(canvas, "../Common/Dash.json", @key[0..bracketed], @mutable format[..]);
+            match length > 0 && length <= format.length {
+                true -> |drawing|::replace(message, @format[0..length], "%s2", @label[0..size], 0, offset + 1),
+                false -> 0
+            }
+        },
+        false -> 0
+    };
+    result
+}
+
+machine options(
+    canvas: @mutable |drawing|::Canvas,
+    layout: @mutable |writer|::Layout
+) -> bool8
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    mutable message: [u8; 1024];
+    let intro: u64 = |strings|::formatted(canvas, "Dialogue/Recruitable/RecruitableChoose.json", "", @mutable message[..]);
+    let first: u64 = option(canvas, @mutable message[..], intro, "1", "Dialogue/Recruitable/RecruitableAccept.json");
+    let second: u64 = option(canvas, @mutable message[..], first, "2", "../Menus/Cancel.json");
+    let rect: [f32; 4] = [|box|::text_left(|box|::LEFT), 48.0, 460.0, 84.0];
+    layout.collect = true;
+    layout.space = false;
+    second > 0 && second < message.length && |drawing|::insert(@mutable message[..], "\n", second, 0) && |drawing|::begin(
+        canvas,
+        |box|::WIDTH as u32,
+        |box|::HEIGHT as u32,
+        0
+    ) && |box|::text_layout(canvas, @message[0..second + 1], |box|::H3, @rect, |box|::LEFT, false, |box|::INK, layout)
+}

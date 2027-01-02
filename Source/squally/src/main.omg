@@ -11,6 +11,9 @@ use src/Scenes/Hexus/HexusSounds.omg as hexus_sounds;
 use src/Scenes/Platformer/Level/Combat/CombatMusic.omg as combat_music;
 use src/Resources/DefeatAsmodeusResources.omg as asmodeus_art;
 use src/Resources/DialogueResources.omg as dialogue_art;
+use src/Engine/UI/FX/TypeWriterEffect.omg as typewriter;
+use src/Menus/Dialogue/PlatformerDialogueBox.omg as dialogue_box;
+use src/Resources/RecruitableResources.omg as recruit_art;
 use src/Objects/Platformer/Interactables/AlchemyLab/AlchemyLab.omg as lab;
 use src/Objects/Platformer/Interactables/Anvil/Anvil.omg as anvil;
 use src/Scenes/Hexus/Components/Avatars.omg as avatars;
@@ -573,6 +576,7 @@ data Game {
     scrappy_rope: |rope_carry|::Art;
     intro_previews: |dialogue_events|::Previews;
     conversation: |dialogue_events|::Conversation;
+    recruit_art: |recruit_art|::Art;
     actors: [|animation|::Playback; |zones|::ZONE_COUNT];
     zones: [|forest|::Level; |zones|::ZONE_COUNT];
     zone: u64;
@@ -2539,8 +2543,8 @@ machine launch(
             ) {
             true -> {
                 let lesson: u8 = game.lesson.lesson;
-                let ready: bool8 = prepare_resident_hexus(game, |zones|::DEVELOPER) && prepare_escape(game) && prepare_developer_shop(game) && (!game.lesson.active
-                    || |tutorial_map|::load(
+                let ready: bool8 = prepare_recruits(game, |zones|::DEVELOPER) && prepare_resident_hexus(game, |zones|::DEVELOPER) && prepare_escape(game)
+                    && prepare_developer_shop(game) && (!game.lesson.active || |tutorial_map|::load(
                     @mutable game.lesson,
                     lesson,
                     @mutable game.resources,
@@ -3268,6 +3272,13 @@ machine launch(
             _ -> {}
         };
         let result: InputResult = match {
+            game.playing && |recruitable|::busy(@game.zones[zone_index(game.zone)].recruitment) && (kind == 256 || kind == 257 || (kind >= 512 && kind <= 522)) -> {
+                match kind == 256 && (game.message.words[3] & 1073741824) == 0 {
+                    true -> recruit_input(game, zone_index(game.zone), key),
+                    false -> {}
+                };
+                InputResult::Handled
+            },
             game.playing && |help_arrow|::hijacked(@game.shortcut) && (kind == 256 || kind == 257 || (kind >= 512 && kind <= 522)) -> {
                 match {
                     kind == 256 && (game.message.words[3] & 1073741824) == 0 -> |help_arrow|::acknowledge(@mutable game.shortcut, key, 0, false),
@@ -6708,6 +6719,13 @@ machine launch(
         terminates?
         requires zone < |zones|::ZONE_COUNT
     {
+        match game.zones[zone].recruitment.voice {
+            true -> {
+                let cue: |voices|::Cue = |recruitable|::take_voice(@mutable game.zones[zone].recruitment);
+                |effects|::dialogue_voice(@mutable game.resources.canvas, @mutable game.sounds, cue);
+            },
+            false -> {}
+        };
         let warning: |voices|::Cue = |scrappy_dialogue|::take_voice(@mutable game.zones[zone].corridor.warning);
         let spotting: |voices|::Cue = |scrappy_dialogue|::take_voice(@mutable game.zones[zone].battle.spotting);
         let tutorial: |voices|::Cue = |combat_dialogue|::take_voice(@mutable game.combat_menu.tutorial);
@@ -8529,6 +8547,7 @@ machine render_screen(
             let queen: u64 = game.zones[dialogue_zone].elise.resident;
             let scaldor: u64 = game.zones[dialogue_zone].delivery.resident;
             match {
+                |recruitable|::busy(@game.zones[dialogue_zone].recruitment) -> draw_recruitment(game, dialogue_zone),
                 game.zones[dialogue_zone].passage.asmodeus.speaking ->
                     |asmodeus_art|::draw_asmodeus(
                         @game.asmodeus,
@@ -9357,6 +9376,107 @@ machine leave_shortcuts(
     };
 }
 
+machine prepare_recruits(
+    game: @mutable Game,
+    zone: u64
+) -> bool8
+    reaches |drawing|::Native + |fs|::FilesystemContentRead + |presentation|::SurfacePresentation
+    terminates?
+    requires zone < |zones|::ZONE_COUNT
+{
+    let ready: bool8 = match game.zones[zone].recruitment.present {
+        true -> {
+            let loaded: bool8 = |recruit_art|::load(@mutable game.resources, @mutable game.recruit_art, @mutable game.sprites, @mutable game.pool[..]);
+            game.zones[zone].recruitment.prompt.sprite = game.recruit_art.hint;
+            loaded
+        },
+        false -> true
+    };
+    ready
+}
+
+machine draw_recruitment(
+    game: @mutable Game,
+    zone: u64
+)
+    terminates?
+    requires zone < |zones|::ZONE_COUNT
+{
+    let helper: |recruitable|::Helper = game.zones[zone].recruitment.helper;
+    let choices: bool8 = game.zones[zone].recruitment.choices;
+    let line: u64 = |recruit_art|::line(helper, choices);
+    let right: u64 = |actor_rigs|::helper(helper);
+    let left: u64 = match choices {
+        true -> |actor_rigs|::SCRAPPY,
+        false -> |actor_rigs|::SQUALLY
+    };
+    let appearance: |animation|::Appearance = match choices {
+        true -> |dialogue_events|::scrappy_appearance(),
+        false -> |dialogue_events|::squally_appearance()
+    };
+    let elapsed: f32 = game.conversation.pending_ms;
+    game.conversation.pending_ms = 0.0;
+    match line > 0 && line <= game.recruit_art.lines.length && right < game.rigs.length && left < game.rigs.length {
+        true -> {
+            |dialogue_events|::show(
+                @mutable game.conversation,
+                game.recruit_art.lines[line - 1].image,
+                @game.rigs[left],
+                @game.rigs[right],
+                appearance,
+                |dialogue_events|::appearance(1.0),
+                elapsed
+            );
+            |dialogue_art|::draw(
+                game.recruit_art.frame,
+                @game.recruit_art.lines[..],
+                |dialogue_box|::BOTTOM,
+                line,
+                game.conversation.elapsed,
+                @mutable game.pixels[..],
+                @game.sprites,
+                @game.pool[..]
+            );
+        },
+        false -> {}
+    };
+}
+
+machine recruit_input(
+    game: @mutable Game,
+    zone: u64,
+    key: u64
+)
+    terminates?
+    requires zone < |zones|::ZONE_COUNT
+{
+    let line: u64 = |recruit_art|::line(game.zones[zone].recruitment.helper, game.zones[zone].recruitment.choices);
+    let complete: bool8 = line > 0 && line <= game.recruit_art.lines.length && game.conversation.panel.index != 0 && game.conversation.panel.index == game.recruit_art.lines[line - 1].image.index
+        && |typewriter|::complete(@game.recruit_art.lines[line - 1], game.conversation.elapsed);
+    let selected: |recruitable|::Helper = |recruitable|::input(@mutable game.zones[zone].recruitment, @game.zones[zone].party, key, complete);
+    match !(selected in |recruitable|::Helper::None) {
+        true -> select_companion(game, zone, selected),
+        false -> {}
+    };
+}
+
+machine select_companion(
+    game: @mutable Game,
+    zone: u64,
+    helper: |recruitable|::Helper
+)
+    terminates?
+    requires zone < |zones|::ZONE_COUNT
+{
+    game.grim_selected = helper in |recruitable|::Helper::Grim;
+    game.guano_selected = helper in |recruitable|::Helper::Guano;
+    // HelperManagerBehavior respawns even a reselected helper at Squally.
+    game.zones[zone].helper.following = true;
+    |helper_follow|::warp(@mutable game.zones[zone].helper, game.zones[zone].position.x, game.zones[zone].position.y);
+    game.inventory_pending = true;
+    animate_player(game, zone, 0.0);
+}
+
 machine swap_available(
     game: @Game
 ) -> bool8 {
@@ -9402,13 +9522,12 @@ machine handle_swap(
             let pick: u8 = response.selection;
             match |swap|::is_helper(pick) {
                 true -> {
-                    game.grim_selected = pick == |swap|::GRIM;
-                    game.guano_selected = pick == |swap|::GUANO;
-                    // HelperManagerBehavior respawns even a reselected helper at Squally.
-                    game.zones[zone].helper.following = true;
-                    |helper_follow|::warp(@mutable game.zones[zone].helper, game.zones[zone].position.x, game.zones[zone].position.y);
-                    game.inventory_pending = true;
-                    animate_player(game, zone, 0.0);
+                    let helper: |recruitable|::Helper = match pick {
+                        |swap|::GRIM -> |recruitable|::Helper::Grim,
+                        |swap|::GUANO -> |recruitable|::Helper::Guano,
+                        _ -> |recruitable|::Helper::Gecky
+                    };
+                    select_companion(game, zone, helper);
                 },
                 false -> {}
             };
@@ -10816,6 +10935,7 @@ machine load_map(
     game.zones[zone].corridor.random.seed = Clock::milliseconds();
     let result: i32 = match {
         !|map_loader|::load_map(@mutable game.resources, @mutable game.zones[zone], @mutable game.sprites, @mutable game.pool[..], zone) -> 100 + (zone as i32),
+        !prepare_recruits(game, zone) -> 100 + (zone as i32),
         !|forge|::workstations(@mutable game.resources, @mutable game.zones[zone], @mutable game.sprites, @mutable game.pool[..]) -> 100 + (zone as i32),
         (zone == |zones|::EF_ALCH || zone == |zones|::EF_SMITH || zone == |zones|::EF_INN || ruins_shop(zone) || |zones|::castle_shop(zone) || |zones|::mines_shop(zone) || |zones|::fissure_shop(zone) || |zones|::ballmer_shop(zone)) && !load_shop(game, zone) ->
             100 + (zone as i32),
@@ -14059,7 +14179,7 @@ machine animate(
                         false -> {}
                     }
                 },
-                game.zones[zone_index(game.zone)].table.offering || |keeper|::busy(@game.zones[zone_index(game.zone)].shopkeeper) || |shop|::busy(@game.zones[zone_index(game.zone)].shop) -> {},
+                |recruitable|::busy(@game.zones[current_zone].recruitment) || game.zones[zone_index(game.zone)].table.offering || |keeper|::busy(@game.zones[zone_index(game.zone)].shopkeeper) || |shop|::busy(@game.zones[zone_index(game.zone)].shop) -> {},
                 game.zones[current_zone].battle.active && !game.potion.open -> forest_battle_frame(game, current_zone, budget),
                 game.zones[current_zone].formation.engaged && game.zones[current_zone].formation.timeline.fire.warning -> {
                     |fireball_tutorial|::tick(
@@ -14321,11 +14441,12 @@ machine dialogue_active(
     level: @|forest|::Level
 ) -> bool8 {
     level.elise.page != 0 || |delivery|::busy(@level.delivery) || level.escape.page != 0 || level.table.offering || |keeper|::busy(@level.shopkeeper)
-        || |curse|::busy(@level.curse) || |mirror|::busy(@level.mirror) || level.horus.page != 0 || level.cure.page != 0 || level.raise_bridge.page != 0
-        || level.zeus.page != 0 || level.medusa.page != 0 || level.poseidon.page != 0 || level.rupert.page != 0 || level.hera.page != 0 || level.aphrodite.page != 0
-        || level.garin.speaking || level.bancroft.page.index != 0 || level.sail.page != 0 || level.puzzle.page != 0 || level.after_fight.speaking
-        || level.return_to_queen_again.page != 0 || |athens|::busy(@level.athens) || |forest|::cinematic(level) || level.encounter.active || level.passage.navigation.business.speaking
-        || level.guard.speaking || level.arrival.speaking || level.greeting.page != 0 || level.pocket.page != 0 || level.warning.phase == 3
+        || |recruitable|::busy(@level.recruitment) || |curse|::busy(@level.curse) || |mirror|::busy(@level.mirror) || level.horus.page != 0 || level.cure.page != 0
+        || level.raise_bridge.page != 0 || level.zeus.page != 0 || level.medusa.page != 0 || level.poseidon.page != 0 || level.rupert.page != 0
+        || level.hera.page != 0 || level.aphrodite.page != 0 || level.garin.speaking || level.bancroft.page.index != 0 || level.sail.page != 0
+        || level.puzzle.page != 0 || level.after_fight.speaking || level.return_to_queen_again.page != 0 || |athens|::busy(@level.athens) || |forest|::cinematic(level)
+        || level.encounter.active || level.passage.navigation.business.speaking || level.guard.speaking || level.arrival.speaking || level.greeting.page != 0
+        || level.pocket.page != 0 || level.warning.phase == 3
 }
 
 machine free(
