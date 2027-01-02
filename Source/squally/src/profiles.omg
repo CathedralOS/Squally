@@ -9,6 +9,7 @@ use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/HexusMatch.omg as h
 use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/FirewallFissure/FFHexusMatches.omg as ff_matches;
 use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/BallmerPeaks/BPHexusMatches.omg as bp_matches;
 use src/Objects/Platformer/ItemPools/PocketPools/ResidentLoot.omg as resident_loot;
+use src/Objects/Platformer/ItemPools/ChestPools/LambdaCrypts/ChestPoolLCGeneric.omg as inn_pool;
 use src/Objects/Platformer/ItemPools/ChestPools/FirewallFissure/ChestPoolFFGeneric.omg as ff_chest;
 use src/Objects/Platformer/ItemPools/Tiered/CardPool.omg as card_pool;
 use src/Scenes/Platformer/Components/Entities/Stats/EntityEqBehavior.omg as entity_eq;
@@ -1388,6 +1389,8 @@ public data Slot [copy] {
     ara_chest: bool8;
     toucan: bool8;
     fissure_inn_chest: u32;
+    beaver: bool8;
+    castle_inn_chest: u32;
     ancient_key: bool8;
     lesser_crypt_presented: bool8;
     greater_crypt_presented: bool8;
@@ -2240,6 +2243,8 @@ const FISSURE_HOME_1: u16 = BALLMER_HALL + 1;
 const FISSURE_HOME_2: u16 = FISSURE_HOME_1 + 1;
 const FISSURE_INN: u16 = FISSURE_HOME_2 + 1;
 const FISSURE_INN_UPSTAIRS: u16 = FISSURE_INN + 1;
+const VALGRIND_INN: u16 = FISSURE_INN_UPSTAIRS + 1;
+const VALGRIND_INN_UPSTAIRS: u16 = VALGRIND_INN + 1;
 const SHOP_CAPACITY: u64 = INN_CARDS_PREFIX + INN_CHEST_PREFIX + WARP_PREFIX + DECK_CAPACITY;
 const LEGACY_DISMANTLE_PREFIX: u64 = 4 + 4 * |dismantle_recipe|::LEGACY_COUNT;
 const CASTLE_DISMANTLE_PREFIX: u64 = 4 + 4 * |dismantle_recipe|::CASTLE_COUNT;
@@ -2249,7 +2254,11 @@ const ORIGINAL_RESIDENTS: u64 = |resident_loot|::JINGLES + 1;
 const ORIGINAL_RESIDENT_PREFIX: u64 = 4 + 2 * ORIGINAL_RESIDENTS;
 const TOUCAN: u64 = 4 + 2 * |resident_loot|::COUNT;
 const FISSURE_INN_REWARD: u64 = TOUCAN + 2;
-const RESIDENT_PREFIX: u64 = FISSURE_INN_REWARD + 6;
+const FISSURE_PREFIX: u64 = FISSURE_INN_REWARD + 6;
+// SQR3 appends the beaver and chest only after the first Castle inn reward.
+const BEAVER: u64 = FISSURE_PREFIX;
+const CASTLE_INN_REWARD: u64 = BEAVER + 2;
+const RESIDENT_PREFIX: u64 = CASTLE_INN_REWARD + 6;
 public const SAVE_CAPACITY: u64 = RESIDENT_PREFIX + DISMANTLE_PREFIX + SHOP_CAPACITY;
 public const READ_CAPACITY: u64 = SAVE_CAPACITY + 1;
 
@@ -2661,7 +2670,8 @@ machine resident_prefix(
 ) -> u64 {
     transition {
         bytes.length >= 4 && @bytes[0..4] == "SQRP" -> ORIGINAL_RESIDENT_PREFIX,
-        bytes.length >= 4 && @bytes[0..4] == "SQR2" -> RESIDENT_PREFIX,
+        bytes.length >= 4 && @bytes[0..4] == "SQR2" -> FISSURE_PREFIX,
+        bytes.length >= 4 && @bytes[0..4] == "SQR3" -> RESIDENT_PREFIX,
         _ -> 0
     }
 }
@@ -2988,20 +2998,37 @@ public machine encode(
     requires bytes.length >= 18
 {
     let capacity: u64 = bytes.length;
-    let extended: bool8 = has_fissure_rewards(@progress);
+    let castle: bool8 = progress.beaver || progress.castle_inn_chest != 0;
+    let extended: bool8 = castle || has_fissure_rewards(@progress);
+    let prefix: u64 = match castle {
+        true -> RESIDENT_PREFIX,
+        false -> FISSURE_PREFIX
+    };
     let saved: u16 = match {
         !|resident_loot|::valid(@progress.resident_pockets) -> 0,
         progress.fissure_inn_chest != 0 && !|ff_chest|::valid(progress.fissure_inn_chest) -> 0,
-        extended && capacity >= RESIDENT_PREFIX + 18 -> {
-            write_tag(bytes, "SQR2");
+        progress.castle_inn_chest != 0 && !|inn_pool|::valid(progress.castle_inn_chest) -> 0,
+        extended && capacity >= prefix + 18 && capacity >= FISSURE_PREFIX + 18 -> {
+            match castle && capacity >= RESIDENT_PREFIX + 18 {
+                true -> {
+                    write_tag(bytes, "SQR3");
+                    bytes[BEAVER] = match progress.beaver {
+                        true -> 1,
+                        false -> 0
+                    };
+                    bytes[BEAVER + 1] = 255 - bytes[BEAVER];
+                    write_ruins_roll(@mutable bytes[CASTLE_INN_REWARD..RESIDENT_PREFIX], progress.castle_inn_chest);
+                },
+                false -> write_tag(bytes, "SQR2")
+            };
             write_resident_pockets(bytes, @progress.resident_pockets, |resident_loot|::COUNT);
             bytes[TOUCAN] = match progress.toucan {
                 true -> 1,
                 false -> 0
             };
             bytes[TOUCAN + 1] = 255 - bytes[TOUCAN];
-            write_ruins_roll(@mutable bytes[FISSURE_INN_REWARD..RESIDENT_PREFIX], progress.fissure_inn_chest);
-            encode_dismantle(position, progress, @mutable bytes[RESIDENT_PREFIX..capacity])
+            write_ruins_roll(@mutable bytes[FISSURE_INN_REWARD..FISSURE_PREFIX], progress.fissure_inn_chest);
+            encode_dismantle(position, progress, @mutable bytes[prefix..capacity])
         },
         extended -> 0,
         !has_resident_pockets(@progress.resident_pockets) -> encode_dismantle(position, progress, bytes),
@@ -3086,6 +3113,8 @@ machine encode_shop(
     let room: u16 = match progress.zone {
         |sea_zones|::CASTLE_ALCH -> VALGRIND_ALCH_SHOP,
         |sea_zones|::CASTLE_SMITH -> VALGRIND_SMITH_SHOP,
+        |sea_zones|::CASTLE_INN -> VALGRIND_INN,
+        |sea_zones|::CASTLE_INN_UPSTAIRS -> VALGRIND_INN_UPSTAIRS,
         |sea_zones|::MINES_ALCH -> MINES_ALCH_SHOP,
         |sea_zones|::MINES_SMITH -> MINES_SMITH_SHOP,
         |sea_zones|::FISSURE_TOWN ->
@@ -3126,7 +3155,7 @@ machine encode_shop(
     };
     let saved: u16 = match {
         !valid_ballmer_height(progress.zone, progress.ballmer_y) -> 0,
-        |sea_zones|::fissure_interior(progress.zone) && progress.ruins_layer != 0 -> 0,
+        (|sea_zones|::fissure_interior(progress.zone) || room == VALGRIND_INN || room == VALGRIND_INN_UPSTAIRS) && progress.ruins_layer != 0 -> 0,
         // Inn receipts live in this outer record. Validate before removing
         // them from the nested campaign and after restoring them on load.
         custom_deck(@progress.deck) && !deck_owned(progress) -> 0,
@@ -3475,11 +3504,26 @@ machine read_fissure_rewards(
     bytes: @[u8],
     progress: @mutable Slot
 ) -> bool8 {
-    let valid: bool8 = match bytes.length >= RESIDENT_PREFIX && bytes[TOUCAN] <= 1 && bytes[TOUCAN + 1] == 255 - bytes[TOUCAN] && complete_roll(@bytes[FISSURE_INN_REWARD..RESIDENT_PREFIX]) {
+    let valid: bool8 = match bytes.length >= FISSURE_PREFIX && bytes[TOUCAN] <= 1 && bytes[TOUCAN + 1] == 255 - bytes[TOUCAN] && complete_roll(@bytes[FISSURE_INN_REWARD..FISSURE_PREFIX]) {
         true -> {
             progress.toucan = bytes[TOUCAN] != 0;
-            progress.fissure_inn_chest = ruins_mask(@bytes[FISSURE_INN_REWARD..RESIDENT_PREFIX]);
-            (progress.fissure_inn_chest == 0 || |ff_chest|::valid(progress.fissure_inn_chest)) && has_fissure_rewards($progress)
+            progress.fissure_inn_chest = ruins_mask(@bytes[FISSURE_INN_REWARD..FISSURE_PREFIX]);
+            progress.fissure_inn_chest == 0 || |ff_chest|::valid(progress.fissure_inn_chest)
+        },
+        false -> false
+    };
+    valid
+}
+
+machine read_castle_inn(
+    bytes: @[u8],
+    progress: @mutable Slot
+) -> bool8 {
+    let valid: bool8 = match bytes.length >= RESIDENT_PREFIX && bytes[BEAVER] <= 1 && bytes[BEAVER + 1] == 255 - bytes[BEAVER] && complete_roll(@bytes[CASTLE_INN_REWARD..RESIDENT_PREFIX]) {
+        true -> {
+            progress.beaver = bytes[BEAVER] != 0;
+            progress.castle_inn_chest = ruins_mask(@bytes[CASTLE_INN_REWARD..RESIDENT_PREFIX]);
+            (progress.beaver || progress.castle_inn_chest != 0) && (progress.castle_inn_chest == 0 || |inn_pool|::valid(progress.castle_inn_chest))
         },
         false -> false
     };
@@ -3500,9 +3544,11 @@ public machine decode_unchecked_position(
                 false -> |resident_loot|::COUNT
             };
             let checked: bool8 = !progress.unavailable && read_resident_pockets(bytes, @mutable progress.resident_pockets, count) && |resident_loot|::valid(@progress.resident_pockets);
-            let present: bool8 = match prefix == ORIGINAL_RESIDENT_PREFIX {
-                true -> has_resident_pockets(@progress.resident_pockets),
-                false -> read_fissure_rewards(bytes, @mutable progress)
+            let present: bool8 = match {
+                prefix == ORIGINAL_RESIDENT_PREFIX -> has_resident_pockets(@progress.resident_pockets),
+                !read_fissure_rewards(bytes, @mutable progress) -> false,
+                prefix == FISSURE_PREFIX -> has_fissure_rewards(@progress),
+                _ -> read_castle_inn(bytes, @mutable progress)
             };
             match checked && present {
                 true -> progress,
@@ -3691,6 +3737,14 @@ machine decode_shop(
                 },
                 slot.zone == |sea|::MINES_TOWN && room == MINES_SMITH_SHOP -> {
                     slot.zone = |sea_zones|::MINES_SMITH;
+                    slot
+                },
+                slot.zone == |sea|::CASTLE_TOWN && slot.ruins_layer == 0 && room == VALGRIND_INN -> {
+                    slot.zone = |sea_zones|::CASTLE_INN;
+                    slot
+                },
+                slot.zone == |sea|::CASTLE_TOWN && slot.ruins_layer == 0 && room == VALGRIND_INN_UPSTAIRS -> {
+                    slot.zone = |sea_zones|::CASTLE_INN_UPSTAIRS;
                     slot
                 },
                 slot.zone == |sea|::CASTLE_TOWN && room == VALGRIND_ALCH_SHOP -> {
@@ -11186,6 +11240,8 @@ machine decode_profile(
                         ara_chest: false,
                         toucan: false,
                         fissure_inn_chest: 0,
+                        beaver: false,
+                        castle_inn_chest: 0,
                         ancient_key: (lazarus_flags(bytes) & ANCIENT_KEY_FLAG) != 0,
                         lesser_crypt_presented: (saved_byte(bytes, ELRIC_RECORD, LESSER_CRYPT_RECORD) & LESSER_PRESENTED) != 0,
                         greater_crypt_presented: (saved_byte(bytes, ELRIC_RECORD, LAZARUS_RECORD) & GREATER_CRYPT_PRESENTED) != 0,
@@ -11821,6 +11877,8 @@ machine decode_profile(
                         ara_chest: false,
                         toucan: false,
                         fissure_inn_chest: 0,
+                        beaver: false,
+                        castle_inn_chest: 0,
                         ancient_key: false,
                         lesser_crypt_presented: false,
                         greater_crypt_presented: false,
@@ -12273,6 +12331,8 @@ machine decode_profile(
                 ara_chest: false,
                 toucan: false,
                 fissure_inn_chest: 0,
+                beaver: false,
+                castle_inn_chest: 0,
                 ancient_key: false,
                 lesser_crypt_presented: false,
                 greater_crypt_presented: false,
