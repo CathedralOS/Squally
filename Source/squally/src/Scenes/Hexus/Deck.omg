@@ -6,7 +6,7 @@ use src/Scenes/Hexus/Components/RemainingCardDisplay.omg as remaining_display;
 use src/hexus.omg;
 use src/Scenes/Hexus/GameState.omg as game_state;
 use src/sarude.omg;
-use src/Scenes/Hexus/States/StateDrawInitial.omg as deal;
+use src/Scenes/Hexus/CardRow.omg as card_row;
 use src/duel.omg;
 use src/Scenes/Hexus/Components/DrawCountDisplay.omg as draw_count;
 use src/hacker_mode.omg as ui;
@@ -15,10 +15,10 @@ use {omega}/language/core/authority/presentation_authority.omg as presentation;
 use {omega}/language/core/authority/filesystem_authority.omg as fs;
 
 // GameState and HexusConfig place the two stacks on either side of the right column.
-const DECK_X: i32 = |deal|::DECK_X as i32;
-const GRAVEYARD_X: i32 = 838;
-const PLAYER_Y: i32 = |deal|::DECK_Y;
-const ENEMY_Y: i32 = 60;
+const DECK_X: i32 = |card_row|::DRAW_X as i32;
+const GRAVEYARD_X: i32 = |card_row|::GRAVEYARD_X as i32;
+const PLAYER_Y: i32 = |card_row|::PLAYER_STACK_Y;
+const ENEMY_Y: i32 = |card_row|::ENEMY_STACK_Y;
 const WIDTH: i32 = 45;
 const HEIGHT: i32 = 67;
 
@@ -252,11 +252,9 @@ machine piles(
     pixels: @mutable [u32],
     arena: @|sprites|::SpriteArena,
     pool: @[u32],
-    artwork: @|card_art|::Art,
     player: bool8,
     back: |sprites|::SpriteHandle,
-    count: u64,
-    key: u8
+    count: u64
 )
     terminates?
 {
@@ -269,25 +267,10 @@ machine piles(
         true -> PLAYER_Y + 40,
         false -> ENEMY_Y - 56
     };
-    let face: u64 = key as u64;
     |ui|::draw(pixels, arena, pool, art.pad, GRAVEYARD_X - WIDTH / 2, y);
     |ui|::draw(pixels, arena, pool, art.pad, DECK_X - WIDTH / 2, y);
     match count > 0 {
         true -> |ui|::draw(pixels, arena, pool, back, DECK_X - WIDTH / 2, y),
-        false -> {}
-    };
-    match face > 0 && face < artwork.faces.length && artwork.faces[face].index > 0 {
-        true -> {
-            |ui|::draw(pixels, arena, pool, artwork.faces[face], GRAVEYARD_X - WIDTH / 2, y);
-            match |cards|::numeric(key) {
-                true -> {
-                    let printed: u64 = |cards|::attack(key);
-                    let value: |sprites|::SpriteHandle = |card_art|::value_label(artwork, |cards|::suit(key), printed, printed);
-                    |ui|::draw(pixels, arena, pool, value, GRAVEYARD_X - WIDTH / 2, y);
-                },
-                false -> {}
-            };
-        },
         false -> {}
     };
     |ui|::draw(pixels, arena, pool, art.count_frame, DECK_X - 12, label);
@@ -295,6 +278,123 @@ machine piles(
     transition {
         _ -> |ui|::draw(pixels, arena, pool, art.digits[count % 10], DECK_X - 3, label - 2)
     }
+}
+
+machine discard(
+    artwork: @|card_art|::Art,
+    pixels: @mutable [u32],
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32],
+    key: u8,
+    point: |card_row|::Center
+)
+    terminates?
+{
+    let face: u64 = key as u64;
+    match face > 0 && face < artwork.faces.length && artwork.faces[face].index > 0 && point.x < 960 && point.y >= -100 && point.y < 540 {
+        true -> {
+            let x: i32 = (point.x as i32) - WIDTH / 2;
+            let y: i32 = point.y - HEIGHT / 2;
+            |ui|::draw(pixels, arena, pool, artwork.faces[face], x, y);
+            match |cards|::numeric(key) {
+                true -> {
+                    let printed: u64 = |cards|::attack(key);
+                    let value: |sprites|::SpriteHandle = |card_art|::value_label(artwork, |cards|::suit(key), printed, printed);
+                    |ui|::draw(pixels, arena, pool, value, x, y);
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+}
+
+// An arriving discard leaves the previous top visible beneath it.
+// Stop at the first settled card, then draw moving cards in pile order.
+data VisiblePile {
+    faces: [u8; |cards|::MAX_CARDS];
+    positions: [|card_row|::Center; |cards|::MAX_CARDS];
+    count: u64;
+}
+
+machine table_discards(
+    pile: @mutable VisiblePile,
+    table: @|sarude|::Table,
+    side: u64,
+    count: u64
+)
+    terminates by count
+    requires side < 2
+{
+    let index: u64 = pile.count;
+    mutable moving: bool8 = false;
+    match count > 0 && count <= table.game.sides[side].graveyard.ids.length && index < pile.faces.length {
+        true -> {
+            let id: u64 = table.game.sides[side].graveyard.ids[count - 1];
+            match id > 0 && id < table.game.cards.length {
+                true -> {
+                    let y: i32 = match side == 0 {
+                        true -> PLAYER_Y,
+                        false -> ENEMY_Y
+                    };
+                    pile.positions[index] = |card_row|::center(@table.travel[..], id, |card_row|::Center { x: |card_row|::GRAVEYARD_X, y: y });
+                    pile.faces[index] = |duel|::face_key(table.game.cards[id]);
+                    pile.count = index + 1;
+                },
+                false -> {}
+            };
+            moving = |card_row|::moving(@table.travel[..], id);
+        },
+        false -> {}
+    };
+    transition moving && count > 0 {
+        true -> table_discards(pile, table, side, count - 1),
+        false -> {}
+    }
+}
+
+machine puzzle_discards(
+    pile: @mutable VisiblePile,
+    game: @|hexus|::Match,
+    id: u64,
+    y: i32,
+    remaining: u64
+)
+    terminates by remaining
+{
+    let index: u64 = pile.count;
+    match id > 0 && id < game.cards.length && remaining > 0 && index < pile.faces.length {
+        true -> {
+            pile.positions[index] = |card_row|::center(@game.travel[..], id, |card_row|::Center { x: |card_row|::GRAVEYARD_X, y: y });
+            pile.faces[index] = |hexus|::preview_key(game.cards[id].suit, game.original[id]);
+            pile.count = index + 1;
+        },
+        false -> {}
+    };
+    let moving: bool8 = |card_row|::moving(@game.travel[..], id);
+    transition id > 0 && id < game.below.length && remaining > 0 && index < pile.faces.length && moving {
+        true -> puzzle_discards(pile, game, game.below[id], y, remaining - 1),
+        false -> {}
+    }
+}
+
+machine draw_discards(
+    pile: @VisiblePile,
+    artwork: @|card_art|::Art,
+    pixels: @mutable [u32],
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32],
+    count: u64
+)
+    terminates?
+{
+    match count > 0 && count <= pile.faces.length {
+        true -> {
+            discard(artwork, pixels, arena, pool, pile.faces[count - 1], pile.positions[count - 1]);
+            draw_discards(pile, artwork, pixels, arena, pool, count - 1)
+        },
+        false -> {}
+    };
 }
 
 machine remaining_cards(
@@ -350,8 +450,14 @@ public machine draw_table(
 )
     terminates?
 {
-    piles(art, pixels, arena, pool, artwork, true, art.earth, |sarude|::deck_count(table, 0), top(table, true));
-    piles(art, pixels, arena, pool, artwork, false, art.light, |sarude|::deck_count(table, 1), top(table, false));
+    piles(art, pixels, arena, pool, true, art.earth, |sarude|::deck_count(table, 0));
+    piles(art, pixels, arena, pool, false, art.light, |sarude|::deck_count(table, 1));
+    mutable pile: VisiblePile;
+    table_discards(@mutable pile, table, 0, table.game.sides[0].graveyard.count);
+    draw_discards(@pile, artwork, pixels, arena, pool, pile.count);
+    pile.count = 0;
+    table_discards(@mutable pile, table, 1, table.game.sides[1].graveyard.count);
+    draw_discards(@pile, artwork, pixels, arena, pool, pile.count);
     let passed: bool8 = table.game.sides[0].passed || table.game.sides[1].passed;
     |draw_count|::draw(@art.draw_count, pixels, arena, pool, art.draws, @art.digits, true, table.game.sides[0].draws);
     |draw_count|::draw(@art.draw_count, pixels, arena, pool, art.draws, @art.digits, false, table.game.sides[1].draws);
@@ -392,8 +498,14 @@ public machine draw_challenge(
 )
     terminates?
 {
-    piles(art, pixels, arena, pool, artwork, true, art.earth, |hexus|::deck_count(game, true), |hexus|::graveyard_key(game, true));
-    piles(art, pixels, arena, pool, artwork, false, art.shadow, |hexus|::deck_count(game, false), |hexus|::graveyard_key(game, false));
+    piles(art, pixels, arena, pool, true, art.earth, |hexus|::deck_count(game, true));
+    piles(art, pixels, arena, pool, false, art.shadow, |hexus|::deck_count(game, false));
+    mutable pile: VisiblePile;
+    puzzle_discards(@mutable pile, game, game.graveyard_top, PLAYER_Y, game.below.length);
+    draw_discards(@pile, artwork, pixels, arena, pool, pile.count);
+    pile.count = 0;
+    puzzle_discards(@mutable pile, game, game.enemy_graveyard_top, ENEMY_Y, game.below.length);
+    draw_discards(@pile, artwork, pixels, arena, pool, pile.count);
     match |hexus|::card_display_turn(game) {
         true -> {
             // Aster can still play his scripted reply in the first round.

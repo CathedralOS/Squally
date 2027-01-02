@@ -87,6 +87,7 @@ public data Table {
     focus: u64;
     selected_row: u64;
     selection: |staged|::Motion;
+    travel: [|card_row|::Travel; |duel|::CARD_SLOTS];
 }
 
 public machine texture(
@@ -160,6 +161,8 @@ public machine begin(
     t.peeking = false;
     mutable reset: |staged|::Motion;
     t.selection = reset;
+    mutable empty_paths: [|card_row|::Travel; |duel|::CARD_SLOTS];
+    t.travel = empty_paths;
     t.speech_ms = 0;
     t.hand_ms = 0;
     t.deal_ms = |deal|::TOTAL_MS;
@@ -394,6 +397,131 @@ public machine tick(
         },
         _ -> {}
     };
+    arrange(t, ms)
+}
+
+machine arrange(
+    table: @mutable Table,
+    elapsed: u64
+)
+    terminates?
+{
+    match table.active && table.dialogue == 0 {
+        true -> {
+            // Initial draws and the enlarged replacement hand already have
+            // their own timeline. Keep the normal hand ready for play.
+            let step: u64 = match table.game.phase == 1 || dealing(table) {
+                true -> |card_row|::INSERT_MS,
+                false -> elapsed
+            };
+            arrange_rows(table, 0, 0, step);
+            arrange_side(table, 0, 0, step);
+            arrange_side(table, 1, 0, step);
+        },
+        false -> {}
+    };
+}
+
+machine arrange_rows(
+    table: @mutable Table,
+    row: u64,
+    index: u64,
+    elapsed: u64
+)
+    terminates?
+{
+    match {
+        row >= table.game.rows.length -> {},
+        index < table.game.rows[row].count && index < table.game.rows[row].ids.length -> {
+            let id: u64 = table.game.rows[row].ids[index];
+            let goal: |card_row|::Center = |card_row|::Center { x: card_x(table, row, index), y: row_y(row) as i32 };
+            |card_row|::position(@mutable table.travel[..], id, goal, 0, elapsed);
+            arrange_rows(table, row, index + 1, elapsed)
+        },
+        _ -> arrange_rows(table, row + 1, 0, elapsed)
+    };
+}
+
+machine arrange_side(
+    table: @mutable Table,
+    side: u64,
+    index: u64,
+    elapsed: u64
+)
+    terminates?
+    requires side < 2
+{
+    let count: u64 = table.game.sides[side].hand.count;
+    let deck: u64 = table.game.sides[side].deck.count;
+    let discarded: u64 = table.game.sides[side].graveyard.count;
+    let stack_y: i32 = match side == 0 {
+        true -> |card_row|::PLAYER_STACK_Y,
+        false -> |card_row|::ENEMY_STACK_Y
+    };
+    match index < |cards|::MAX_CARDS {
+        true -> {
+            match index < count {
+                true -> {
+                    let id: u64 = table.game.sides[side].hand.ids[index];
+                    let lift: u64 = |staged|::lift(@table.selection, id);
+                    let center: u64 = match side == 0 {
+                        true -> |card_row|::x(index, count, 0),
+                        false -> |card_row|::enemy_x(index, count)
+                    };
+                    let hand: |card_row|::Center = |card_row|::Center { x: center, y: |card_row|::y(side == 1, 0) };
+                    |card_row|::position(@mutable table.travel[..], id, hand, lift, elapsed);
+                },
+                false -> {}
+            };
+            match index < deck {
+                true -> {
+                    let id: u64 = table.game.sides[side].deck.ids[index];
+                    |card_row|::position(@mutable table.travel[..], id, |card_row|::Center { x: |card_row|::DRAW_X, y: stack_y }, 0, elapsed);
+                },
+                false -> {}
+            };
+            match index < discarded {
+                true -> {
+                    let id: u64 = table.game.sides[side].graveyard.ids[index];
+                    |card_row|::position(@mutable table.travel[..], id, |card_row|::Center { x: |card_row|::GRAVEYARD_X, y: stack_y }, 0, elapsed);
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition index < |cards|::MAX_CARDS && (index < count || index < deck || index < discarded) {
+        true -> arrange_side(table, side, index + 1, elapsed),
+        false -> {}
+    }
+}
+
+machine hand_center(
+    table: @Table,
+    id: u64,
+    side: u64,
+    index: u64,
+    count: u64,
+    time: u64
+) -> |card_row|::Center {
+    let center: u64 = match side == 1 && time == 0 {
+        true -> |card_row|::enemy_x(index, count),
+        false -> |card_row|::x(index, count, time)
+    };
+    let goal: |card_row|::Center = |card_row|::Center { x: center, y: |card_row|::y(side == 1, time) };
+    transition time == 0 {
+        true -> |card_row|::center(@table.travel[..], id, goal),
+        false -> goal
+    }
+}
+
+machine field_center(
+    table: @Table,
+    row: u64,
+    index: u64,
+    id: u64
+) -> |card_row|::Center {
+    |card_row|::center(@table.travel[..], id, |card_row|::Center { x: card_x(table, row, index), y: row_y(row) as i32 })
 }
 
 machine tick_turn(
@@ -770,19 +898,18 @@ machine hand_hit(
         true -> t.peek_ms,
         false -> t.hand_ms
     };
-    let center_y: i32 = |card_row|::y(side == 1, time);
     let width: u64 = |card_row|::extent(|hexus|::CARD_WIDTH, time);
     let height: u64 = |card_row|::extent(|hexus|::CARD_HEIGHT, time);
     let result: u64 = match remaining > 0 && remaining <= |cards|::MAX_CARDS && y < 540 && x < 960 {
         true -> {
-            let center: u64 = |card_row|::x(remaining - 1, t.game.sides[side].hand.count, time);
+            let id: u64 = t.game.sides[side].hand.ids[remaining - 1];
+            let point: |card_row|::Center = hand_center(t, id, side, remaining - 1, t.game.sides[side].hand.count, time);
+            let center: u64 = point.x;
             let left: u64 = match center >= width / 2 {
                 true -> center - width / 2,
                 false -> 0
             };
-            let id: u64 = t.game.sides[side].hand.ids[remaining - 1];
-            let top: i32 = center_y - ((height / 2) as i32) - (|staged|::lift(@t.selection, id) as i32);
-            match x >= left && x - left < width && (y as i32) >= top && (y as i32) - top < height as i32 {
+            match point.y >= -100 && point.y <= 540 && x >= left && x - left < width && (y as i32) >= point.y - ((height / 2) as i32) && (y as i32) - (point.y - ((height / 2) as i32)) < height as i32 {
                 true -> remaining - 1,
                 false -> hand_hit(t, x, y, side, remaining - 1)
             }
@@ -796,6 +923,7 @@ machine field_hit(
     t: @Table,
     row: u64,
     x: u64,
+    y: u64,
     n: u64
 ) -> u64
     terminates?
@@ -803,11 +931,11 @@ machine field_hit(
 {
     let result: u64 = match n > 0 && n <= |cards|::MAX_CARDS {
         true -> {
-            let pos: u64 = card_x(t, row, n - 1) - |hexus|::CARD_WIDTH / 2;
             let id: u64 = t.game.rows[row].ids[n - 1];
-            match x >= pos && x - pos < |hexus|::CARD_WIDTH {
+            let point: |card_row|::Center = field_center(t, row, n - 1, id);
+            match point.y >= 0 && |hexus|::on_card(x, y, point.x, point.y as u64) {
                 true -> id,
-                false -> field_hit(t, row, x, n - 1)
+                false -> field_hit(t, row, x, y, n - 1)
             }
         },
         false -> 0
@@ -854,7 +982,7 @@ machine hovered(
         !can_preview(t) -> 0,
         enemy < |cards|::MAX_CARDS -> t.game.sides[1].hand.ids[enemy],
         slot < |cards|::MAX_CARDS -> t.game.sides[0].hand.ids[slot],
-        visual < 6 && row < 6 && y >= row_y(row) - 33 && y < row_y(row) + 34 -> field_hit(t, row, x, t.game.rows[row].count),
+        visual < 6 && row < 6 && y >= row_y(row) - 33 && y < row_y(row) + 34 -> field_hit(t, row, x, y, t.game.rows[row].count),
         _ -> 0
     };
     result
@@ -936,7 +1064,7 @@ public machine click(
                     match {
                         row_mode && |staged|::on_row(x, y, row_y(row)) -> pick_row(t, row),
                         !row_mode -> {
-                            let id: u64 = field_hit(t, row, x, n);
+                            let id: u64 = field_hit(t, row, x, y, n);
                             match {
                                 id > 0 -> pick(t, id),
                                 _ -> {}
@@ -1121,7 +1249,9 @@ machine field(
     match {
         row >= 6 -> {},
         i < t.game.rows[row].count && i < |cards|::MAX_CARDS -> {
-            card(t, art, pixels, arena, pool, t.game.rows[row].ids[i], card_x(t, row, i), row_y(row) as i32, 0);
+            let id: u64 = t.game.rows[row].ids[i];
+            let point: |card_row|::Center = field_center(t, row, i, id);
+            card(t, art, pixels, arena, pool, id, point.x, point.y, 0);
             field(t, art, pixels, arena, pool, row, i + 1)
         },
         _ -> {
@@ -1151,15 +1281,18 @@ machine hand(
     };
     match index < count && index < |cards|::MAX_CARDS {
         true -> {
-            let position: |deal|::Position = match side == 0 && dealing(t) {
-                true -> |deal|::position(index, t.retained[0], count, t.deal_ms),
-                false ->
-                    |deal|::Position {
-                        x: |card_row|::x(index, count, time),
-                        y: |card_row|::y(side == 1, time) - (|staged|::lift(@t.selection, t.game.sides[side].hand.ids[index]) as i32)
-                    }
+            let id: u64 = t.game.sides[side].hand.ids[index];
+            let point: |card_row|::Center = match side == 0 && dealing(t) {
+                true -> {
+                    let deal_position: |deal|::Position = |deal|::position(index, t.retained[0], count, t.deal_ms);
+                    |card_row|::Center { x: deal_position.x, y: deal_position.y }
+                },
+                false -> hand_center(t, id, side, index, count, time)
             };
-            card(t, art, pixels, arena, pool, t.game.sides[side].hand.ids[index], position.x, position.y, time);
+            match side == 0 || time > 0 || |card_row|::moving(@t.travel[..], id) {
+                true -> card(t, art, pixels, arena, pool, id, point.x, point.y, time),
+                false -> {}
+            };
             hand(t, art, pixels, arena, pool, side, index + 1)
         },
         false -> {}
@@ -1215,9 +1348,9 @@ public machine render(
         },
         false -> {}
     };
+    hand(t, @art.cards, pixels, arena, pool, 1, 0);
     match t.peek_ms > 0 && t.peek_ms <= |card_row|::MOVE_MS {
         true -> {
-            hand(t, @art.cards, pixels, arena, pool, 1, 0);
             |controls|::peek_done(art, pixels, arena, pool, t.peeking && t.control_hover, (t.peek_ms * 255 / |card_row|::MOVE_MS) as u8);
         },
         false -> {}
