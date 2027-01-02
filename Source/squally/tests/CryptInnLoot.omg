@@ -1,0 +1,180 @@
+use tests/FixtureBytes.omg as fixtures;
+use src/Resources/tmx.omg;
+use src/Resources/SeaZones.omg as zones;
+use src/Resources/CagedAnimalResources.omg as cages;
+use src/Objects/Platformer/Breakables/CagedAnimals/CagedAnimal.omg as animals;
+use src/Objects/Platformer/Breakables/CagedAnimals/CagedBull.omg as bull;
+use src/Objects/Platformer/Breakables/CagedAnimals/MuseumDisplay.omg as museum;
+use src/Objects/Platformer/Interactables/Chests/RuinsChests.omg as chests;
+use src/Objects/Platformer/ItemPools/ChestPools/LambdaCrypts/ChestPoolLCGeneric.omg as pool;
+use src/Objects/Platformer/ItemPools/ChestPools/UnderflowRuins/ChestPoolURGeneric.omg as ruins;
+use src/Objects/Platformer/ItemPools/HexusPools/LambdaCrypts/HexusPoolLCGeneric.omg as prize;
+use src/Scenes/Hexus/CardData/CardList.omg as cards;
+use src/Scenes/Platformer/Inventory/Items/Crafting/Ores/Bone.omg as bone;
+use src/Scenes/Platformer/Inventory/Items/Crafting/PotionReagents/BlackBlood.omg as blood;
+use src/Scenes/Platformer/Level/Huds/Components/QuickPotion.omg as quick;
+use src/forest.omg;
+use src/interactions.omg;
+use src/inventory.omg;
+use {squally_engine}/src/nodes/node_arena.omg as nodes;
+use {squally_engine}/src/rendering/sprites.omg;
+
+public trait CryptInnLoot {
+    machine check()
+        terminates?
+        crashes? Trap;
+}
+
+machine expect(
+    ok: bool8
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> {
+            crash Trap;
+        }
+    }
+}
+
+// Group 23 from LambdaCrypts/Town_Inn_Upstairs.tmx, including the return portal.
+machine upstairs(
+    map: @mutable |tmx|::Map
+)
+    terminates?
+    crashes? Trap
+{
+    let source: @[u8] = "<map width=\"18\" height=\"9\" tilewidth=\"128\" tileheight=\"128\"><objectgroup id=\"23\" name=\"objects\"><properties><property name=\"is-hackable\" type=\"bool\" value=\"true\"/><property name=\"type\" value=\"objects\"/></properties><object id=\"694\" name=\"portal\" type=\"object\" x=\"907.21\" y=\"690.475\" width=\"335.878\" height=\"375.411\"><properties><property name=\"map\" value=\"LambdaCrypts/Town_Inn\"/><property name=\"transition\" value=\"inn-upstairs\"/></properties></object><object id=\"794\" name=\"chest\" type=\"object\" x=\"231.273\" y=\"939.03\" width=\"128\" height=\"128\"><properties><property name=\"reward-pool\" value=\"lc-generic\"/></properties></object><object id=\"797\" name=\"caged-bull\" type=\"object\" x=\"1877.09\" y=\"950.97\" width=\"196\" height=\"112\"/></objectgroup></map>";
+    let end: u64 = |fixtures|::append(@mutable map.bytes[..], 0, source, 0);
+    expect(|tmx|::parse(map, |zones|::CRYPTS_INN_UPSTAIRS, end, false));
+}
+
+machine crypts_chest()
+    satisfies CryptInnLoot::check
+    terminates?
+    crashes? Trap
+{
+    mutable map: |tmx|::Map;
+    upstairs(@mutable map);
+    mutable scene: |nodes|::NodeArena;
+    mutable state: |chests|::State;
+    expect(map.objects[2].id == 794 && |chests|::reserve_inn(@mutable state, @mutable scene, @map, map.objects[2]));
+    expect(state.inn in |chests|::InnPool::LambdaCrypts && state.water.root.index == 1);
+    state.closed.index = 1;
+    state.opened.index = 2;
+    |chests|::restore(@mutable state, @mutable scene, 0, 0);
+    expect(scene.nodes[1].sprite.index == 1 && |chests|::near(@state, 0, 295.273, 148.97, 0.0));
+    |chests|::open_at(@mutable state, @mutable scene, 0, 295.273, 148.97, 308, 0.0);
+    let reward: u32 = state.water.loot;
+    expect(state.pending && state.last_reward == reward && |pool|::valid(reward));
+    expect(scene.nodes[1].sprite.index == 2);
+
+    // The two inns share a pool but own their rolls and potion counts separately.
+    mutable stock: |quick|::Stock;
+    stock.castle_inn_chest = reward;
+    stock.crypts_inn_chest = reward;
+    expect(|quick|::count(stock, false) == 2 && |quick|::count(stock, true) == 2);
+    let first: |quick|::Stock = |quick|::consume(stock, false);
+    expect(first.crypts_inn_chest == reward && first.castle_inn_chest == (reward ^ |pool|::potion_bit(false)));
+    let second: |quick|::Stock = |quick|::consume(first, false);
+    expect(second.crypts_inn_chest == first.castle_inn_chest && |quick|::count(second, false) == 0);
+    let last: |quick|::Stock = |quick|::consume(|quick|::consume(second, true), true);
+    expect(|quick|::count(last, true) == 0 && |pool|::valid(last.crypts_inn_chest));
+    |chests|::restore(@mutable state, @mutable scene, last.crypts_inn_chest, 0);
+    |chests|::open_at(@mutable state, @mutable scene, 0, 295.273, 148.97, 309, 0.0);
+    expect(!state.pending && state.water.loot == last.crypts_inn_chest && scene.nodes[1].sprite.index == 2);
+}
+
+machine separate_rewards()
+    satisfies CryptInnLoot::check
+    terminates?
+    crashes? Trap
+{
+    mutable bag: |inventory|::Bag;
+    |inventory|::restore(@mutable bag, true);
+    |inventory|::award_guard(@mutable bag, 1);
+    mutable loot: |inventory|::ForestLoot;
+    loot.castle_inn_chest = |pool|::sample(308, |ruins|::Potions { health: 0, mana: 0 });
+    |inventory|::forest_rewards(@mutable bag, loot, 0);
+    expect(|inventory|::quantity(@bag, |bone|::ITEM) == 2);
+    loot.crypts_inn_chest = loot.castle_inn_chest;
+    |inventory|::forest_rewards(@mutable bag, loot, 0);
+    expect(|inventory|::quantity(@bag, |bone|::ITEM) == 4 && |inventory|::quantity(@bag, |blood|::ITEM) == 2);
+    let stocked: |ruins|::Potions = |inventory|::potions(@bag);
+    expect(stocked.health == 2 && stocked.mana == 2);
+    // Single draws are one-based. The third material in the pool is Black Blood.
+    loot.thion_pocket = 3;
+    |inventory|::forest_rewards(@mutable bag, loot, 0);
+    expect(|inventory|::quantity(@bag, |blood|::ITEM) == 3);
+    loot.viper_pocket = 3;
+    |inventory|::forest_rewards(@mutable bag, loot, 0);
+    |inventory|::forest_rewards(@mutable bag, loot, 0);
+    expect(|inventory|::quantity(@bag, |blood|::ITEM) == 4);
+}
+
+machine viper_prize()
+    satisfies CryptInnLoot::check
+    terminates?
+    crashes? Trap
+{
+    mutable bag: |inventory|::Bag;
+    |inventory|::restore(@mutable bag, true);
+    mutable prizes: |inventory|::HexusRewards;
+    prizes.thion = |prize|::MAX_REWARD;
+    |inventory|::shrine_rewards(@mutable bag, prizes);
+    let before: |cards|::Collection = |inventory|::collection(@bag);
+    expect(bag.puzzle_coins == 24 && bag.thion_key == |cards|::SHL && bag.viper_key == 0);
+    prizes.viper = |prize|::MAX_REWARD;
+    |inventory|::shrine_rewards(@mutable bag, prizes);
+    let after: |cards|::Collection = |inventory|::collection(@bag);
+    let key: u64 = |cards|::SHL as u64;
+    expect(bag.puzzle_coins == 48 && bag.viper_key == |cards|::SHL && (after.counts[key] as u64) == (before.counts[key] as u64) + 1);
+}
+
+machine rescue_bull()
+    satisfies CryptInnLoot::check
+    terminates?
+    crashes? Trap
+{
+    mutable map: |tmx|::Map;
+    upstairs(@mutable map);
+    let cage: |tmx|::Object = map.objects[3];
+    expect(|tmx|::named(@map, cage, |bull|::map_key()) && cage.id == 797);
+    expect(|bull|::name_key() == "../Menus/Collectables/Animals/Bull.json");
+    expect(|bull|::sprite_resource() == "Objects/Collectables/Animals/Bull.png");
+    mutable source: |forest|::Level;
+    source.animal.cage = 1;
+    source.objects.count = 1;
+    source.objects.entries[0].first.index = 1;
+    source.objects.loaded = source.objects.frames.length;
+    source.objects.frames[0].index = 11;
+    source.objects.frames[15].index = 26;
+    source.scene.count = 3;
+    source.scene.nodes[1].sprite.index = 1;
+    source.scene.nodes[2].sprite.index = 2;
+    source.scene.nodes[3].sprite.index = 3;
+    mutable level: |forest|::Level;
+    expect(|cages|::bind_authored_cage(@mutable level, @source, @map, cage));
+    let glow: |sprites|::SpriteHandle = |sprites|::SpriteHandle { index: 31 };
+    let body: |sprites|::SpriteHandle = |sprites|::SpriteHandle { index: 32 };
+    let notice: |sprites|::SpriteHandle = |sprites|::SpriteHandle { index: 33 };
+    expect(|cages|::bind_bull(@mutable level, glow, body, notice));
+    expect(level.animal.body.index == 6 && level.animal.body_offset == -8.0 && level.animal.notice.index == 33);
+    expect(level.objects.entries[0].x > 1975.08 && level.objects.entries[0].x < 1975.1);
+    expect(level.scene.nodes[6].position.y > 64.51 && level.scene.nodes[6].position.y < 64.52);
+    mutable player: |interactions|::Player;
+    player.x = 1775.09;
+    player.y = 91.0;
+    player.striking = true;
+    |interactions|::update(@mutable level.objects, @mutable level.scene, player, 0.01, false);
+    let broken: bool8 = |interactions|::broken(@level.objects, level.animal.cage);
+    |animals|::tick(@mutable level.animal, @mutable level.scene, broken, 0.0);
+    expect(broken && level.animal.rescued && level.animal.pending && level.animal.rising);
+    level.animal.pending = false;
+    |animals|::reset(@mutable level.animal, @mutable level.scene);
+    |animals|::tick(@mutable level.animal, @mutable level.scene, broken, 0.0);
+    expect(level.animal.rescued && !level.animal.pending && level.scene.nodes[6].opacity == 0);
+    let home: u64 = |museum|::home("caged-bull");
+    expect(home == map.zone && |museum|::image(home) == |bull|::sprite_resource() && home != |museum|::home("caged-beaver"));
+}

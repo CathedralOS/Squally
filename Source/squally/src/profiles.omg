@@ -1392,6 +1392,10 @@ public data Slot [copy] {
     fissure_inn_chest: u32;
     beaver: bool8;
     castle_inn_chest: u32;
+    bull: bool8;
+    crypts_inn_chest: u32;
+    viper_match: |hexus_match|::Record;
+    viper_pocket: u8;
     ancient_key: bool8;
     lesser_crypt_presented: bool8;
     greater_crypt_presented: bool8;
@@ -2251,6 +2255,8 @@ const VALGRIND_INN: u16 = FISSURE_INN_UPSTAIRS + 1;
 const VALGRIND_INN_UPSTAIRS: u16 = VALGRIND_INN + 1;
 const CRYPTS_ALCH_SHOP: u16 = VALGRIND_INN_UPSTAIRS + 1;
 const CRYPTS_SMITH_SHOP: u16 = CRYPTS_ALCH_SHOP + 1;
+const CRYPTS_INN: u16 = CRYPTS_SMITH_SHOP + 1;
+const CRYPTS_INN_UPSTAIRS: u16 = CRYPTS_INN + 1;
 const SHOP_CAPACITY: u64 = INN_CARDS_PREFIX + INN_CHEST_PREFIX + WARP_PREFIX + DECK_CAPACITY;
 const LEGACY_DISMANTLE_PREFIX: u64 = 4 + 4 * |dismantle_recipe|::LEGACY_COUNT;
 const CASTLE_DISMANTLE_PREFIX: u64 = 4 + 4 * |dismantle_recipe|::CASTLE_COUNT;
@@ -2265,7 +2271,13 @@ const FISSURE_PREFIX: u64 = FISSURE_INN_REWARD + 6;
 // SQR3 appends the beaver and chest only after the first Castle inn reward.
 const BEAVER: u64 = FISSURE_PREFIX;
 const CASTLE_INN_REWARD: u64 = BEAVER + 2;
-const RESIDENT_PREFIX: u64 = CASTLE_INN_REWARD + 6;
+const VALGRIND_PREFIX: u64 = CASTLE_INN_REWARD + 6;
+// SQR4 keeps the SQR3 offsets and adds the Lambda Crypts inn rewards.
+const BULL: u64 = VALGRIND_PREFIX;
+const CRYPTS_INN_REWARD: u64 = BULL + 2;
+const VIPER_POCKET: u64 = CRYPTS_INN_REWARD + 6;
+const VIPER_MATCH: u64 = VIPER_POCKET + 2;
+const RESIDENT_PREFIX: u64 = VIPER_MATCH + 16;
 public const SAVE_CAPACITY: u64 = RESIDENT_PREFIX + DISMANTLE_PREFIX + SHOP_CAPACITY;
 public const READ_CAPACITY: u64 = SAVE_CAPACITY + 1;
 
@@ -2492,6 +2504,7 @@ machine deck_owned(
             tyracius: progress.tyracius_match.reward,
             ursula: progress.ursula_match.reward,
             thion: progress.thion_match.reward,
+            viper: progress.viper_match.reward,
             johann: progress.johann_match.reward,
             zelina: progress.zelina_match.reward,
             roger: progress.roger_match.reward,
@@ -2679,7 +2692,8 @@ machine resident_prefix(
     transition {
         bytes.length >= 4 && @bytes[0..4] == "SQRP" -> ORIGINAL_RESIDENT_PREFIX,
         bytes.length >= 4 && @bytes[0..4] == "SQR2" -> FISSURE_PREFIX,
-        bytes.length >= 4 && @bytes[0..4] == "SQR3" -> RESIDENT_PREFIX,
+        bytes.length >= 4 && @bytes[0..4] == "SQR3" -> VALGRIND_PREFIX,
+        bytes.length >= 4 && @bytes[0..4] == "SQR4" -> RESIDENT_PREFIX,
         _ -> 0
     }
 }
@@ -2968,6 +2982,12 @@ machine has_resident_pockets(
     !|resident_loot|::same(loot, @empty)
 }
 
+machine has_crypts_inn_rewards(
+    progress: @Slot
+) -> bool8 {
+    progress.bull || progress.crypts_inn_chest != 0 || progress.viper_pocket != 0 || |lc_duel|::played(progress.viper_match)
+}
+
 machine has_fissure_rewards(
     progress: @Slot
 ) -> bool8 {
@@ -3006,26 +3026,43 @@ public machine encode(
     requires bytes.length >= 18
 {
     let capacity: u64 = bytes.length;
-    let castle: bool8 = progress.beaver || progress.castle_inn_chest != 0;
+    let crypts: bool8 = has_crypts_inn_rewards(@progress);
+    let castle: bool8 = crypts || progress.beaver || progress.castle_inn_chest != 0;
     let extended: bool8 = castle || has_fissure_rewards(@progress);
-    let prefix: u64 = match castle {
-        true -> RESIDENT_PREFIX,
-        false -> FISSURE_PREFIX
+    let prefix: u64 = match {
+        crypts -> RESIDENT_PREFIX,
+        castle -> VALGRIND_PREFIX,
+        _ -> FISSURE_PREFIX
     };
     let saved: u16 = match {
         !|resident_loot|::valid(@progress.resident_pockets) -> 0,
         progress.fissure_inn_chest != 0 && !|ff_chest|::valid(progress.fissure_inn_chest) -> 0,
         progress.castle_inn_chest != 0 && !|inn_pool|::valid(progress.castle_inn_chest) -> 0,
+        !valid_crypt_pocket(progress.viper_pocket) || (progress.crypts_inn_chest != 0 && !|inn_pool|::valid(progress.crypts_inn_chest)) -> 0,
+        crypts && (capacity < RESIDENT_PREFIX + 18 || !|lc_duel|::encode(progress.viper_match, @mutable bytes[VIPER_MATCH..RESIDENT_PREFIX])) -> 0,
         extended && capacity >= prefix + 18 && capacity >= FISSURE_PREFIX + 18 -> {
-            match castle && capacity >= RESIDENT_PREFIX + 18 {
+            match castle && capacity >= VALGRIND_PREFIX + 18 {
                 true -> {
-                    write_tag(bytes, "SQR3");
+                    match crypts && capacity >= RESIDENT_PREFIX + 18 {
+                        true -> {
+                            write_tag(bytes, "SQR4");
+                            bytes[BULL] = match progress.bull {
+                                true -> 1,
+                                false -> 0
+                            };
+                            bytes[BULL + 1] = 255 - bytes[BULL];
+                            write_ruins_roll(@mutable bytes[CRYPTS_INN_REWARD..VIPER_POCKET], progress.crypts_inn_chest);
+                            bytes[VIPER_POCKET] = progress.viper_pocket;
+                            bytes[VIPER_POCKET + 1] = 255 - bytes[VIPER_POCKET];
+                        },
+                        false -> write_tag(bytes, "SQR3")
+                    };
                     bytes[BEAVER] = match progress.beaver {
                         true -> 1,
                         false -> 0
                     };
                     bytes[BEAVER + 1] = 255 - bytes[BEAVER];
-                    write_ruins_roll(@mutable bytes[CASTLE_INN_REWARD..RESIDENT_PREFIX], progress.castle_inn_chest);
+                    write_ruins_roll(@mutable bytes[CASTLE_INN_REWARD..VALGRIND_PREFIX], progress.castle_inn_chest);
                 },
                 false -> write_tag(bytes, "SQR2")
             };
@@ -3134,6 +3171,8 @@ machine encode_shop(
         |sea_zones|::CASTLE_INN_UPSTAIRS -> VALGRIND_INN_UPSTAIRS,
         |sea_zones|::CRYPTS_ALCH -> CRYPTS_ALCH_SHOP,
         |sea_zones|::CRYPTS_SMITH -> CRYPTS_SMITH_SHOP,
+        |sea_zones|::CRYPTS_INN -> CRYPTS_INN,
+        |sea_zones|::CRYPTS_INN_UPSTAIRS -> CRYPTS_INN_UPSTAIRS,
         |sea_zones|::MINES_ALCH -> MINES_ALCH_SHOP,
         |sea_zones|::MINES_SMITH -> MINES_SMITH_SHOP,
         |sea_zones|::FISSURE_TOWN ->
@@ -3174,7 +3213,7 @@ machine encode_shop(
     };
     let saved: u16 = match {
         !valid_ballmer_height(progress.zone, progress.ballmer_y) -> 0,
-        (|sea_zones|::fissure_interior(progress.zone) || |sea_zones|::crypts_shop(progress.zone) || room == VALGRIND_INN || room == VALGRIND_INN_UPSTAIRS) && progress.ruins_layer != 0 ->
+        (|sea_zones|::fissure_interior(progress.zone) || |sea_zones|::crypts_interior(progress.zone) || room == VALGRIND_INN || room == VALGRIND_INN_UPSTAIRS) && progress.ruins_layer != 0 ->
             0,
         // Inn receipts live in this outer record. Validate before removing
         // them from the nested campaign and after restoring them on load.
@@ -3199,7 +3238,7 @@ machine encode_shop(
                         false -> {
                             base.zone = match {
                                 |sea_zones|::mines_shop(progress.zone) -> |sea|::MINES_TOWN,
-                                |sea_zones|::crypts_shop(progress.zone) -> |sea|::CRYPTS_TOWN,
+                                |sea_zones|::crypts_interior(progress.zone) -> |sea|::CRYPTS_TOWN,
                                 _ -> |sea|::CASTLE_TOWN
                             };
                         }
@@ -3540,11 +3579,29 @@ machine read_castle_inn(
     bytes: @[u8],
     progress: @mutable Slot
 ) -> bool8 {
-    let valid: bool8 = match bytes.length >= RESIDENT_PREFIX && bytes[BEAVER] <= 1 && bytes[BEAVER + 1] == 255 - bytes[BEAVER] && complete_roll(@bytes[CASTLE_INN_REWARD..RESIDENT_PREFIX]) {
+    let valid: bool8 = match bytes.length >= VALGRIND_PREFIX && bytes[BEAVER] <= 1 && bytes[BEAVER + 1] == 255 - bytes[BEAVER] && complete_roll(@bytes[CASTLE_INN_REWARD..VALGRIND_PREFIX]) {
         true -> {
             progress.beaver = bytes[BEAVER] != 0;
-            progress.castle_inn_chest = ruins_mask(@bytes[CASTLE_INN_REWARD..RESIDENT_PREFIX]);
-            (progress.beaver || progress.castle_inn_chest != 0) && (progress.castle_inn_chest == 0 || |inn_pool|::valid(progress.castle_inn_chest))
+            progress.castle_inn_chest = ruins_mask(@bytes[CASTLE_INN_REWARD..VALGRIND_PREFIX]);
+            progress.castle_inn_chest == 0 || |inn_pool|::valid(progress.castle_inn_chest)
+        },
+        false -> false
+    };
+    valid
+}
+
+machine read_crypts_inn(
+    bytes: @[u8],
+    progress: @mutable Slot
+) -> bool8 {
+    let valid: bool8 = match bytes.length >= RESIDENT_PREFIX && bytes[BULL] <= 1 && bytes[BULL + 1] == 255 - bytes[BULL] && complete_roll(@bytes[CRYPTS_INN_REWARD..VIPER_POCKET])
+            && valid_crypt_pocket(bytes[VIPER_POCKET]) && bytes[VIPER_POCKET + 1] == 255 - bytes[VIPER_POCKET] && |lc_duel|::intact(@bytes[VIPER_MATCH..RESIDENT_PREFIX]) {
+        true -> {
+            progress.bull = bytes[BULL] != 0;
+            progress.crypts_inn_chest = ruins_mask(@bytes[CRYPTS_INN_REWARD..VIPER_POCKET]);
+            progress.viper_pocket = bytes[VIPER_POCKET];
+            progress.viper_match = |lc_duel|::decode(@bytes[VIPER_MATCH..RESIDENT_PREFIX]);
+            has_crypts_inn_rewards(progress) && (progress.crypts_inn_chest == 0 || |inn_pool|::valid(progress.crypts_inn_chest))
         },
         false -> false
     };
@@ -3569,7 +3626,9 @@ public machine decode_unchecked_position(
                 prefix == ORIGINAL_RESIDENT_PREFIX -> has_resident_pockets(@progress.resident_pockets),
                 !read_fissure_rewards(bytes, @mutable progress) -> false,
                 prefix == FISSURE_PREFIX -> has_fissure_rewards(@progress),
-                _ -> read_castle_inn(bytes, @mutable progress)
+                !read_castle_inn(bytes, @mutable progress) -> false,
+                prefix == VALGRIND_PREFIX -> progress.beaver || progress.castle_inn_chest != 0,
+                _ -> read_crypts_inn(bytes, @mutable progress)
             };
             match checked && present {
                 true -> progress,
@@ -3578,7 +3637,12 @@ public machine decode_unchecked_position(
         },
         _ -> decode_profile("")
     };
-    decoded
+    // Viper's prize belongs to the outer resident record.
+    let valid_deck: bool8 = !custom_deck(@decoded.deck) || deck_owned(decoded);
+    transition valid_deck {
+        true -> decoded,
+        false -> decode_profile("")
+    }
 }
 
 machine decode_dismantle(
@@ -3753,6 +3817,14 @@ machine decode_shop(
                     };
                     slot
                 },
+                slot.zone == |sea|::CRYPTS_TOWN && slot.ruins_layer == 0 && room == CRYPTS_INN -> {
+                    slot.zone = |sea_zones|::CRYPTS_INN;
+                    slot
+                },
+                slot.zone == |sea|::CRYPTS_TOWN && slot.ruins_layer == 0 && room == CRYPTS_INN_UPSTAIRS -> {
+                    slot.zone = |sea_zones|::CRYPTS_INN_UPSTAIRS;
+                    slot
+                },
                 slot.zone == |sea|::CRYPTS_TOWN && slot.ruins_layer == 0 && room == CRYPTS_ALCH_SHOP -> {
                     slot.zone = |sea_zones|::CRYPTS_ALCH;
                     slot
@@ -3790,11 +3862,7 @@ machine decode_shop(
         },
         _ -> decode_profile(@bytes[0..0])
     };
-    let valid_deck: bool8 = !custom_deck(@decoded.deck) || deck_owned(decoded);
-    transition valid_deck {
-        true -> decoded,
-        false -> decode_profile("")
-    }
+    decoded
 }
 
 machine decode_campaign(
@@ -11317,6 +11385,10 @@ machine decode_profile(
                         fissure_inn_chest: 0,
                         beaver: false,
                         castle_inn_chest: 0,
+                        bull: false,
+                        crypts_inn_chest: 0,
+                        viper_match: |lc_duel|::empty(),
+                        viper_pocket: 0,
                         ancient_key: (lazarus_flags(bytes) & ANCIENT_KEY_FLAG) != 0,
                         lesser_crypt_presented: (saved_byte(bytes, ELRIC_RECORD, LESSER_CRYPT_RECORD) & LESSER_PRESENTED) != 0,
                         greater_crypt_presented: (saved_byte(bytes, ELRIC_RECORD, LAZARUS_RECORD) & GREATER_CRYPT_PRESENTED) != 0,
@@ -11954,6 +12026,10 @@ machine decode_profile(
                         fissure_inn_chest: 0,
                         beaver: false,
                         castle_inn_chest: 0,
+                        bull: false,
+                        crypts_inn_chest: 0,
+                        viper_match: |lc_duel|::empty(),
+                        viper_pocket: 0,
                         ancient_key: false,
                         lesser_crypt_presented: false,
                         greater_crypt_presented: false,
@@ -12408,6 +12484,10 @@ machine decode_profile(
                 fissure_inn_chest: 0,
                 beaver: false,
                 castle_inn_chest: 0,
+                bull: false,
+                crypts_inn_chest: 0,
+                viper_match: |lc_duel|::empty(),
+                viper_pocket: 0,
                 ancient_key: false,
                 lesser_crypt_presented: false,
                 greater_crypt_presented: false,
