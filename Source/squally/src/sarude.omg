@@ -9,6 +9,8 @@ use src/Scenes/Hexus/TableImages.omg as table_images;
 use src/Scenes/Hexus/States/StateDrawInitial.omg as deal;
 use src/Scenes/Hexus/States/StateCoinFlip.omg as coin;
 use src/Scenes/Hexus/CardRow.omg as card_row;
+use src/Scenes/Hexus/States/StateCardReplace.omg as replacement;
+use src/Engine/UI/HUD/FocusTakeOver.omg as takeover;
 use {squally_engine}/src/rendering/renderer.omg;
 use src/Scenes/Hexus/Components/Banners/BannerBase.omg as banners;
 use src/Scenes/Hexus/Components/Controls.omg as controls;
@@ -69,6 +71,8 @@ public data Table {
     deck: |cards|::Deck;
     peeking: bool8;
     hand_ms: u64;
+    hand_focus: |takeover|::Focus;
+    exchange: |replacement|::Exchange;
     deal_ms: u64;
     retained: [u64; 2];
     peek_ms: u64;
@@ -170,6 +174,10 @@ public machine begin(
     t.travel = empty_paths;
     t.speech_ms = 0;
     t.hand_ms = 0;
+    mutable empty_focus: |takeover|::Focus;
+    t.hand_focus = empty_focus;
+    mutable empty_exchange: |replacement|::Exchange;
+    t.exchange = empty_exchange;
     t.deal_ms = |deal|::TOTAL_MS;
     t.retained[0] = 0;
     t.retained[1] = 0;
@@ -383,6 +391,7 @@ public machine tick(
             let selected: u64 = t.operation;
             |staged|::tick(@mutable t.selection, selected, rows, ms);
             let replacing: bool8 = !opening && t.game.phase == 1 && |duel|::replacement_count(@t.game) > 0;
+            |takeover|::tick(@mutable t.hand_focus, replacing, ms);
             t.hand_ms = |card_row|::advance(t.hand_ms, replacing, ms);
             t.peek_ms = |card_row|::advance(t.peek_ms, t.peeking, ms);
         },
@@ -399,7 +408,11 @@ public machine tick(
         t.game.phase == 1 && t.game.replacement_ms > 0 -> {
             |duel|::tick_replacement(@mutable t.game, ms);
             match t.game.replacement_ms == 0 {
-                true -> updated(t),
+                true -> {
+                    mutable finished: |replacement|::Exchange;
+                    t.exchange = finished;
+                    updated(t)
+                },
                 false -> {}
             }
         },
@@ -449,9 +462,9 @@ machine arrange(
 {
     match table.active && table.dialogue == 0 {
         true -> {
-            // Initial draws and the enlarged replacement hand already have
-            // their own timeline. Keep the normal hand ready for play.
-            let step: u64 = match table.game.phase == 1 || dealing(table) {
+            // The opening deal and the hand expansion have their own timeline.
+            // Exchanges use the same per-card travel as plays and discards.
+            let step: u64 = match table.game.phase == 1 && table.exchange.outgoing == 0 {
                 true -> |card_row|::INSERT_MS,
                 false -> elapsed
             };
@@ -505,11 +518,15 @@ machine arrange_side(
                 true -> {
                     let id: u64 = table.game.sides[side].hand.ids[index];
                     let lift: u64 = |staged|::lift(@table.selection, id);
+                    let expanded: u64 = match side == 0 && table.exchange.outgoing != 0 {
+                        true -> |card_row|::MOVE_MS,
+                        false -> 0
+                    };
                     let center: u64 = match side == 0 {
-                        true -> |card_row|::x(index, count, 0),
+                        true -> |card_row|::x(index, count, expanded),
                         false -> |card_row|::enemy_x(index, count)
                     };
-                    let hand: |card_row|::Center = |card_row|::Center { x: center, y: |card_row|::y(side == 1, 0) };
+                    let hand: |card_row|::Center = |card_row|::Center { x: center, y: |card_row|::y(side == 1, expanded) };
                     |card_row|::position(@mutable table.travel[..], id, hand, lift, elapsed);
                 },
                 false -> {}
@@ -550,9 +567,10 @@ machine hand_center(
         false -> |card_row|::x(index, count, time)
     };
     let goal: |card_row|::Center = |card_row|::Center { x: center, y: |card_row|::y(side == 1, time) };
-    transition time == 0 {
-        true -> |card_row|::center(@table.travel[..], id, goal),
-        false -> goal
+    transition {
+        side == 0 && table.exchange.outgoing != 0 && id > 0 && id < table.travel.length -> table.travel[id].current,
+        time == 0 -> |card_row|::center(@table.travel[..], id, goal),
+        _ -> goal
     }
 }
 
@@ -724,7 +742,9 @@ machine choose(
             let id: u64 = t.game.sides[0].hand.ids[i];
             match {
                 t.game.phase == 1 -> {
-                    |duel|::replace_card(@mutable t.game, id);
+                    let time: u64 = t.hand_ms;
+                    |replacement|::replace(@mutable t.exchange, @mutable t.travel[..], @mutable t.game, time, id);
+                    arrange(t, 0);
                     updated(t)
                 },
                 t.game.phase != 2 || t.game.turn != 0 || id == 0 || id >= |duel|::CARD_SLOTS -> {},
@@ -938,12 +958,13 @@ machine hand_hit(
         true -> t.peek_ms,
         false -> t.hand_ms
     };
-    let width: u64 = |card_row|::extent(|hexus|::CARD_WIDTH, time);
-    let height: u64 = |card_row|::extent(|hexus|::CARD_HEIGHT, time);
     let result: u64 = match remaining > 0 && remaining <= |cards|::MAX_CARDS && y < 540 && x < 960 {
         true -> {
             let id: u64 = t.game.sides[side].hand.ids[remaining - 1];
             let point: |card_row|::Center = hand_center(t, id, side, remaining - 1, t.game.sides[side].hand.count, time);
+            let size: u64 = |replacement|::scale_time(@t.exchange, @t.travel[..], id, time);
+            let width: u64 = |card_row|::extent(|hexus|::CARD_WIDTH, size);
+            let height: u64 = |card_row|::extent(|hexus|::CARD_HEIGHT, size);
             let center: u64 = point.x;
             let left: u64 = match center >= width / 2 {
                 true -> center - width / 2,
@@ -1298,7 +1319,7 @@ machine hand(
                 false -> hand_center(t, id, side, index, count, time)
             };
             match side == 0 || time > 0 || |card_row|::moving(@t.travel[..], id) {
-                true -> card(t, art, pixels, arena, pool, id, point.x, point.y, time),
+                true -> card(t, art, pixels, arena, pool, id, point.x, point.y, |replacement|::scale_time(@t.exchange, @t.travel[..], id, time)),
                 false -> {}
             };
             hand(t, art, pixels, arena, pool, side, index + 1)
@@ -1325,7 +1346,17 @@ public machine render(
     |score_total|::draw(@art.totals, @t.game.totals.enemy, pixels, arena, pool, |duel|::score(@t.game, 1), false);
     |score_total|::draw(@art.totals, @t.game.totals.player, pixels, arena, pool, |duel|::score(@t.game, 0), true);
     field(t, art, pixels, arena, pool, 0, 0);
+    let focused: bool8 = t.game.phase == 1 && !dealing(t) && |duel|::replacement_count(@t.game) > 0;
+    match focused {
+        true -> |takeover|::draw(@t.hand_focus, pixels),
+        false -> {}
+    };
+    hand(t, @art.cards, pixels, arena, pool, 1, 0);
     hand(t, @art.cards, pixels, arena, pool, 0, 0);
+    match !focused {
+        true -> |takeover|::draw(@t.hand_focus, pixels),
+        false -> {}
+    };
     let opacity: u8 = |coin|::opacity(@t.game.coin);
     let frame: u64 = |coin|::frame(@t.game.coin);
     match opacity > 0 && frame < art.coin_frames.length {
@@ -1340,7 +1371,6 @@ public machine render(
         },
         false -> {}
     };
-    hand(t, @art.cards, pixels, arena, pool, 1, 0);
     match t.peek_ms > 0 && t.peek_ms <= |card_row|::MOVE_MS {
         true -> {
             |controls|::peek_done(art, pixels, arena, pool, t.peeking && t.control_hover, (t.peek_ms * 255 / |card_row|::MOVE_MS) as u8);

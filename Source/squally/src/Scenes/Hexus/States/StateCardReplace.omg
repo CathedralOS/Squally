@@ -1,0 +1,82 @@
+use src/Scenes/Hexus/CardRow.omg as row;
+use src/duel.omg;
+
+// StateCardReplace::replaceCard reparents the removed card to the deck
+// and appends the draw to the hand. Keep the world positions and scale
+// at that instant, including a click while the hand is still expanding.
+public data Exchange {
+    outgoing: u64;
+    incoming: u64;
+    start_scale_ms: u64;
+}
+
+machine capture_hand(
+    paths: @mutable [|row|::Travel],
+    game: @|duel|::Game,
+    time: u64,
+    index: u64
+)
+    terminates?
+{
+    let count: u64 = game.sides[0].hand.count;
+    match index < count && index < game.sides[0].hand.ids.length {
+        true -> {
+            let id: u64 = game.sides[0].hand.ids[index];
+            let point: |row|::Center = |row|::Center { x: |row|::x(index, count, time), y: |row|::y(false, time) };
+            |row|::position(paths, id, point, 0, |row|::INSERT_MS);
+            capture_hand(paths, game, time, index + 1)
+        },
+        false -> {}
+    };
+}
+
+public machine replace(
+    exchange: @mutable Exchange,
+    paths: @mutable [|row|::Travel],
+    game: @mutable |duel|::Game,
+    time: u64,
+    id: u64
+)
+    terminates?
+{
+    match game.phase == 1 && game.swaps > 0 && game.replacement_ms == 0 {
+        true -> {
+            capture_hand(paths, game, time, 0);
+            |duel|::replace_card(game, id);
+            let count: u64 = game.sides[0].hand.count;
+            match game.replacement_ms > 0 && count > 0 && count <= game.sides[0].hand.ids.length {
+                true -> {
+                    exchange.outgoing = id;
+                    exchange.incoming = game.sides[0].hand.ids[count - 1];
+                    exchange.start_scale_ms = time;
+                    let deck: |row|::Center = |row|::Center { x: |row|::DRAW_X, y: |row|::PLAYER_STACK_Y };
+                    |row|::position(paths, exchange.incoming, deck, 0, |row|::INSERT_MS);
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+}
+
+// ScaleTo runs linearly for both cards, independently of the hand's eased MoveTo.
+public machine scale_time(
+    exchange: @Exchange,
+    paths: @[|row|::Travel],
+    id: u64,
+    hand_ms: u64
+) -> u64
+    ensures result <= |row|::MOVE_MS
+{
+    let elapsed: u64 = match id > 0 && id < paths.length && paths[id].elapsed < |row|::INSERT_MS {
+        true -> paths[id].elapsed,
+        false -> |row|::INSERT_MS
+    };
+    let start: u64 = exchange.start_scale_ms;
+    transition {
+        id > 0 && id == exchange.incoming -> |row|::MOVE_MS * elapsed / |row|::INSERT_MS,
+        id > 0 && id == exchange.outgoing && start <= |row|::MOVE_MS -> start * (|row|::INSERT_MS - elapsed) / |row|::INSERT_MS,
+        hand_ms <= |row|::MOVE_MS -> hand_ms,
+        _ -> |row|::MOVE_MS
+    }
+}
