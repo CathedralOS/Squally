@@ -6,6 +6,8 @@ use {squally_engine}/src/nodes/node_arena.omg as nodes;
 use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/HexusMatch.omg as hexus_match;
 use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/FirewallFissure/FFHexusMatches.omg as ff_matches;
 use src/Scenes/Hexus/TableImages.omg as table_images;
+use src/Scenes/Hexus/States/StateDrawInitial.omg as deal;
+use src/Scenes/Hexus/States/StateCoinFlip.omg as coin;
 use src/Scenes/Hexus/CardRow.omg as card_row;
 use {squally_engine}/src/rendering/renderer.omg;
 use src/Scenes/Hexus/Components/Banners/BannerBase.omg as banners;
@@ -59,6 +61,8 @@ public data Table {
     deck: |cards|::Deck;
     peeking: bool8;
     hand_ms: u64;
+    deal_ms: u64;
+    retained: [u64; 2];
     peek_ms: u64;
     game: |duel|::Game;
     images: [|sprites|::SpriteHandle; |table_images|::SARUDE_COUNT];
@@ -153,6 +157,9 @@ public machine begin(
     t.peeking = false;
     t.speech_ms = 0;
     t.hand_ms = 0;
+    t.deal_ms = |deal|::TOTAL_MS;
+    t.retained[0] = 0;
+    t.retained[1] = 0;
     t.peek_ms = 0;
     t.active = true;
     t.first_win = false;
@@ -302,22 +309,67 @@ public machine tick_speech(
     };
 }
 
+public machine dealing(
+    t: @Table
+) -> bool8 {
+    t.game.phase == 1 && t.deal_ms > 0
+}
+
+// The rules draw into the arena at round setup. Show the original piles
+// until StateDrawInitial inserts those cards into the hands.
+public machine hand_count(
+    t: @Table,
+    side: u64
+) -> u64
+    requires side < 2
+{
+    let shown: u64 = match dealing(t) && t.deal_ms > |deal|::BEFORE_REPLACE_MS {
+        true -> t.retained[side],
+        false -> t.game.sides[side].hand.count
+    };
+    shown
+}
+
+public machine deck_count(
+    t: @Table,
+    side: u64
+) -> u64
+    requires side < 2
+{
+    let count: u64 = t.game.sides[side].deck.count;
+    let hand: u64 = t.game.sides[side].hand.count;
+    let shown: u64 = hand_count(t, side);
+    transition count <= |cards|::MAX_CARDS && hand <= |cards|::MAX_CARDS && shown < hand {
+        true -> count + (hand - shown),
+        false -> count
+    }
+}
+
 public machine tick(
     t: @mutable Table,
     ms: u64
 )
     terminates?
 {
+    let opening: bool8 = dealing(t);
+    let flipping: bool8 = t.game.phase == |duel|::COIN_FLIP;
     match t.active && t.dialogue == 0 {
         true -> {
-            let replacing: bool8 = t.game.phase == 1 && |duel|::replacement_count(@t.game) > 0;
+            |duel|::tick_coin(@mutable t.game, ms);
+            let replacing: bool8 = !opening && t.game.phase == 1 && |duel|::replacement_count(@t.game) > 0;
             t.hand_ms = |card_row|::advance(t.hand_ms, replacing, ms);
             t.peek_ms = |card_row|::advance(t.peek_ms, t.peeking, ms);
         },
         false -> {}
     };
     match {
-        !t.active || t.peeking || t.dialogue != 0 -> {},
+        !t.active || t.peeking || t.dialogue != 0 || flipping -> {},
+        opening -> {
+            t.deal_ms = match ms >= t.deal_ms {
+                true -> 0,
+                false -> t.deal_ms - ms
+            };
+        },
         t.game.phase == 1 && t.game.replacement_ms > 0 -> {
             |duel|::tick_replacement(@mutable t.game, ms);
             match t.game.replacement_ms == 0 {
@@ -526,6 +578,9 @@ machine advance(
             updated(t)
         },
         t.game.phase == 3 -> {
+            t.retained[0] = t.game.sides[0].hand.count;
+            t.retained[1] = t.game.sides[1].hand.count;
+            t.deal_ms = |deal|::TOTAL_MS;
             |duel|::next_round(@mutable t.game);
             updated(t)
         },
@@ -561,7 +616,7 @@ public machine input(
             t.active = false;
             t.dialogue = 0;
         },
-        (t.game.replacement_ms > 0 || t.game.phase == 3 || |duel|::passing(@t.game)) && t.dialogue == 0 -> {},
+        (dealing(t) || t.game.phase == |duel|::COIN_FLIP || t.game.replacement_ms > 0 || t.game.phase == 3 || |duel|::passing(@t.game)) && t.dialogue == 0 -> {},
         t.dialogue != 0 || t.game.phase >= 4 -> {
             match confirm {
                 true -> advance(t),
@@ -728,7 +783,7 @@ public machine can_preview(
 ) -> bool8 {
     let operation: u64 = t.operation;
     let result: bool8 = match {
-        !t.active || t.dialogue != 0 -> false,
+        !t.active || t.dialogue != 0 || dealing(t) -> false,
         t.peeking || t.game.phase == 1 -> true,
         t.game.phase != 2 || t.game.turn != 0 -> false,
         operation == 0 -> true,
@@ -770,7 +825,7 @@ public machine hover(
     terminates?
 {
     t.control_hover = match {
-        t.dialogue != 0 -> false,
+        t.dialogue != 0 || dealing(t) -> false,
         t.peeking -> |controls|::peek_done_hit(x, y),
         t.game.phase == 1 -> t.game.replacement_ms == 0 && |controls|::done_hit(x, y),
         t.game.phase >= 4 -> |controls|::leave_hit(x, y),
@@ -817,7 +872,7 @@ public machine click(
         },
         t.peeking -> {},
         t.dialogue != 0 -> advance(t),
-        t.game.replacement_ms > 0 || t.game.phase == 3 || |duel|::passing(@t.game) -> {},
+        dealing(t) || t.game.phase == |duel|::COIN_FLIP || t.game.replacement_ms > 0 || t.game.phase == 3 || |duel|::passing(@t.game) -> {},
         t.game.phase == 1 && |controls|::done_hit(x, y) -> advance(t),
         t.game.phase >= 4 && |controls|::leave_hit(x, y) -> advance(t),
         t.game.phase >= 4 -> {},
@@ -1017,14 +1072,21 @@ machine hand(
     terminates?
     requires side < 2
 {
-    let count: u64 = t.game.sides[side].hand.count;
+    let count: u64 = hand_count(t, side);
     let time: u64 = match side == 1 {
         true -> t.peek_ms,
         false -> t.hand_ms
     };
     match index < count && index < |cards|::MAX_CARDS {
         true -> {
-            card(t, art, pixels, arena, pool, t.game.sides[side].hand.ids[index], |card_row|::x(index, count, time), |card_row|::y(side == 1, time), time);
+            let position: |deal|::Position = match side == 0 && dealing(t) {
+                true -> |deal|::position(index, t.retained[0], count, t.deal_ms),
+                false -> |deal|::Position {
+                        x: |card_row|::x(index, count, time),
+                        y: |card_row|::y(side == 1, time)
+                    }
+            };
+            card(t, art, pixels, arena, pool, t.game.sides[side].hand.ids[index], position.x, position.y, time);
             hand(t, art, pixels, arena, pool, side, index + 1)
         },
         false -> {}
@@ -1043,7 +1105,7 @@ machine stats(
 {
     let y: u64 = (1 - side) * 78;
     number(t, pixels, arena, pool, |duel|::score(@t.game, side), 182, 210 + y, true);
-    |hand_display|::draw(pixels, arena, pool, @t.images[|table_images|::ROW_DIGITS..|table_images|::TOTAL_DIGITS], t.game.sides[side].hand.count, side == 0);
+    |hand_display|::draw(pixels, arena, pool, @t.images[|table_images|::ROW_DIGITS..|table_images|::TOTAL_DIGITS], hand_count(t, side), side == 0);
     transition {
         _ -> draw(t, pixels, arena, pool, |table_images|::LIVES + t.game.sides[side].lives % 3, 38, 213 + y)
     }
@@ -1062,6 +1124,20 @@ public machine render(
     stats(t, pixels, arena, pool, 0);
     field(t, @art.cards, pixels, arena, pool, 0, 0);
     hand(t, @art.cards, pixels, arena, pool, 0, 0);
+    let opacity: u8 = |coin|::opacity(@t.game.coin);
+    let frame: u64 = |coin|::frame(@t.game.coin);
+    match opacity > 0 && frame < art.coin_frames.length {
+        true -> {
+            mutable image: |renderer|::Draw;
+            image.sprite = art.coin_frames[frame];
+            image.opacity = opacity;
+            image.x = 515;
+            image.y = 270;
+            let scale: f32 = |coin|::scale(@t.game.coin);
+            |renderer|::blit_transformed(pixels, |renderer|::Size { width: 960, height: 540 }, arena, pool, image, scale, scale, 0.0);
+        },
+        false -> {}
+    };
     match t.peek_ms > 0 && t.peek_ms <= |card_row|::MOVE_MS {
         true -> {
             hand(t, @art.cards, pixels, arena, pool, 1, 0);
@@ -1098,9 +1174,14 @@ public machine banner_kind(
 ) -> |banners|::Kind {
     let result: |banners|::Kind = match {
         t.dialogue != 0 || t.peeking -> |banners|::Kind::Hidden,
+        dealing(t) -> |banners|::Kind::RoundStart,
         t.game.phase == 1 && |duel|::replacement_count(@t.game) > 0 -> |banners|::Kind::Replace,
         |duel|::passing(@t.game) && t.game.turn == 0 -> |banners|::Kind::PlayerPass,
         |duel|::passing(@t.game) -> |banners|::Kind::OpponentPass,
+        t.game.phase == 2 && t.game.first_turn && t.game.turn == 0 -> |banners|::Kind::PlayerFirst,
+        t.game.phase == 2 && t.game.first_turn -> |banners|::Kind::OpponentFirst,
+        t.game.phase == 2 && !t.game.repeating && t.game.turn == 0 -> |banners|::Kind::PlayerTurn,
+        t.game.phase == 2 && !t.game.repeating -> |banners|::Kind::OpponentTurn,
         t.game.phase == 3 -> |banners|::Kind::Round,
         t.game.phase >= 4 -> |banners|::Kind::Result,
         _ -> |banners|::Kind::Hidden
@@ -1129,6 +1210,7 @@ public machine banner(
     let opacity: u8 = |banners|::opacity(animation);
     match {
         t.dialogue != 0 || opacity == 0 -> {},
+        |banners|::announcing(animation.kind) -> |controls|::announcement(art, pixels, arena, pool, animation.kind, t.game.round, opacity),
         |banners|::passing(animation.kind) && |duel|::passing(@t.game) ->
             |controls|::pass_banner(art, pixels, arena, pool, t.game.turn == 0, pass_choice(t), opacity),
         |banners|::passing(animation.kind) -> {},
