@@ -79,6 +79,7 @@ use src/Resources/RobinResources.omg as robin;
 use src/Resources/HexusDialogueResources.omg as hexus_dialogue;
 use src/Scenes/Platformer/Components/Entities/Friendly/Shopkeepers/ShopkeeperDialogueBehavior.omg as keeper;
 use src/Resources/ShopkeeperDialogueResources.omg as shopkeeper_resources;
+use src/Scenes/Platformer/Dialogue/DialogueSet.omg as dialogue_set;
 use src/Objects/Platformer/Shops/ShopItem.omg as shop;
 use src/Resources/ShopResources.omg as shop_resources;
 use src/Engine/Terrain/TerrainObject.omg as terrain_object;
@@ -2597,7 +2598,7 @@ machine launch(
         let zone: u64 = |zones|::DEVELOPER;
         game.zones[zone].shop.seed = Clock::milliseconds();
         let loaded: bool8 = |forge|::workstations(@mutable game.resources, @mutable game.zones[zone], @mutable game.sprites, @mutable game.pool[..])
-            && |shop|::load(@mutable game.zones[zone].shop, @game.resources.scene);
+            && prepare_shopkeeper(game, zone) && |shop|::load(@mutable game.zones[zone].shop, @game.resources.scene);
         match loaded && game.zones[zone].shop.inn_pool > 0 {
             true -> {
                 let collection: |card_list|::Collection = |inventory|::collection(@game.zones[4].rewards);
@@ -3777,16 +3778,9 @@ machine launch(
                 stop_movement(game, zone);
                 InputResult::Handled
             },
-            game.playing && game.zones[zone_index(game.zone)].table.offering && (kind == 256 || kind == 257 || kind == 514) -> {
+            game.playing && (game.zones[zone_index(game.zone)].table.offering || |keeper|::busy(@game.zones[zone_index(game.zone)].shopkeeper)) && (kind == 256 || kind == 257 || kind == 514) -> {
                 match kind == 256 && (game.message.words[3] & 1073741824) == 0 {
-                    true -> |sarude|::offer_input(@mutable game.zones[zone_index(game.zone)].table, key),
-                    false -> {}
-                };
-                InputResult::Handled
-            },
-            game.playing && |keeper|::busy(@game.zones[zone_index(game.zone)].shopkeeper) && (kind == 256 || kind == 257 || kind == 514) -> {
-                match kind == 256 && (game.message.words[3] & 1073741824) == 0 {
-                    true -> |keeper|::input(@mutable game.zones[zone_index(game.zone)].shopkeeper, key),
+                    true -> entity_dialogue_input(game, zone_index(game.zone), key),
                     false -> {}
                 };
                 InputResult::Handled
@@ -6809,6 +6803,13 @@ machine launch(
             },
             false -> {}
         };
+        match game.zones[zone].shopkeeper.voice {
+            true -> {
+                let cue: |voices|::Cue = |keeper|::take_voice(@mutable game.zones[zone].shopkeeper);
+                |effects|::dialogue_voice(@mutable game.resources.canvas, @mutable game.sounds, cue);
+            },
+            false -> {}
+        };
         match game.zones[zone].recruitment.voice {
             true -> {
                 let cue: |voices|::Cue = |recruitable|::take_voice(@mutable game.zones[zone].recruitment);
@@ -8633,10 +8634,12 @@ machine render_screen(
                 false -> |sprites|::SpriteHandle { index: 0 }
             };
             overworld(game, objective);
+            pocket_icons(@game.zones[dialogue_zone], @mutable game.pixels[..], @game.sprites, @game.pool[..]);
             let intro_page: u64 = |scrappy|::page(@game.zones[dialogue_zone].encounter);
             let queen: u64 = game.zones[dialogue_zone].elise.resident;
             let scaldor: u64 = game.zones[dialogue_zone].delivery.resident;
             match {
+                game.zones[dialogue_zone].table.offering || |keeper|::busy(@game.zones[dialogue_zone].shopkeeper) -> draw_entity_dialogue(game, dialogue_zone),
                 |recruitable|::busy(@game.zones[dialogue_zone].recruitment) -> draw_recruitment(game, dialogue_zone),
                 game.zones[dialogue_zone].passage.asmodeus.speaking ->
                     |asmodeus_art|::draw_asmodeus(
@@ -8705,8 +8708,6 @@ machine render_screen(
                 false -> {}
             };
             swim_hint(game);
-            pocket_icons(@game.zones[zone_index(game.zone)], @mutable game.pixels[..], @game.sprites, @game.pool[..]);
-            keeper_hint(game);
             hexus_speech(game);
             match game.crafting.open {
                 true -> {},
@@ -8744,22 +8745,7 @@ machine render_screen(
                     |crafting_art|::draw(@game.crafting_art, @game.crafting, @game.zones[4].rewards, @mutable game.pixels[..], @game.sprites, @game.pool[..]);
                     |forest|::draw_spellbook_notice(@game.zones[zone_index(game.zone)], @mutable game.pixels[..], @game.sprites, @game.pool[..]);
                 },
-                game.zones[zone_index(game.zone)].table.offering -> {
-                    let zone: u64 = zone_index(game.zone);
-                    let panel: |sprites|::SpriteHandle = match |sarude|::wins(@game.zones[zone].table) > 0 {
-                        true -> game.zones[zone].table.rematch,
-                        false -> game.zones[zone].table.invitation
-                    };
-                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], panel, 88, 360);
-                },
-                |keeper|::busy(@game.zones[zone_index(game.zone)].shopkeeper) -> {
-                    let zone: u64 = zone_index(game.zone);
-                    let panel: |sprites|::SpriteHandle = match game.zones[zone].shopkeeper.page == |keeper|::OPTIONS {
-                        true -> game.zones[zone].shopkeeper.options,
-                        false -> game.zones[zone].shopkeeper.how_to_buy
-                    };
-                    |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], panel, 88, 360);
-                },
+                game.zones[zone_index(game.zone)].table.offering || |keeper|::busy(@game.zones[zone_index(game.zone)].shopkeeper) -> {},
                 |shop|::busy(@game.zones[zone_index(game.zone)].shop) -> {
                     wallet(game);
                     let zone: u64 = zone_index(game.zone);
@@ -9147,22 +9133,6 @@ machine prompt_x(
     }
 }
 
-machine keeper_hint(
-    game: @mutable Game
-)
-    terminates?
-{
-    let zone: u64 = zone_index(game.zone);
-    match !game.inventory_menu.open && !game.warp.open && !game.potion.open && !game.swim.editing && !|shop|::busy(@game.zones[zone].shop) && |keeper|::near(
-            @game.zones[zone].shopkeeper,
-            game.zones[zone].position.x,
-            game.zones[zone].position.y
-        ) && free(@game.zones[zone]) {
-        true -> |hacking|::draw(@mutable game.pixels[..], @game.sprites, @game.pool[..], game.zones[zone].shopkeeper.hint, prompt_x(zone), 36),
-        false -> {}
-    };
-}
-
 machine restore_pocket(
     task: @mutable |pocket|::Task,
     loot: u8
@@ -9504,6 +9474,86 @@ machine prepare_recruits(
         false -> true
     };
     ready
+}
+
+machine draw_entity_dialogue(
+    game: @mutable Game,
+    zone: u64
+)
+    terminates?
+    requires zone < |zones|::ZONE_COUNT
+{
+    let challenge: bool8 = game.zones[zone].table.offering;
+    let resident: u64 = match challenge {
+        true -> |forest|::dialogue_resident(@game.zones[zone], game.zones[zone].table.speaker, 0),
+        false -> game.zones[zone].shopkeeper.resident
+    };
+    match resident > 0 && resident <= game.zones[zone].resident_count && resident <= game.zones[zone].residents.length {
+        true -> {
+            let index: u64 = resident - 1;
+            let appearance: |animation|::Appearance = |dialogue_events|::appearance(game.zones[zone].residents[index].playback.appearance.scale * 2.0);
+            let page: u64 = game.zones[zone].shopkeeper.page;
+            match {
+                challenge ->
+                    |dialogue_set|::draw(
+                        @game.zones[zone].table.options,
+                        |sarude|::offer_line(@game.zones[zone].table),
+                        @mutable game.conversation,
+                        @game.rigs[|actor_rigs|::SCRAPPY],
+                        @game.zones[zone].residents[index].rig,
+                        |dialogue_events|::scrappy_appearance(),
+                        appearance,
+                        @mutable game.pixels[..],
+                        @game.sprites,
+                        @game.pool[..]
+                    ),
+                page == |keeper|::OPTIONS ->
+                    |dialogue_set|::draw(
+                        @game.zones[zone].shopkeeper.art,
+                        page,
+                        @mutable game.conversation,
+                        @game.rigs[|actor_rigs|::SCRAPPY],
+                        @game.zones[zone].residents[index].rig,
+                        |dialogue_events|::scrappy_appearance(),
+                        appearance,
+                        @mutable game.pixels[..],
+                        @game.sprites,
+                        @game.pool[..]
+                    ),
+                _ ->
+                    |dialogue_set|::draw(
+                        @game.zones[zone].shopkeeper.art,
+                        page,
+                        @mutable game.conversation,
+                        @game.zones[zone].residents[index].rig,
+                        @game.rigs[|actor_rigs|::SQUALLY],
+                        appearance,
+                        |dialogue_events|::squally_appearance(),
+                        @mutable game.pixels[..],
+                        @game.sprites,
+                        @game.pool[..]
+                    )
+            };
+        },
+        false -> {}
+    };
+}
+
+machine entity_dialogue_input(
+    game: @mutable Game,
+    zone: u64,
+    key: u64
+)
+    terminates?
+    requires zone < |zones|::ZONE_COUNT
+{
+    match {
+        game.zones[zone].table.offering && |dialogue_set|::ready(@game.zones[zone].table.options, |sarude|::offer_line(@game.zones[zone].table), @game.conversation) ->
+            |sarude|::offer_input(@mutable game.zones[zone].table, key),
+        |keeper|::busy(@game.zones[zone].shopkeeper) && |dialogue_set|::ready(@game.zones[zone].shopkeeper.art, game.zones[zone].shopkeeper.page, @game.conversation) ->
+            |keeper|::input(@mutable game.zones[zone].shopkeeper, key),
+        _ -> {}
+    };
 }
 
 machine draw_recruitment(
@@ -10940,6 +10990,22 @@ machine shop_available(
     }
 }
 
+machine prepare_shopkeeper(
+    game: @mutable Game,
+    zone: u64
+) -> bool8
+    reaches |drawing|::Native + |fs|::FilesystemContentRead + |presentation|::SurfacePresentation
+    terminates?
+    requires zone < |zones|::ZONE_COUNT
+{
+    |keeper|::load(@mutable game.zones[zone].shopkeeper, @game.resources.scene) && (!game.zones[zone].shopkeeper.enabled || |shopkeeper_resources|::load(
+        @mutable game.resources,
+        @mutable game.zones[zone].shopkeeper,
+        @mutable game.sprites,
+        @mutable game.pool[..]
+    ))
+}
+
 machine load_shop(
     game: @mutable Game,
     zone: u64
@@ -10950,18 +11016,7 @@ machine load_shop(
 {
     let player: |nodes|::NodeHandle = game.zones[zone].player;
     game.zones[zone].shop.seed = Clock::milliseconds();
-    let result: bool8 = match {
-        |zones|::castle_shop(zone) || ruins_shop(zone) || |zones|::fissure_shop(zone) -> true,
-        _ ->
-            |keeper|::load(@mutable game.zones[zone].shopkeeper, @game.resources.scene) && |shopkeeper_resources|::load(
-                @mutable game.resources,
-                @mutable game.zones[zone].shopkeeper,
-                @mutable game.sprites,
-                @mutable game.pool[..],
-                zone
-            )
-    };
-    result && |shop|::load(@mutable game.zones[zone].shop, @game.resources.scene) && |shop_resources|::load(
+    prepare_shopkeeper(game, zone) && |shop|::load(@mutable game.zones[zone].shop, @game.resources.scene) && |shop_resources|::load(
         @mutable game.resources,
         @game.zones[zone].shop,
         @mutable game.shop_art,

@@ -1,14 +1,18 @@
 use src/Resources/drawing.omg;
 use src/Resources/SoundResources.omg as sounds;
+use src/Engine/Sound/MusicPlayer.omg as player;
+use src/Engine/Sound/Sound.omg as sound;
+use src/Music/TrackDeserializer.omg as tracks;
+use src/Scenes/Hexus/HexusSounds.omg as hexus;
 use {squally_engine}/src/audio/Mixer.omg as mixer;
 use {omega}/language/core/authority/filesystem_authority.omg as fs;
 use {omega}/language/core/authority/native_execution_authority.omg as native_exec;
 use {omega}/language/core/process/process_exit.omg as process;
 use {omega}/language/core/memory/unsafe.omg as trust;
 
-// Run world_audio from the repository root. Mix the real wheel loop in memory.
+// Run world_audio from the repository root. Mix the original assets in memory.
 public machine run()
-    reaches |drawing|::Native + |fs|::FilesystemContentRead + |native_exec|::NativeImageLoad + |trust|::ForeignCodeExecution + |process|::ProcessExit
+    reaches |drawing|::Native + |sound|::Native + |fs|::FilesystemContentRead + |native_exec|::NativeImageLoad + |trust|::ForeignCodeExecution + |process|::ProcessExit
     terminates?
 {
     mutable canvas: |drawing|::Canvas;
@@ -33,6 +37,7 @@ public machine run()
     |sounds|::update_cart_wheels(@mutable canvas, @mutable audio, true, 1.0);
     let resumed: bool8 = audio.cart_rolling && audio.mixer.voices[0].playing && audio.mixer.bank.used == loaded;
     |sounds|::update_cart_wheels(@mutable canvas, @mutable audio, false, 1.0);
+    mutable matches: |hexus|::Music;
     |process|::ProcessExit::exit_process(
         match {
             !path || !parked -> 1,
@@ -41,9 +46,55 @@ public machine run()
             !paused -> 4,
             !resumed -> 5,
             audio.cart_rolling || audio.mixer.voices[0].playing -> 6,
+            !shrine_music(@mutable canvas, @mutable audio, @mutable matches, @mutable samples[..]) -> 7,
+            !shrine_music(@mutable canvas, @mutable audio, @mutable matches, @mutable samples[..]) -> 8,
             _ -> 0
         }
     );
+}
+
+machine shrine_music(
+    canvas: @mutable |drawing|::Canvas,
+    audio: @mutable |sounds|::AttackSounds,
+    matches: @mutable |hexus|::Music,
+    samples: @mutable [f32]
+) -> bool8
+    reaches |drawing|::Native + |sound|::Native + |fs|::FilesystemContentRead
+    terminates?
+{
+    // Isolate each track so a fading song or a cart sound cannot satisfy the check.
+    |mixer|::stop(@mutable audio.mixer);
+    let quiet: |tracks|::Request = |tracks|::Request { track: |tracks|::Track::None, delay_ms: 0.0 };
+    let request: |tracks|::Request = |hexus|::track(matches, |hexus|::match_open(true, false, 0), quiet, audio.player.current);
+    let started: bool8 = |player|::changed(@mutable audio.player, request.track) && |player|::push_track(
+        @mutable audio.player,
+        @mutable audio.mixer,
+        canvas,
+        request
+    );
+    let heard: bool8 = started && |mixer|::render(@mutable audio.mixer, samples) > 0 && !signal(samples, 0) && audible_after_delay(
+        @mutable audio.mixer,
+        samples,
+        18
+    );
+    _ = |hexus|::track(matches, false, quiet, audio.player.current);
+    heard
+}
+
+machine audible_after_delay(
+    mixer: @mutable |mixer|::Mixer,
+    samples: @mutable [f32],
+    remaining: u64
+) -> bool8
+    terminates?
+{
+    let rendered: bool8 = remaining > 0 && |mixer|::render(mixer, samples) > 0;
+    let audible: bool8 = rendered && signal(samples, 0);
+    transition {
+        !rendered || remaining == 0 -> false,
+        audible -> true,
+        _ -> audible_after_delay(mixer, samples, remaining - 1)
+    }
 }
 
 machine signal(
