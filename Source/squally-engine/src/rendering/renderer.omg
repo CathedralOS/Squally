@@ -90,6 +90,7 @@ machine modulate(
 
 data Blend [copy] {
     tint: u32;
+    screen_blend: bool8;
     opacity: u8;
     additive: bool8;
     multiply: bool8;
@@ -117,6 +118,19 @@ machine multiply(
     mix(((red & 255) * 65536) | ((green & 255) * 256) | blue, destination, 255 - alpha)
 }
 
+// ONE_MINUS_DST_COLOR, ONE. Apply the particle tint to the premultiplied
+// texture first, then add only the part the backdrop can still reflect.
+machine screen_channel(
+    source: u32,
+    backdrop: u32,
+    tint: u32,
+    opacity: u8
+) -> u32 {
+    let value: u32 = backdrop % 256;
+    let color: u32 = multiply_channel(source, tint, opacity) & 255;
+    value + (color * (255 - value) + 127) / 255
+}
+
 // ONE, ONE preserves the destination. Uploaded RGB already includes texture alpha.
 machine composite(
     source: u32,
@@ -125,6 +139,12 @@ machine composite(
 ) -> u32 {
     let color: u32 = match {
         mode.multiply -> multiply(source, destination, mode.opacity),
+        mode.screen_blend -> {
+            let red: u32 = screen_channel(source / 65536, destination / 65536, mode.tint / 65536, mode.opacity);
+            let green: u32 = screen_channel(source / 256, destination / 256, mode.tint / 256, mode.opacity);
+            let blue: u32 = screen_channel(source, destination, mode.tint, mode.opacity);
+            ((red & 255) * 65536) | ((green & 255) * 256) | (blue & 255)
+        },
         !mode.additive -> blend(source, destination, mode.opacity),
         mode.tint != 0xFFFFFF -> {
             let red: u32 = multiply_channel(source / 65536, mode.tint / 65536, mode.opacity);
@@ -447,6 +467,7 @@ machine raster(
         let count: u64 = (image.width as u64) * (image.height as u64);
         let mode: Blend = Blend {
             tint: 0xFFFFFF,
+            screen_blend: false,
             opacity: draw.opacity,
             additive: draw.additive,
             multiply: draw.multiply
@@ -827,7 +848,7 @@ public machine paint(
                         true -> node.scale_y,
                         false -> factor
                     };
-                    transformed(dst, size, arena, pool, draw, point, point.scale * sy / factor, angle, bounds, 0xFFFFFF);
+                    transformed(dst, size, arena, pool, draw, point, point.scale * sy / factor, angle, bounds, 0xFFFFFF, false);
                 },
                 false -> raster(dst, size, arena, pool, draw, point, true, node.crop_top, bounds)
             };
@@ -880,7 +901,7 @@ public machine blit_transformed(
         y_up: |float_operations|::F32::from_u16(size.height) - |float_operations|::F32::from_i32(draw.y),
         scale: scale_x
     };
-    transformed(dst, size, arena, pool, draw, center, scale_y, degrees, screen(size), 0xFFFFFF);
+    transformed(dst, size, arena, pool, draw, center, scale_y, degrees, screen(size), 0xFFFFFF, false);
 }
 
 // The texture already contains premultiplied alpha. Modulate its channels
@@ -900,6 +921,25 @@ public machine additive_sprite(
 )
     terminates?
 {
+    particle_sprite(dst, size, arena, pool, sprite, x, y, scale, degrees, color, opacity, false);
+}
+
+public machine particle_sprite(
+    dst: @mutable [u32],
+    size: Size,
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32],
+    sprite: |sprites|::SpriteHandle,
+    x: f32,
+    y: f32,
+    scale: f32,
+    degrees: f32,
+    color: u32,
+    opacity: u8,
+    screen_blend: bool8
+)
+    terminates?
+{
     mutable draw: Draw;
     draw.sprite = sprite;
     draw.additive = true;
@@ -909,7 +949,7 @@ public machine additive_sprite(
         y_up: |float_operations|::F32::from_u16(size.height) - y,
         scale: scale
     };
-    transformed(dst, size, arena, pool, draw, center, scale, degrees, screen(size), color);
+    transformed(dst, size, arena, pool, draw, center, scale, degrees, screen(size), color, screen_blend);
 }
 
 machine transformed(
@@ -922,7 +962,8 @@ machine transformed(
     sy: f32,
     angle: f32,
     bounds: Scissor,
-    tint: u32
+    tint: u32,
+    screen_blend: bool8
 )
     terminates?
 {
@@ -960,6 +1001,7 @@ machine transformed(
                 bottom: bounded(cy + height + 1.0, bounds.bottom),
                 mode: Blend {
                     tint: tint,
+                    screen_blend: screen_blend,
                     opacity: draw.opacity,
                     additive: draw.additive,
                     multiply: draw.multiply
