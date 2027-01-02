@@ -1,0 +1,229 @@
+use src/Engine/Particles/RadiusEmitter.omg as particles;
+use src/Resources/drawing.omg;
+use src/Scenes/Hexus/CardData/CardList.omg as cards;
+use {squally_engine}/src/rendering/renderer.omg;
+use {squally_engine}/src/rendering/sprites.omg;
+use {omega}/language/core/authority/filesystem_authority.omg as fs;
+use {omega}/language/core/authority/presentation_authority.omg as presentation;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/numeric/numeric_policy.omg as numeric;
+
+const PULSE_PERIOD_MS: u64 = 1500;
+const ONE_MINUS_SRC_ALPHA: u64 = 771;
+const ONE_MINUS_DST_COLOR: u64 = 775;
+// Card::cardScale is 0.4 in the 1920 x 1080 reference viewport.
+const CARD_SCALE: f32 = 0.2;
+
+// The grouped selection pulses all start together and have zero variance.
+// Draw the same local particles at each target. Only the source has a ring.
+public data Selection {
+    pulse: |particles|::Emitter<64>;
+    ring: |particles|::Emitter<128>;
+    pulse_texture: |sprites|::SpriteHandle;
+    ring_texture: |sprites|::SpriteHandle;
+    staged: u64;
+    source: u64;
+    phase_ms: u64;
+}
+
+machine texture<const Slots: u64>(
+    emitter: @mutable |particles|::Emitter<Slots>,
+    canvas: @mutable |drawing|::Canvas,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32],
+    path: @[u8],
+    blend: u64,
+    side: u16
+) -> |sprites|::SpriteHandle
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    let end: u64 = |drawing|::read_particle(canvas, path);
+    let bytes: u64 = (side as u64) * (side as u64) * 4;
+    mutable handle: |sprites|::SpriteHandle;
+    match end > 0 && end <= canvas.json.length && |particles|::configure(emitter, @canvas.json[0..end], 1) && emitter.blend_source == blend && emitter.blend_destination == 1
+            && |drawing|::decode_particle(canvas, end) && (canvas.decoder.image.width as u64) == (side as u64) && (canvas.decoder.image.height as u64) == (side as u64)
+            && bytes <= canvas.decoded.length {
+        true -> {
+            handle = |sprites|::upload_bgra(arena, pool, side, side, @canvas.decoded[0..bytes]);
+        },
+        false -> {}
+    };
+    handle
+}
+
+public machine load(
+    selection: @mutable Selection,
+    canvas: @mutable |drawing|::Canvas,
+    arena: @mutable |sprites|::SpriteArena,
+    pool: @mutable [u32]
+) -> bool8
+    reaches |drawing|::Native + |presentation|::SurfacePresentation + |fs|::FilesystemContentRead
+    terminates?
+{
+    selection.pulse_texture = texture(
+        @mutable selection.pulse,
+        canvas,
+        arena,
+        pool,
+        "../../Public/Particles/Hexus/CardEffects/SelectionPulse.plist",
+        ONE_MINUS_SRC_ALPHA,
+        100
+    );
+    selection.ring_texture = texture(
+        @mutable selection.ring,
+        canvas,
+        arena,
+        pool,
+        "../../Public/Particles/Hexus/CardEffects/FocusRing.plist",
+        ONE_MINUS_DST_COLOR,
+        64
+    );
+    selection.staged = 0;
+    selection.source = 0;
+    selection.phase_ms = 0;
+    selection.pulse_texture.index > 0 && selection.ring_texture.index > 0
+}
+
+machine reset<const Slots: u64>(
+    emitter: @mutable |particles|::Emitter<Slots>
+) {
+    emitter.count = 0;
+    emitter.elapsed = 0.0;
+    emitter.emit_counter = 0.0;
+}
+
+public machine update(
+    selection: @mutable Selection,
+    staged: u64,
+    source: u64,
+    elapsed_ms: u64
+)
+    terminates?
+{
+    match staged != selection.staged || source != selection.source {
+        true -> {
+            reset(@mutable selection.pulse);
+            reset(@mutable selection.ring);
+            selection.staged = staged;
+            selection.source = source;
+            selection.phase_ms = 0;
+        },
+        false -> {}
+    };
+    match staged != 0 && elapsed_ms > 0 {
+        true -> {
+            let dt: f32 = |floats|::F32::from_u64(elapsed_ms) / 1000.0;
+            match source != 0 {
+                true -> |particles|::tick(@mutable selection.ring, dt),
+                false -> {}
+            };
+            let phase: u64 = selection.phase_ms % PULSE_PERIOD_MS;
+            let restart: bool8 = elapsed_ms >= PULSE_PERIOD_MS - phase;
+            selection.phase_ms = (phase + elapsed_ms % PULSE_PERIOD_MS) % PULSE_PERIOD_MS;
+            match restart {
+                true -> reset(@mutable selection.pulse),
+                false -> {}
+            };
+            let step: f32 = match restart {
+                true -> |floats|::F32::from_u64(selection.phase_ms) / 1000.0,
+                false -> dt
+            };
+            // The plist has zero duration. Preserve the first emission even
+            // when the frame is shorter than a single emission interval.
+            match selection.pulse.elapsed == 0.0 && selection.pulse.capacity > 0 && step > 0.0 {
+                true -> {
+                    let interval: f32 = selection.pulse.life / |floats|::F32::from_u64(selection.pulse.capacity);
+                    match step < interval {
+                        true -> {
+                            selection.pulse.emit_counter = interval - step;
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+            |particles|::tick(@mutable selection.pulse, step);
+        },
+        false -> {}
+    };
+}
+
+// The arithmetic source selection skips Absorb in StateHandCardStaged.
+// After a source is chosen, every other card can be a destination.
+public machine pulses(
+    action: u8,
+    target: u8,
+    combining: bool8
+) -> bool8 {
+    combining || target != |cards|::ABSORB || (action != |cards|::MOV && action != |cards|::ADD && action != |cards|::SUB)
+}
+
+machine channel(
+    value: f32
+) -> u8 {
+    let result: u8 in |numeric|::Saturating = |floats|::U8::from_f32(value * 255.0);
+    result as - |numeric|::Saturating
+}
+
+machine paint<const Slots: u64>(
+    emitter: @|particles|::Emitter<Slots>,
+    texture: |sprites|::SpriteHandle,
+    pixels: @mutable [u32],
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32],
+    x: f32,
+    y: f32,
+    index: u64
+)
+    terminates?
+{
+    match index < emitter.count && index < emitter.particles.length {
+        true -> {
+            let particle: |particles|::Particle = emitter.particles[index];
+            let color: u32 = (channel(particle.red) as u32) * 65536 + (channel(particle.green) as u32) * 256 + (channel(particle.blue) as u32);
+            let ring: bool8 = emitter.blend_source == ONE_MINUS_DST_COLOR;
+            let side: f32 = match ring {
+                true -> 64.0,
+                false -> 100.0
+            };
+            // The pulse has zero vertex alpha, so ONE_MINUS_SRC_ALPHA
+            // contributes its full textured RGB. The ring uses screen blending.
+            |renderer|::particle_sprite(
+                pixels,
+                |renderer|::Size { width: 960, height: 540 },
+                arena,
+                pool,
+                texture,
+                x + particle.x * CARD_SCALE,
+                y - particle.y * CARD_SCALE,
+                particle.size * CARD_SCALE / side,
+                particle.rotation * 57.29578,
+                color,
+                255,
+                ring
+            );
+            paint(emitter, texture, pixels, arena, pool, x, y, index + 1)
+        },
+        false -> {}
+    };
+}
+
+public machine draw(
+    selection: @Selection,
+    pixels: @mutable [u32],
+    arena: @|sprites|::SpriteArena,
+    pool: @[u32],
+    center_x: u64,
+    center_y: i32,
+    source: bool8
+)
+    terminates?
+{
+    let x: f32 = |floats|::F32::from_u64(center_x);
+    let y: f32 = |floats|::F32::from_i32(center_y);
+    match source {
+        true -> paint(@selection.ring, selection.ring_texture, pixels, arena, pool, x, y, 0),
+        false -> paint(@selection.pulse, selection.pulse_texture, pixels, arena, pool, x, y, 0)
+    };
+}
