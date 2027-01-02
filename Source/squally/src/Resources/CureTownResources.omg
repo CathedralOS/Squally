@@ -1,4 +1,6 @@
 use src/Resources/MapLoader.omg as loader;
+use src/Menus/Interact/InteractMenu.omg as interact_menu;
+use src/Resources/ShopkeeperActors.omg as shop_actors;
 use src/Resources/drawing.omg;
 use src/Resources/overlays.omg;
 use src/Resources/SeaRoute.omg as sea;
@@ -43,11 +45,11 @@ public machine load(
             )
         },
         false -> {
-            let hint: bool8 = |drawing|::hint(@mutable resources.canvas, "V   Use Medusa's Mirror");
-            level.cure.prompt = |loader|::finish_image(resources, arena, pool, hint);
+            let hint: bool8 = |interact_menu|::paint(@mutable resources.canvas, |interact_menu|::BLACK);
+            level.cure.prompt.sprite = |loader|::finish_image(resources, arena, pool, hint);
             let particle: |sprites|::SpriteHandle = |mirror|::fragment(@mutable resources.canvas, arena, pool);
             match {
-                particle.index == 0 || level.cure.prompt.index == 0 -> false,
+                particle.index == 0 || level.cure.prompt.sprite.index == 0 -> false,
                 zone == |sea|::ATHENS ->
                     person(resources, level, arena, pool, particle, |cure|::THOR) && person(resources, level, arena, pool, particle, |cure|::ATHENA)
                         && person(resources, level, arena, pool, particle, |cure|::AJAX),
@@ -98,6 +100,19 @@ machine foreground(
     }
 }
 
+machine entity_scale(
+    map: @|tmx|::Map,
+    object: |tmx|::Object
+) -> f32
+    terminates?
+{
+    let scale: f32 = match |tmx|::contains (map, object, "components", "shopkeeper") {
+        true -> |floats|::F32::from_f64(|shop_actors|::scale(map, object) * |xml|::value(@map.bytes[..], |tmx|::prop(map, object, "scale"), 1.0)),
+        false -> 1.0
+    };
+    scale
+}
+
 public machine resolve(
     actor: @mutable |stone|::Actor,
     map: @|tmx|::Map,
@@ -123,8 +138,16 @@ public machine resolve(
         ) {
         true -> {
             let object: |tmx|::Object = map.objects[index];
+            let scale: f32 = entity_scale(map, object);
+            actor.width = 112.0 * scale;
+            actor.height = 160.0 * scale;
             actor.x = |floats|::F32::from_f64(|tmx|::center(object));
-            actor.y = support(map, object, 1);
+            // Shopkeepers have no movement collider. Their original TMX
+            // anchor keeps the statue and the restored actor behind the counter.
+            actor.y = match |tmx|::contains (map, object, "components", "shopkeeper") {
+                true -> |floats|::F32::from_f64(|tmx|::anchor(map, object)),
+                false -> support(map, object, 1)
+            };
             actor.depth = |floats|::F32::from_f64(object.z);
             actor.flag = flag;
             let marker: u64 = |tmx|::find(map, "cinematic-marker", "town-exit");
@@ -141,6 +164,22 @@ public machine resolve(
         false -> 0
     };
     result
+}
+
+public machine configure_resident(
+    resident: @mutable |forest|::Resident,
+    map: @|tmx|::Map,
+    object: |tmx|::Object
+)
+    terminates?
+{
+    let shopkeeper: bool8 = |tmx|::contains (map, object, "components", "shopkeeper");
+    // ShopkeeperBehaviorGroup includes LookAtSquallyBehavior even when
+    // the map does not list face-squally separately.
+    resident.face_squally = shopkeeper || |tmx|::contains (map, object, "components", "face-squally");
+    resident.flipped = |tmx|::has(map, object, "flip-x", "true");
+    resident.playback.appearance.scale = 0.5 * entity_scale(map, object);
+    resident.playback.appearance.equipped = true;
 }
 
 machine person(
@@ -162,7 +201,8 @@ machine person(
             match index > 0 && index < resources.scene.objects.length {
                 true -> {
                     let object: |tmx|::Object = resources.scene.objects[index];
-                    let left: bool8 = |tmx|::has(@resources.scene, object, "flip-x", "true");
+                    configure_resident(@mutable level.residents[resident], @resources.scene, object);
+                    let left: bool8 = level.residents[resident].flipped;
                     let depth: f32 = level.cure.actors[slot].depth;
                     let anchor: |nodes|::NodeHandle = foreground(@level.scene, depth * 0.5, 1);
                     mutable node: |nodes|::Node;
@@ -182,13 +222,6 @@ machine person(
                         |tmx|::prop(@resources.scene, object, "travel-distance"),
                         0.0
                     ));
-                    level.residents[resident].flipped = left;
-                    level.residents[resident].face_squally = |tmx|::contains (@resources.scene, object, "components", "face-squally");
-                    level.residents[resident].playback.appearance.scale = match flag == |cure|::ARES {
-                        true -> 0.525,
-                        false -> 0.5
-                    };
-                    level.residents[resident].playback.appearance.equipped = true;
                     match root.index > 0 && |motion|::load(
                             @mutable resources.motion,
                             @mutable level.residents[resident].rig,
@@ -215,6 +248,13 @@ machine person(
                             };
                             level.cure.count = slot + 1;
                             level.resident_count = resident + 1;
+                            match |tmx|::contains (@resources.scene, object, "components", "shopkeeper") {
+                                true -> {
+                                    level.shopkeeper.resident = resident + 1;
+                                    level.shopkeeper.petrified = true;
+                                },
+                                false -> {}
+                            };
                             true
                         },
                         false -> false
@@ -293,7 +333,7 @@ machine statue(
     actor.bubble = |nodes|::insert(scene, bubble);
     actor.particles.origin = |nodes|::Vec3 {
         x: actor.x * 0.5,
-        y: (actor.y + 144.0) * 0.5,
+        y: (actor.y + actor.height * 0.5 + 64.0) * 0.5,
         z: actor.depth * 0.5
     };
     actor.statue.index > 0 && actor.bubble.index > 0 && statue_node.sprite.index > 0 && bubble.sprite.index > 0 && |shards|::bind(

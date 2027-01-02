@@ -4342,6 +4342,33 @@ public machine nearby_recruit(
     }
 }
 
+public machine dialogue_resident(
+    level: @Level,
+    handle: |nodes|::NodeHandle,
+    index: u64
+) -> u64
+    terminates?
+{
+    transition {
+        index >= level.resident_count || index >= level.residents.length || handle.index == 0 -> 0,
+        index < level.residents.length && level.residents[index].patrol.root.index == handle.index && level.residents[index].patrol.root.generation == handle.generation ->
+            index + 1,
+        _ -> dialogue_resident(level, handle, index + 1)
+    }
+}
+
+public machine keeper_active(
+    level: @Level
+) -> bool8 {
+    !level.shopkeeper.petrified || level.cure.actors[0].cured
+}
+
+machine individual_opponent(
+    level: @Level
+) -> bool8 {
+    level.table.game.forest_tier == |robin_duel|::ROBIN || level.table.game.forest_tier == |roger_duel|::ROGER
+}
+
 machine update_opponent_menu(
     level: @mutable Level,
     dt: f32
@@ -4412,9 +4439,25 @@ machine update_interact_menus(
         },
         false -> {}
     };
-    match level.table.opponent_count > 0 {
-        true -> update_opponent_menu(level, dt),
+    match level.cure.count > 0 {
+        true -> |cure|::update_prompt(@mutable level.cure, level.position.x, level.position.y, |sea|::depth(@level.passage), dt),
         false -> {}
+    };
+    match level.shopkeeper.id != 0 {
+        true -> {
+            let active: bool8 = keeper_active(level) && !level.fallen && !|shop|::busy(@level.shop) && !level.table.offering;
+            |keeper|::update_prompt(@mutable level.shopkeeper, level.position.x, level.position.y, active, dt);
+        },
+        false -> {}
+    };
+    match {
+        level.table.opponent_count > 0 -> update_opponent_menu(level, dt),
+        individual_opponent(level) -> {
+            let origin: |nodes|::Vec3 = |nodes|::world_position(@level.scene, level.pocket.root);
+            let active: bool8 = !level.table.offering && !level.table.active && near_table(level);
+            |interact_menu|::update(@mutable level.opponent_menu, active, origin.x * 2.0, origin.y * 2.0 + 80.0, dt);
+        },
+        _ -> {}
     };
     match level.shrine.base.index > 0 {
         true -> {
@@ -4629,10 +4672,9 @@ machine near_table(
     level: @Level
 ) -> bool8 {
     let i: u64 = level.greeting.resident;
-    let outcome: bool8 = match level.table.opponent_count == 0 && level.table.game.forest_tier != |robin_duel|::ROBIN && |sarude|::table_ready(@level.table)
-            && level.table.result < 2 && (level.table.game.forest_tier == 5 || level.greeting.completed) && (level.table.game.forest_tier == 0
-            || level.pocket.remaining <= 0.0) && (level.table.game.forest_tier != 3 || (level.on_gallery && level.greeting.page == 0)) && level.grounded
-            && i < 8 && i < level.resident_count {
+    let outcome: bool8 = match level.table.opponent_count == 0 && !individual_opponent(level) && |sarude|::table_ready(@level.table) && level.table.result < 2
+            && (level.table.game.forest_tier == 5 || level.greeting.completed) && (level.table.game.forest_tier == 0 || level.pocket.remaining <= 0.0)
+            && (level.table.game.forest_tier != 3 || (level.on_gallery && level.greeting.page == 0)) && level.grounded && i < 8 && i < level.resident_count {
         true -> {
             let x: f32 = match level.table.game.forest_tier == 5 {
                 true -> level.pocket.x,
@@ -5310,7 +5352,7 @@ public machine use_action(
         !level.passage.rear && (|mine_cart|::interact(@mutable level.mine_cart, level.repairable.repaired, level.position.x, level.position.y) || |mine_cart|::interact(@mutable level.upper_cart, match level.passage.zone == |sea|::MINES_3_5 { true -> level.upper_repairable.repaired, false -> level.repairable.repaired }, level.position.x, level.position.y)) -> {},
         level.ore.count > 0 && |ore|::open(@mutable level.ore, @mutable level.scene, level.position.x, level.position.y, depth, level.seed, crouch) -> {},
         |recruitable|::interact(@mutable level.recruitment, recruit) -> pause_for_dialogue(level),
-        |keeper|::interact(@mutable level.shopkeeper, level.position.x, level.position.y) -> pause_for_dialogue(level),
+        keeper_active(level) && |keeper|::interact(@mutable level.shopkeeper, level.position.x, level.position.y) -> pause_for_dialogue(level),
         (level.passage.zone != |sea|::MINES_2_1 || !level.passage.rear) && |logic|::target (@level.puzzle, level.position.x, level.position.y) > 0 -> {
             let id: u64 = |logic|::target (@level.puzzle, level.position.x, level.position.y);
             level.left = false;
@@ -5381,13 +5423,13 @@ public machine use_action(
             level.table.game.forest_tier = level.table.opponents[opponent].tier;
             level.table.actor = level.table.opponents[opponent].actor;
             level.table.images[0] = level.table.opponents[opponent].board;
-            level.table.invitation = level.table.opponents[opponent].invitation;
-            level.table.rematch = level.table.opponents[opponent].rematch;
             level.table.offering = true;
             level.table.speech_ms = 0;
             pause_for_dialogue(level);
         },
-        (level.table.game.forest_tier == |robin_duel|::ROBIN || level.table.game.forest_tier == |roger_duel|::ROGER) && near_table(level) -> {
+        individual_opponent(level) && near_table(level) -> {
+            level.table.speaker = level.pocket.root;
+            level.opponent_menu.elapsed = 0.0;
             level.table.offering = true;
             level.table.speech_ms = 0;
             pause_for_dialogue(level);
@@ -5514,7 +5556,7 @@ public machine use_action(
                 false -> {}
             };
         },
-        level.grounded && |cure|::interact(@mutable level.cure, @level.hera, level.position.x, level.position.y, |sea|::depth(@level.passage)) ->
+        (level.grounded || level.cure.count > 0) && |cure|::interact(@mutable level.cure, @level.hera, level.position.x, level.position.y, |sea|::depth(@level.passage)) ->
             pause_for_dialogue(level),
         level.grounded && |raise_bridge|::near(@level.raise_bridge, level.position.x, level.position.y) -> {
             |raise_bridge|::talk(@mutable level.raise_bridge);
@@ -6453,6 +6495,8 @@ public machine render(
             |interact_menu|::draw(@level.portal_unlock, eye.x, eye.y, lens.zoom, pixels, arena, pool);
             |interact_menu|::draw(@level.keepers.prompt, eye.x, eye.y, lens.zoom, pixels, arena, pool);
             |interact_menu|::draw(@level.fraya_menu, eye.x, eye.y, lens.zoom, pixels, arena, pool);
+            |interact_menu|::draw(@level.cure.prompt, eye.x, eye.y, lens.zoom, pixels, arena, pool);
+            |interact_menu|::draw(@level.shopkeeper.prompt, eye.x, eye.y, lens.zoom, pixels, arena, pool);
             |interact_menu|::draw(@level.recruitment.prompt, eye.x, eye.y, lens.zoom, pixels, arena, pool);
             |interact_menu|::draw(@level.opponent_menu, eye.x, eye.y, lens.zoom, pixels, arena, pool);
             |interact_menu|::draw(@level.portal_menu, eye.x, eye.y, lens.zoom, pixels, arena, pool);
@@ -6499,7 +6543,7 @@ public machine overlay(
         _ -> {}
     };
     let page: u64 = |scrappy|::page(@level.encounter);
-    let cure_hint: |sprites|::SpriteHandle = |cure|::hint(@level.cure, @level.hera, level.position.x, level.position.y, |sea|::depth(@level.passage));
+    let cure_hint: |sprites|::SpriteHandle = |cure|::hera_hint(@level.cure, @level.hera, level.position.x, level.position.y);
     let repair_help: |sprites|::SpriteHandle = |mine_door|::help(@level.mine_door, level.passage.ruins.layer, level.position.x, level.position.y);
     let torch_hint: |sprites|::SpriteHandle = match level.passage.zone == |sea|::MINES_2_1 && level.passage.rear {
         true -> |sprites|::SpriteHandle { index: 0 },
@@ -6672,7 +6716,7 @@ public machine overlay(
         level.greeting.page > 0 && level.greeting.page <= 9 -> |hacking|::draw(pixels, arena, pool, level.greeting.images[level.greeting.page], 88, 18),
         level.drak.page.index > 0 -> |hacking|::draw(pixels, arena, pool, level.drak.page, 88, 356),
         |drak|::near(@level.drak, level.passage.rear, level.position.x, level.position.y) -> |hacking|::draw(pixels, arena, pool, level.drak.hint, 376, 36),
-        (level.table.game.forest_tier == |roger_duel|::ROGER || level.table.game.forest_tier == |zelina_duel|::ZELINA || level.table.game.forest_tier == |johann_duel|::JOHANN || level.table.game.forest_tier == |thion_duel|::THION || level.table.game.forest_tier == |ursula_duel|::URSULA || level.table.game.forest_tier == |zana_duel|::ZANA) && near_table(level) ->
+        (level.table.game.forest_tier == |zelina_duel|::ZELINA || level.table.game.forest_tier == |johann_duel|::JOHANN || level.table.game.forest_tier == |thion_duel|::THION || level.table.game.forest_tier == |ursula_duel|::URSULA || level.table.game.forest_tier == |zana_duel|::ZANA) && near_table(level) ->
             |hacking|::draw(pixels, arena, pool, level.table.images[1], 376, 76),
         level.raka.page.index > 0 -> |hacking|::draw(pixels, arena, pool, level.raka.page, 88, 356),
         near_raka(level) -> {
@@ -6700,7 +6744,8 @@ public machine overlay(
             |hacking|::draw(pixels, arena, pool, level.greeting.images[0], 376, 36);
             |hacking|::draw(pixels, arena, pool, level.table.images[1], 376, 76);
         },
-        level.table.game.forest_tier != 3 && near_table(level) -> |hacking|::draw(pixels, arena, pool, level.table.images[1], 376, 36),
+        level.table.game.forest_tier != 3 && !individual_opponent(level) && near_table(level) ->
+            |hacking|::draw(pixels, arena, pool, level.table.images[1], 376, 36),
         level.shrine.base.index == 0 && near_challenger(level) -> |hacking|::draw(pixels, arena, pool, level.challenge.images[1], 376, 36),
         level.fraya_menu.sprite.index == 0 && can_talk(level) ->
             |hacking|::draw(
