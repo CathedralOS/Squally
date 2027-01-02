@@ -1,3 +1,4 @@
+use src/Scenes/Hexus/States/StateHandCardStaged.omg as staged;
 use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/BallmerPeaks/Puzzles/BPPuzzleABehavior.omg as ballmer_a;
 use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/BallmerPeaks/Puzzles/BPPuzzleBBehavior.omg as ballmer_b;
 use src/Objects/Platformer/ItemPools/HexusPools/BallmerPeaks/HexusPoolBPGeneric.omg as ballmer_pool;
@@ -107,6 +108,7 @@ public data Match {
     control_hover: bool8;
     hovered_card: u64;
     hovered_row: u64;
+    selection: |staged|::Motion;
     preview: |card_list|::Preview;
     original: [u64; 32];
     stolen: [bool8; 32];
@@ -1366,7 +1368,7 @@ machine selectable(
     let result: bool8 = match {
         game.page == DESTINATION -> card != game.source,
         game.page != TARGET -> false,
-        choosing_row(game) -> false,
+        choosing_row(game) || choosing_board(game) -> false,
         action.suit == STEAL -> row < PLAYER_BINARY,
         pair_operation(action.suit) -> row >= PLAYER_BINARY,
         _ -> true
@@ -1738,6 +1740,8 @@ public machine begin(
     game.preview.id = 0;
     game.hovered_card = 0;
     game.hovered_row = NO_ROW;
+    mutable empty_motion: |staged|::Motion;
+    game.selection = empty_motion;
     game.control_hover = false;
     game.player_pass = |controls|::Choice::None;
     game.opponent_pass = |controls|::Choice::None;
@@ -2026,12 +2030,71 @@ machine discard_round_row(
     }
 }
 
+machine choosing_board(
+    game: @Match
+) -> bool8 {
+    let action: Card = staged_card(game);
+    game.page == TARGET && (action.suit == POP || action.suit == GREED)
+}
+
+machine play_board(
+    game: @mutable Match
+) {
+    let slot: u64 = game.staged_slot;
+    let action: Card = staged_card(game);
+    match slot < game.hand.length {
+        true -> {
+            let handle: u64 = game.hand[slot];
+            match {
+                action.suit == POP -> pop_card(game, slot),
+                action.suit == GREED -> play_draw_card(game, handle),
+                _ -> {}
+            }
+        },
+        false -> {}
+    };
+}
+
+machine selected_in_hand(
+    game: @Match,
+    slot: u64
+) -> bool8 {
+    transition game.tutorial >= |forest_puzzle|::PUZZLE_C {
+        true -> (game.page == TARGET || game.page == DESTINATION) && slot == game.staged_slot,
+        false -> (slot < HAND_SIZE && game.page == 8 + slot) || (game.tutorial >= 3 && game.page == DESTINATION)
+    }
+}
+
+machine animate_selection(
+    game: @mutable Match,
+    elapsed: u64
+) {
+    let slot: u64 = match {
+        game.tutorial >= |forest_puzzle|::PUZZLE_C -> game.staged_slot,
+        game.page >= 8 && game.page <= 10 -> game.page - 8,
+        _ -> HAND_SIZE
+    };
+    let selected: u64 = match slot < game.hand.length && selected_in_hand(game, slot) {
+        true -> game.hand[slot],
+        false -> 0
+    };
+    let action: Card = staged_card(game);
+    let enabled: u64 = match {
+        game.tutorial < 3 && game.page >= 8 && game.page <= 10 -> game.page - 5,
+        !choosing_row(game) -> NO_ROW,
+        action.suit < 3 -> PLAYER_BINARY + action.suit,
+        _ -> |staged|::ALL_ROWS
+    };
+    |staged|::tick(@mutable game.selection, selected, enabled, elapsed)
+}
+
 public machine tick_round_end(
     game: @mutable Match,
     elapsed: u64
 )
     terminates?
 {
+    animate_selection(game, elapsed);
     match {
         !game.active || (game.page != ROUND_END && game.page != PLAYER_PASS && game.page != OPPONENT_PASS) -> {},
         game.round_end_ms < |banners|::DISPLAY_MS && elapsed < |banners|::DISPLAY_MS - game.round_end_ms -> {
@@ -2219,6 +2282,15 @@ public machine input(
     let confirm: bool8 = key == 13 || key == 32;
     match {
         !game.active -> {},
+        choosing_board(game) -> {
+            match {
+                key == 27 -> {
+                    game.page = 7;
+                },
+                confirm -> play_board(game),
+                _ -> {}
+            }
+        },
         game.tutorial == |castle_f|::PUZZLE_F && page == 7 && key >= 49 && key <= 56 -> select_action(game, key - 49),
         game.tutorial == |crypt_f|::PUZZLE_F && page == 7 && key >= 49 && key < 49 + |crypt_f|::HAND_COUNT -> select_action(game, key - 49),
         fissure_puzzle(game.tutorial) && page == 7 && key >= 49 && key < 49 + HAND_SIZE -> select_action(game, key - 49),
@@ -2362,19 +2434,12 @@ machine select_action(
 ) {
     match slot < game.hand.length && game.hand[slot] != 0 {
         true -> {
-            let held: u64 = game.hand[slot];
             let cancel: bool8 = game.page != 7 && game.staged_slot == slot;
             game.source = 0;
             game.staged_slot = slot;
-            match {
-                cancel -> {
-                    game.page = 7;
-                },
-                game.tutorial == |crypt_a|::PUZZLE_A && held < 32 && (game.cards[held].suit < 3 || game.cards[held].suit == GREED) -> play_draw_card(game, held),
-                held < 32 && game.cards[held].suit == POP -> pop_card(game, slot),
-                _ -> {
-                    game.page = TARGET;
-                }
+            game.page = match cancel {
+                true -> 7,
+                false -> TARGET
             };
         },
         false -> {}
@@ -2509,10 +2574,15 @@ machine hand_at(
 ) -> u64
     terminates?
 {
-    let hit: bool8 = slot < game.hand.length && y >= HAND_Y - CARD_HEIGHT / 2 && game.hand[slot] != 0 && on_card(x, y, hand_x(game, slot), HAND_Y);
+    let hit: bool8 = slot < game.hand.length && game.hand[slot] != 0 && on_card(
+        x,
+        y,
+        hand_x(game, slot),
+        HAND_Y - |staged|::lift(@game.selection, game.hand[slot])
+    );
     transition {
         hit -> slot,
-        slot < game.hand.length && y >= HAND_Y - CARD_HEIGHT / 2 -> hand_at(game, slot + 1, x, y),
+        slot < game.hand.length -> hand_at(game, slot + 1, x, y),
         _ -> HAND_SIZE
     }
 }
@@ -2651,7 +2721,7 @@ public machine hover(
         true -> card_at(game, x, y),
         false -> 0
     };
-    game.hovered_row = match x >= ROW_LEFT && x < ROW_LEFT + ROW_WIDTH {
+    game.hovered_row = match |staged|::on_row(x, y, row_y(row_at(y))) {
         true -> row_at(y),
         false -> NO_ROW
     };
@@ -2692,10 +2762,17 @@ public machine click(
         game.page == ROUND_END || game.page == PLAYER_PASS || game.page == OPPONENT_PASS -> {},
         neutral(game) && |controls|::pass_hit(x, y) -> input(game, 80),
         slot < game.hand.length && (game.page == TARGET || game.page == DESTINATION) && game.tutorial >= |forest_puzzle|::PUZZLE_C -> select_action(game, slot),
+        slot < game.hand.length && selected_in_hand(game, slot) -> input(game, 27),
         slot < game.hand.length -> input(game, 49 + slot),
+        choosing_board(game) -> {
+            match |staged|::on_board(x, y) {
+                true -> play_board(game),
+                false -> {}
+            }
+        },
         choosing_row(game) -> {
             match {
-                x >= ROW_LEFT && x < ROW_LEFT + ROW_WIDTH && row < 6 -> input(game, 49 + row),
+                row < 6 && |staged|::on_row(x, y, row_y(row)) -> input(game, 49 + row),
                 _ -> {}
             };
         },
@@ -2719,7 +2796,7 @@ public machine click(
             };
         },
         next_hit(game, x, y) -> input(game, 13),
-        x >= ROW_LEFT && x < ROW_LEFT + ROW_WIDTH && row >= 3 && row < 6 -> play(game, row),
+        row >= 3 && row < 6 && |staged|::on_row(x, y, row_y(row)) -> play(game, row),
         _ -> {}
     };
 }
@@ -2741,6 +2818,10 @@ public machine render(
 )
     terminates?
 {
+    match choosing_board(game) {
+        true -> |ui|::draw(pixels, arena, pool, art.cards.board_selection, |staged|::BOARD_LEFT as i32, 0),
+        false -> {}
+    };
     |hand_display|::draw(pixels, arena, pool, @game.images[ROW_DIGITS..LIVES], game.enemy_hand, false);
     |hand_display|::draw(pixels, arena, pool, @game.images[ROW_DIGITS..LIVES], occupied(game, game.hand.length, 0), true);
     rows(game, @art.cards, pixels, arena, pool, 0);
@@ -2841,13 +2922,14 @@ machine highlight(
     terminates?
     requires i < 6 && y >= 36 && y <= 480
 {
+    let opacity: u8 = |staged|::opacity(@game.selection, i);
     match {
-        selectable_row(game, i) || (game.tutorial < 3 && i >= PLAYER_BINARY && game.page == 5 + i) -> {
+        opacity > 0 -> {
             let image: |sprites|::SpriteHandle = match i == game.hovered_row {
                 true -> art.row_highlight,
                 false -> art.row
             };
-            |ui|::draw(pixels, arena, pool, image, 258, y - 36);
+            |ui|::draw_opacity(pixels, arena, pool, image, |staged|::BOARD_LEFT as i32, y - 36, opacity);
         },
         _ -> {}
     };
@@ -2940,11 +3022,8 @@ machine hand(
             match held > 0 && held < game.cards.length {
                 true -> {
                     let x: i32 = (hand_x(game, i) - CARD_WIDTH / 2) as i32;
-                    let y: i32 = (HAND_Y - CARD_HEIGHT / 2) as i32;
-                    let selected: bool8 = match game.tutorial >= |forest_puzzle|::PUZZLE_C {
-                        true -> (game.page == TARGET || game.page == DESTINATION) && i == game.staged_slot,
-                        false -> game.page == 8 + i || (game.tutorial >= 3 && game.page == DESTINATION)
-                    };
+                    let y: i32 = (HAND_Y - CARD_HEIGHT / 2 - |staged|::lift(@game.selection, held)) as i32;
+                    let selected: bool8 = selected_in_hand(game, i);
                     render_card(game, art, pixels, arena, pool, held, x, y, selected, held == game.hovered_card);
                 },
                 false -> {}
