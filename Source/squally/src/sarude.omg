@@ -23,6 +23,7 @@ use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/CastleValgrind/Tier
 use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/LambdaCrypts/LCHexusConfig.omg as lc_duel;
 use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/CastleValgrind/Tier6CVHexusBehavior.omg as tyracius_duel;
 use src/Scenes/Platformer/Components/Entities/Friendly/Hexus/CastleValgrind/CVHexusConfig.omg as cv_duel;
+use src/Scenes/Hexus/GameState.omg as game_state;
 use src/duel.omg;
 use src/hexus.omg;
 use src/hacker_mode.omg as ui;
@@ -189,7 +190,7 @@ public machine begin(
 machine pass_enabled(
     t: @Table
 ) -> bool8 {
-    t.game.phase == 2 && t.game.turn == 0 && !t.game.sides[0].passed && t.operation == 0 && !t.peeking && t.dialogue == 0
+    |duel|::neutral(@t.game) && t.operation == 0 && !t.peeking && t.dialogue == 0
 }
 
 machine updated(
@@ -377,17 +378,7 @@ public machine tick(
                 false -> {}
             }
         },
-        |duel|::passing(@t.game) -> {
-            match t.delay >= |banners|::DISPLAY_MS || ms >= |banners|::DISPLAY_MS - t.delay {
-                true -> {
-                    |duel|::finish_pass(@mutable t.game);
-                    updated(t)
-                },
-                false -> {
-                    t.delay = t.delay + ms;
-                }
-            }
-        },
+        t.game.phase == 2 -> tick_turn(t, ms),
         t.game.phase == 3 -> {
             match t.delay >= |banners|::DISPLAY_MS || ms >= |banners|::DISPLAY_MS - t.delay {
                 true -> advance(t),
@@ -396,13 +387,37 @@ public machine tick(
                 }
             }
         },
-        t.game.phase != 2 || t.game.turn != 1 -> {},
-        t.delay < 600 -> {
-            t.delay = t.delay + ms % 1000;
+        _ -> {}
+    };
+}
+
+machine tick_turn(
+    t: @mutable Table,
+    ms: u64
+)
+    terminates?
+{
+    let duration: u64 = |duel|::turn_duration(@t.game);
+    let left: u64 = match t.delay < duration {
+        true -> duration - t.delay,
+        false -> 0
+    };
+    match {
+        duration == 0 -> {},
+        ms < left -> {
+            t.delay = t.delay + ms;
         },
         _ -> {
-            |duel|::reply(@mutable t.game);
-            updated(t)
+            let peek: bool8 = t.game.step == |game_state|::Step::PlayPeek;
+            |duel|::advance_turn(@mutable t.game);
+            updated(t);
+            t.peeking = peek;
+            // Carry fractional frames between decisions, but never
+            // consume a freshly played card or pass in the same update.
+            match ms > left && !peek && t.game.phase == 2 && t.game.step != |game_state|::Step::PlayCard && !|duel|::passing(@t.game) {
+                true -> tick_turn(t, ms - left),
+                false -> {}
+            }
         }
     };
 }
@@ -526,13 +541,7 @@ machine choose(
                     };
                     t.blocked = false;
                 },
-                t.game.cards[id].suit == |duel|::PEEK -> {
-                    |duel|::play(@mutable t.game, id, 0, 0);
-                    t.peeking = true;
-                    t.cursor = 0;
-                    t.blocked = false;
-                },
-                t.game.cards[id].suit == |duel|::BONUS_MOVES || t.game.cards[id].suit == |duel|::POP || t.game.cards[id].suit == |burch_duel|::GREED -> {
+                t.game.cards[id].suit == |duel|::PEEK || t.game.cards[id].suit == |duel|::BONUS_MOVES || t.game.cards[id].suit == |duel|::POP || t.game.cards[id].suit == |burch_duel|::GREED -> {
                     |duel|::play(@mutable t.game, id, 0, 0);
                     updated(t)
                 },
@@ -616,14 +625,13 @@ public machine input(
             t.active = false;
             t.dialogue = 0;
         },
-        (dealing(t) || t.game.phase == |duel|::COIN_FLIP || t.game.replacement_ms > 0 || t.game.phase == 3 || |duel|::passing(@t.game)) && t.dialogue == 0 -> {},
+        (dealing(t) || t.game.phase == |duel|::COIN_FLIP || t.game.replacement_ms > 0 || t.game.phase == 3 || (t.game.phase == 2 && !|duel|::neutral(@t.game))) && t.dialogue == 0 -> {},
         t.dialogue != 0 || t.game.phase >= 4 -> {
             match confirm {
                 true -> advance(t),
                 false -> {}
             }
         },
-        t.game.phase == 2 && t.game.turn == 1 -> {},
         row_target(operation_suit(t)) -> {
             let rows: u64 = match operation_suit(t) == |burch_duel|::ABSORB {
                 true -> 3,
@@ -785,7 +793,7 @@ public machine can_preview(
     let result: bool8 = match {
         !t.active || t.dialogue != 0 || dealing(t) -> false,
         t.peeking || t.game.phase == 1 -> true,
-        t.game.phase != 2 || t.game.turn != 0 -> false,
+        !|duel|::neutral(@t.game) -> false,
         operation == 0 -> true,
         operation < t.game.cards.length -> preview_operation(face_key(t.game.cards[operation])),
         _ -> false
@@ -872,7 +880,7 @@ public machine click(
         },
         t.peeking -> {},
         t.dialogue != 0 -> advance(t),
-        dealing(t) || t.game.phase == |duel|::COIN_FLIP || t.game.replacement_ms > 0 || t.game.phase == 3 || |duel|::passing(@t.game) -> {},
+        dealing(t) || t.game.phase == |duel|::COIN_FLIP || t.game.replacement_ms > 0 || t.game.phase == 3 || (t.game.phase == 2 && !|duel|::neutral(@t.game)) -> {},
         t.game.phase == 1 && |controls|::done_hit(x, y) -> advance(t),
         t.game.phase >= 4 && |controls|::leave_hit(x, y) -> advance(t),
         t.game.phase >= 4 -> {},
@@ -1169,6 +1177,12 @@ public machine pass_choice(
     }
 }
 
+machine showing_pass(
+    t: @Table
+) -> bool8 {
+    t.game.phase == 2 && t.game.turn < 2 && t.game.sides[t.game.turn].passed
+}
+
 public machine banner_kind(
     t: @Table
 ) -> |banners|::Kind {
@@ -1176,8 +1190,8 @@ public machine banner_kind(
         t.dialogue != 0 || t.peeking -> |banners|::Kind::Hidden,
         dealing(t) -> |banners|::Kind::RoundStart,
         t.game.phase == 1 && |duel|::replacement_count(@t.game) > 0 -> |banners|::Kind::Replace,
-        |duel|::passing(@t.game) && t.game.turn == 0 -> |banners|::Kind::PlayerPass,
-        |duel|::passing(@t.game) -> |banners|::Kind::OpponentPass,
+        showing_pass(t) && t.game.turn == 0 -> |banners|::Kind::PlayerPass,
+        showing_pass(t) -> |banners|::Kind::OpponentPass,
         t.game.phase == 2 && t.game.first_turn && t.game.turn == 0 -> |banners|::Kind::PlayerFirst,
         t.game.phase == 2 && t.game.first_turn -> |banners|::Kind::OpponentFirst,
         t.game.phase == 2 && !t.game.repeating && t.game.turn == 0 -> |banners|::Kind::PlayerTurn,
@@ -1211,8 +1225,7 @@ public machine banner(
     match {
         t.dialogue != 0 || opacity == 0 -> {},
         |banners|::announcing(animation.kind) -> |controls|::announcement(art, pixels, arena, pool, animation.kind, t.game.round, opacity),
-        |banners|::passing(animation.kind) && |duel|::passing(@t.game) ->
-            |controls|::pass_banner(art, pixels, arena, pool, t.game.turn == 0, pass_choice(t), opacity),
+        |banners|::passing(animation.kind) && showing_pass(t) -> |controls|::pass_banner(art, pixels, arena, pool, t.game.turn == 0, pass_choice(t), opacity),
         |banners|::passing(animation.kind) -> {},
         animation.kind == |banners|::Kind::Replace || animation.kind == |banners|::Kind::Hidden ->
             |controls|::replacements(art, pixels, arena, pool, animation.replacements, opacity),

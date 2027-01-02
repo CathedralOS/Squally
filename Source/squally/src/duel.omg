@@ -61,6 +61,7 @@ public data Side {
 }
 
 use src/Scenes/Hexus/HexusSounds.omg as hexus_sounds;
+use src/Scenes/Hexus/GameState.omg as game_state;
 use src/Scenes/Hexus/States/StateCoinFlip.omg as coin;
 
 public const COIN_FLIP: u64 = 0;
@@ -68,6 +69,8 @@ public const COIN_FLIP: u64 = 0;
 public data Game {
     sounds: |hexus_sounds|::Events;
     coin: |coin|::Flip;
+    step: |game_state|::Step;
+    selected: Move;
     first_turn: bool8;
     repeating: bool8;
     forest_tier: u8;
@@ -1007,6 +1010,7 @@ public machine begin_deck(
     game.phase = 1;
     |hexus_sounds|::start_round(@mutable game.sounds);
     game.round = 1;
+    game.step = |game_state|::Step::Neutral;
     game.coin.landing = 0;
     game.first_turn = false;
     game.repeating = false;
@@ -1062,6 +1066,10 @@ machine start_turn(
     let side: u64 = game.turn % 2;
     game.moves = 2;
     game.phase = 2;
+    game.step = match side == 1 {
+        true -> |game_state|::Step::OpponentTurnStart,
+        false -> |game_state|::Step::Neutral
+    };
     match game.sides[side].draws < |cards|::MAX_CARDS {
         true -> {
             game.sides[side].draws = game.sides[side].draws + 1;
@@ -1298,6 +1306,7 @@ machine finish(
         true -> game.sides[1].lives - 1,
         false -> game.sides[1].lives
     };
+    game.step = |game_state|::Step::Neutral;
     game.phase = 3;
 }
 
@@ -1326,11 +1335,25 @@ machine end_turn(
 )
     terminates?
 {
+    game.step = |game_state|::Step::TurnEnd;
+    game.moves = 0;
+    match !game.sides[0].passed || !game.sides[1].passed {
+        true -> {
+            grow(game, 1);
+            refresh(game, 0);
+        },
+        false -> {}
+    };
+}
+
+// Keep the outgoing side through its banner fade. Credit the incoming
+// side's next-round draw only on entering its actual turn.
+machine start_next_turn(
+    game: @mutable Game
+) {
     match game.sides[0].passed && game.sides[1].passed {
         true -> finish(game),
         false -> {
-            grow(game, 1);
-            refresh(game, 0);
             let previous: u64 = game.turn;
             game.turn = match {
                 game.sides[0].passed -> 1,
@@ -1352,6 +1375,7 @@ public machine pass(
     match game.phase == 2 && game.turn < 2 {
         true -> {
             game.sides[game.turn].passed = true;
+            game.step = |game_state|::Step::Pass;
         },
         false -> {}
     };
@@ -1361,18 +1385,13 @@ public machine pass(
 public machine passing(
     game: @Game
 ) -> bool8 {
-    game.phase == 2 && game.turn < 2 && game.sides[game.turn].passed
+    game.phase == 2 && game.step == |game_state|::Step::Pass
 }
 
-public machine finish_pass(
-    game: @mutable Game
-)
-    terminates?
-{
-    match passing(game) {
-        true -> end_turn(game),
-        false -> {}
-    };
+public machine neutral(
+    game: @Game
+) -> bool8 {
+    game.phase == 2 && game.turn == 0 && game.step == |game_state|::Step::Neutral && !game.sides[0].passed
 }
 
 machine horde(
@@ -1434,17 +1453,30 @@ machine played(
     terminates?
 {
     refresh(game, 0);
-    let side: u64 = game.turn % 2;
+    game.step = |game_state|::Step::PlayCard;
     game.moves = match game.moves > 0 {
         true -> game.moves - 1,
         false -> 0
     };
-    transition {
+}
+
+// StatePlayCard::DoNextTransition also runs after closing a Peek.
+machine after_play(
+    game: @mutable Game
+)
+    terminates?
+{
+    let side: u64 = game.turn % 2;
+    match {
         game.sides[side].hand.count == 0 -> pass(game),
-        game.sides[1 - side].passed -> {},
-        game.moves == 0 -> end_turn(game),
-        _ -> {}
-    }
+        game.moves == 0 && !game.sides[1 - side].passed -> end_turn(game),
+        side == 1 -> {
+            game.step = |game_state|::Step::AIDecidePass;
+        },
+        _ -> {
+            game.step = |game_state|::Step::Neutral;
+        }
+    };
 }
 
 public machine shift_left(
@@ -1536,6 +1568,12 @@ public machine play(
         game.cards[id].suit == PEEK -> {
             discard(game, id);
             played(game);
+            match side == 0 {
+                true -> {
+                    game.step = |game_state|::Step::PlayPeek;
+                },
+                false -> {}
+            };
         },
         game.cards[id].suit == POP -> {
             revive(game, side, id);
@@ -1644,7 +1682,8 @@ machine priority(
     }
 }
 
-data Move {
+public data Move {
+    card: u64;
     source: u64;
     target: u64;
     gain: u64;
@@ -1877,17 +1916,18 @@ machine choose(
         },
         false -> CARD_SLOTS
     };
-    transition {
-        selected < CARD_SLOTS -> play(game, selected, move.source, move.target),
+    match {
+        selected < CARD_SLOTS -> {
+            move.card = selected;
+            game.selected = move;
+        },
         i < |cards|::MAX_CARDS && i < count -> choose(game, ids, i + 1, preferred),
         preferred -> choose(game, ids, 0, false),
-        _ -> pass(game)
-    }
+        _ -> {}
+    };
 }
 
-// Advance at most one opponent action per call so the client can show
-// each reply. Sarude's strongest card is 3, so floor(2.5 * 3) = 7.
-public machine reply(
+machine decide_pass(
     game: @mutable Game
 )
     terminates?
@@ -1900,9 +1940,25 @@ public machine reply(
     };
     let count: u64 = game.sides[1].hand.count;
     match {
-        game.phase != 2 || game.turn != 1 || passing(game) -> {},
         count == 0 || (game.sides[0].passed && enemy > player) -> pass(game),
         game.sides[1].lives == 2 && lead >= game.pass_threshold -> pass(game),
+        _ -> {
+            game.step = |game_state|::Step::AIDecideCard;
+            select_card(game)
+        }
+    };
+}
+
+machine select_card(
+    game: @mutable Game
+)
+    terminates?
+{
+    let count: u64 = game.sides[1].hand.count;
+    game.selected.card = 0;
+    game.selected.source = 0;
+    game.selected.target = 0;
+    match {
         game.forest_tier != 0 && count <= |cards|::MAX_CARDS -> {
             mutable ids: [u64; 60] = game.sides[1].hand.ids;
             order(game, @mutable ids, count);
@@ -1913,9 +1969,52 @@ public machine reply(
             // Decimal 1 returns to its owner next round. It has priority
             // until Squally passes, when all of Sarude's numbers tie.
             let first: u64 = game.sides[1].hand.ids[i % |cards|::MAX_CARDS];
-            let id: u64 = priority(game, 0, first);
-            play(game, id, 0, 0);
+            game.selected.card = priority(game, 0, first);
         },
+        _ -> {}
+    };
+}
+
+public machine turn_duration(
+    game: @Game
+) -> u64 {
+    |game_state|::duration(game.step, game.turn == 1, game.sides[0].passed, game.sides[1].passed, game.selected.card != 0)
+}
+
+// The table advances one state at its authored deadline. Selection only
+// holds card handles. Mutate the piles when StatePlayCard actually begins.
+public machine advance_turn(
+    game: @mutable Game
+)
+    terminates?
+{
+    match {
+        game.phase != 2 -> {},
+        game.step == |game_state|::Step::OpponentTurnStart -> {
+            game.step = |game_state|::Step::AIDecidePass;
+        },
+        game.step == |game_state|::Step::AIDecidePass -> decide_pass(game),
+        game.step == |game_state|::Step::AIDecideCard -> {
+            game.step = |game_state|::Step::AIDecideTarget;
+        },
+        game.step == |game_state|::Step::AIDecideTarget -> {
+            let id: u64 = game.selected.card;
+            let source: u64 = game.selected.source;
+            let target: u64 = game.selected.target;
+            game.selected.card = 0;
+            play(game, id, source, target);
+            // No playable card or an invalid target takes the pass path.
+            match game.step == |game_state|::Step::AIDecideTarget {
+                true -> pass(game),
+                false -> {}
+            }
+        },
+        game.step == |game_state|::Step::PlayPeek -> {
+            game.step = |game_state|::Step::PlayCard;
+        },
+        game.step == |game_state|::Step::PlayCard -> after_play(game),
+        game.step == |game_state|::Step::Pass -> end_turn(game),
+        game.step == |game_state|::Step::TurnEnd -> start_next_turn(game),
         _ -> {}
     };
 }
